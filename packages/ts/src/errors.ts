@@ -80,42 +80,134 @@ export function classifyHttpStatus(status: number): GatewayErrorCode {
 }
 
 const SECRET_PATTERNS: readonly RegExp[] = [
-  // URLs with embedded user:pass@ credentials
-  /([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/gi,
-  // Authorization / API key header fragments
-  /(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer\s+)?)\S+/gi,
+  // Authorization / Proxy-Authorization headers (Bearer, Basic, Token, or bare)
+  /(\b(?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic|token)\s+)?)\S+/gi,
+  // API key header fragments
   /(\b(?:x-api-key|x-goog-api-key|api-key)\s*:\s*)\S+/gi,
-  // Bearer tokens
-  /(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
+  // Bearer and Basic tokens
+  /(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   // Provider keys and OAuth tokens
-  /\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|gh[oups]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b/g,
+  /(?:\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|xai-[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|gh[oupsr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b|\b1\/\/[A-Za-z0-9._-]{4,})/g,
 ];
 
 /**
- * Redacts credentials, URL userinfo, and explicit secret values from error text.
+ * Expands raw secret values (such as API keys and auth headers) to also include
+ * bare tokens extracted from `Bearer <X>`, `Basic <X>` (plus decoded credentials),
+ * and `Token <X>` header values.
+ */
+export function collectSecretsWithBareTokens(
+  rawValues: readonly (string | undefined)[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string | undefined): void => {
+    if (!value || value.length < 4 || seen.has(value)) {
+      return;
+    }
+    seen.add(value);
+    out.push(value);
+  };
+
+  for (const raw of rawValues) {
+    if (!raw) {
+      continue;
+    }
+    add(raw);
+    const trimmed = raw.trim();
+    add(trimmed);
+    const schemeMatch = /^(bearer|basic|token)[\s:]+(.+)$/i.exec(trimmed);
+    if (schemeMatch && schemeMatch[1] && schemeMatch[2]) {
+      const scheme = schemeMatch[1].toLowerCase();
+      const bare = schemeMatch[2].trim().replace(/^["']+|["']+$/g, "");
+      add(bare);
+      if (scheme === "basic" && /^[A-Za-z0-9+/=_-]{4,}$/.test(bare)) {
+        try {
+          const normalized = bare.replace(/-/g, "+").replace(/_/g, "/");
+          const padded = normalized + "=".repeat((4 - (normalized.length % 4)) % 4);
+          const decoded = Buffer.from(padded, "base64").toString("utf8");
+          add(decoded);
+          const colonIdx = decoded.indexOf(":");
+          if (colonIdx !== -1) {
+            const password = decoded.slice(colonIdx + 1);
+            if (password.length > 0) {
+              add(password);
+            } else if (colonIdx > 0) {
+              add(decoded.slice(0, colonIdx));
+            }
+          }
+        } catch {
+          // Ignore malformed base64.
+        }
+      }
+    }
+  }
+  out.sort((a, b) => b.length - a.length);
+  return out;
+}
+
+const MAX_REDACT_REGEX_LENGTH = 65_536;
+
+function redactUrlsLinear(input: string): string {
+  if (!input.includes("://")) {
+    return input;
+  }
+  return input.replace(/\S+/g, (token) => {
+    const schemeIdx = token.indexOf("://");
+    if (schemeIdx <= 0 || schemeIdx > 32) {
+      return token;
+    }
+    const scheme = token.slice(0, schemeIdx);
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(scheme)) {
+      return token;
+    }
+    let out = token;
+    const afterScheme = schemeIdx + 3;
+    const slashIdx = out.indexOf("/", afterScheme);
+    const queryIdx = out.indexOf("?", afterScheme);
+    const hashIdx = out.indexOf("#", afterScheme);
+    const authorityEnd = [slashIdx, queryIdx, hashIdx]
+      .filter((i) => i !== -1)
+      .reduce((min, i) => Math.min(min, i), out.length);
+    const atIdx = out.lastIndexOf("@", authorityEnd - 1);
+    if (atIdx >= afterScheme) {
+      out = `${out.slice(0, afterScheme)}[REDACTED]${out.slice(atIdx)}`;
+    }
+    const qIdx = out.indexOf("?", afterScheme);
+    if (qIdx !== -1) {
+      const hIdx = out.indexOf("#", qIdx + 1);
+      const qEnd = hIdx !== -1 ? hIdx : out.length;
+      if (qEnd > qIdx + 1) {
+        out = `${out.slice(0, qIdx + 1)}[REDACTED]${out.slice(qEnd)}`;
+      }
+    }
+    return out;
+  });
+}
+
+/**
+ * Redacts credentials, URL userinfo/query, and explicit secret values from error text.
  */
 export function redactSecrets(
   text: string,
   extraSecrets?: readonly (string | undefined)[],
 ): string {
   let result = text;
-  if (extraSecrets) {
-    for (const secret of extraSecrets) {
-      if (secret && secret.length >= 4) {
-        result = result.split(secret).join("[REDACTED]");
-        const trimmed = secret.trim();
-        if (trimmed.length >= 4 && trimmed !== secret) {
-          result = result.split(trimmed).join("[REDACTED]");
-        }
-      }
+  if (extraSecrets && extraSecrets.length > 0) {
+    for (const secret of collectSecretsWithBareTokens(extraSecrets)) {
+      result = result.split(secret).join("[REDACTED]");
     }
   }
+  result = redactUrlsLinear(result);
+  // Cap regex scan length to bound CPU on oversized adversarial payloads.
+  const suffix = result.length > MAX_REDACT_REGEX_LENGTH ? "…[TRUNCATED]" : "";
+  if (result.length > MAX_REDACT_REGEX_LENGTH) {
+    result = result.slice(0, MAX_REDACT_REGEX_LENGTH);
+  }
   result = result.replace(
-    /([a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/gi,
-    "$1[REDACTED]:[REDACTED]@",
+    /("(?:x-api-key|api[_-]?key|authorization)"\s*:\s*")[^"]+(")/gi,
+    "$1[REDACTED]$2",
   );
-  for (let i = 1; i < SECRET_PATTERNS.length; i += 1) {
-    const pattern = SECRET_PATTERNS[i]!;
+  for (const pattern of SECRET_PATTERNS) {
     result = result.replace(pattern, (...args: string[]) => {
       // Preserve leading prefix capture group if present.
       const group1 = args[1];
@@ -125,7 +217,7 @@ export function redactSecrets(
       return "[REDACTED]";
     });
   }
-  return result;
+  return suffix ? `${result}${suffix}` : result;
 }
 
 export function normalizeError(

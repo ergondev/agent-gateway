@@ -233,6 +233,212 @@
       "expectedRetryable": false
     },
     {
+      "id": "reject-non-allowlisted-auth-mode",
+      "description": "Rejects non-allowlisted authMode values on direct HTTP.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "oauth2",
+        "apiKey": "sk-proj-paid-openai-key"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-non-allowlisted-credential-type",
+      "description": "Rejects non-allowlisted credentialType values on direct HTTP.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "credentialType": "oauth_token",
+        "apiKey": "opaque-token-value"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-conflicting-auth-modes",
+      "description": "Rejects conflicting allowlisted authMode values across sources.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "authModes": ["api_key", "local"],
+        "apiKey": "sk-proj-paid-openai-key"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-conflicting-credential-types",
+      "description": "Rejects conflicting allowlisted credentialType values across sources.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "credentialType": "api_key",
+        "credentialTypes": ["api_key", "local"],
+        "apiKey": "sk-proj-paid-openai-key"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-basic-auth-base64-oauth-token",
+      "description": "Decodes Authorization Basic base64 payloads and rejects embedded OAuth tokens.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "Authorization": "Basic dXNlcjp5YTI5LmV4YW1wbGVfdG9rZW4="
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-quoted-cookie-oauth-token",
+      "description": "Rejects OAuth token wrapped in quotes inside Cookie header.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "cookie": "s=\"aisg_example_oauth_pool_token\""
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-colon-prefixed-oauth-token",
+      "description": "Rejects colon-prefixed OAuth token in header value.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "x-auth": "oauth:ya29.example_token"
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-json-embedded-oauth-token",
+      "description": "Rejects OAuth token embedded inside JSON header payload.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "x-auth": "{\"t\":\"aisg_example_oauth_pool_token\"}"
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-percent-encoded-url-userinfo-oauth",
+      "description": "Percent-decodes URL userinfo and rejects embedded OAuth tokens.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "baseUrl": "https://user:ya29%2Eexample_token@example.test/v1"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-percent-encoded-url-query-key-oauth",
+      "description": "Percent-decodes URL query parameter names and rejects access_token.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "baseUrl": "https://example.test/v1?%61ccess_token=opaque123"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-url-path",
+      "description": "Rejects OAuth token embedded in a URL path segment.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "baseUrl": "https://example.test/aisg_example_oauth_pool_token/v1"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-ghs-oauth-token",
+      "description": "Rejects GitHub server-to-server ghs_ token prefix on direct HTTP.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "apiKey": "ghs_example_installation_token"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-ghr-oauth-token",
+      "description": "Rejects GitHub refresh ghr_ token prefix on direct HTTP.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "apiKey": "ghr_example_refresh_token"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-google-refresh-token-prefix",
+      "description": "Rejects Google OAuth 1// refresh token prefix on direct HTTP.",
+      "input": {
+        "provider": "gemini",
+        "model": "gemini-2.5-pro",
+        "authMode": "api_key",
+        "apiKey": "1//0gExampleGoogleRefreshToken"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "allow-local-none-credential-type",
+      "description": "Allows local authMode with credentialType none on direct HTTP.",
+      "input": {
+        "provider": "local",
+        "model": "qwen2.5-coder",
+        "authMode": "local",
+        "credentialType": "none",
+        "baseUrl": "http://127.0.0.1:11434/v1"
+      },
+      "expected": "allow"
+    },
+    {
       "id": "allow-paid-api-key",
       "description": "Allows standard paid API key over direct HTTP.",
       "input": {

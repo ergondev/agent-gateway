@@ -39,9 +39,11 @@ export {
 
 export {
   classifyHttpStatus,
+  collectSecretsWithBareTokens,
   GatewayClientError,
   isGatewayClientError,
   normalizeError,
+  redactSecrets,
   type GatewayClientErrorOptions,
   type GatewayErrorCode,
 } from "./errors.js";
@@ -79,6 +81,7 @@ export {
 export {
   assertDirectHttpAllowed,
   looksLikeOAuthCredential,
+  OAUTH_TOKEN_PREFIXES,
   type OAuthGuardInput,
 } from "./internal/oauth-guard.js";
 
