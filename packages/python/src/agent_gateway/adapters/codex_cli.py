@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ..contract import AuthMode, ClockFn, InferenceRequest
 from ..events import StreamEvent, create_event_factory
@@ -13,6 +14,7 @@ from ..internal.cli_process import (
     SpawnProcessFn,
     stream_cli_process,
     validate_cli_model_name,
+    validate_cli_reasoning_effort,
 )
 from ..internal.messages import build_single_prompt, validate_inference_request
 
@@ -22,7 +24,7 @@ class CodexCliAdapterOptions:
     binary: str = "codex"
     extra_args: Sequence[str] = ()
     cwd: str | None = None
-    env: Mapping[str, str | None] | None = None
+    env: Mapping[str, str | None] | None = field(default=None, repr=False)
     inherit_process_env: bool = False
     kill_grace_ms: int = 3_000
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
@@ -42,7 +44,8 @@ class CodexCliAdapter:
         self._options = options or CodexCliAdapterOptions()
 
     def build_args(self, request: InferenceRequest) -> list[str]:
-        model = validate_cli_model_name(request.model, provider=str(request.provider))
+        provider = str(request.provider)
+        model = validate_cli_model_name(request.model, provider=provider)
         args: list[str] = [
             "exec",
             *self._options.extra_args,
@@ -51,7 +54,10 @@ class CodexCliAdapter:
             "--json",
         ]
         if request.reasoning_effort is not None:
-            args.extend(["-c", f"model_reasoning_effort={request.reasoning_effort}"])
+            effort = validate_cli_reasoning_effort(
+                request.reasoning_effort, provider=provider, model=model
+            )
+            args.extend(["-c", f"model_reasoning_effort={effort}"])
         return args
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamEvent]:
@@ -61,25 +67,28 @@ class CodexCliAdapter:
         try:
             prompt = build_single_prompt(request)
             argv = self.build_args(request)
-            async for event in stream_cli_process(
-                CliStreamOptions(
-                    binary=self._options.binary,
-                    argv=argv,
-                    stdin_text=prompt,
-                    cwd=self._options.cwd,
-                    env=self._options.env,
-                    inherit_process_env=self._options.inherit_process_env,
-                    kill_grace_ms=self._options.kill_grace_ms,
-                    max_line_bytes=self._options.max_line_bytes,
-                    max_stderr_bytes=self._options.max_stderr_bytes,
-                    spawn=self._options.spawn,
-                    provider=str(request.provider),
-                    model=request.model,
-                    request_id=request.metadata.request_id if request.metadata else None,
-                    events=events,
-                    cancellation=cancellation,
+            async with contextlib.aclosing(
+                stream_cli_process(
+                    CliStreamOptions(
+                        binary=self._options.binary,
+                        argv=argv,
+                        stdin_text=prompt,
+                        cwd=self._options.cwd,
+                        env=self._options.env,
+                        inherit_process_env=self._options.inherit_process_env,
+                        kill_grace_ms=self._options.kill_grace_ms,
+                        max_line_bytes=self._options.max_line_bytes,
+                        max_stderr_bytes=self._options.max_stderr_bytes,
+                        spawn=self._options.spawn,
+                        provider=str(request.provider),
+                        model=request.model,
+                        request_id=request.metadata.request_id if request.metadata else None,
+                        events=events,
+                        cancellation=cancellation,
+                    )
                 )
-            ):
-                yield event
+            ) as cli_stream:
+                async for event in cli_stream:
+                    yield event
         finally:
             cancellation.cleanup()

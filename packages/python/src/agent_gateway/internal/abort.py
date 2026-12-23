@@ -2,13 +2,32 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, TypeVar
 
 from ..errors import GatewayClientError
 
+_T = TypeVar("_T")
+
+
+class AbortedOperationError(Exception):
+    """Internal signal raised when ManagedCancellation aborts a raced await."""
+
+
+@contextlib.asynccontextmanager
+async def aclosing_if_supported(resource: Any) -> AsyncIterator[Any]:
+    """Async context manager that calls resource.aclose() on exit if present."""
+    try:
+        yield resource
+    finally:
+        aclose = getattr(resource, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+
 
 class ManagedCancellation:
-    """Tracks cooperative asyncio.Event cancellation and request timeouts."""
+    """Tracks cooperative asyncio.Event cancellation and one overall request timeout."""
 
     def __init__(
         self,
@@ -82,6 +101,47 @@ class ManagedCancellation:
                 callback()
             return
         self._callbacks.append(callback)
+
+    async def await_or_abort(
+        self,
+        awaitable: Awaitable[_T],
+        *,
+        on_late_result: Callable[[_T], Awaitable[None] | None] | None = None,
+    ) -> _T:
+        """Await an operation while racing against cancel_event and timeout_ms."""
+        if self.is_aborted:
+            if asyncio.iscoroutine(awaitable):
+                awaitable.close()
+            raise AbortedOperationError()
+
+        op_task: asyncio.Task[_T] = asyncio.ensure_future(awaitable)
+        abort_task: asyncio.Task[bool] = asyncio.create_task(self._aborted_event.wait())
+        try:
+            done, pending = await asyncio.wait(
+                {op_task, abort_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+            if abort_task in done and self.is_aborted:
+                if op_task in done and not op_task.cancelled():
+                    exc = op_task.exception()
+                    if exc is None and on_late_result is not None:
+                        cleanup_res = on_late_result(op_task.result())
+                        if asyncio.iscoroutine(cleanup_res) or isinstance(cleanup_res, Awaitable):
+                            with contextlib.suppress(Exception):
+                                await cleanup_res
+                raise AbortedOperationError()
+
+            return op_task.result()
+        except asyncio.CancelledError:
+            op_task.cancel()
+            abort_task.cancel()
+            await asyncio.gather(op_task, abort_task, return_exceptions=True)
+            raise
 
     def to_error(self, provider: str | None = None, model: str | None = None) -> GatewayClientError:
         if self._timed_out:

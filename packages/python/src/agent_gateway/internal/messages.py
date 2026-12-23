@@ -50,11 +50,25 @@ def validate_inference_request(request: InferenceRequest) -> None:
             model=request.model,
         )
     if request.timeout_ms is not None and (
-        not math.isfinite(request.timeout_ms) or request.timeout_ms <= 0
+        isinstance(request.timeout_ms, bool)
+        or not isinstance(request.timeout_ms, (int, float))
+        or not math.isfinite(request.timeout_ms)
+        or request.timeout_ms <= 0
     ):
         raise GatewayClientError(
             "invalid_request",
             "InferenceRequest.timeout_ms must be a positive finite number",
+            provider=raw_provider,
+            model=request.model,
+        )
+    if request.max_tokens is not None and (
+        isinstance(request.max_tokens, bool)
+        or not isinstance(request.max_tokens, int)
+        or request.max_tokens <= 0
+    ):
+        raise GatewayClientError(
+            "invalid_request",
+            "InferenceRequest.max_tokens must be a positive integer",
             provider=raw_provider,
             model=request.model,
         )

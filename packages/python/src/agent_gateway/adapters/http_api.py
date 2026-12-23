@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import ipaddress
 import json
+import re
+import socket
+import unicodedata
+import zlib
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -27,7 +32,7 @@ from ..errors import (
     redact_secrets,
 )
 from ..events import StreamEvent, create_event_factory
-from ..internal.abort import ManagedCancellation
+from ..internal.abort import AbortedOperationError, ManagedCancellation
 from ..internal.messages import (
     content_to_plain_text,
     normalize_messages,
@@ -50,16 +55,53 @@ from ..internal.usage import (
 HttpProtocolDialect: TypeAlias = Literal["openai", "anthropic", "gemini"]
 
 DEFAULT_MAX_ERROR_BODY_BYTES = 8_192
+DEFAULT_MAX_TOOL_ARGS_BYTES = 1_048_576
 
 _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
     {
         "169.254.169.254",
         "169.254.170.2",
+        "100.100.100.200",
+        "192.0.0.192",
         "fd00:ec2::254",
         "[fd00:ec2::254]",
+        "fd20:ce::254",
+        "[fd20:ce::254]",
+        "metadata",
         "metadata.google.internal",
         "metadata.goog",
         "metadata.azure.internal",
+        "instance-data",
+        "instance-data.ec2.internal",
+    }
+)
+
+_BLOCKED_EXACT_IPS: frozenset[ipaddress.IPv4Address | ipaddress.IPv6Address] = frozenset(
+    {
+        ipaddress.IPv4Address("169.254.169.254"),
+        ipaddress.IPv4Address("169.254.170.2"),
+        ipaddress.IPv4Address("100.100.100.200"),
+        ipaddress.IPv4Address("192.0.0.192"),
+        ipaddress.IPv6Address("fd00:ec2::254"),
+        ipaddress.IPv6Address("fd20:ce::254"),
+    }
+)
+
+_NAT64_WELL_KNOWN_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
+_NUMERIC_IPV4_PART_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)$")
+_IDEOGRAPHIC_DOTS_TABLE = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+
+_NON_SECRET_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "content-type",
+        "content-length",
+        "accept",
+        "accept-encoding",
+        "user-agent",
+        "host",
+        "connection",
+        "anthropic-version",
     }
 )
 
@@ -91,9 +133,9 @@ HTTP_SUPPORTED_PROVIDERS: tuple[str, ...] = (
 @dataclass(frozen=True, slots=True)
 class HttpProviderEndpointConfig:
     base_url: str | None = None
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     dialect: HttpProtocolDialect | None = None
-    headers: Mapping[str, str] | None = None
+    headers: Mapping[str, str] | None = field(default=None, repr=False)
     credential_type: str | None = None
     anthropic_version: str | None = None
 
@@ -104,15 +146,16 @@ class HttpApiAdapterOptions:
 
     providers: Mapping[str, HttpProviderEndpointConfig] | None = None
     default_base_url: str | None = None
-    default_api_key: str | None = None
+    default_api_key: str | None = field(default=None, repr=False)
     default_dialect: HttpProtocolDialect | None = None
-    default_headers: Mapping[str, str] | None = None
+    default_headers: Mapping[str, str] | None = field(default=None, repr=False)
     pricing: Mapping[str, ModelPricing] | None = None
     unsafe_allow_oauth_direct_http: bool = False
     allow_per_request_base_url: bool = False
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
     max_event_bytes: int = DEFAULT_MAX_EVENT_BYTES
     max_error_body_bytes: int = DEFAULT_MAX_ERROR_BODY_BYTES
+    max_tool_args_bytes: int = DEFAULT_MAX_TOOL_ARGS_BYTES
     transport: httpx.AsyncBaseTransport | None = None
     client: httpx.AsyncClient | None = None
     clock: ClockFn | None = None
@@ -122,32 +165,178 @@ class HttpApiAdapterOptions:
 class _ResolvedEndpoint:
     base_url: str
     dialect: HttpProtocolDialect
-    api_key: str | None
-    headers: dict[str, str]
-    credential_types: tuple[str | None, ...]
+    api_key: str | None = field(repr=False)
+    headers: dict[str, str] = field(repr=False)
+    credential_types: tuple[object, ...]
     anthropic_version: str
 
 
-def _is_blocked_metadata_host(hostname: str) -> bool:
-    lower = hostname.strip().lower().rstrip(".")
-    if lower in _BLOCKED_METADATA_HOSTS:
+def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if ip in _BLOCKED_EXACT_IPS or ip.is_link_local:
         return True
-    unbracketed = lower[1:-1] if lower.startswith("[") and lower.endswith("]") else lower
-    if unbracketed in _BLOCKED_METADATA_HOSTS:
-        return True
-    try:
-        ip = ipaddress.ip_address(unbracketed)
-        if ip.is_link_local:
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None and _is_blocked_ip(ip.ipv4_mapped):
             return True
-        if (
-            isinstance(ip, ipaddress.IPv6Address)
-            and ip.ipv4_mapped is not None
-            and ip.ipv4_mapped.is_link_local
+        if ip.sixtofour is not None and _is_blocked_ip(ip.sixtofour):
+            return True
+        if ip.teredo is not None and (
+            _is_blocked_ip(ip.teredo[0]) or _is_blocked_ip(ip.teredo[1])
         ):
             return True
-    except ValueError:
-        pass
+        if ip in _NAT64_WELL_KNOWN_NET or ip in _NAT64_LOCAL_NET:
+            embedded_v4 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+            if _is_blocked_ip(embedded_v4):
+                return True
+        # Legacy IPv4-compatible IPv6 (::a.b.c.d)
+        raw_int = int(ip)
+        if (raw_int >> 32) == 0 and (raw_int & 0xFFFFFFFF) > 1:
+            compat_v4 = ipaddress.IPv4Address(raw_int & 0xFFFFFFFF)
+            if _is_blocked_ip(compat_v4):
+                return True
     return False
+
+
+def _is_noncanonical_ipv4_literal(host: str) -> bool:
+    if not host or ":" in host:
+        return False
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    if not all(_NUMERIC_IPV4_PART_RE.match(p) for p in parts):
+        return False
+    try:
+        canonical = str(ipaddress.IPv4Address(host))
+    except ValueError:
+        return True
+    return host != canonical
+
+
+def _is_blocked_metadata_host(hostname: str) -> bool:
+    raw_stripped = hostname.strip()
+    if not raw_stripped:
+        return True
+
+    unbracketed_raw = (
+        raw_stripped[1:-1]
+        if raw_stripped.startswith("[") and raw_stripped.endswith("]")
+        else raw_stripped
+    )
+
+    # Check percent-encoded hostnames (e.g. 169%2e254%2e169%2e254) and IPv6 zone IDs.
+    if "%" in unbracketed_raw:
+        if ":" in unbracketed_raw:
+            base_v6 = unbracketed_raw.split("%", 1)[0]
+            try:
+                if _is_blocked_ip(ipaddress.ip_address(base_v6)):
+                    return True
+            except ValueError:
+                return True
+        decoded = unquote(unbracketed_raw)
+        if decoded != unbracketed_raw:
+            return True
+
+    lower_raw = unbracketed_raw.lower().rstrip(".")
+    if lower_raw in _BLOCKED_METADATA_HOSTS:
+        return True
+
+    # Normalize fullwidth digits and ideographic dots (U+3002, U+FF0E, U+FF61, U+FF10..U+FF19).
+    nfkc = unicodedata.normalize("NFKC", unbracketed_raw).translate(_IDEOGRAPHIC_DOTS_TABLE)
+    nfkc_lower = nfkc.lower().rstrip(".")
+    if nfkc_lower in _BLOCKED_METADATA_HOSTS:
+        return True
+
+    candidates: list[str] = [lower_raw, nfkc_lower]
+    try:
+        idna_ascii = nfkc_lower.encode("idna").decode("ascii").lower().rstrip(".")
+        if idna_ascii in _BLOCKED_METADATA_HOSTS:
+            return True
+        candidates.append(idna_ascii)
+    except Exception:
+        pass
+
+    has_non_ascii_or_compat = nfkc != unbracketed_raw
+
+    for candidate in candidates:
+        if not candidate:
+            continue
+        if _is_noncanonical_ipv4_literal(candidate):
+            return True
+        try:
+            ip = ipaddress.ip_address(candidate)
+        except ValueError:
+            continue
+        if _is_blocked_ip(ip):
+            return True
+        # Reject obfuscated IPv4 literals using fullwidth digits/dots even for non-metadata IPs.
+        if isinstance(ip, ipaddress.IPv4Address) and (
+            has_non_ascii_or_compat or unbracketed_raw != str(ip)
+        ):
+            return True
+
+    return False
+
+
+async def _validate_resolved_host_ips(
+    hostname: str,
+    port: int,
+    *,
+    cancellation: ManagedCancellation,
+    provider: str,
+    model: str,
+) -> None:
+    unbracketed = (
+        hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+    )
+    try:
+        ip = ipaddress.ip_address(unbracketed.split("%", 1)[0])
+    except ValueError:
+        ip = None
+
+    if ip is not None:
+        if _is_blocked_ip(ip):
+            raise GatewayClientError(
+                "invalid_request",
+                f'Blocked cloud metadata IP for provider "{provider}"',
+                provider=provider,
+                model=model,
+            )
+        return
+
+    try:
+        ascii_host = (
+            unicodedata.normalize("NFKC", unbracketed)
+            .translate(_IDEOGRAPHIC_DOTS_TABLE)
+            .encode("idna")
+            .decode("ascii")
+        )
+    except Exception:
+        ascii_host = unbracketed
+
+    loop = asyncio.get_running_loop()
+    try:
+        infos = await cancellation.await_or_abort(
+            loop.getaddrinfo(ascii_host, port, type=socket.SOCK_STREAM)
+        )
+    except OSError:
+        # Unresolvable test/mock domains or DNS failure are left to the transport layer.
+        return
+
+    for info in infos:
+        sockaddr = info[4]
+        if not sockaddr:
+            continue
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            resolved_ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            continue
+        if _is_blocked_ip(resolved_ip):
+            raise GatewayClientError(
+                "invalid_request",
+                f'Blocked cloud metadata IP resolved for host "{hostname}" on provider "{provider}"',
+                provider=provider,
+                model=model,
+            )
 
 
 def _origin_tuple(raw_url: str) -> tuple[str, str, int] | None:
@@ -173,17 +362,17 @@ def _parse_and_validate_base_url(
     *,
     provider: str,
     model: str,
-) -> None:
+) -> tuple[str, int]:
     try:
         parsed = urlsplit(raw_url)
-        _ = parsed.port
-    except Exception as exc:
+        port = parsed.port
+    except Exception:
         raise GatewayClientError(
             "invalid_request",
             f'Invalid HTTP base_url for provider "{provider}"',
             provider=provider,
             model=model,
-        ) from exc
+        ) from None
 
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.hostname:
@@ -201,6 +390,84 @@ def _parse_and_validate_base_url(
             provider=provider,
             model=model,
         )
+
+    resolved_port = port if port is not None else (443 if scheme == "https" else 80)
+    return parsed.hostname, resolved_port
+
+
+def _inspect_client_auth_and_collect_headers(
+    http_client: httpx.AsyncClient,
+    *,
+    provider: str,
+    model: str,
+    unsafe_allow_oauth_direct_http: bool,
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Inspects an injected client's auth and cookies before any request is sent."""
+    extra_guard_headers: list[tuple[str, str]] = []
+    extra_secrets: list[str] = []
+
+    for cookie in http_client.cookies.jar:
+        c_name = cookie.name or ""
+        c_val = cookie.value or ""
+        if c_val:
+            extra_guard_headers.append(("Cookie", f"{c_name}={c_val}"))
+            if len(c_val) >= 6:
+                extra_secrets.append(c_val)
+
+    client_auth = http_client.auth
+    if client_auth is None:
+        return extra_guard_headers, extra_secrets
+
+    if type(client_auth) is httpx.BasicAuth:
+        auth_header = getattr(client_auth, "_auth_header", None)
+        if isinstance(auth_header, str) and auth_header:
+            extra_guard_headers.append(("Authorization", auth_header))
+            extra_secrets.append(auth_header)
+            return extra_guard_headers, extra_secrets
+        if not unsafe_allow_oauth_direct_http:
+            raise GatewayClientError(
+                "oauth_direct_http_forbidden",
+                "Opaque BasicAuth on injected httpx.AsyncClient is forbidden on direct HTTP.",
+                provider=provider,
+                model=model,
+            )
+        return extra_guard_headers, extra_secrets
+
+    if type(client_auth) is httpx.DigestAuth:
+        raw_user = getattr(client_auth, "_username", None)
+        raw_pass = getattr(client_auth, "_password", None)
+        if isinstance(raw_user, (str, bytes)) and isinstance(raw_pass, (str, bytes)):
+            user_str = (
+                raw_user.decode("utf-8", errors="replace")
+                if isinstance(raw_user, bytes)
+                else raw_user
+            )
+            pass_str = (
+                raw_pass.decode("utf-8", errors="replace")
+                if isinstance(raw_pass, bytes)
+                else raw_pass
+            )
+            extra_guard_headers.append(("Authorization", f"{user_str}:{pass_str}"))
+            if len(pass_str) >= 4:
+                extra_secrets.append(pass_str)
+            return extra_guard_headers, extra_secrets
+        if not unsafe_allow_oauth_direct_http:
+            raise GatewayClientError(
+                "oauth_direct_http_forbidden",
+                "Opaque DigestAuth on injected httpx.AsyncClient is forbidden on direct HTTP.",
+                provider=provider,
+                model=model,
+            )
+        return extra_guard_headers, extra_secrets
+
+    if not unsafe_allow_oauth_direct_http:
+        raise GatewayClientError(
+            "oauth_direct_http_forbidden",
+            "Unverified or custom client.auth on injected httpx.AsyncClient is forbidden on direct HTTP.",
+            provider=provider,
+            model=model,
+        )
+    return extra_guard_headers, extra_secrets
 
 
 def _map_openai_finish_reason(reason: object) -> FinishReason:
@@ -237,31 +504,129 @@ def _map_gemini_finish_reason(reason: object) -> FinishReason:
     return "unknown"
 
 
-async def _read_bounded_response_text(response: httpx.Response, max_bytes: int) -> str:
+async def _read_bounded_response_text(
+    response: httpx.Response,
+    max_bytes: int,
+    *,
+    cancellation: ManagedCancellation | None = None,
+) -> str:
+    """Reads up to max_bytes of error response body without unbounded decompression."""
+    if max_bytes <= 0:
+        return ""
+
+    cached = getattr(response, "_content", None)
+    if isinstance(cached, (bytes, bytearray)):
+        return bytes(cached[:max_bytes]).decode("utf-8", errors="replace")
+
+    encoding = response.headers.get("content-encoding", "").strip().lower()
+    decompressor: Any = None
+    is_deflate = False
+    if encoding in ("gzip", "x-gzip"):
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+        is_deflate = True
+    elif encoding and encoding != "identity":
+        # Unknown/unsupported compression (e.g. br/zstd): avoid unbounded bomb decompression.
+        return f"[compressed {encoding} error body omitted]"
+
     chunks: list[bytes] = []
     total = 0
+    wire_total = 0
+    max_wire_bytes = max(max_bytes * 4, 65_536)
+
+    ait = response.aiter_raw(chunk_size=4096).__aiter__()
     try:
-        async for chunk in response.aiter_bytes():
-            if not chunk:
+        while total < max_bytes and wire_total < max_wire_bytes:
+            if cancellation is not None:
+                raw_chunk = await cancellation.await_or_abort(ait.__anext__())
+            else:
+                raw_chunk = await ait.__anext__()
+
+            if not raw_chunk:
                 continue
+            wire_total += len(raw_chunk)
             remaining = max_bytes - total
-            if remaining <= 0:
-                break
-            if len(chunk) > remaining:
-                chunks.append(chunk[:remaining])
-                total += remaining
-                break
-            chunks.append(chunk)
-            total += len(chunk)
+
+            if decompressor is None:
+                if len(raw_chunk) > remaining:
+                    chunks.append(raw_chunk[:remaining])
+                    total += remaining
+                    break
+                chunks.append(raw_chunk)
+                total += len(raw_chunk)
+            else:
+                try:
+                    out = decompressor.decompress(raw_chunk, remaining)
+                except zlib.error:
+                    if is_deflate and total == 0:
+                        decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                        is_deflate = False
+                        try:
+                            out = decompressor.decompress(raw_chunk, remaining)
+                        except zlib.error:
+                            break
+                    else:
+                        break
+                if out:
+                    chunks.append(out)
+                    total += len(out)
+                if total >= max_bytes or decompressor.unconsumed_tail:
+                    break
+    except StopAsyncIteration:
+        if decompressor is not None and total < max_bytes:
+            with contextlib.suppress(zlib.error):
+                flushed = decompressor.flush(max_bytes - total)
+                if flushed:
+                    chunks.append(flushed[: max_bytes - total])
+    except AbortedOperationError:
+        raise
     except Exception:
         pass
+    finally:
+        aclose = getattr(ait, "aclose", None)
+        if callable(aclose):
+            with contextlib.suppress(Exception):
+                await aclose()
+
     return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+@dataclass(slots=True)
+class _PendingToolAccumulator:
+    id: str
+    name: str
+    arg_parts: list[str] = field(default_factory=list)
+    arg_bytes: int = 0
+
+    def append_delta(
+        self,
+        delta: str,
+        *,
+        max_bytes: int,
+        provider: str,
+        model: str,
+    ) -> None:
+        if not delta:
+            return
+        self.arg_bytes += len(delta.encode("utf-8"))
+        if self.arg_bytes > max_bytes:
+            raise GatewayClientError(
+                "upstream_error",
+                f"Tool call arguments exceeded maximum allowed size ({max_bytes} bytes)",
+                provider=provider,
+                model=model,
+            )
+        self.arg_parts.append(delta)
+
+    def build_json(self) -> str:
+        return "".join(self.arg_parts) or "{}"
 
 
 class HttpApiAdapter:
     """Direct HTTP adapter for genuine paid API keys and self-hosted/local endpoints ONLY.
 
-    Enforces the hard P0 OAuth guard rejecting OAuth credentials or auth_mode="oauth".
+    Enforces the hard P0 OAuth guard rejecting OAuth credentials or non-allowlisted auth_modes.
     """
 
     name: str = "http-api"
@@ -311,46 +676,57 @@ class HttpApiAdapter:
             or (defaults[1] if defaults else "openai")
         )
 
-        raw_req_key = adapter_opts.get("api_key", adapter_opts.get("apiKey"))
-        requested_api_key = raw_req_key if isinstance(raw_req_key, str) else None
-        configured_api_key = (
-            provider_cfg.api_key
-            if provider_cfg and provider_cfg.api_key is not None
-            else self._options.default_api_key
+        # Cross-origin or unconfigured-origin per-request base_url override:
+        # drop BOTH configured API key / default_api_key AND all configured headers.
+        is_cross_origin_override = requested_base_url is not None and (
+            configured_base_url is None
+            or _origin_tuple(configured_base_url) != _origin_tuple(requested_base_url)
         )
 
-        # Never forward a configured API key across origins on per-request base_url override.
-        if (
-            requested_base_url is not None
-            and configured_base_url is not None
-            and requested_api_key is None
-            and _origin_tuple(configured_base_url) != _origin_tuple(requested_base_url)
-        ):
-            configured_api_key = None
+        raw_req_key = adapter_opts.get("api_key", adapter_opts.get("apiKey"))
+        requested_api_key = raw_req_key if isinstance(raw_req_key, str) else None
+
+        configured_api_key: str | None = None
+        if not is_cross_origin_override:
+            if provider_cfg and provider_cfg.api_key is not None:
+                configured_api_key = provider_cfg.api_key
+            elif (
+                self._options.default_api_key is not None
+                and self._options.default_base_url is not None
+                and _origin_tuple(base_url) == _origin_tuple(self._options.default_base_url)
+            ):
+                # Never spray default_api_key to an arbitrary unconfigured vendor endpoint.
+                configured_api_key = self._options.default_api_key
 
         api_key = requested_api_key if requested_api_key is not None else configured_api_key
 
         headers: dict[str, str] = {}
-        if self._options.default_headers:
-            headers.update(self._options.default_headers)
-        if provider_cfg and provider_cfg.headers:
-            headers.update(provider_cfg.headers)
+        if not is_cross_origin_override:
+            if self._options.default_headers:
+                headers.update(self._options.default_headers)
+            if provider_cfg and provider_cfg.headers:
+                headers.update(provider_cfg.headers)
         req_headers = adapter_opts.get("headers")
         if isinstance(req_headers, Mapping):
             for k, v in req_headers.items():
                 if isinstance(k, str) and isinstance(v, str):
                     headers[k] = v
 
-        raw_req_cred = adapter_opts.get("credential_type", adapter_opts.get("credentialType"))
-        request_cred_type = raw_req_cred if isinstance(raw_req_cred, str) else None
-        provider_cred_type = provider_cfg.credential_type if provider_cfg else None
+        # Inspect BOTH credential_type and credentialType aliases (never stop at the first).
+        credential_types: list[object] = []
+        if provider_cfg and provider_cfg.credential_type is not None:
+            credential_types.append(provider_cfg.credential_type)
+        if "credential_type" in adapter_opts and adapter_opts["credential_type"] is not None:
+            credential_types.append(adapter_opts["credential_type"])
+        if "credentialType" in adapter_opts and adapter_opts["credentialType"] is not None:
+            credential_types.append(adapter_opts["credentialType"])
 
         return _ResolvedEndpoint(
             base_url=base_url.rstrip("/"),
             dialect=dialect,
             api_key=api_key,
             headers=headers,
-            credential_types=(provider_cred_type, request_cred_type),
+            credential_types=tuple(credential_types),
             anthropic_version=(
                 provider_cfg.anthropic_version
                 if provider_cfg and provider_cfg.anthropic_version
@@ -536,12 +912,13 @@ class HttpApiAdapter:
 
         secrets_to_redact: list[str | None] = []
         owned_client: httpx.AsyncClient | None = None
+        response: httpx.Response | None = None
 
         try:
             endpoint = self._resolve_endpoint(request)
             secrets_to_redact = [endpoint.api_key, *endpoint.headers.values()]
 
-            # Hard P0 OAuth guard: runs BEFORE any network I/O.
+            # Hard P0 OAuth guard on resolved endpoint config (before building httpx request).
             assert_direct_http_allowed(
                 provider=provider,
                 model=request.model,
@@ -581,6 +958,73 @@ class HttpApiAdapter:
                 return
 
             url, headers, body = self._build_request(request, endpoint)
+
+            timeout_sec = (request.timeout_ms / 1000.0) if request.timeout_ms is not None else None
+            if self._options.client is not None:
+                http_client = self._options.client
+            else:
+                owned_client = httpx.AsyncClient(
+                    transport=self._options.transport,
+                    follow_redirects=False,
+                    timeout=httpx.Timeout(timeout_sec) if timeout_sec is not None else None,
+                )
+                http_client = owned_client
+
+            # Build the final httpx.Request first so client.headers, client.cookies,
+            # client.params, and client.base_url are all materialized and inspected.
+            built_request = http_client.build_request(
+                "POST",
+                url,
+                headers=headers,
+                content=body.encode("utf-8"),
+            )
+
+            extra_client_headers, extra_client_secrets = _inspect_client_auth_and_collect_headers(
+                http_client,
+                provider=provider,
+                model=request.model,
+                unsafe_allow_oauth_direct_http=self._options.unsafe_allow_oauth_direct_http,
+            )
+            secrets_to_redact.extend(extra_client_secrets)
+            for hdr_name, hdr_val in built_request.headers.multi_items():
+                if hdr_name.lower() not in _NON_SECRET_HEADER_NAMES:
+                    secrets_to_redact.append(hdr_val)
+
+            final_url_str = str(built_request.url)
+            final_host, final_port = _parse_and_validate_base_url(
+                final_url_str,
+                provider=provider,
+                model=request.model,
+            )
+
+            all_final_headers = [
+                *built_request.headers.multi_items(),
+                *extra_client_headers,
+            ]
+            assert_direct_http_allowed(
+                provider=provider,
+                model=request.model,
+                auth_mode=str(request.auth_mode) if request.auth_mode is not None else None,
+                credential_types=endpoint.credential_types,
+                api_key=endpoint.api_key,
+                base_url=final_url_str,
+                headers=all_final_headers,
+                unsafe_allow_oauth_direct_http=self._options.unsafe_allow_oauth_direct_http,
+            )
+
+            # Resolve hostnames via async DNS and block metadata/link-local IPs before connecting.
+            await _validate_resolved_host_ips(
+                final_host,
+                final_port,
+                cancellation=cancellation,
+                provider=provider,
+                model=request.model,
+            )
+
+            if cancellation.is_aborted:
+                yield events.error(cancellation.to_error(provider, request.model))
+                return
+
             effective_auth_mode: AuthMode = (
                 "api_key"
                 if request.auth_mode == "api_key"
@@ -598,65 +1042,63 @@ class HttpApiAdapter:
                 request_id=request.metadata.request_id if request.metadata else None,
             )
 
-            timeout_sec = (request.timeout_ms / 1000.0) if request.timeout_ms is not None else None
-            if self._options.client is not None:
-                http_client = self._options.client
-            else:
-                owned_client = httpx.AsyncClient(
-                    transport=self._options.transport,
+            response = await cancellation.await_or_abort(
+                http_client.send(
+                    built_request,
+                    stream=True,
                     follow_redirects=False,
-                    timeout=httpx.Timeout(timeout_sec) if timeout_sec is not None else None,
+                ),
+                on_late_result=lambda r: r.aclose(),
+            )
+
+            status = response.status_code
+            if 300 <= status < 400:
+                yield events.error(
+                    GatewayClientError(
+                        "upstream_error",
+                        f"HTTP {status} redirect from {provider} rejected to prevent credential forwarding",
+                        provider=provider,
+                        model=request.model,
+                        status_code=status,
+                        retryable=False,
+                    )
                 )
-                http_client = owned_client
+                return
 
-            async with http_client.stream(
-                "POST",
-                url,
-                headers=headers,
-                content=body.encode("utf-8"),
-                follow_redirects=False,
-            ) as response:
-                status = response.status_code
-                if 300 <= status < 400:
-                    yield events.error(
-                        GatewayClientError(
-                            "upstream_error",
-                            f"HTTP {status} redirect from {provider} rejected to prevent credential forwarding",
-                            provider=provider,
-                            model=request.model,
-                            status_code=status,
-                            retryable=False,
-                        )
+            if status >= 400:
+                raw_body = await _read_bounded_response_text(
+                    response,
+                    self._options.max_error_body_bytes,
+                    cancellation=cancellation,
+                )
+                # Redact BEFORE truncating to 500 chars so secrets straddling index 500 cannot leak.
+                error_body = redact_secrets(raw_body, secrets_to_redact)[:500]
+                safe_reason = redact_secrets(response.reason_phrase or "", secrets_to_redact)[:500]
+                code = classify_http_status(status)
+                yield events.error(
+                    GatewayClientError(
+                        code,
+                        f"HTTP {status} from {provider}: {error_body or safe_reason}",
+                        provider=provider,
+                        model=request.model,
+                        status_code=status,
                     )
-                    return
+                )
+                return
 
-                if status >= 400:
-                    raw_body = await _read_bounded_response_text(
-                        response, self._options.max_error_body_bytes
-                    )
-                    error_body = redact_secrets(raw_body[:500], secrets_to_redact)
-                    code = classify_http_status(status)
-                    yield events.error(
-                        GatewayClientError(
-                            code,
-                            f"HTTP {status} from {provider}: {error_body or response.reason_phrase}",
-                            provider=provider,
-                            model=request.model,
-                            status_code=status,
-                        )
-                    )
-                    return
+            usage: UsageMetrics = empty_usage()
+            finish_reason: FinishReason = "stop"
+            pending_tools: dict[int, _PendingToolAccumulator] = {}
 
-                usage: UsageMetrics = empty_usage()
-                finish_reason: FinishReason = "stop"
-                pending_tools: dict[int, dict[str, str]] = {}
-
-                async for sse in parse_sse_stream(
+            async with contextlib.aclosing(
+                parse_sse_stream(
                     response.aiter_bytes(),
                     cancellation=cancellation,
                     max_line_bytes=self._options.max_line_bytes,
                     max_event_bytes=self._options.max_event_bytes,
-                ):
+                )
+            ) as sse_stream:
+                async for sse in sse_stream:
                     if cancellation.is_aborted:
                         yield events.error(cancellation.to_error(provider, request.model))
                         return
@@ -699,11 +1141,10 @@ class HttpApiAdapter:
                         elif ev_type == "content_block_start":
                             block = parsed.get("content_block")
                             if isinstance(block, dict) and block.get("type") == "tool_use":
-                                pending_tools[index] = {
-                                    "id": str(block.get("id") or f"tool_{index}"),
-                                    "name": str(block.get("name") or "unknown"),
-                                    "arguments_json": "",
-                                }
+                                pending_tools[index] = _PendingToolAccumulator(
+                                    id=str(block.get("id") or f"tool_{index}"),
+                                    name=str(block.get("name") or "unknown"),
+                                )
                         elif ev_type == "content_block_delta":
                             delta = parsed.get("delta")
                             if isinstance(delta, dict):
@@ -722,21 +1163,26 @@ class HttpApiAdapter:
                                     record_first_token()
                                     pending = pending_tools.get(index)
                                     if pending is not None:
-                                        pending["arguments_json"] += delta["partial_json"]
+                                        pending.append_delta(
+                                            delta["partial_json"],
+                                            max_bytes=self._options.max_tool_args_bytes,
+                                            provider=provider,
+                                            model=request.model,
+                                        )
                                         yield events.tool_call_delta(
                                             index=index,
-                                            id=pending["id"],
-                                            name=pending["name"],
+                                            id=pending.id,
+                                            name=pending.name,
                                             arguments_delta=delta["partial_json"],
                                         )
                         elif ev_type == "content_block_stop":
                             pending = pending_tools.pop(index, None)
                             if pending is not None:
-                                args_json = pending["arguments_json"] or "{}"
+                                args_json = pending.build_json()
                                 yield events.tool_call(
                                     ToolCall(
-                                        id=pending["id"],
-                                        name=pending["name"],
+                                        id=pending.id,
+                                        name=pending.name,
                                         arguments_json=args_json,
                                         arguments=safe_parse_json(args_json),
                                     ),
@@ -794,6 +1240,16 @@ class HttpApiAdapter:
                                             args_json = (
                                                 args if isinstance(args, str) else json.dumps(args)
                                             )
+                                            if (
+                                                len(args_json.encode("utf-8"))
+                                                > self._options.max_tool_args_bytes
+                                            ):
+                                                raise GatewayClientError(
+                                                    "upstream_error",
+                                                    f"Tool call arguments exceeded maximum allowed size ({self._options.max_tool_args_bytes} bytes)",
+                                                    provider=provider,
+                                                    model=request.model,
+                                                )
                                             yield events.tool_call(
                                                 ToolCall(
                                                     id=str(fc.get("id") or f"gemini_tool_{i}"),
@@ -854,18 +1310,17 @@ class HttpApiAdapter:
                                             )
                                             existing = pending_tools.setdefault(
                                                 idx,
-                                                {
-                                                    "id": str(raw_tc.get("id") or f"call_{idx}"),
-                                                    "name": "",
-                                                    "arguments_json": "",
-                                                },
+                                                _PendingToolAccumulator(
+                                                    id=str(raw_tc.get("id") or f"call_{idx}"),
+                                                    name="",
+                                                ),
                                             )
                                             if isinstance(raw_tc.get("id"), str):
-                                                existing["id"] = raw_tc["id"]
+                                                existing.id = raw_tc["id"]
                                             fn = raw_tc.get("function")
                                             if isinstance(fn, dict):
                                                 if isinstance(fn.get("name"), str):
-                                                    existing["name"] = fn["name"]
+                                                    existing.name = fn["name"]
                                                 arg_delta = (
                                                     fn["arguments"]
                                                     if isinstance(fn.get("arguments"), str)
@@ -873,12 +1328,17 @@ class HttpApiAdapter:
                                                 )
                                             else:
                                                 arg_delta = ""
-                                            existing["arguments_json"] += arg_delta
+                                            existing.append_delta(
+                                                arg_delta,
+                                                max_bytes=self._options.max_tool_args_bytes,
+                                                provider=provider,
+                                                model=request.model,
+                                            )
                                             record_first_token()
                                             yield events.tool_call_delta(
                                                 index=idx,
-                                                id=existing["id"],
-                                                name=existing["name"] or None,
+                                                id=existing.id,
+                                                name=existing.name or None,
                                                 arguments_delta=arg_delta,
                                             )
                                 if choice.get("finish_reason") is not None:
@@ -913,39 +1373,41 @@ class HttpApiAdapter:
                             usage = merge_usage(usage, patch)
                             yield events.usage(patch)
 
-                if cancellation.is_aborted:
-                    yield events.error(cancellation.to_error(provider, request.model))
-                    return
+            if cancellation.is_aborted:
+                yield events.error(cancellation.to_error(provider, request.model))
+                return
 
-                for idx, pending in pending_tools.items():
-                    args_json = pending["arguments_json"] or "{}"
-                    yield events.tool_call(
-                        ToolCall(
-                            id=pending["id"],
-                            name=pending["name"] or "unknown",
-                            arguments_json=args_json,
-                            arguments=safe_parse_json(args_json),
-                        ),
-                        idx,
-                    )
-
-                pricing = self._options.pricing.get(request.model) if self._options.pricing else None
-                computed_cost = compute_cost_usd_micros(usage, pricing)
-                if computed_cost != usage.cost_usd_micros:
-                    usage = merge_usage(usage, UsagePatch(cost_usd_micros=computed_cost))
-                    yield events.usage(UsagePatch(cost_usd_micros=computed_cost))
-
-                yield events.done(
-                    finish_reason=finish_reason,
-                    usage=usage,
-                    timing=TimingMetrics(
-                        started_at_ms=events.started_at_ms,
-                        ttft_ms=ttft_ms,
-                        duration_ms=events.elapsed(),
+            for idx, pending in pending_tools.items():
+                args_json = pending.build_json()
+                yield events.tool_call(
+                    ToolCall(
+                        id=pending.id,
+                        name=pending.name or "unknown",
+                        arguments_json=args_json,
+                        arguments=safe_parse_json(args_json),
                     ),
+                    idx,
                 )
+
+            pricing = self._options.pricing.get(request.model) if self._options.pricing else None
+            computed_cost = compute_cost_usd_micros(usage, pricing)
+            if computed_cost != usage.cost_usd_micros:
+                usage = merge_usage(usage, UsagePatch(cost_usd_micros=computed_cost))
+                yield events.usage(UsagePatch(cost_usd_micros=computed_cost))
+
+            yield events.done(
+                finish_reason=finish_reason,
+                usage=usage,
+                timing=TimingMetrics(
+                    started_at_ms=events.started_at_ms,
+                    ttft_ms=ttft_ms,
+                    duration_ms=events.elapsed(),
+                ),
+            )
         except asyncio.CancelledError:
             raise
+        except AbortedOperationError:
+            yield events.error(cancellation.to_error(provider, request.model))
         except httpx.TimeoutException as exc:
             yield events.error(
                 GatewayClientError(
@@ -969,5 +1431,9 @@ class HttpApiAdapter:
             )
         finally:
             cancellation.cleanup()
+            if response is not None:
+                with contextlib.suppress(Exception):
+                    await response.aclose()
             if owned_client is not None:
-                await owned_client.aclose()
+                with contextlib.suppress(Exception):
+                    await owned_client.aclose()

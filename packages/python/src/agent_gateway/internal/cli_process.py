@@ -6,19 +6,23 @@ import json
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..contract import FinishReason, TimingMetrics, ToolCall, UsageMetrics, UsagePatch
 from ..errors import GatewayClientError, normalize_error, redact_secrets
 from ..events import EventFactory, StreamEvent
-from .abort import ManagedCancellation
+from .abort import AbortedOperationError, ManagedCancellation
 from .messages import safe_parse_json
 from .usage import empty_usage, merge_usage, usd_to_micros
 
 DEFAULT_MAX_LINE_BYTES = 1_048_576
 DEFAULT_MAX_STDERR_BYTES = 65_536
+
+ALLOWED_CLI_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"low", "medium", "high", "xhigh", "none"}
+)
 
 SAFE_BASE_ENV_KEYS: frozenset[str] = frozenset(
     {
@@ -46,6 +50,8 @@ SAFE_BASE_ENV_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_NON_SECRET_ENV_KEYS: frozenset[str] = SAFE_BASE_ENV_KEYS | frozenset({"PWD"})
+
 SpawnProcessFn = Callable[..., Awaitable[asyncio.subprocess.Process]]
 
 
@@ -70,9 +76,32 @@ def build_child_env(
     return result
 
 
+def _collect_env_secrets(overrides: Mapping[str, str | None] | None) -> list[str]:
+    if not overrides:
+        return []
+    secrets: list[str] = []
+    for key, value in overrides.items():
+        if (
+            isinstance(value, str)
+            and len(value) >= 4
+            and key not in _NON_SECRET_ENV_KEYS
+            and not key.startswith("LC_")
+            and not key.startswith("XDG_")
+        ):
+            secrets.append(value)
+    return secrets
+
+
 def validate_cli_model_name(model: str, *, provider: str) -> str:
+    if not isinstance(model, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in model):
+        raise GatewayClientError(
+            "invalid_request",
+            "InferenceRequest.model must not start with '-' or contain control characters",
+            provider=provider,
+            model=model if isinstance(model, str) else None,
+        )
     trimmed = model.strip()
-    if not trimmed or trimmed.startswith("-") or any(c in trimmed for c in ("\r", "\n", "\x00")):
+    if not trimmed or trimmed.startswith("-"):
         raise GatewayClientError(
             "invalid_request",
             "InferenceRequest.model must not start with '-' or contain control characters",
@@ -80,6 +109,38 @@ def validate_cli_model_name(model: str, *, provider: str) -> str:
             model=model,
         )
     return trimmed
+
+
+def validate_cli_reasoning_effort(
+    effort: object,
+    *,
+    provider: str,
+    model: str,
+) -> str:
+    if not isinstance(effort, str) or effort not in ALLOWED_CLI_REASONING_EFFORTS:
+        raise GatewayClientError(
+            "invalid_request",
+            "InferenceRequest.reasoning_effort must be one of: low, medium, high, xhigh, none",
+            provider=provider,
+            model=model,
+        )
+    return effort
+
+
+def validate_cli_max_tokens(
+    max_tokens: object,
+    *,
+    provider: str,
+    model: str,
+) -> int:
+    if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens <= 0:
+        raise GatewayClientError(
+            "invalid_request",
+            "InferenceRequest.max_tokens must be a positive integer",
+            provider=provider,
+            model=model,
+        )
+    return max_tokens
 
 
 def _parse_json_line(line: str) -> dict[str, Any] | None:
@@ -156,7 +217,7 @@ class CliStreamOptions:
     cancellation: ManagedCancellation
     stdin_text: str | None = None
     cwd: str | None = None
-    env: Mapping[str, str | None] | None = None
+    env: Mapping[str, str | None] | None = field(default=None, repr=False)
     inherit_process_env: bool = False
     kill_grace_ms: int = 3_000
     max_line_bytes: int = DEFAULT_MAX_LINE_BYTES
@@ -165,9 +226,21 @@ class CliStreamOptions:
     spawn: SpawnProcessFn | None = None
 
 
+def _pgroup_is_alive(pid: int) -> bool:
+    if pid <= 0 or not hasattr(os, "killpg"):
+        return False
+    try:
+        os.killpg(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def _send_process_signal(proc: asyncio.subprocess.Process, sig: int, use_pgroup: bool) -> None:
-    if proc.returncode is not None:
-        return
     if use_pgroup and proc.pid and proc.pid > 0 and hasattr(os, "killpg"):
         try:
             os.killpg(proc.pid, sig)
@@ -176,6 +249,8 @@ def _send_process_signal(proc: asyncio.subprocess.Process, sig: int, use_pgroup:
             return
         except OSError:
             pass
+    if proc.returncode is not None:
+        return
     try:
         if sig == signal.SIGKILL:
             proc.kill()
@@ -193,15 +268,30 @@ async def _terminate_process_group(
     use_pgroup: bool,
     kill_grace_ms: int,
 ) -> None:
-    if proc.returncode is not None:
+    if not use_pgroup and proc.returncode is not None:
         return
     _send_process_signal(proc, signal.SIGTERM, use_pgroup)
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=max(0.01, kill_grace_ms / 1000.0))
-    except TimeoutError:
-        _send_process_signal(proc, signal.SIGKILL, use_pgroup)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.01, kill_grace_ms / 1000.0)
+
+    if proc.returncode is None:
+        remaining = max(0.0, deadline - loop.time())
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=2.0)
+            await asyncio.wait_for(proc.wait(), timeout=remaining)
+
+    if use_pgroup and proc.pid and proc.pid > 0:
+        while _pgroup_is_alive(proc.pid):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(0.02, remaining))
+
+    if proc.returncode is None or (use_pgroup and proc.pid and _pgroup_is_alive(proc.pid)):
+        _send_process_signal(proc, signal.SIGKILL, use_pgroup)
+        if proc.returncode is None:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
 async def _drain_stderr_bounded(
@@ -287,41 +377,25 @@ async def _read_bounded_line_or_abort(
         if cancellation.is_aborted:
             return ("aborted", None)
 
-        read_task: asyncio.Task[bytes] = asyncio.create_task(stdout.read(65536))
-        abort_task: asyncio.Task[bool] = asyncio.create_task(cancellation.event.wait())
         try:
-            done, pending = await asyncio.wait(
-                {read_task, abort_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for p in pending:
-                p.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            chunk = await cancellation.await_or_abort(stdout.read(65536))
+        except AbortedOperationError:
+            return ("aborted", None)
 
-            if abort_task in done and cancellation.is_aborted:
-                return ("aborted", None)
-
-            chunk = read_task.result()
-            if not chunk:
-                if pending_buf:
-                    if len(pending_buf) > max_line_bytes:
-                        return ("line_too_long", None)
-                    trailing = bytes(pending_buf)
-                    pending_buf.clear()
-                    if trailing.endswith(b"\r"):
-                        trailing = trailing[:-1]
-                    return ("eof", trailing)
-                return ("eof", None)
-            pending_buf.extend(chunk)
-        except asyncio.CancelledError:
-            read_task.cancel()
-            abort_task.cancel()
-            await asyncio.gather(read_task, abort_task, return_exceptions=True)
-            raise
+        if not chunk:
+            if pending_buf:
+                if len(pending_buf) > max_line_bytes:
+                    return ("line_too_long", None)
+                trailing = bytes(pending_buf)
+                pending_buf.clear()
+                if trailing.endswith(b"\r"):
+                    trailing = trailing[:-1]
+                return ("eof", trailing)
+            return ("eof", None)
+        pending_buf.extend(chunk)
 
 
-async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEvent]:
+async def stream_cli_process(opts: CliStreamOptions) -> AsyncGenerator[StreamEvent, None]:
     if opts.cancellation.is_aborted:
         yield opts.events.error(opts.cancellation.to_error(opts.provider, opts.model))
         return
@@ -329,6 +403,7 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
     use_pgroup = sys.platform != "win32"
     spawn_impl: SpawnProcessFn = opts.spawn or asyncio.create_subprocess_exec
     child_env = build_child_env(opts.env, inherit_process_env=opts.inherit_process_env)
+    env_secrets = _collect_env_secrets(opts.env)
 
     spawn_kwargs: dict[str, Any] = {
         "stdin": asyncio.subprocess.PIPE,
@@ -341,15 +416,20 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
         spawn_kwargs["start_new_session"] = True
 
     try:
-        proc = await spawn_impl(opts.binary, *opts.argv, **spawn_kwargs)
+        proc = await opts.cancellation.await_or_abort(
+            spawn_impl(opts.binary, *opts.argv, **spawn_kwargs),
+            on_late_result=lambda p: _send_process_signal(p, signal.SIGKILL, use_pgroup),
+        )
+    except AbortedOperationError:
+        yield opts.events.error(opts.cancellation.to_error(opts.provider, opts.model))
+        return
     except Exception as exc:
         yield opts.events.error(
             GatewayClientError(
                 "provider_unavailable",
-                redact_secrets(f'Failed to spawn "{opts.binary}": {exc}'),
+                redact_secrets(f'Failed to spawn "{opts.binary}": {exc}', env_secrets),
                 provider=opts.provider,
                 model=opts.model,
-                cause=exc,
             )
         )
         return
@@ -479,6 +559,7 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
                         RuntimeError(msg),
                         provider=opts.provider,
                         model=opts.model,
+                        secrets=env_secrets,
                     )
                 )
             )
@@ -543,11 +624,21 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
                 if status == "eof":
                     break
 
-        await stdin_task
-        returncode = await proc.wait()
-        stderr_text = await stderr_task
+        try:
+            await opts.cancellation.await_or_abort(stdin_task)
+            returncode = await opts.cancellation.await_or_abort(proc.wait())
+            stderr_text = await opts.cancellation.await_or_abort(stderr_task)
+        except AbortedOperationError:
+            await _terminate_process_group(
+                proc, use_pgroup=use_pgroup, kill_grace_ms=opts.kill_grace_ms
+            )
+            yield opts.events.error(opts.cancellation.to_error(opts.provider, opts.model))
+            return
 
         if opts.cancellation.is_aborted:
+            await _terminate_process_group(
+                proc, use_pgroup=use_pgroup, kill_grace_ms=opts.kill_grace_ms
+            )
             yield opts.events.error(opts.cancellation.to_error(opts.provider, opts.model))
             return
 
@@ -555,7 +646,7 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
             return
 
         if returncode != 0:
-            safe_stderr = redact_secrets(stderr_text.strip())
+            safe_stderr = redact_secrets(stderr_text.strip(), env_secrets)
             yield opts.events.error(
                 normalize_error(
                     RuntimeError(
@@ -563,6 +654,7 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
                     ),
                     provider=opts.provider,
                     model=opts.model,
+                    secrets=env_secrets,
                 )
             )
             return
@@ -586,15 +678,17 @@ async def stream_cli_process(opts: CliStreamOptions) -> AsyncIterator[StreamEven
             yield opts.events.error(opts.cancellation.to_error(opts.provider, opts.model))
             return
         yield opts.events.error(
-            normalize_error(exc, provider=opts.provider, model=opts.model)
+            normalize_error(exc, provider=opts.provider, model=opts.model, secrets=env_secrets)
         )
     finally:
+        # Unconditional synchronous SIGKILL to the entire process group before any await.
+        _send_process_signal(proc, signal.SIGKILL, use_pgroup)
         if not stdin_task.done():
             stdin_task.cancel()
         if not stderr_task.done():
             stderr_task.cancel()
-        if proc.returncode is None:
-            await _terminate_process_group(
-                proc, use_pgroup=use_pgroup, kill_grace_ms=opts.kill_grace_ms
-            )
-        await asyncio.gather(stdin_task, stderr_task, return_exceptions=True)
+        with contextlib.suppress(Exception):
+            if proc.returncode is None:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+        with contextlib.suppress(Exception):
+            await asyncio.gather(stdin_task, stderr_task, return_exceptions=True)

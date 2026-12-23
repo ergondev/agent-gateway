@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import re
 from collections.abc import Iterable
 from typing import Literal, TypeAlias
@@ -73,7 +74,7 @@ def classify_http_status(status: int) -> GatewayErrorCode:
 
 _URL_USERINFO_RE = re.compile(r"([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(
-    r"(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer\s+)?)\S+",
+    r"(\b(?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic)\s+)?)\S+",
     re.IGNORECASE,
 )
 _API_KEY_HEADER_RE = re.compile(
@@ -81,14 +82,54 @@ _API_KEY_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _BEARER_TOKEN_RE = re.compile(r"(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}", re.IGNORECASE)
+_AUTH_SCHEME_VALUE_RE = re.compile(r"^(bearer|basic|token|apikey)\s+(.+)$", re.IGNORECASE)
 _PROVIDER_TOKEN_RE = re.compile(
-    r"\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}"
+    r"(?:(?<![A-Za-z0-9_-])(?:"
+    r"sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}"
+    r"|xai-[A-Za-z0-9._-]{4,}"
     r"|ya29\.[A-Za-z0-9._-]+"
-    r"|gh[oups]_[A-Za-z0-9_]+"
+    r"|1//[A-Za-z0-9._-]{4,}"
+    r"|gh[oupsr]_[A-Za-z0-9_]+"
+    r"|github_pat_[A-Za-z0-9_]+"
     r"|oauth2?_[A-Za-z0-9._-]+"
     r"|aisg_[A-Za-z0-9._-]+"
-    r"|AIza[A-Za-z0-9_-]{10,})\b"
+    r"|AIza[A-Za-z0-9_-]{10,}"
+    r"|eyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}"
+    r")(?![A-Za-z0-9._-]))"
 )
+
+
+def _expand_secrets(extra_secrets: Iterable[str | None] | None) -> list[str]:
+    if extra_secrets is None:
+        return []
+    seen: set[str] = set()
+    for secret in extra_secrets:
+        if not secret or len(secret) < 4:
+            continue
+        seen.add(secret)
+        trimmed = secret.strip()
+        if len(trimmed) >= 4:
+            seen.add(trimmed)
+        match = _AUTH_SCHEME_VALUE_RE.match(trimmed)
+        if match:
+            scheme = match.group(1).lower()
+            bare = match.group(2).strip()
+            if len(bare) >= 4:
+                seen.add(bare)
+            if scheme == "basic":
+                try:
+                    normalized = bare.replace("-", "+").replace("_", "/")
+                    padded = normalized + ("=" * ((-len(normalized)) % 4))
+                    decoded = base64.b64decode(padded.encode("ascii"), validate=False).decode(
+                        "utf-8", errors="ignore"
+                    )
+                    if ":" in decoded:
+                        _, password = decoded.split(":", 1)
+                        if len(password) >= 4:
+                            seen.add(password)
+                except Exception:
+                    pass
+    return sorted(seen, key=len, reverse=True)
 
 
 def redact_secrets(
@@ -96,13 +137,8 @@ def redact_secrets(
     extra_secrets: Iterable[str | None] | None = None,
 ) -> str:
     result = text
-    if extra_secrets is not None:
-        for secret in extra_secrets:
-            if secret and len(secret) >= 4:
-                result = result.replace(secret, "[REDACTED]")
-                trimmed = secret.strip()
-                if len(trimmed) >= 4 and trimmed != secret:
-                    result = result.replace(trimmed, "[REDACTED]")
+    for secret in _expand_secrets(extra_secrets):
+        result = result.replace(secret, "[REDACTED]")
 
     result = _URL_USERINFO_RE.sub(r"\1[REDACTED]:[REDACTED]@", result)
     result = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", result)
@@ -122,9 +158,9 @@ def normalize_error(
 ) -> GatewayClientError:
     if isinstance(error, GatewayClientError):
         redacted = redact_secrets(error.message, secrets)
-        if redacted == error.message:
+        if redacted == error.message and error.__cause__ is None and error.__context__ is None:
             return error
-        return GatewayClientError(
+        sanitized = GatewayClientError(
             error.code,
             redacted,
             provider=error.provider or provider,
@@ -132,49 +168,60 @@ def normalize_error(
             status_code=error.status_code,
             retryable=error.retryable,
         )
+        sanitized.__suppress_context__ = True
+        return sanitized
 
     if isinstance(error, asyncio.CancelledError):
-        return GatewayClientError(
+        err = GatewayClientError(
             "cancelled",
             "Request cancelled",
             provider=provider,
             model=model,
         )
+        err.__suppress_context__ = True
+        return err
 
     if isinstance(error, TimeoutError):
         safe_msg = redact_secrets(str(error) or "Request timed out", secrets)
-        return GatewayClientError(
+        err = GatewayClientError(
             "timeout",
             safe_msg,
             provider=provider,
             model=model,
         )
+        err.__suppress_context__ = True
+        return err
 
     if isinstance(error, BaseException):
         safe_message = redact_secrets(str(error) or "", secrets)
         lower = safe_message.lower()
+        code: GatewayErrorCode = fallback_code
         if "rate limit" in lower or "429" in lower:
-            return GatewayClientError("rate_limited", safe_message, provider=provider, model=model)
-        if "overload" in lower or "529" in lower:
-            return GatewayClientError("overload", safe_message, provider=provider, model=model)
-        if (
+            code = "rate_limited"
+        elif "overload" in lower or "529" in lower:
+            code = "overload"
+        elif (
             "unauthorized" in lower
             or "authentication" in lower
             or "invalid api key" in lower
         ):
-            return GatewayClientError("auth_failed", safe_message, provider=provider, model=model)
-        if "timeout" in lower or "timed out" in lower:
-            return GatewayClientError("timeout", safe_message, provider=provider, model=model)
-        return GatewayClientError(
-            fallback_code,
+            code = "auth_failed"
+        elif "timeout" in lower or "timed out" in lower:
+            code = "timeout"
+        err = GatewayClientError(
+            code,
             safe_message or "Upstream provider error",
             provider=provider,
             model=model,
         )
+        err.__suppress_context__ = True
+        return err
 
-    return GatewayClientError(
+    err = GatewayClientError(
         fallback_code,
         redact_secrets(error, secrets) if isinstance(error, str) else "Unknown upstream error",
         provider=provider,
         model=model,
     )
+    err.__suppress_context__ = True
+    return err

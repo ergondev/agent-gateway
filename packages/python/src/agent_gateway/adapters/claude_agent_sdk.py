@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import inspect
 import json
+import sys
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any
@@ -30,6 +32,37 @@ from ..internal.messages import (
 from ..internal.usage import empty_usage, merge_usage, usd_to_micros
 
 ClaudeQueryFn = Callable[..., AsyncIterable[Any]]
+
+DEFAULT_MAX_TOOL_ARGS_BYTES = 1_048_576
+
+ALLOWED_CLAUDE_ADAPTER_OPTIONS: frozenset[str] = frozenset(
+    {
+        "max_turns",
+        "max_budget_usd",
+        "fallback_model",
+        "max_thinking_tokens",
+        "betas",
+    }
+)
+
+
+def _build_claude_sdk_options(
+    options_cls: Any,
+    query_options: dict[str, Any],
+) -> Any:
+    if options_cls is None or not callable(options_cls):
+        return query_options
+    try:
+        sig = inspect.signature(options_cls)
+    except (TypeError, ValueError):
+        return options_cls(**query_options)
+    accepts_var_kw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+    if accepts_var_kw:
+        return options_cls(**query_options)
+    filtered = {k: v for k, v in query_options.items() if k in sig.parameters}
+    return options_cls(**filtered)
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,23 +153,28 @@ class ClaudeAgentSdkAdapter:
     def __init__(self, options: ClaudeAgentSdkAdapterOptions | None = None) -> None:
         self._options = options or ClaudeAgentSdkAdapterOptions()
 
-    async def _resolve_query(self) -> ClaudeQueryFn:
+    async def _resolve_sdk(self) -> tuple[ClaudeQueryFn, Any]:
         if self._options.query is not None:
-            return self._options.query
+            query_module = getattr(self._options.query, "__module__", "")
+            options_cls: Any = None
+            if isinstance(query_module, str) and query_module.startswith("claude_agent_sdk"):
+                mod_obj = sys.modules.get(query_module) or sys.modules.get("claude_agent_sdk")
+                options_cls = getattr(mod_obj, "ClaudeAgentOptions", None) if mod_obj else None
+            return self._options.query, options_cls
         if self._options.load_sdk is not None:
             loaded = self._options.load_sdk()
             if asyncio.iscoroutine(loaded) or isinstance(loaded, Awaitable):
                 loaded = await loaded
             query_fn = getattr(loaded, "query", None)
             if callable(query_fn):
-                return query_fn  # type: ignore[no-any-return]
+                return query_fn, getattr(loaded, "ClaudeAgentOptions", None)
             raise GatewayClientError(
                 "provider_unavailable",
                 "Loaded Claude SDK module does not expose query()",
                 provider="claude",
             )
         mod = await _default_load_claude_sdk()
-        return mod.query  # type: ignore[no-any-return]
+        return mod.query, getattr(mod, "ClaudeAgentOptions", None)
 
     async def stream(self, request: InferenceRequest) -> AsyncIterator[StreamEvent]:
         validate_inference_request(request)
@@ -154,7 +192,7 @@ class ClaudeAgentSdkAdapter:
         usage: UsageMetrics = empty_usage()
         finish_reason: FinishReason = "stop"
         saw_stream_deltas = False
-        pending_tools: dict[int, dict[str, str]] = {}
+        pending_tools: dict[int, tuple[str, str, list[str], int]] = {}
         sdk_stream: Any = None
 
         try:
@@ -162,7 +200,7 @@ class ClaudeAgentSdkAdapter:
                 yield events.error(cancellation.to_error(provider, request.model))
                 return
 
-            query_fn = await self._resolve_query()
+            query_fn, options_cls = await self._resolve_sdk()
             system, _ = normalize_messages(request)
             prompt = build_single_prompt(replace(request, system=None))
 
@@ -170,7 +208,15 @@ class ClaudeAgentSdkAdapter:
             if self._options.default_query_options:
                 query_options.update(self._options.default_query_options)
             if request.adapter_options:
-                query_options.update(request.adapter_options)
+                for key, value in request.adapter_options.items():
+                    if key not in ALLOWED_CLAUDE_ADAPTER_OPTIONS:
+                        raise GatewayClientError(
+                            "invalid_request",
+                            f'Disallowed per-request adapter_option "{key}" for claude-agent-sdk',
+                            provider=provider,
+                            model=request.model,
+                        )
+                    query_options[key] = value
             query_options["model"] = request.model
             query_options["include_partial_messages"] = True
             if system:
@@ -201,7 +247,8 @@ class ClaudeAgentSdkAdapter:
                 request_id=request.metadata.request_id if request.metadata else None,
             )
 
-            sdk_stream = query_fn(prompt=prompt, options=query_options)
+            sdk_options = _build_claude_sdk_options(options_cls, query_options)
+            sdk_stream = query_fn(prompt=prompt, options=sdk_options)
 
             async for msg in sdk_stream:
                 if cancellation.is_aborted:
@@ -226,11 +273,12 @@ class ClaudeAgentSdkAdapter:
                     elif raw_type == "content_block_start":
                         block = _get_field(raw_event, "content_block")
                         if _get_field(block, "type") == "tool_use":
-                            pending_tools[index] = {
-                                "id": str(_get_field(block, "id") or f"tool_{index}"),
-                                "name": str(_get_field(block, "name") or "unknown"),
-                                "arguments_json": "",
-                            }
+                            pending_tools[index] = (
+                                str(_get_field(block, "id") or f"tool_{index}"),
+                                str(_get_field(block, "name") or "unknown"),
+                                [],
+                                0,
+                            )
                     elif raw_type == "content_block_delta":
                         delta = _get_field(raw_event, "delta")
                         delta_type = _get_field(delta, "type")
@@ -254,21 +302,32 @@ class ClaudeAgentSdkAdapter:
                             partial = _get_field(delta, "partial_json")
                             pending = pending_tools.get(index)
                             if pending is not None:
-                                pending["arguments_json"] += partial
+                                p_id, p_name, p_parts, p_bytes = pending
+                                p_bytes += len(partial.encode("utf-8"))
+                                if p_bytes > DEFAULT_MAX_TOOL_ARGS_BYTES:
+                                    raise GatewayClientError(
+                                        "upstream_error",
+                                        f"Tool call arguments exceeded maximum allowed size ({DEFAULT_MAX_TOOL_ARGS_BYTES} bytes)",
+                                        provider=provider,
+                                        model=request.model,
+                                    )
+                                p_parts.append(partial)
+                                pending_tools[index] = (p_id, p_name, p_parts, p_bytes)
                                 yield events.tool_call_delta(
                                     index=index,
-                                    id=pending["id"],
-                                    name=pending["name"],
+                                    id=p_id,
+                                    name=p_name,
                                     arguments_delta=partial,
                                 )
                     elif raw_type == "content_block_stop":
                         pending = pending_tools.pop(index, None)
                         if pending is not None:
-                            args_json = pending["arguments_json"] or "{}"
+                            p_id, p_name, p_parts, _ = pending
+                            args_json = "".join(p_parts) or "{}"
                             yield events.tool_call(
                                 ToolCall(
-                                    id=pending["id"],
-                                    name=pending["name"],
+                                    id=p_id,
+                                    name=p_name,
                                     arguments_json=args_json,
                                     arguments=safe_parse_json(args_json),
                                 ),

@@ -19,7 +19,7 @@ from ..contract import (
 )
 from ..errors import GatewayClientError, normalize_error
 from ..events import StreamEvent, create_event_factory
-from ..internal.abort import ManagedCancellation
+from ..internal.abort import ManagedCancellation, aclosing_if_supported
 from ..internal.messages import (
     content_to_plain_text,
     normalize_messages,
@@ -27,6 +27,22 @@ from ..internal.messages import (
     validate_inference_request,
 )
 from ..internal.usage import empty_usage, merge_usage
+
+ALLOWED_GOOGLE_GENAI_ADAPTER_OPTIONS: frozenset[str] = frozenset(
+    {
+        "top_p",
+        "top_k",
+        "candidate_count",
+        "stop_sequences",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "response_mime_type",
+        "response_schema",
+        "thinking_config",
+        "safety_settings",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +79,12 @@ async def _default_create_genai_client() -> Any:
         if client_cls is None:
             raise ImportError("google.genai.Client not found")
         return client_cls()
-    except ImportError as exc:
+    except ImportError:
         raise GatewayClientError(
             "provider_unavailable",
             'Optional dependency "google-genai" is not installed or failed to load.',
             provider="gemini",
-            cause=exc,
-        ) from exc
+        ) from None
 
 
 class GoogleGenAiSdkAdapter:
@@ -113,7 +128,6 @@ class GoogleGenAiSdkAdapter:
                 yield events.error(cancellation.to_error(provider, request.model))
                 return
 
-            client = await self._resolve_client()
             system, messages = normalize_messages(request)
             contents = [
                 {
@@ -127,9 +141,19 @@ class GoogleGenAiSdkAdapter:
             if self._options.default_config:
                 config.update(self._options.default_config)
             if request.adapter_options:
-                config.update(request.adapter_options)
+                for key, value in request.adapter_options.items():
+                    if key not in ALLOWED_GOOGLE_GENAI_ADAPTER_OPTIONS:
+                        raise GatewayClientError(
+                            "invalid_request",
+                            f'Disallowed per-request adapter_option "{key}" for google-genai-sdk',
+                            provider=provider,
+                            model=request.model,
+                        )
+                    config[key] = value
             if system:
                 config["system_instruction"] = system
+
+            client = await self._resolve_client()
             if request.temperature is not None:
                 config["temperature"] = request.temperature
             if request.max_tokens is not None:
@@ -147,59 +171,60 @@ class GoogleGenAiSdkAdapter:
                 config=config if config else None,
             )
 
-            async for chunk in stream_resp:
-                if cancellation.is_aborted:
-                    yield events.error(cancellation.to_error(provider, request.model))
-                    return
+            async with aclosing_if_supported(stream_resp) as managed_stream:
+                async for chunk in managed_stream:
+                    if cancellation.is_aborted:
+                        yield events.error(cancellation.to_error(provider, request.model))
+                        return
 
-                candidates = _get_field(chunk, "candidates") or []
-                if candidates:
-                    cand = candidates[0]
-                    content = _get_field(cand, "content")
-                    parts = _get_field(content, "parts") or []
-                    for i, part in enumerate(parts):
-                        is_thought = _get_field(part, "thought") is True
-                        text = _get_field(part, "text")
-                        fn_call = _get_field(part, "function_call")
-                        if is_thought and isinstance(text, str) and text:
-                            record_first_token()
-                            yield events.thinking_delta(text, i)
-                        elif isinstance(text, str) and text:
-                            record_first_token()
-                            yield events.text_delta(text, i)
-                        elif fn_call is not None:
-                            record_first_token()
-                            raw_args = _get_field(fn_call, "args") or {}
-                            args_json = (
-                                raw_args
-                                if isinstance(raw_args, str)
-                                else json.dumps(raw_args)
-                            )
-                            yield events.tool_call(
-                                ToolCall(
-                                    id=str(_get_field(fn_call, "id") or f"gemini_tool_{i}"),
-                                    name=str(_get_field(fn_call, "name") or "unknown"),
-                                    arguments_json=args_json,
-                                    arguments=safe_parse_json(raw_args)
+                    candidates = _get_field(chunk, "candidates") or []
+                    if candidates:
+                        cand = candidates[0]
+                        content = _get_field(cand, "content")
+                        parts = _get_field(content, "parts") or []
+                        for i, part in enumerate(parts):
+                            is_thought = _get_field(part, "thought") is True
+                            text = _get_field(part, "text")
+                            fn_call = _get_field(part, "function_call")
+                            if is_thought and isinstance(text, str) and text:
+                                record_first_token()
+                                yield events.thinking_delta(text, i)
+                            elif isinstance(text, str) and text:
+                                record_first_token()
+                                yield events.text_delta(text, i)
+                            elif fn_call is not None:
+                                record_first_token()
+                                raw_args = _get_field(fn_call, "args") or {}
+                                args_json = (
+                                    raw_args
                                     if isinstance(raw_args, str)
-                                    else raw_args,
-                                ),
-                                i,
-                            )
-                    raw_finish = _get_field(cand, "finish_reason")
-                    if raw_finish is not None:
-                        finish_reason = _map_gemini_finish_reason(raw_finish)
+                                    else json.dumps(raw_args)
+                                )
+                                yield events.tool_call(
+                                    ToolCall(
+                                        id=str(_get_field(fn_call, "id") or f"gemini_tool_{i}"),
+                                        name=str(_get_field(fn_call, "name") or "unknown"),
+                                        arguments_json=args_json,
+                                        arguments=safe_parse_json(raw_args)
+                                        if isinstance(raw_args, str)
+                                        else raw_args,
+                                    ),
+                                    i,
+                                )
+                        raw_finish = _get_field(cand, "finish_reason")
+                        if raw_finish is not None:
+                            finish_reason = _map_gemini_finish_reason(raw_finish)
 
-                usage_meta = _get_field(chunk, "usage_metadata")
-                if usage_meta is not None:
-                    patch = UsagePatch(
-                        input_tokens=_get_field(usage_meta, "prompt_token_count"),
-                        output_tokens=_get_field(usage_meta, "candidates_token_count"),
-                        reasoning_tokens=_get_field(usage_meta, "thoughts_token_count"),
-                        cache_read_tokens=_get_field(usage_meta, "cached_content_token_count"),
-                    )
-                    usage = merge_usage(usage, patch)
-                    yield events.usage(patch)
+                    usage_meta = _get_field(chunk, "usage_metadata")
+                    if usage_meta is not None:
+                        patch = UsagePatch(
+                            input_tokens=_get_field(usage_meta, "prompt_token_count"),
+                            output_tokens=_get_field(usage_meta, "candidates_token_count"),
+                            reasoning_tokens=_get_field(usage_meta, "thoughts_token_count"),
+                            cache_read_tokens=_get_field(usage_meta, "cached_content_token_count"),
+                        )
+                        usage = merge_usage(usage, patch)
+                        yield events.usage(patch)
 
             if cancellation.is_aborted:
                 yield events.error(cancellation.to_error(provider, request.model))

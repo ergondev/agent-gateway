@@ -18,7 +18,7 @@ from ..contract import (
 )
 from ..errors import GatewayClientError, normalize_error
 from ..events import StreamEvent, create_event_factory
-from ..internal.abort import ManagedCancellation
+from ..internal.abort import ManagedCancellation, aclosing_if_supported
 from ..internal.messages import (
     content_to_plain_text,
     normalize_messages,
@@ -26,6 +26,27 @@ from ..internal.messages import (
     validate_inference_request,
 )
 from ..internal.usage import empty_usage, merge_usage
+
+DEFAULT_MAX_TOOL_ARGS_BYTES = 1_048_576
+
+ALLOWED_OPENAI_ADAPTER_OPTIONS: frozenset[str] = frozenset(
+    {
+        "top_p",
+        "stop",
+        "presence_penalty",
+        "frequency_penalty",
+        "seed",
+        "n",
+        "logprobs",
+        "top_logprobs",
+        "user",
+        "parallel_tool_calls",
+        "tool_choice",
+        "response_format",
+        "service_tier",
+        "metadata",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,13 +84,12 @@ async def _default_create_openai_client() -> Any:
         if async_cls is None:
             raise ImportError("openai.AsyncOpenAI not found")
         return async_cls()
-    except ImportError as exc:
+    except ImportError:
         raise GatewayClientError(
             "provider_unavailable",
             'Optional dependency "openai" is not installed or failed to load.',
             provider="openai",
-            cause=exc,
-        ) from exc
+        ) from None
 
 
 class OpenAiSdkAdapter:
@@ -107,14 +127,13 @@ class OpenAiSdkAdapter:
 
         usage: UsageMetrics = empty_usage()
         finish_reason: FinishReason = "stop"
-        pending_tools: dict[int, dict[str, str]] = {}
+        pending_tools: dict[int, tuple[str, str, list[str], int]] = {}
 
         try:
             if cancellation.is_aborted:
                 yield events.error(cancellation.to_error(provider, request.model))
                 return
 
-            client = await self._resolve_client()
             system, messages = normalize_messages(request)
             oai_messages: list[dict[str, Any]] = []
             if system:
@@ -134,7 +153,17 @@ class OpenAiSdkAdapter:
             if self._options.default_params:
                 params.update(self._options.default_params)
             if request.adapter_options:
-                params.update(request.adapter_options)
+                for key, value in request.adapter_options.items():
+                    if key not in ALLOWED_OPENAI_ADAPTER_OPTIONS:
+                        raise GatewayClientError(
+                            "invalid_request",
+                            f'Disallowed per-request adapter_option "{key}" for openai-sdk',
+                            provider=provider,
+                            model=request.model,
+                        )
+                    params[key] = value
+
+            client = await self._resolve_client()
             params["model"] = request.model
             params["messages"] = oai_messages
             params["stream"] = True
@@ -165,87 +194,94 @@ class OpenAiSdkAdapter:
             )
 
             stream_obj = await client.chat.completions.create(**params)
-            async for chunk in stream_obj:
-                if cancellation.is_aborted:
-                    yield events.error(cancellation.to_error(provider, request.model))
-                    return
+            async with aclosing_if_supported(stream_obj) as managed_stream:
+                async for chunk in managed_stream:
+                    if cancellation.is_aborted:
+                        yield events.error(cancellation.to_error(provider, request.model))
+                        return
 
-                choices = _get_field(chunk, "choices") or []
-                if choices:
-                    choice = choices[0]
-                    delta = _get_field(choice, "delta")
-                    if delta is not None:
-                        reasoning = _get_field(delta, "reasoning_content") or _get_field(
-                            delta, "reasoning"
+                    choices = _get_field(chunk, "choices") or []
+                    if choices:
+                        choice = choices[0]
+                        delta = _get_field(choice, "delta")
+                        if delta is not None:
+                            reasoning = _get_field(delta, "reasoning_content") or _get_field(
+                                delta, "reasoning"
+                            )
+                            if isinstance(reasoning, str) and reasoning:
+                                record_first_token()
+                                yield events.thinking_delta(reasoning)
+                            content = _get_field(delta, "content")
+                            if isinstance(content, str) and content:
+                                record_first_token()
+                                yield events.text_delta(content)
+                            tool_calls = _get_field(delta, "tool_calls") or []
+                            for raw_tc in tool_calls:
+                                idx = _get_field(raw_tc, "index", 0)
+                                if not isinstance(idx, int):
+                                    idx = 0
+                                p_id, p_name, p_parts, p_bytes = pending_tools.get(
+                                    idx,
+                                    (str(_get_field(raw_tc, "id") or f"call_{idx}"), "", [], 0),
+                                )
+                                tc_id = _get_field(raw_tc, "id")
+                                if isinstance(tc_id, str) and tc_id:
+                                    p_id = tc_id
+                                fn = _get_field(raw_tc, "function")
+                                fn_name = _get_field(fn, "name") if fn is not None else None
+                                if isinstance(fn_name, str) and fn_name:
+                                    p_name = fn_name
+                                arg_delta = _get_field(fn, "arguments") if fn is not None else ""
+                                arg_delta_str = arg_delta if isinstance(arg_delta, str) else ""
+                                if arg_delta_str:
+                                    p_bytes += len(arg_delta_str.encode("utf-8"))
+                                    if p_bytes > DEFAULT_MAX_TOOL_ARGS_BYTES:
+                                        raise GatewayClientError(
+                                            "upstream_error",
+                                            f"Tool call arguments exceeded maximum allowed size ({DEFAULT_MAX_TOOL_ARGS_BYTES} bytes)",
+                                            provider=provider,
+                                            model=request.model,
+                                        )
+                                    p_parts.append(arg_delta_str)
+                                pending_tools[idx] = (p_id, p_name, p_parts, p_bytes)
+                                record_first_token()
+                                yield events.tool_call_delta(
+                                    index=idx,
+                                    id=p_id,
+                                    name=p_name or None,
+                                    arguments_delta=arg_delta_str,
+                                )
+                        raw_finish = _get_field(choice, "finish_reason")
+                        if raw_finish is not None:
+                            finish_reason = _map_finish_reason(raw_finish)
+
+                    raw_usage = _get_field(chunk, "usage")
+                    if raw_usage is not None:
+                        prompt_details = _get_field(raw_usage, "prompt_tokens_details")
+                        completion_details = _get_field(raw_usage, "completion_tokens_details")
+                        patch = UsagePatch(
+                            input_tokens=_get_field(raw_usage, "prompt_tokens"),
+                            output_tokens=_get_field(raw_usage, "completion_tokens"),
+                            reasoning_tokens=_get_field(completion_details, "reasoning_tokens")
+                            if completion_details is not None
+                            else None,
+                            cache_read_tokens=_get_field(prompt_details, "cached_tokens")
+                            if prompt_details is not None
+                            else None,
                         )
-                        if isinstance(reasoning, str) and reasoning:
-                            record_first_token()
-                            yield events.thinking_delta(reasoning)
-                        content = _get_field(delta, "content")
-                        if isinstance(content, str) and content:
-                            record_first_token()
-                            yield events.text_delta(content)
-                        tool_calls = _get_field(delta, "tool_calls") or []
-                        for raw_tc in tool_calls:
-                            idx = _get_field(raw_tc, "index", 0)
-                            if not isinstance(idx, int):
-                                idx = 0
-                            existing = pending_tools.setdefault(
-                                idx,
-                                {
-                                    "id": str(_get_field(raw_tc, "id") or f"call_{idx}"),
-                                    "name": "",
-                                    "arguments_json": "",
-                                },
-                            )
-                            tc_id = _get_field(raw_tc, "id")
-                            if isinstance(tc_id, str) and tc_id:
-                                existing["id"] = tc_id
-                            fn = _get_field(raw_tc, "function")
-                            fn_name = _get_field(fn, "name") if fn is not None else None
-                            if isinstance(fn_name, str) and fn_name:
-                                existing["name"] = fn_name
-                            arg_delta = _get_field(fn, "arguments") if fn is not None else ""
-                            arg_delta_str = arg_delta if isinstance(arg_delta, str) else ""
-                            existing["arguments_json"] += arg_delta_str
-                            record_first_token()
-                            yield events.tool_call_delta(
-                                index=idx,
-                                id=existing["id"],
-                                name=existing["name"] or None,
-                                arguments_delta=arg_delta_str,
-                            )
-                    raw_finish = _get_field(choice, "finish_reason")
-                    if raw_finish is not None:
-                        finish_reason = _map_finish_reason(raw_finish)
-
-                raw_usage = _get_field(chunk, "usage")
-                if raw_usage is not None:
-                    prompt_details = _get_field(raw_usage, "prompt_tokens_details")
-                    completion_details = _get_field(raw_usage, "completion_tokens_details")
-                    patch = UsagePatch(
-                        input_tokens=_get_field(raw_usage, "prompt_tokens"),
-                        output_tokens=_get_field(raw_usage, "completion_tokens"),
-                        reasoning_tokens=_get_field(completion_details, "reasoning_tokens")
-                        if completion_details is not None
-                        else None,
-                        cache_read_tokens=_get_field(prompt_details, "cached_tokens")
-                        if prompt_details is not None
-                        else None,
-                    )
-                    usage = merge_usage(usage, patch)
-                    yield events.usage(patch)
+                        usage = merge_usage(usage, patch)
+                        yield events.usage(patch)
 
             if cancellation.is_aborted:
                 yield events.error(cancellation.to_error(provider, request.model))
                 return
 
-            for idx, pending in pending_tools.items():
-                args_json = pending["arguments_json"] or "{}"
+            for idx, (p_id, p_name, p_parts, _) in pending_tools.items():
+                args_json = "".join(p_parts) or "{}"
                 yield events.tool_call(
                     ToolCall(
-                        id=pending["id"],
-                        name=pending["name"] or "unknown",
+                        id=p_id,
+                        name=p_name or "unknown",
                         arguments_json=args_json,
                         arguments=safe_parse_json(args_json),
                     ),

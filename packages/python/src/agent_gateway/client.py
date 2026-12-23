@@ -34,6 +34,7 @@ from .events import (
     UsageEvent,
     default_clock_ms,
 )
+from .internal.abort import aclosing_if_supported
 from .internal.messages import safe_parse_json, validate_inference_request
 from .internal.oauth_guard import assert_direct_http_allowed
 from .internal.usage import empty_usage, merge_usage
@@ -81,63 +82,76 @@ async def collect_inference_response(
     usage: UsageMetrics = empty_usage()
     tool_calls: list[ToolCall] = []
     emitted_tool_indices: set[int] = set()
-    pending_tool_deltas: dict[int, dict[str, str]] = {}
+    pending_tool_deltas: dict[int, tuple[str, str, list[str], int]] = {}
+    max_tool_args_bytes = 1_048_576
 
-    async for event in stream:
-        if isinstance(event, StartEvent):
-            started_at_ms = event.timestamp_ms
-        elif isinstance(event, ThinkingDeltaEvent):
-            if ttft_ms is None:
-                ttft_ms = event.elapsed_ms
-            thinking_parts.append(event.delta)
-        elif isinstance(event, TextDeltaEvent):
-            if ttft_ms is None:
-                ttft_ms = event.elapsed_ms
-            text_parts.append(event.delta)
-        elif isinstance(event, ToolCallDeltaEvent):
-            if ttft_ms is None:
-                ttft_ms = event.elapsed_ms
-            existing = pending_tool_deltas.setdefault(
-                event.index,
-                {
-                    "id": event.id or f"tool_{event.index}",
-                    "name": event.name or "unknown",
-                    "arguments_json": "",
-                },
-            )
-            if event.id:
-                existing["id"] = event.id
-            if event.name:
-                existing["name"] = event.name
-            existing["arguments_json"] += event.arguments_delta
-        elif isinstance(event, ToolCallEvent):
-            if ttft_ms is None:
-                ttft_ms = event.elapsed_ms
-            if event.index is not None:
-                emitted_tool_indices.add(event.index)
-            tool_calls.append(event.tool_call)
-        elif isinstance(event, UsageEvent):
-            usage = merge_usage(usage, event.usage)
-        elif isinstance(event, DoneEvent):
-            finish_reason = event.finish_reason
-            if event.usage is not None:
+    async with aclosing_if_supported(stream) as managed_stream:
+        async for event in managed_stream:
+            if isinstance(event, StartEvent):
+                started_at_ms = event.timestamp_ms
+            elif isinstance(event, ThinkingDeltaEvent):
+                if ttft_ms is None:
+                    ttft_ms = event.elapsed_ms
+                thinking_parts.append(event.delta)
+            elif isinstance(event, TextDeltaEvent):
+                if ttft_ms is None:
+                    ttft_ms = event.elapsed_ms
+                text_parts.append(event.delta)
+            elif isinstance(event, ToolCallDeltaEvent):
+                if ttft_ms is None:
+                    ttft_ms = event.elapsed_ms
+                cur_id, cur_name, cur_parts, cur_bytes = pending_tool_deltas.get(
+                    event.index,
+                    (
+                        event.id or f"tool_{event.index}",
+                        event.name or "unknown",
+                        [],
+                        0,
+                    ),
+                )
+                if event.id:
+                    cur_id = event.id
+                if event.name:
+                    cur_name = event.name
+                delta_bytes = len(event.arguments_delta.encode("utf-8"))
+                cur_bytes += delta_bytes
+                if cur_bytes > max_tool_args_bytes:
+                    raise GatewayClientError(
+                        "upstream_error",
+                        f"Tool call arguments exceeded maximum allowed size ({max_tool_args_bytes} bytes)",
+                        provider=str(request.provider),
+                        model=request.model,
+                    )
+                cur_parts.append(event.arguments_delta)
+                pending_tool_deltas[event.index] = (cur_id, cur_name, cur_parts, cur_bytes)
+            elif isinstance(event, ToolCallEvent):
+                if ttft_ms is None:
+                    ttft_ms = event.elapsed_ms
+                if event.index is not None:
+                    emitted_tool_indices.add(event.index)
+                tool_calls.append(event.tool_call)
+            elif isinstance(event, UsageEvent):
                 usage = merge_usage(usage, event.usage)
-            if event.timing is not None:
-                started_at_ms = event.timing.started_at_ms
-                ttft_ms = event.timing.ttft_ms if event.timing.ttft_ms is not None else ttft_ms
-                duration_ms = event.timing.duration_ms
-            else:
-                duration_ms = event.elapsed_ms
-        elif isinstance(event, ErrorEvent):
-            raise event.error
+            elif isinstance(event, DoneEvent):
+                finish_reason = event.finish_reason
+                if event.usage is not None:
+                    usage = merge_usage(usage, event.usage)
+                if event.timing is not None:
+                    started_at_ms = event.timing.started_at_ms
+                    ttft_ms = event.timing.ttft_ms if event.timing.ttft_ms is not None else ttft_ms
+                    duration_ms = event.timing.duration_ms
+                else:
+                    duration_ms = event.elapsed_ms
+            elif isinstance(event, ErrorEvent):
+                raise event.error
 
-    for idx, pending in pending_tool_deltas.items():
+    for idx, (tc_id, tc_name, tc_parts, _) in pending_tool_deltas.items():
         if idx not in emitted_tool_indices:
-            args_json = pending["arguments_json"] or "{}"
+            args_json = "".join(tc_parts) or "{}"
             tool_calls.append(
                 ToolCall(
-                    id=pending["id"],
-                    name=pending["name"],
+                    id=tc_id,
+                    name=tc_name,
                     arguments_json=args_json,
                     arguments=safe_parse_json(args_json),
                 )
@@ -270,14 +284,15 @@ class AgentGatewayClient:
         enriched = self._enrich_request(request)
         adapter = self.resolve_adapter(enriched)
         try:
-            async for event in adapter.stream(enriched):
-                yield event
+            async with aclosing_if_supported(adapter.stream(enriched)) as adapter_stream:
+                async for event in adapter_stream:
+                    yield event
         except Exception as exc:
             raise normalize_error(
                 exc,
                 provider=str(enriched.provider),
                 model=enriched.model,
-            ) from exc
+            ) from None
 
     async def generate(self, request: InferenceRequest) -> InferenceResponse:
         enriched = self._enrich_request(request)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias
 
 if TYPE_CHECKING:
@@ -170,7 +170,7 @@ class InferenceRequest:
     cancel_event: asyncio.Event | None = None
     timeout_ms: int | float | None = None
     auth_mode: AuthMode | str | None = None
-    adapter_options: Mapping[str, Any] | None = None
+    adapter_options: Mapping[str, Any] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
