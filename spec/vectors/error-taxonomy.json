@@ -108,6 +108,19 @@
   ],
   "oauthGuardCases": [
     {
+      "id": "reject-aisg-oauth-pool-token",
+      "description": "Rejects aisg_ OAuth pool app tokens on direct HTTP before any network call.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "apiKey": "aisg_example_oauth_pool_token"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
       "id": "reject-auth-mode-oauth",
       "description": "Rejects authMode oauth even when a paid API key is configured.",
       "input": {
