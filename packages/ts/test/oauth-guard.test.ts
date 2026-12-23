@@ -19,6 +19,8 @@ describe("P0 OAuth direct HTTP guard", () => {
     expect(looksLikeOAuthCredential("sk-ant-oat01-example-token")).toBe(true);
     expect(looksLikeOAuthCredential("sk-ant-ort01-example-refresh")).toBe(true);
     expect(looksLikeOAuthCredential("ya29.a0AfB_example_google_oauth")).toBe(true);
+    expect(looksLikeOAuthCredential("aisg_example_oauth_pool_token")).toBe(true);
+    expect(looksLikeOAuthCredential("Bearer aisg_example_oauth_pool_token")).toBe(true);
     expect(looksLikeOAuthCredential("Bearer oauth_live_token")).toBe(true);
     expect(
       looksLikeOAuthCredential(
@@ -96,6 +98,51 @@ describe("P0 OAuth direct HTTP guard", () => {
     expect(events2[0]?.type).toBe("error");
     if (events2[0]?.type === "error") {
       expect(events2[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("rejects aisg_ OAuth pool tokens in apiKey or headers before any fetch", async () => {
+    const fetchSpy = vi.fn<typeof globalThis.fetch>();
+    const adapter = new HttpApiAdapter({
+      fetch: fetchSpy,
+      providers: {
+        openai: { apiKey: "aisg_live_oauth_pool_token" },
+        anthropic: {
+          headers: { "x-api-key": "aisg_live_oauth_pool_token" },
+        },
+      },
+    });
+
+    const openaiEvents = [];
+    for await (const ev of adapter.stream({
+      provider: "openai",
+      model: "gpt-4o-mini",
+      prompt: "test",
+      authMode: "api_key",
+    })) {
+      openaiEvents.push(ev);
+    }
+    expect(openaiEvents).toHaveLength(1);
+    expect(openaiEvents[0]?.type).toBe("error");
+    if (openaiEvents[0]?.type === "error") {
+      expect(openaiEvents[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    const anthropicEvents = [];
+    for await (const ev of adapter.stream({
+      provider: "anthropic",
+      model: "claude-sonnet-4-5",
+      prompt: "test",
+      authMode: "api_key",
+    })) {
+      anthropicEvents.push(ev);
+    }
+    expect(anthropicEvents).toHaveLength(1);
+    expect(anthropicEvents[0]?.type).toBe("error");
+    if (anthropicEvents[0]?.type === "error") {
+      expect(anthropicEvents[0].error.code).toBe("oauth_direct_http_forbidden");
     }
 
     expect(fetchSpy).not.toHaveBeenCalled();
