@@ -132,6 +132,7 @@ where
     let mut tool_calls: Vec<ToolCall> = Vec::new();
     let mut emitted_tool_indices: BTreeSet<u64> = BTreeSet::new();
     let mut pending_tool_deltas: BTreeMap<u64, PendingDeltaTool> = BTreeMap::new();
+    let mut saw_done = false;
 
     while let Some(item) = pinned.next().await {
         let event = item?;
@@ -187,6 +188,7 @@ where
                 usage = merge_usage(usage, ev.usage);
             }
             StreamEvent::Done(ev) => {
+                saw_done = true;
                 finish_reason = ev.finish_reason;
                 if let Some(done_usage) = ev.usage {
                     usage = merge_usage(usage, done_usage.into());
@@ -203,6 +205,15 @@ where
                 return Err(ev.error);
             }
         }
+    }
+
+    if !saw_done {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::UpstreamError,
+            "Inference stream terminated without a terminal done or error event",
+        )
+        .with_provider(request.provider.as_str())
+        .with_model(&request.model));
     }
 
     for (idx, pending) in pending_tool_deltas {
@@ -276,17 +287,38 @@ impl AgentGatewayClient {
     ) -> Result<Arc<dyn GatewayAdapter>, GatewayClientError> {
         validate_inference_request(request)?;
 
-        if let Some(raw_auth_mode) = request
-            .adapter_options
-            .as_ref()
-            .and_then(|m| m.get("authMode").or_else(|| m.get("auth_mode")))
-            .and_then(Value::as_str)
-        {
-            if raw_auth_mode.trim().eq_ignore_ascii_case("oauth") {
+        if let Some(opts) = request.adapter_options.as_ref() {
+            let mut raw_auth_modes: Vec<Option<String>> = Vec::new();
+            for key in ["authMode", "auth_mode"] {
+                if let Some(val) = opts.get(key) {
+                    match val {
+                        Value::Null => {}
+                        Value::String(s) => raw_auth_modes.push(Some(s.clone())),
+                        _ => {
+                            return Err(GatewayClientError::new(
+                                GatewayErrorCode::OauthDirectHttpForbidden,
+                                format!("adapterOptions.{key} must be a string"),
+                            )
+                            .with_provider(request.provider.as_str())
+                            .with_model(&request.model));
+                        }
+                    }
+                }
+            }
+            let normalized_modes: BTreeSet<String> = raw_auth_modes
+                .iter()
+                .flatten()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect();
+            let has_oauth = normalized_modes
+                .iter()
+                .any(|m| m == "oauth" || m == "oauth2");
+            let has_conflict = normalized_modes.len() > 1;
+            if has_oauth || has_conflict {
                 assert_direct_http_allowed(&OAuthGuardInput {
                     provider: request.provider.as_str().to_string(),
                     model: Some(request.model.clone()),
-                    auth_mode: Some(raw_auth_mode.to_string()),
+                    auth_modes: raw_auth_modes,
                     unsafe_allow_oauth_direct_http: self.unsafe_allow_oauth_direct_http,
                     ..Default::default()
                 })?;

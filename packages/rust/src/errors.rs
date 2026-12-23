@@ -128,7 +128,8 @@ pub fn classify_http_status(status: u16) -> GatewayErrorCode {
 }
 
 struct RedactionPatterns {
-    url_creds: Regex,
+    url_userinfo: Regex,
+    url_query: Regex,
     auth_header: Regex,
     api_key_header: Regex,
     bearer: Regex,
@@ -138,8 +139,10 @@ struct RedactionPatterns {
 fn redaction_patterns() -> &'static RedactionPatterns {
     static PATTERNS: OnceLock<RedactionPatterns> = OnceLock::new();
     PATTERNS.get_or_init(|| RedactionPatterns {
-        url_creds: Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@")
-            .expect("valid url_creds regex"),
+        url_userinfo: Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/@\s]+)@")
+            .expect("valid url_userinfo regex"),
+        url_query: Regex::new(r#"(?i)([a-z][a-z0-9+.-]*://[^\s?#"'<>()]+)\?[^\s#"'<>()\]]+"#)
+            .expect("valid url_query regex"),
         auth_header: Regex::new(
             r"(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer\s+)?)\S+",
         )
@@ -149,13 +152,13 @@ fn redaction_patterns() -> &'static RedactionPatterns {
         bearer: Regex::new(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}")
             .expect("valid bearer regex"),
         tokens: Regex::new(
-            r"\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oups]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b",
+            r"(?:\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oupsr]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b|\b1//[A-Za-z0-9._-]{4,})",
         )
         .expect("valid tokens regex"),
     })
 }
 
-/// Redacts credentials, URL userinfo, and explicit secret values from error text.
+/// Redacts credentials, URL userinfo/query, and explicit secret values from error text.
 pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
     let mut result = text.to_string();
     for secret in extra_secrets {
@@ -170,8 +173,12 @@ pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
 
     let patterns = redaction_patterns();
     result = patterns
-        .url_creds
-        .replace_all(&result, "${1}[REDACTED]:[REDACTED]@")
+        .url_userinfo
+        .replace_all(&result, "${1}[REDACTED]@")
+        .into_owned();
+    result = patterns
+        .url_query
+        .replace_all(&result, "${1}?[REDACTED]")
         .into_owned();
     result = patterns
         .auth_header
@@ -189,12 +196,23 @@ pub fn redact_secrets(text: &str, extra_secrets: &[&str]) -> String {
     result
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct ErrorContext<'a> {
     pub provider: Option<&'a str>,
     pub model: Option<&'a str>,
     pub fallback_code: Option<GatewayErrorCode>,
     pub secrets: &'a [&'a str],
+}
+
+impl fmt::Debug for ErrorContext<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErrorContext")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("fallback_code", &self.fallback_code)
+            .field("secrets_count", &self.secrets.len())
+            .finish()
+    }
 }
 
 pub fn normalize_error_message(

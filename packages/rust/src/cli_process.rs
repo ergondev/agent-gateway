@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -23,6 +24,7 @@ use crate::usage::{merge_usage, usd_to_micros};
 pub const DEFAULT_MAX_CLI_LINE_BYTES: usize = 1_048_576;
 pub const DEFAULT_MAX_CLI_STDERR_BYTES: usize = 65_536;
 pub const DEFAULT_KILL_GRACE_MS: u64 = 3_000;
+const MAX_STDERR_DRAIN_MS: u64 = 500;
 
 const SAFE_BASE_ENV_KEYS: &[&str] = &[
     "PATH",
@@ -54,16 +56,23 @@ pub fn build_child_env(
 ) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     if inherit_process_env {
-        for (k, v) in std::env::vars() {
-            result.insert(k, v);
+        for (k, v) in std::env::vars_os() {
+            if let (Some(k_str), Some(v_str)) = (k.to_str(), v.to_str()) {
+                result.insert(k_str.to_string(), v_str.to_string());
+            }
         }
     } else {
-        for (k, v) in std::env::vars() {
-            if SAFE_BASE_ENV_KEYS.contains(&k.as_str())
-                || k.starts_with("LC_")
-                || k.starts_with("XDG_")
+        for (k, v) in std::env::vars_os() {
+            let Some(k_str) = k.to_str() else {
+                continue;
+            };
+            if SAFE_BASE_ENV_KEYS.contains(&k_str)
+                || k_str.starts_with("LC_")
+                || k_str.starts_with("XDG_")
             {
-                result.insert(k, v);
+                if let Some(v_str) = v.to_str() {
+                    result.insert(k_str.to_string(), v_str.to_string());
+                }
             }
         }
     }
@@ -104,7 +113,7 @@ pub fn validate_cli_model_name(
     Ok(trimmed.to_string())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CliAdapterCommonOptions {
     pub binary: String,
     pub extra_args: Vec<String>,
@@ -114,6 +123,26 @@ pub struct CliAdapterCommonOptions {
     pub kill_grace_ms: u64,
     pub max_line_bytes: usize,
     pub max_stderr_bytes: usize,
+}
+
+impl fmt::Debug for CliAdapterCommonOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_env = self.env.as_ref().map(|map| {
+            map.iter()
+                .map(|(k, v)| (k.as_str(), v.as_ref().map(|_| "[REDACTED]")))
+                .collect::<BTreeMap<&str, Option<&str>>>()
+        });
+        f.debug_struct("CliAdapterCommonOptions")
+            .field("binary", &self.binary)
+            .field("extra_args", &self.extra_args)
+            .field("cwd", &self.cwd)
+            .field("env", &redacted_env)
+            .field("inherit_process_env", &self.inherit_process_env)
+            .field("kill_grace_ms", &self.kill_grace_ms)
+            .field("max_line_bytes", &self.max_line_bytes)
+            .field("max_stderr_bytes", &self.max_stderr_bytes)
+            .finish()
+    }
 }
 
 impl CliAdapterCommonOptions {
@@ -208,26 +237,33 @@ fn extract_cli_usage(raw: &Value) -> Option<PartialUsageMetrics> {
 }
 
 #[cfg(unix)]
-fn send_signal_to_process_group(child: &Child, sig: nix::sys::signal::Signal) {
+fn send_signal_to_pgid(pgid: Option<i32>, sig: nix::sys::signal::Signal) {
     use nix::sys::signal::killpg;
     use nix::unistd::Pid;
 
-    if let Some(pid) = child.id() {
-        if let Ok(raw_pid) = i32::try_from(pid) {
-            if raw_pid > 0 {
-                let _ = killpg(Pid::from_raw(raw_pid), sig);
-            }
+    if let Some(raw_pid) = pgid {
+        if raw_pid > 0 {
+            let _ = killpg(Pid::from_raw(raw_pid), sig);
         }
     }
 }
 
-async fn terminate_child_process_group(child: &mut Child, kill_grace_ms: u64) {
+async fn terminate_child_process_group(child: &mut Child, pgid: Option<i32>, kill_grace_ms: u64) {
     #[cfg(unix)]
     {
-        send_signal_to_process_group(child, nix::sys::signal::Signal::SIGTERM);
+        let resolved_pgid = pgid.or_else(|| {
+            child
+                .id()
+                .and_then(|p| i32::try_from(p).ok())
+                .filter(|&p| p > 0)
+        });
+        send_signal_to_pgid(resolved_pgid, nix::sys::signal::Signal::SIGTERM);
         let grace = Duration::from_millis(kill_grace_ms.max(10));
-        if tokio::time::timeout(grace, child.wait()).await.is_err() {
-            send_signal_to_process_group(child, nix::sys::signal::Signal::SIGKILL);
+        let exited_in_grace = tokio::time::timeout(grace, child.wait()).await.is_ok();
+        // Always send a final SIGKILL to the process group even if the leader exited first,
+        // so descendants that ignored SIGTERM cannot survive as orphans.
+        send_signal_to_pgid(resolved_pgid, nix::sys::signal::Signal::SIGKILL);
+        if !exited_in_grace {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
         }
@@ -235,10 +271,41 @@ async fn terminate_child_process_group(child: &mut Child, kill_grace_ms: u64) {
 
     #[cfg(not(unix))]
     {
-        let _ = kill_grace_ms;
+        let _ = (pgid, kill_grace_ms);
         let _ = child.start_kill();
         let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
     }
+}
+
+fn collect_env_secrets(env: Option<&BTreeMap<String, Option<String>>>) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let Some(map) = env else {
+        return secrets;
+    };
+    for value in map.values().flatten() {
+        if value.len() >= 4 {
+            secrets.push(value.clone());
+            let trimmed = value.trim();
+            for scheme in ["bearer", "basic", "token"] {
+                let slen = scheme.len();
+                if let Some(prefix) = trimmed.get(..slen) {
+                    if prefix.eq_ignore_ascii_case(scheme) {
+                        if let Some(rest) = trimmed.get(slen..) {
+                            if rest.starts_with(char::is_whitespace) || rest.starts_with(':') {
+                                let bare = rest
+                                    .trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+                                    .trim();
+                                if bare.len() >= 4 {
+                                    secrets.push(bare.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    secrets
 }
 
 fn spawn_command_no_shell(cfg: &CliStreamConfig) -> std::io::Result<Child> {
@@ -274,6 +341,7 @@ struct LineProcessorState<'a> {
     ttft_ms: &'a mut Option<u64>,
     usage: &'a mut UsageMetrics,
     finish_reason: &'a mut FinishReason,
+    secrets: &'a [&'a str],
 }
 
 fn process_cli_line(line: &str, state: &mut LineProcessorState<'_>) -> (Vec<StreamEvent>, bool) {
@@ -449,7 +517,7 @@ fn process_cli_line(line: &str, state: &mut LineProcessorState<'_>) -> (Vec<Stre
                 provider: Some(state.provider.as_str()),
                 model: Some(state.model),
                 fallback_code: Some(GatewayErrorCode::UpstreamError),
-                secrets: &[],
+                secrets: state.secrets,
             };
             out.push(state.events.error(normalize_error_message(None, &msg, &ctx)));
             return (out, true);
@@ -484,6 +552,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
     tokio::spawn(async move {
         let events = EventFactory::new(cfg.provider, &cfg.model, cfg.clock.clone());
         let user_cancel = cfg.cancel.clone().unwrap_or_default();
+        let env_secrets_owned = collect_env_secrets(cfg.env.as_ref());
+        let env_secret_refs: Vec<&str> = env_secrets_owned.iter().map(String::as_str).collect();
 
         // Pre-flight cancellation check
         if user_cancel.is_cancelled() || internal_cancel.is_cancelled() {
@@ -499,7 +569,7 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
             Err(err) => {
                 let msg = redact_secrets(
                     &format!("Failed to spawn \"{}\": {}", cfg.binary, err),
-                    &[],
+                    &env_secret_refs,
                 );
                 let gw_err = GatewayClientError::new(GatewayErrorCode::ProviderUnavailable, msg)
                     .with_provider(cfg.provider.as_str())
@@ -508,6 +578,10 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                 return;
             }
         };
+        let child_pgid = child
+            .id()
+            .and_then(|p| i32::try_from(p).ok())
+            .filter(|&p| p > 0);
 
         // Emit start event
         if tx
@@ -515,7 +589,7 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
             .await
             .is_err()
         {
-            terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+            terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
             return;
         }
 
@@ -530,15 +604,22 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
             });
         }
 
-        // Bounded stderr reader task
+        // Bounded stderr reader task with cancellation support
+        let stderr_stop = CancellationToken::new();
         let stderr_handle = child.stderr.take().map(|mut stderr| {
             let max_stderr = cfg.max_stderr_bytes;
+            let stop_token = stderr_stop.clone();
             tokio::spawn(async move {
                 let mut collected = Vec::new();
                 let mut truncated = false;
                 let mut buf = [0u8; 4096];
                 loop {
-                    match stderr.read(&mut buf).await {
+                    let read_res = tokio::select! {
+                        biased;
+                        _ = stop_token.cancelled() => break,
+                        res = stderr.read(&mut buf) => res,
+                    };
+                    match read_res {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             if !truncated {
@@ -564,7 +645,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
         let mut stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
-                terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                stderr_stop.cancel();
+                terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                 let err = GatewayClientError::new(
                     GatewayErrorCode::UpstreamError,
                     format!("Failed to capture stdout for \"{}\"", cfg.binary),
@@ -600,7 +682,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     break;
                 }
                 _ = internal_cancel.cancelled() => {
-                    terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                    stderr_stop.cancel();
+                    terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                     return;
                 }
                 _ = async {
@@ -629,7 +712,7 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     emitted_error = true;
                     let gw_err = GatewayClientError::new(
                         GatewayErrorCode::UpstreamError,
-                        redact_secrets(&format!("Failed reading stdout: {err}"), &[]),
+                        redact_secrets(&format!("Failed reading stdout: {err}"), &env_secret_refs),
                     )
                     .with_provider(cfg.provider.as_str())
                     .with_model(&cfg.model);
@@ -670,11 +753,14 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     ttft_ms: &mut ttft_ms,
                     usage: &mut usage,
                     finish_reason: &mut finish_reason,
+                    secrets: &env_secret_refs,
                 };
                 let (evts, is_err) = process_cli_line(&line, &mut state);
                 for ev in evts {
                     if tx.send(Ok(ev)).await.is_err() {
-                        terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                        stderr_stop.cancel();
+                        terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms)
+                            .await;
                         return;
                     }
                 }
@@ -710,13 +796,15 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
         }
 
         if let Some(cancel_err) = cancelled_reason {
-            terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+            stderr_stop.cancel();
+            terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
             let _ = tx.send(Ok(events.error(cancel_err))).await;
             return;
         }
 
         if emitted_error {
-            terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+            stderr_stop.cancel();
+            terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
             return;
         }
 
@@ -731,16 +819,19 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                 ttft_ms: &mut ttft_ms,
                 usage: &mut usage,
                 finish_reason: &mut finish_reason,
+                secrets: &env_secret_refs,
             };
             let (evts, is_err) = process_cli_line(&line, &mut state);
             for ev in evts {
                 if tx.send(Ok(ev)).await.is_err() {
-                    terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                    stderr_stop.cancel();
+                    terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                     return;
                 }
             }
             if is_err {
-                terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                stderr_stop.cancel();
+                terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                 return;
             }
         }
@@ -748,7 +839,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
         let status = tokio::select! {
             biased;
             _ = user_cancel.cancelled() => {
-                terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                stderr_stop.cancel();
+                terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                 let err = GatewayClientError::new(GatewayErrorCode::Cancelled, "Request cancelled")
                     .with_provider(cfg.provider.as_str())
                     .with_model(&cfg.model);
@@ -756,7 +848,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                 return;
             }
             _ = internal_cancel.cancelled() => {
-                terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                stderr_stop.cancel();
+                terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                 return;
             }
             _ = async {
@@ -765,7 +858,8 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     None => std::future::pending::<()>().await,
                 }
             } => {
-                terminate_child_process_group(&mut child, cfg.kill_grace_ms).await;
+                stderr_stop.cancel();
+                terminate_child_process_group(&mut child, child_pgid, cfg.kill_grace_ms).await;
                 let err = GatewayClientError::new(
                     GatewayErrorCode::Timeout,
                     format!("Request timed out after {}ms", cfg.timeout_ms.unwrap_or(0)),
@@ -778,13 +872,9 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
             res = child.wait() => res,
         };
 
-        let stderr_text = match stderr_handle {
-            Some(handle) => handle.await.unwrap_or_default(),
-            None => String::new(),
-        };
-
         match status {
             Ok(exit_status) if exit_status.success() => {
+                stderr_stop.cancel();
                 let timing = TimingMetrics {
                     started_at_ms: events.started_at_ms(),
                     ttft_ms,
@@ -795,7 +885,37 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     .await;
             }
             Ok(exit_status) => {
-                let cleaned_stderr = redact_secrets(stderr_text.trim(), &[]);
+                let drain_cap =
+                    tokio::time::Instant::now() + Duration::from_millis(MAX_STDERR_DRAIN_MS);
+                let stderr_deadline = match deadline {
+                    Some(d) => d.min(drain_cap),
+                    None => drain_cap,
+                };
+                let stderr_text = match stderr_handle {
+                    Some(mut handle) => tokio::select! {
+                        biased;
+                        res = &mut handle => res.unwrap_or_default(),
+                        _ = user_cancel.cancelled() => {
+                            stderr_stop.cancel();
+                            handle.abort();
+                            String::new()
+                        }
+                        _ = internal_cancel.cancelled() => {
+                            stderr_stop.cancel();
+                            handle.abort();
+                            return;
+                        }
+                        _ = tokio::time::sleep_until(stderr_deadline) => {
+                            stderr_stop.cancel();
+                            match tokio::time::timeout(Duration::from_millis(50), handle).await {
+                                Ok(Ok(text)) => text,
+                                _ => String::new(),
+                            }
+                        }
+                    },
+                    None => String::new(),
+                };
+                let cleaned_stderr = redact_secrets(stderr_text.trim(), &env_secret_refs);
                 let msg = if cleaned_stderr.is_empty() {
                     format!(
                         "\"{}\" exited with code {:?}",
@@ -809,16 +929,17 @@ pub fn stream_cli_process(cfg: CliStreamConfig) -> EventStream {
                     provider: Some(cfg.provider.as_str()),
                     model: Some(&cfg.model),
                     fallback_code: Some(GatewayErrorCode::UpstreamError),
-                    secrets: &[],
+                    secrets: &env_secret_refs,
                 };
                 let _ = tx
                     .send(Ok(events.error(normalize_error_message(None, &msg, &ctx))))
                     .await;
             }
             Err(err) => {
+                stderr_stop.cancel();
                 let msg = redact_secrets(
                     &format!("Failed waiting for \"{}\": {err}", cfg.binary),
-                    &[],
+                    &env_secret_refs,
                 );
                 let gw_err = GatewayClientError::new(GatewayErrorCode::ProviderUnavailable, msg)
                     .with_provider(cfg.provider.as_str())

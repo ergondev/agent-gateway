@@ -11,4 +11,5 @@ pub use grok_cli::{GrokCliAdapter, GrokCliAdapterOptions};
 pub use http_api::{
     ByteStream, HttpApiAdapter, HttpApiAdapterOptions, HttpProtocolDialect,
     HttpProviderEndpointConfig, HttpRequest, HttpResponse, HttpTransport, ReqwestTransport,
+    DEFAULT_MAX_ERROR_BODY_BYTES, DEFAULT_MAX_TOOL_ARGS_BYTES,
 };

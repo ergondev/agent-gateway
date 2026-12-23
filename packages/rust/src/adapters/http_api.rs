@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,7 +11,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use url::Url;
+use url::{Host, Url};
 
 use crate::contract::{
     system_clock, AuthMode, BoxFuture, Clock, FinishReason, GatewayAdapter, InferenceRequest,
@@ -31,15 +33,17 @@ use crate::sse::{
 use crate::usage::{compute_cost_usd_micros, merge_usage, ModelPricing};
 
 pub const DEFAULT_MAX_ERROR_BODY_BYTES: usize = 8_192;
+pub const DEFAULT_MAX_TOOL_ARGS_BYTES: usize = 4_194_304;
 
-const BLOCKED_METADATA_HOSTS: &[&str] = &[
-    "169.254.169.254",
-    "169.254.170.2",
-    "fd00:ec2::254",
-    "[fd00:ec2::254]",
+const BLOCKED_METADATA_DOMAINS: &[&str] = &[
+    "metadata",
+    "instance-data",
+    "instance-data.ec2.internal",
     "metadata.google.internal",
     "metadata.goog",
 ];
+
+const BLOCKED_METADATA_DNS_ERR_PREFIX: &str = "Blocked metadata IP resolved for host";
 
 const HTTP_SUPPORTED_PROVIDERS: &[ProviderId] = &[
     ProviderId::Openai,
@@ -60,7 +64,7 @@ pub enum HttpProtocolDialect {
     Gemini,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct HttpProviderEndpointConfig {
     pub base_url: Option<String>,
     pub api_key: Option<String>,
@@ -70,11 +74,48 @@ pub struct HttpProviderEndpointConfig {
     pub anthropic_version: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for HttpProviderEndpointConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        let redacted_url = self
+            .base_url
+            .as_deref()
+            .map(|u| redact_secrets(u, &[]));
+        f.debug_struct("HttpProviderEndpointConfig")
+            .field("base_url", &redacted_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("dialect", &self.dialect)
+            .field("headers", &redacted_headers)
+            .field("credential_type", &self.credential_type)
+            .field("anthropic_version", &self.anthropic_version)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct HttpRequest {
     pub url: String,
     pub headers: BTreeMap<String, String>,
     pub body: String,
+}
+
+impl fmt::Debug for HttpRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: BTreeMap<&str, &str> = self
+            .headers
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("HttpRequest")
+            .field("url", &redact_secrets(&self.url, &[]))
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .finish()
+    }
 }
 
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, String>> + Send>>;
@@ -122,17 +163,42 @@ impl Default for ReqwestTransport {
 impl HttpTransport for ReqwestTransport {
     fn send(&self, request: HttpRequest) -> BoxFuture<'_, Result<HttpResponse, String>> {
         Box::pin(async move {
+            let parsed_url = Url::parse(&request.url).map_err(|_| "Invalid HTTP request URL".to_string())?;
+            if let Some(host) = parsed_url.host() {
+                if is_blocked_metadata_host(&host) {
+                    return Err(format!("{BLOCKED_METADATA_DNS_ERR_PREFIX}: metadata host blocked"));
+                }
+                if let Host::Domain(domain) = host {
+                    let port = parsed_url.port_or_known_default().unwrap_or(443);
+                    let addrs = tokio::net::lookup_host((domain, port))
+                        .await
+                        .map_err(|e| format!("Failed to resolve host: {e}"))?;
+                    for addr in addrs {
+                        if is_blocked_metadata_ip(addr.ip()) {
+                            return Err(format!(
+                                "{BLOCKED_METADATA_DNS_ERR_PREFIX}: resolved to blocked metadata IP"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                return Err("HTTP request URL is missing a host".to_string());
+            }
+
             let mut req = self.client.post(&request.url).body(request.body);
             for (k, v) in &request.headers {
                 req = req.header(k.as_str(), v.as_str());
             }
-            let resp = req.send().await.map_err(|e| e.to_string())?;
+            let resp = req
+                .send()
+                .await
+                .map_err(|e| e.without_url().to_string())?;
             let status = resp.status();
             let status_code = status.as_u16();
             let status_text = status.canonical_reason().unwrap_or("").to_string();
             let stream = resp
                 .bytes_stream()
-                .map(|chunk| chunk.map_err(|e| e.to_string()));
+                .map(|chunk| chunk.map_err(|e| e.without_url().to_string()));
             Ok(HttpResponse {
                 status: status_code,
                 status_text,
@@ -158,6 +224,7 @@ pub struct HttpApiAdapterOptions {
     pub max_line_bytes: usize,
     pub max_event_bytes: usize,
     pub max_error_body_bytes: usize,
+    pub max_tool_args_bytes: usize,
     pub transport: Option<Arc<dyn HttpTransport>>,
     pub clock: Clock,
 }
@@ -176,6 +243,7 @@ impl Default for HttpApiAdapterOptions {
             max_line_bytes: DEFAULT_MAX_SSE_LINE_BYTES,
             max_event_bytes: DEFAULT_MAX_SSE_EVENT_BYTES,
             max_error_body_bytes: DEFAULT_MAX_ERROR_BODY_BYTES,
+            max_tool_args_bytes: DEFAULT_MAX_TOOL_ARGS_BYTES,
             transport: None,
             clock: system_clock(),
         }
@@ -205,6 +273,61 @@ fn default_endpoint(provider: ProviderId) -> Option<(&'static str, HttpProtocolD
     }
 }
 
+pub(crate) fn is_blocked_metadata_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    // 169.254.0.0/16 (IMDS 169.254.169.254, ECS 169.254.170.2 / 169.254.170.23, link-local)
+    ip.is_link_local()
+        // Alibaba Cloud metadata
+        || octets == [100, 100, 100, 200]
+        // Oracle Cloud metadata
+        || octets == [192, 0, 0, 192]
+}
+
+pub(crate) fn is_blocked_metadata_ipv6(ip: Ipv6Addr) -> bool {
+    // Unmap IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_blocked_metadata_ipv4(v4);
+    }
+    // Unmap deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
+    if !ip.is_loopback() && !ip.is_unspecified() {
+        if let Some(v4) = ip.to_ipv4() {
+            if is_blocked_metadata_ipv4(v4) {
+                return true;
+            }
+        }
+    }
+    // fe80::/10 link-local IPv6
+    let segments = ip.segments();
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // AWS EC2 IPv6 IMDS fd00:ec2::254
+    ip == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+}
+
+pub(crate) fn is_blocked_metadata_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_metadata_ipv4(v4),
+        IpAddr::V6(v6) => is_blocked_metadata_ipv6(v6),
+    }
+}
+
+fn is_blocked_metadata_host(host: &Host<&str>) -> bool {
+    match host {
+        Host::Ipv4(v4) => is_blocked_metadata_ipv4(*v4),
+        Host::Ipv6(v6) => is_blocked_metadata_ipv6(*v6),
+        Host::Domain(domain) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            if let Ok(ip) = normalized.parse::<IpAddr>() {
+                return is_blocked_metadata_ip(ip);
+            }
+            BLOCKED_METADATA_DOMAINS.contains(&normalized.as_str())
+                || normalized.ends_with(".metadata.google.internal")
+                || normalized.ends_with(".metadata.goog")
+        }
+    }
+}
+
 fn parse_and_validate_base_url(
     raw_url: &str,
     provider: ProviderId,
@@ -231,16 +354,31 @@ fn parse_and_validate_base_url(
         .with_model(model));
     }
 
-    if let Some(host) = parsed.host_str() {
-        let lower = host.to_ascii_lowercase();
-        if BLOCKED_METADATA_HOSTS.contains(&lower.as_str()) {
-            return Err(GatewayClientError::new(
-                GatewayErrorCode::InvalidRequest,
-                format!("Blocked metadata host in baseUrl for provider \"{provider}\""),
-            )
-            .with_provider(provider.as_str())
-            .with_model(model));
-        }
+    if parsed.fragment().is_some() {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!("HTTP baseUrl for provider \"{provider}\" must not contain a URL fragment"),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
+    }
+
+    let Some(host) = parsed.host() else {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!("HTTP baseUrl for provider \"{provider}\" is missing a host"),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
+    };
+
+    if is_blocked_metadata_host(&host) {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!("Blocked metadata host in baseUrl for provider \"{provider}\""),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
     }
 
     Ok(parsed)
@@ -287,6 +425,53 @@ fn percent_encode_model_segment(model: &str) -> String {
     out
 }
 
+fn extract_opt_str(
+    opts: Option<&BTreeMap<String, Value>>,
+    key: &str,
+    provider: ProviderId,
+    model: &str,
+    err_code: GatewayErrorCode,
+) -> Result<Option<String>, GatewayClientError> {
+    let Some(val) = opts.and_then(|m| m.get(key)) else {
+        return Ok(None);
+    };
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s.clone())),
+        _ => Err(GatewayClientError::new(
+            err_code,
+            format!("adapterOptions.{key} must be a string"),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model)),
+    }
+}
+
+fn push_secret_and_bare_token(secrets: &mut Vec<String>, raw: &str) {
+    if raw.is_empty() {
+        return;
+    }
+    secrets.push(raw.to_string());
+    let trimmed = raw.trim();
+    for scheme in ["bearer", "basic", "token"] {
+        let slen = scheme.len();
+        if let Some(prefix) = trimmed.get(..slen) {
+            if prefix.eq_ignore_ascii_case(scheme) {
+                if let Some(rest) = trimmed.get(slen..) {
+                    if rest.starts_with(char::is_whitespace) || rest.starts_with(':') {
+                        let bare = rest
+                            .trim_start_matches(|c: char| c.is_whitespace() || c == ':')
+                            .trim();
+                        if !bare.is_empty() {
+                            secrets.push(bare.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ResolvedEndpoint {
     base_url: String,
     dialect: HttpProtocolDialect,
@@ -294,7 +479,7 @@ struct ResolvedEndpoint {
     headers: BTreeMap<String, String>,
     credential_types: Vec<Option<String>>,
     anthropic_version: String,
-    override_auth_mode: Option<String>,
+    override_auth_modes: Vec<Option<String>>,
 }
 
 /// Direct HTTP adapter for paid API keys and local/self-hosted endpoints ONLY.
@@ -326,9 +511,31 @@ impl HttpApiAdapter {
             .or(self.options.default_base_url.as_deref())
             .or(defaults.map(|(u, _)| u));
 
-        let requested_base_url = adapter_opts
-            .and_then(|m| m.get("baseUrl").or_else(|| m.get("base_url")))
-            .and_then(Value::as_str);
+        let req_base_url_camel = extract_opt_str(
+            adapter_opts,
+            "baseUrl",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::InvalidRequest,
+        )?;
+        let req_base_url_snake = extract_opt_str(
+            adapter_opts,
+            "base_url",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::InvalidRequest,
+        )?;
+        if let (Some(a), Some(b)) = (&req_base_url_camel, &req_base_url_snake) {
+            if a != b {
+                return Err(GatewayClientError::new(
+                    GatewayErrorCode::InvalidRequest,
+                    "Conflicting adapterOptions.baseUrl and adapterOptions.base_url values",
+                )
+                .with_provider(request.provider.as_str())
+                .with_model(&request.model));
+            }
+        }
+        let requested_base_url = req_base_url_camel.or(req_base_url_snake);
 
         if requested_base_url.is_some() && !self.options.allow_per_request_base_url {
             return Err(GatewayClientError::new(
@@ -339,14 +546,17 @@ impl HttpApiAdapter {
             .with_model(&request.model));
         }
 
-        let base_url = requested_base_url.or(configured_base_url).ok_or_else(|| {
-            GatewayClientError::new(
-                GatewayErrorCode::InvalidRequest,
-                format!("No HTTP baseUrl configured for provider \"{}\"", request.provider),
-            )
-            .with_provider(request.provider.as_str())
-            .with_model(&request.model)
-        })?;
+        let base_url = requested_base_url
+            .as_deref()
+            .or(configured_base_url)
+            .ok_or_else(|| {
+                GatewayClientError::new(
+                    GatewayErrorCode::InvalidRequest,
+                    format!("No HTTP baseUrl configured for provider \"{}\"", request.provider),
+                )
+                .with_provider(request.provider.as_str())
+                .with_model(&request.model)
+            })?;
 
         let parsed_target = parse_and_validate_base_url(base_url, request.provider, &request.model)?;
 
@@ -356,35 +566,65 @@ impl HttpApiAdapter {
             .or(defaults.map(|(_, d)| d))
             .unwrap_or(HttpProtocolDialect::Openai);
 
-        let requested_api_key = adapter_opts
-            .and_then(|m| m.get("apiKey").or_else(|| m.get("api_key")))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let req_api_key_camel = extract_opt_str(
+            adapter_opts,
+            "apiKey",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::InvalidRequest,
+        )?;
+        let req_api_key_snake = extract_opt_str(
+            adapter_opts,
+            "api_key",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::InvalidRequest,
+        )?;
+        if let (Some(a), Some(b)) = (&req_api_key_camel, &req_api_key_snake) {
+            if a != b {
+                return Err(GatewayClientError::new(
+                    GatewayErrorCode::InvalidRequest,
+                    "Conflicting adapterOptions.apiKey and adapterOptions.api_key values",
+                )
+                .with_provider(request.provider.as_str())
+                .with_model(&request.model));
+            }
+        }
+        let requested_api_key = req_api_key_camel.or(req_api_key_snake);
 
         let mut configured_api_key = provider_cfg
             .and_then(|c| c.api_key.clone())
             .or_else(|| self.options.default_api_key.clone());
 
-        // Never forward a configured API key to a different origin via per-request baseUrl override.
-        if requested_base_url.is_some() && requested_api_key.is_none() {
-            if let Some(cfg_url) = configured_base_url {
-                match Url::parse(cfg_url) {
-                    Ok(parsed_cfg) if parsed_cfg.origin() == parsed_target.origin() => {}
-                    _ => {
-                        configured_api_key = None;
-                    }
-                }
+        // When a per-request baseUrl override targets a different origin (or no configured baseUrl
+        // exists), drop ALL configured headers and configured/default API keys even if the request
+        // supplies its own apiKey.
+        let is_cross_origin_override = if requested_base_url.is_some() {
+            match configured_base_url.and_then(|cfg_url| Url::parse(cfg_url).ok()) {
+                Some(parsed_cfg) => parsed_cfg.origin() != parsed_target.origin(),
+                None => true,
             }
+        } else {
+            false
+        };
+
+        if is_cross_origin_override {
+            configured_api_key = None;
         }
 
         let api_key = requested_api_key.or(configured_api_key);
 
-        let mut headers = self.options.default_headers.clone();
-        if let Some(cfg) = provider_cfg {
-            for (k, v) in &cfg.headers {
-                headers.insert(k.clone(), v.clone());
+        let mut headers = if is_cross_origin_override {
+            BTreeMap::new()
+        } else {
+            let mut h = self.options.default_headers.clone();
+            if let Some(cfg) = provider_cfg {
+                for (k, v) in &cfg.headers {
+                    h.insert(k.clone(), v.clone());
+                }
             }
-        }
+            h
+        };
         if let Some(req_headers) = adapter_opts
             .and_then(|m| m.get("headers"))
             .and_then(Value::as_object)
@@ -396,29 +636,50 @@ impl HttpApiAdapter {
             }
         }
 
-        let req_cred_type = adapter_opts
-            .and_then(|m| m.get("credentialType").or_else(|| m.get("credential_type")))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let req_cred_type_camel = extract_opt_str(
+            adapter_opts,
+            "credentialType",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::OauthDirectHttpForbidden,
+        )?;
+        let req_cred_type_snake = extract_opt_str(
+            adapter_opts,
+            "credential_type",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::OauthDirectHttpForbidden,
+        )?;
 
-        let override_auth_mode = adapter_opts
-            .and_then(|m| m.get("authMode").or_else(|| m.get("auth_mode")))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+        let req_auth_mode_camel = extract_opt_str(
+            adapter_opts,
+            "authMode",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::OauthDirectHttpForbidden,
+        )?;
+        let req_auth_mode_snake = extract_opt_str(
+            adapter_opts,
+            "auth_mode",
+            request.provider,
+            &request.model,
+            GatewayErrorCode::OauthDirectHttpForbidden,
+        )?;
 
         Ok(ResolvedEndpoint {
-            base_url: base_url.trim_end_matches('/').to_string(),
+            base_url: parsed_target.as_str().trim_end_matches('/').to_string(),
             dialect,
             api_key,
             headers,
             credential_types: vec![
                 provider_cfg.and_then(|c| c.credential_type.clone()),
-                req_cred_type,
+                req_cred_type_camel,
+                req_cred_type_snake,
             ],
             anthropic_version: provider_cfg
                 .and_then(|c| c.anthropic_version.clone())
                 .unwrap_or_else(|| "2023-06-01".to_string()),
-            override_auth_mode,
+            override_auth_modes: vec![req_auth_mode_camel, req_auth_mode_snake],
         })
     }
 
@@ -723,18 +984,29 @@ impl GatewayAdapter for HttpApiAdapter {
 
     fn stream(&self, request: InferenceRequest) -> Result<EventStream, GatewayClientError> {
         validate_inference_request(&request)?;
+        if !HTTP_SUPPORTED_PROVIDERS.contains(&request.provider) {
+            return Err(GatewayClientError::new(
+                GatewayErrorCode::ProviderUnavailable,
+                format!(
+                    "HTTP adapter does not support provider \"{}\"",
+                    request.provider
+                ),
+            )
+            .with_provider(request.provider.as_str())
+            .with_model(&request.model));
+        }
         let endpoint = self.resolve_endpoint(&request)?;
 
         // Hard P0 OAuth guard: runs synchronously BEFORE any network I/O.
-        let auth_mode_str = endpoint
-            .override_auth_mode
-            .clone()
-            .or_else(|| request.auth_mode.map(|m| m.as_str().to_string()));
+        let mut auth_modes = Vec::with_capacity(1 + endpoint.override_auth_modes.len());
+        auth_modes.push(request.auth_mode.map(|m| m.as_str().to_string()));
+        auth_modes.extend(endpoint.override_auth_modes.clone());
 
         assert_direct_http_allowed(&OAuthGuardInput {
             provider: request.provider.as_str().to_string(),
             model: Some(request.model.clone()),
-            auth_mode: auth_mode_str,
+            auth_mode: None,
+            auth_modes,
             credential_type: None,
             credential_types: endpoint.credential_types.clone(),
             api_key: endpoint.api_key.clone(),
@@ -786,10 +1058,10 @@ impl GatewayAdapter for HttpApiAdapter {
 
         let mut secrets_owned: Vec<String> = Vec::new();
         if let Some(k) = &endpoint.api_key {
-            secrets_owned.push(k.clone());
+            push_secret_and_bare_token(&mut secrets_owned, k);
         }
         for v in endpoint.headers.values() {
-            secrets_owned.push(v.clone());
+            push_secret_and_bare_token(&mut secrets_owned, v);
         }
 
         let transport = self.transport.clone();
@@ -797,6 +1069,7 @@ impl GatewayAdapter for HttpApiAdapter {
         let max_line_bytes = self.options.max_line_bytes;
         let max_event_bytes = self.options.max_event_bytes;
         let max_error_body_bytes = self.options.max_error_body_bytes;
+        let max_tool_args_bytes = self.options.max_tool_args_bytes;
         let pricing = self.options.pricing.get(&request.model).copied();
         let dialect = endpoint.dialect;
 
@@ -863,10 +1136,15 @@ impl GatewayAdapter for HttpApiAdapter {
             let mut resp = match response {
                 Ok(r) => r,
                 Err(err_msg) => {
+                    let fallback = if err_msg.starts_with(BLOCKED_METADATA_DNS_ERR_PREFIX) {
+                        GatewayErrorCode::InvalidRequest
+                    } else {
+                        GatewayErrorCode::UpstreamError
+                    };
                     let ctx = ErrorContext {
                         provider: Some(request.provider.as_str()),
                         model: Some(&request.model),
-                        fallback_code: Some(GatewayErrorCode::UpstreamError),
+                        fallback_code: Some(fallback),
                         secrets: &secret_refs,
                     };
                     let _ = tx
@@ -893,9 +1171,38 @@ impl GatewayAdapter for HttpApiAdapter {
             }
 
             if !(200..300).contains(&resp.status) {
-                let raw_body = read_bounded_error_body(resp.body, max_error_body_bytes).await;
-                let snippet: String = raw_body.chars().take(500).collect();
-                let redacted = redact_secrets(&snippet, &secret_refs);
+                let raw_body = tokio::select! {
+                    biased;
+                    _ = user_cancel.cancelled() => {
+                        let err = GatewayClientError::new(GatewayErrorCode::Cancelled, "Request cancelled")
+                            .with_provider(request.provider.as_str())
+                            .with_model(&request.model);
+                        let _ = tx.send(Ok(events.error(err))).await;
+                        return;
+                    }
+                    _ = internal_cancel.cancelled() => {
+                        return;
+                    }
+                    _ = async {
+                        match deadline {
+                            Some(d) => tokio::time::sleep_until(d).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let err = GatewayClientError::new(
+                            GatewayErrorCode::Timeout,
+                            format!("Request timed out after {}ms", request.timeout_ms.unwrap_or(0)),
+                        )
+                        .with_provider(request.provider.as_str())
+                        .with_model(&request.model);
+                        let _ = tx.send(Ok(events.error(err))).await;
+                        return;
+                    }
+                    body = read_bounded_error_body(resp.body, max_error_body_bytes) => body,
+                };
+                // Redact BEFORE truncating so secrets straddling the 500-char boundary never leak.
+                let redacted_full = redact_secrets(&raw_body, &secret_refs);
+                let redacted: String = redacted_full.chars().take(500).collect();
                 let detail = if redacted.is_empty() {
                     resp.status_text
                 } else {
@@ -921,6 +1228,7 @@ impl GatewayAdapter for HttpApiAdapter {
             let mut usage = UsageMetrics::default();
             let mut finish_reason = FinishReason::Stop;
             let mut pending_tools: BTreeMap<u64, PendingTool> = BTreeMap::new();
+            let mut total_tool_args_bytes: usize = 0;
 
             loop {
                 let next_chunk = tokio::select! {
@@ -1109,6 +1417,21 @@ impl GatewayAdapter for HttpApiAdapter {
                                                     if let Some(pending) =
                                                         pending_tools.get_mut(&index)
                                                     {
+                                                        let next_total = total_tool_args_bytes
+                                                            .saturating_add(partial.len());
+                                                        if next_total > max_tool_args_bytes {
+                                                            let err = GatewayClientError::new(
+                                                                GatewayErrorCode::UpstreamError,
+                                                                format!(
+                                                                    "Accumulated tool-call arguments exceeded maximum allowed size ({max_tool_args_bytes} bytes)"
+                                                                ),
+                                                            )
+                                                            .with_provider(request.provider.as_str())
+                                                            .with_model(&request.model);
+                                                            let _ = tx.send(Ok(events.error(err))).await;
+                                                            return;
+                                                        }
+                                                        total_tool_args_bytes = next_total;
                                                         pending.arguments_json.push_str(partial);
                                                         if tx
                                                             .send(Ok(events.tool_call_delta(
@@ -1402,6 +1725,21 @@ impl GatewayAdapter for HttpApiAdapter {
                                                 .and_then(|f| f.get("arguments"))
                                                 .and_then(Value::as_str)
                                                 .unwrap_or("");
+                                            let next_total = total_tool_args_bytes
+                                                .saturating_add(arg_delta.len());
+                                            if next_total > max_tool_args_bytes {
+                                                let err = GatewayClientError::new(
+                                                    GatewayErrorCode::UpstreamError,
+                                                    format!(
+                                                        "Accumulated tool-call arguments exceeded maximum allowed size ({max_tool_args_bytes} bytes)"
+                                                    ),
+                                                )
+                                                .with_provider(request.provider.as_str())
+                                                .with_model(&request.model);
+                                                let _ = tx.send(Ok(events.error(err))).await;
+                                                return;
+                                            }
+                                            total_tool_args_bytes = next_total;
                                             entry.arguments_json.push_str(arg_delta);
                                             if ttft_ms.is_none() {
                                                 ttft_ms = Some(events.elapsed_ms());

@@ -15,7 +15,8 @@ pub use adapters::{
     AgyCliAdapter, AgyCliAdapterOptions, ByteStream, ClaudeCliAdapter, ClaudeCliAdapterOptions,
     CodexCliAdapter, CodexCliAdapterOptions, GrokCliAdapter, GrokCliAdapterOptions, HttpApiAdapter,
     HttpApiAdapterOptions, HttpProtocolDialect, HttpProviderEndpointConfig, HttpRequest,
-    HttpResponse, HttpTransport, ReqwestTransport,
+    HttpResponse, HttpTransport, ReqwestTransport, DEFAULT_MAX_ERROR_BODY_BYTES,
+    DEFAULT_MAX_TOOL_ARGS_BYTES,
 };
 pub use cli_process::{
     build_child_env, validate_cli_model_name, CliAdapterCommonOptions, DEFAULT_KILL_GRACE_MS,
