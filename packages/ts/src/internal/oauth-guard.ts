@@ -18,6 +18,7 @@ const OAUTH_TOKEN_PREFIXES = [
   "sk-ant-oat",
   "sk-ant-ort",
   "ya29.",
+  "aisg_",
   "oauth_",
   "oauth2_",
   "gho_",
