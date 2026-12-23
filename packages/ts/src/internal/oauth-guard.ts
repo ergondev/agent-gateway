@@ -6,7 +6,10 @@ export interface OAuthGuardInput {
   readonly model?: string;
   readonly authMode?: string;
   readonly credentialType?: string;
+  /** Additional credentialType sources (e.g. both provider config and per-request). Rejects if ANY is OAuth. */
+  readonly credentialTypes?: readonly (string | undefined)[];
   readonly apiKey?: string;
+  readonly baseUrl?: string;
   readonly headers?: Readonly<Record<string, string>>;
   readonly unsafeAllowOAuthDirectHttp?: boolean;
 }
@@ -89,6 +92,55 @@ export function looksLikeOAuthCredential(rawValue: string | undefined): boolean 
   return false;
 }
 
+function containsEmbeddedOAuthToken(rawValue: string | undefined): boolean {
+  if (!rawValue) {
+    return false;
+  }
+  if (looksLikeOAuthCredential(rawValue)) {
+    return true;
+  }
+  // Split compound header/query values (e.g. cookies `t=ya29.xxx; ...`, query params, proxy headers)
+  const segments = rawValue.split(/[;\s,&=#?]+/);
+  for (const segment of segments) {
+    if (segment.length >= 6 && looksLikeOAuthCredential(segment)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inspectUrlForOAuth(rawUrl: string | undefined): string | undefined {
+  if (!rawUrl) {
+    return undefined;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (containsEmbeddedOAuthToken(parsed.username) || containsEmbeddedOAuthToken(parsed.password)) {
+      return "URL credentials";
+    }
+    for (const [key, value] of parsed.searchParams.entries()) {
+      const lowerKey = key.toLowerCase();
+      if (
+        lowerKey === "access_token" ||
+        lowerKey === "oauth_token" ||
+        lowerKey === "id_token" ||
+        containsEmbeddedOAuthToken(value)
+      ) {
+        return `URL query parameter "${key}"`;
+      }
+    }
+    if (parsed.hash && containsEmbeddedOAuthToken(parsed.hash.slice(1))) {
+      return "URL fragment";
+    }
+  } catch {
+    // Fallback raw scan if URL fails to parse.
+    if (containsEmbeddedOAuthToken(rawUrl)) {
+      return "URL";
+    }
+  }
+  return undefined;
+}
+
 /**
  * Hard P0 OAuth guard for direct HTTP adapters.
  * Rejects OAuth authMode or OAuth credentials unless unsafeAllowOAuthDirectHttp === true.
@@ -107,16 +159,22 @@ export function assertDirectHttpAllowed(input: OAuthGuardInput): void {
     );
   }
 
-  const normalizedCredentialType = input.credentialType?.trim().toLowerCase();
-  if (normalizedCredentialType === "oauth" || normalizedCredentialType === "oauth2") {
-    throw new GatewayClientError(
-      "oauth_direct_http_forbidden",
-      "Direct HTTP inference is forbidden for OAuth credentials. Use the official provider SDK or unmodified CLI adapter instead.",
-      { provider: input.provider, model: input.model },
-    );
+  const allCredentialTypes = [
+    input.credentialType,
+    ...(input.credentialTypes ?? []),
+  ];
+  for (const rawType of allCredentialTypes) {
+    const normalizedCredentialType = rawType?.trim().toLowerCase();
+    if (normalizedCredentialType === "oauth" || normalizedCredentialType === "oauth2") {
+      throw new GatewayClientError(
+        "oauth_direct_http_forbidden",
+        "Direct HTTP inference is forbidden for OAuth credentials. Use the official provider SDK or unmodified CLI adapter instead.",
+        { provider: input.provider, model: input.model },
+      );
+    }
   }
 
-  if (looksLikeOAuthCredential(input.apiKey)) {
+  if (containsEmbeddedOAuthToken(input.apiKey)) {
     throw new GatewayClientError(
       "oauth_direct_http_forbidden",
       "Detected an OAuth token in direct HTTP configuration. Direct HTTP calls with OAuth credentials are forbidden.",
@@ -124,15 +182,18 @@ export function assertDirectHttpAllowed(input: OAuthGuardInput): void {
     );
   }
 
+  const urlHit = inspectUrlForOAuth(input.baseUrl);
+  if (urlHit) {
+    throw new GatewayClientError(
+      "oauth_direct_http_forbidden",
+      `Detected an OAuth token in ${urlHit}. Direct HTTP calls with OAuth credentials are forbidden.`,
+      { provider: input.provider, model: input.model },
+    );
+  }
+
   if (input.headers) {
     for (const [headerName, headerValue] of Object.entries(input.headers)) {
-      const lowerName = headerName.toLowerCase();
-      if (
-        (lowerName === "authorization" ||
-          lowerName === "x-api-key" ||
-          lowerName === "x-goog-api-key") &&
-        looksLikeOAuthCredential(headerValue)
-      ) {
+      if (containsEmbeddedOAuthToken(headerValue)) {
         throw new GatewayClientError(
           "oauth_direct_http_forbidden",
           `Detected an OAuth token in HTTP header "${headerName}". Direct HTTP calls with OAuth credentials are forbidden.`,

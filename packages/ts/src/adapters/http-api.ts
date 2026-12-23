@@ -12,6 +12,7 @@ import {
   classifyHttpStatus,
   GatewayClientError,
   normalizeError,
+  redactSecrets,
 } from "../errors.js";
 import { createEventFactory, type StreamEvent } from "../events.js";
 import { createRequestAbortController } from "../internal/abort.js";
@@ -56,6 +57,18 @@ export interface HttpApiAdapterOptions {
    * Default: false (hard P0 OAuth guard active).
    */
   readonly unsafeAllowOAuthDirectHttp?: boolean;
+  /**
+   * Allow per-request `adapterOptions.baseUrl` overrides (default: false).
+   * Even when true, configured API keys are never forwarded to a different origin,
+   * and cloud metadata hosts are blocked.
+   */
+  readonly allowPerRequestBaseUrl?: boolean;
+  /** Maximum bytes allowed for a single SSE line (default: 1 MiB). */
+  readonly maxLineBytes?: number;
+  /** Maximum bytes allowed for a single SSE event payload (default: 4 MiB). */
+  readonly maxEventBytes?: number;
+  /** Maximum bytes read from an HTTP error response body (default: 8 KiB). */
+  readonly maxErrorBodyBytes?: number;
   /** Injectable fetch implementation for deterministic unit tests. */
   readonly fetch?: typeof globalThis.fetch;
   /** Injectable clock for deterministic timing tests. */
@@ -67,8 +80,91 @@ interface ResolvedEndpoint {
   readonly dialect: HttpProtocolDialect;
   readonly apiKey?: string;
   readonly headers: Record<string, string>;
-  readonly credentialType?: string;
+  readonly credentialTypes: readonly (string | undefined)[];
   readonly anthropicVersion: string;
+}
+
+const DEFAULT_MAX_ERROR_BODY_BYTES = 8_192;
+const BLOCKED_METADATA_HOSTS = new Set([
+  "169.254.169.254",
+  "169.254.170.2",
+  "fd00:ec2::254",
+  "[fd00:ec2::254]",
+  "metadata.google.internal",
+  "metadata.goog",
+]);
+
+function parseAndValidateBaseUrl(
+  rawUrl: string,
+  isPerRequestOverride: boolean,
+  provider: ProviderId,
+  model: string,
+): URL {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Invalid HTTP baseUrl for provider "${provider}"`,
+      { provider, model },
+    );
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Unsupported HTTP baseUrl scheme "${parsed.protocol}" for provider "${provider}"`,
+      { provider, model },
+    );
+  }
+  if (isPerRequestOverride && BLOCKED_METADATA_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Blocked metadata host in per-request baseUrl for provider "${provider}"`,
+      { provider, model },
+    );
+  }
+  return parsed;
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (!response.body) {
+    try {
+      return (await response.text()).slice(0, maxBytes);
+    } catch {
+      return "";
+    }
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let result = "";
+  let totalBytes = 0;
+  try {
+    while (totalBytes < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) {
+        break;
+      }
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      result += decoder.decode(slice, { stream: true });
+      totalBytes += slice.byteLength;
+      if (value.byteLength > remaining) {
+        break;
+      }
+    }
+    result += decoder.decode();
+    return result;
+  } catch {
+    return result;
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore cancel errors.
+    }
+    reader.releaseLock();
+  }
 }
 
 const DEFAULT_ENDPOINTS: Partial<
@@ -174,12 +270,20 @@ export class HttpApiAdapter implements GatewayAdapter {
     const defaults = DEFAULT_ENDPOINTS[request.provider];
     const adapterOpts = request.adapterOptions ?? {};
 
-    const baseUrl =
-      (typeof adapterOpts["baseUrl"] === "string" ? adapterOpts["baseUrl"] : undefined) ??
-      providerCfg?.baseUrl ??
-      this.options.defaultBaseUrl ??
-      defaults?.baseUrl;
+    const configuredBaseUrl =
+      providerCfg?.baseUrl ?? this.options.defaultBaseUrl ?? defaults?.baseUrl;
+    const requestedBaseUrl =
+      typeof adapterOpts["baseUrl"] === "string" ? adapterOpts["baseUrl"] : undefined;
 
+    if (requestedBaseUrl !== undefined && !this.options.allowPerRequestBaseUrl) {
+      throw new GatewayClientError(
+        "invalid_request",
+        "Per-request adapterOptions.baseUrl overrides are disabled. Configure providers.<id>.baseUrl or set allowPerRequestBaseUrl: true.",
+        { provider: request.provider, model: request.model },
+      );
+    }
+
+    const baseUrl = requestedBaseUrl ?? configuredBaseUrl;
     if (!baseUrl) {
       throw new GatewayClientError(
         "invalid_request",
@@ -188,13 +292,33 @@ export class HttpApiAdapter implements GatewayAdapter {
       );
     }
 
+    const parsedTarget = parseAndValidateBaseUrl(
+      baseUrl,
+      requestedBaseUrl !== undefined,
+      request.provider,
+      request.model,
+    );
+
     const dialect: HttpProtocolDialect =
       providerCfg?.dialect ?? this.options.defaultDialect ?? defaults?.dialect ?? "openai";
 
-    const apiKey =
-      (typeof adapterOpts["apiKey"] === "string" ? adapterOpts["apiKey"] : undefined) ??
-      providerCfg?.apiKey ??
-      this.options.defaultApiKey;
+    const requestedApiKey =
+      typeof adapterOpts["apiKey"] === "string" ? adapterOpts["apiKey"] : undefined;
+    let configuredApiKey = providerCfg?.apiKey ?? this.options.defaultApiKey;
+
+    // Never forward a configured API key to a different origin via per-request baseUrl override.
+    if (requestedBaseUrl !== undefined && configuredBaseUrl && requestedApiKey === undefined) {
+      try {
+        const parsedConfigured = new URL(configuredBaseUrl);
+        if (parsedConfigured.origin !== parsedTarget.origin) {
+          configuredApiKey = undefined;
+        }
+      } catch {
+        configuredApiKey = undefined;
+      }
+    }
+
+    const apiKey = requestedApiKey ?? configuredApiKey;
 
     const headers: Record<string, string> = {
       ...this.options.defaultHeaders,
@@ -204,17 +328,17 @@ export class HttpApiAdapter implements GatewayAdapter {
         : {}),
     };
 
-    const credentialType =
-      (typeof adapterOpts["credentialType"] === "string"
+    const requestCredentialType =
+      typeof adapterOpts["credentialType"] === "string"
         ? adapterOpts["credentialType"]
-        : undefined) ?? providerCfg?.credentialType;
+        : undefined;
 
     return {
       baseUrl: trimTrailingSlash(baseUrl),
       dialect,
       apiKey,
       headers,
-      credentialType,
+      credentialTypes: [providerCfg?.credentialType, requestCredentialType],
       anthropicVersion: providerCfg?.anthropicVersion ?? "2023-06-01",
     };
   }
@@ -390,19 +514,40 @@ export class HttpApiAdapter implements GatewayAdapter {
       }
     };
 
+    let secretsToRedact: (string | undefined)[] = [];
+
     try {
       const endpoint = this.resolveEndpoint(request);
+      secretsToRedact = [endpoint.apiKey, ...Object.values(endpoint.headers)];
 
       // Hard P0 OAuth guard: runs BEFORE any network I/O.
       assertDirectHttpAllowed({
         provider: request.provider,
         model: request.model,
         authMode: request.authMode as string | undefined,
-        credentialType: endpoint.credentialType,
+        credentialTypes: endpoint.credentialTypes,
         apiKey: endpoint.apiKey,
+        baseUrl: endpoint.baseUrl,
         headers: endpoint.headers,
         unsafeAllowOAuthDirectHttp: this.options.unsafeAllowOAuthDirectHttp,
       });
+
+      if (endpoint.apiKey !== undefined && /[\r\n]/.test(endpoint.apiKey)) {
+        throw new GatewayClientError(
+          "invalid_request",
+          `Invalid API key for provider "${request.provider}": header values must not contain CR or LF characters`,
+          { provider: request.provider, model: request.model },
+        );
+      }
+      for (const [headerName, headerValue] of Object.entries(endpoint.headers)) {
+        if (/[\r\n]/.test(headerName) || /[\r\n]/.test(headerValue)) {
+          throw new GatewayClientError(
+            "invalid_request",
+            `Invalid HTTP header "${headerName.replace(/[\r\n]/g, "")}": must not contain CR or LF characters`,
+            { provider: request.provider, model: request.model },
+          );
+        }
+      }
 
       if (managedAbort.signal.aborted) {
         yield events.error(managedAbort.toError(request.provider, request.model));
@@ -431,16 +576,30 @@ export class HttpApiAdapter implements GatewayAdapter {
         method: "POST",
         headers: built.headers,
         body: built.body,
+        redirect: "manual",
         signal: managedAbort.signal,
       });
 
+      if (response.status >= 300 && response.status < 400) {
+        yield events.error(
+          new GatewayClientError(
+            "upstream_error",
+            `HTTP ${response.status} redirect from ${request.provider} rejected to prevent credential forwarding`,
+            {
+              provider: request.provider,
+              model: request.model,
+              statusCode: response.status,
+              retryable: false,
+            },
+          ),
+        );
+        return;
+      }
+
       if (!response.ok) {
-        let errorBody = "";
-        try {
-          errorBody = (await response.text()).slice(0, 500);
-        } catch {
-          // Ignore body read error.
-        }
+        const maxErrorBytes = this.options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES;
+        const rawBody = await readBoundedText(response, maxErrorBytes);
+        const errorBody = redactSecrets(rawBody.slice(0, 500), secretsToRedact);
         const code = classifyHttpStatus(response.status);
         yield events.error(
           new GatewayClientError(
@@ -471,7 +630,10 @@ export class HttpApiAdapter implements GatewayAdapter {
       let finishReason: FinishReason = "stop";
       const pendingTools = new Map<number, { id: string; name: string; argumentsJson: string }>();
 
-      for await (const sse of parseSseStream(response.body, managedAbort.signal)) {
+      for await (const sse of parseSseStream(response.body, managedAbort.signal, {
+        maxLineBytes: this.options.maxLineBytes,
+        maxEventBytes: this.options.maxEventBytes,
+      })) {
         if (managedAbort.signal.aborted) {
           yield events.error(managedAbort.toError(request.provider, request.model));
           return;
@@ -765,7 +927,11 @@ export class HttpApiAdapter implements GatewayAdapter {
         return;
       }
       yield events.error(
-        normalizeError(error, { provider: request.provider, model: request.model }),
+        normalizeError(error, {
+          provider: request.provider,
+          model: request.model,
+          secrets: secretsToRedact,
+        }),
       );
     } finally {
       managedAbort.cleanup();

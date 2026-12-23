@@ -9,7 +9,7 @@ import type {
   ToolCall,
   UsageMetrics,
 } from "../contract.js";
-import { GatewayClientError, normalizeError } from "../errors.js";
+import { GatewayClientError, normalizeError, redactSecrets } from "../errors.js";
 import type { EventFactory, StreamEvent } from "../events.js";
 import type { ManagedAbortController } from "./abort.js";
 import { safeParseJson } from "./messages.js";
@@ -27,7 +27,10 @@ export interface CliStreamOptions {
   readonly stdinText?: string;
   readonly cwd?: string;
   readonly env?: NodeJS.ProcessEnv;
+  readonly inheritProcessEnv?: boolean;
   readonly killGraceMs?: number;
+  readonly maxLineBytes?: number;
+  readonly maxStderrBytes?: number;
   readonly spawn?: SpawnFn;
   readonly provider: ProviderId;
   readonly model: string;
@@ -35,6 +38,62 @@ export interface CliStreamOptions {
   readonly requestId?: string;
   readonly events: EventFactory;
   readonly managedAbort: ManagedAbortController;
+}
+
+const DEFAULT_MAX_LINE_BYTES = 1_048_576;
+const DEFAULT_MAX_STDERR_BYTES = 65_536;
+
+const SAFE_BASE_ENV_KEYS = new Set([
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "TERM",
+  "LANG",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TZ",
+  "NO_COLOR",
+  "COLORTERM",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "APPDATA",
+  "LOCALAPPDATA",
+  "USERPROFILE",
+]);
+
+function buildChildEnv(
+  overrides: NodeJS.ProcessEnv | undefined,
+  inheritProcessEnv: boolean,
+): NodeJS.ProcessEnv {
+  const result: NodeJS.ProcessEnv = {};
+  if (inheritProcessEnv) {
+    Object.assign(result, process.env);
+  } else {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (
+        value !== undefined &&
+        (SAFE_BASE_ENV_KEYS.has(key) || key.startsWith("LC_") || key.startsWith("XDG_"))
+      ) {
+        result[key] = value;
+      }
+    }
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) {
+        delete result[key];
+      } else {
+        result[key] = value;
+      }
+    }
+  }
+  return result;
 }
 
 function parseJsonLine(line: string): Record<string, unknown> | undefined {
@@ -99,7 +158,10 @@ export async function* streamCliProcess(
     stdinText,
     cwd,
     env,
+    inheritProcessEnv = false,
     killGraceMs = 3_000,
+    maxLineBytes = DEFAULT_MAX_LINE_BYTES,
+    maxStderrBytes = DEFAULT_MAX_STDERR_BYTES,
     provider,
     model,
     events,
@@ -122,28 +184,54 @@ export async function* streamCliProcess(
   let usage: UsageMetrics = emptyUsage();
   let finishReason: FinishReason = "stop";
   let child: ChildProcessWithoutNullStreams;
+  const useProcessGroup = process.platform !== "win32";
 
   try {
     child = spawnImpl(binary, argv, {
       cwd,
-      env: env ?? process.env,
+      env: buildChildEnv(env, inheritProcessEnv),
       shell: false,
       stdio: "pipe",
+      ...(useProcessGroup ? { detached: true } : {}),
     });
   } catch (error) {
     yield events.error(
       new GatewayClientError(
         "provider_unavailable",
-        `Failed to spawn "${binary}": ${error instanceof Error ? error.message : String(error)}`,
-        { provider, model, cause: error },
+        redactSecrets(
+          `Failed to spawn "${binary}": ${error instanceof Error ? error.message : String(error)}`,
+        ),
+        { provider, model },
       ),
     );
     return;
   }
 
   const stderrChunks: string[] = [];
+  let stderrBytes = 0;
+  let stderrTruncated = false;
   child.stderr.on("data", (chunk: Buffer | string) => {
-    stderrChunks.push(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
+    if (stderrTruncated) {
+      return;
+    }
+    const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    if (stderrBytes + text.length > maxStderrBytes) {
+      const remaining = Math.max(0, maxStderrBytes - stderrBytes);
+      if (remaining > 0) {
+        stderrChunks.push(text.slice(0, remaining));
+      }
+      stderrChunks.push("... [truncated]");
+      stderrBytes = maxStderrBytes;
+      stderrTruncated = true;
+      return;
+    }
+    stderrChunks.push(text);
+    stderrBytes += text.length;
+  });
+
+  // Prevent unhandled EPIPE / ERR_STREAM_DESTROYED crashes if the child exits before reading stdin.
+  child.stdin.on("error", () => {
+    // Expected when the CLI exits early before consuming stdin.
   });
 
   let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -164,28 +252,52 @@ export async function* streamCliProcess(
     },
   );
 
-  yield events.start({
-    authMode: opts.authMode ?? "cli",
-    requestId: opts.requestId,
-  });
-
-  const terminateChild = (): void => {
-    if (exited) {
-      return;
+  const sendSignal = (sig: NodeJS.Signals): void => {
+    if (useProcessGroup && typeof child.pid === "number" && child.pid > 0) {
+      try {
+        process.kill(-child.pid, sig);
+        return;
+      } catch {
+        // Fall through to direct child.kill() if process group does not exist (e.g. mocked spawn).
+      }
     }
     try {
-      child.kill("SIGTERM");
+      child.kill(sig);
     } catch {
       // Ignore if process already exited.
     }
+  };
+
+  const destroyPipes = (): void => {
+    try {
+      if (!child.stdin.destroyed) child.stdin.destroy();
+    } catch {
+      // Ignore.
+    }
+    try {
+      if (!child.stdout.destroyed) child.stdout.destroy();
+    } catch {
+      // Ignore.
+    }
+    try {
+      if (!child.stderr.destroyed) child.stderr.destroy();
+    } catch {
+      // Ignore.
+    }
+  };
+
+  const terminateChild = (forceDestroyPipes = false): void => {
+    if (forceDestroyPipes) {
+      destroyPipes();
+    }
+    if (exited) {
+      return;
+    }
+    sendSignal("SIGTERM");
     if (killTimer === undefined) {
       killTimer = setTimeout(() => {
         if (!exited) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // Ignore.
-          }
+          sendSignal("SIGKILL");
         }
       }, killGraceMs);
       if (typeof killTimer === "object" && killTimer !== null && "unref" in killTimer) {
@@ -195,16 +307,12 @@ export async function* streamCliProcess(
   };
 
   const onAbort = (): void => {
-    terminateChild();
+    terminateChild(true);
   };
   managedAbort.signal.addEventListener("abort", onAbort, { once: true });
 
-  if (stdinText !== undefined) {
-    child.stdin.write(stdinText);
-  }
-  child.stdin.end();
-
   let buffer = "";
+  let searchStart = 0;
   let emittedError = false;
 
   const processLine = function* (line: string): Generator<StreamEvent, boolean, undefined> {
@@ -328,18 +436,64 @@ export async function* streamCliProcess(
   };
 
   try {
+    yield events.start({
+      authMode: opts.authMode ?? "cli",
+      requestId: opts.requestId,
+    });
+
+    if (managedAbort.signal.aborted) {
+      terminateChild(true);
+      yield events.error(managedAbort.toError(provider, model));
+      return;
+    }
+
+    if (!child.stdin.destroyed && child.stdin.writable) {
+      if (stdinText !== undefined) {
+        child.stdin.write(stdinText);
+      }
+      child.stdin.end();
+    }
+
     for await (const chunk of child.stdout) {
       if (managedAbort.signal.aborted) {
-        terminateChild();
+        terminateChild(true);
         yield events.error(managedAbort.toError(provider, model));
         return;
       }
       buffer += typeof chunk === "string" ? chunk : (chunk as Buffer).toString("utf8");
 
-      let newlineIdx = buffer.indexOf("\n");
+      let newlineIdx = buffer.indexOf("\n", Math.max(0, searchStart));
+      if (newlineIdx === -1) {
+        searchStart = buffer.length;
+        if (buffer.length > maxLineBytes) {
+          terminateChild(true);
+          yield events.error(
+            new GatewayClientError(
+              "upstream_error",
+              `"${binary}" stdout line exceeded maximum allowed size (${maxLineBytes} bytes)`,
+              { provider, model },
+            ),
+          );
+          return;
+        }
+        continue;
+      }
+
+      let cursor = 0;
       while (newlineIdx !== -1) {
-        let line = buffer.slice(0, newlineIdx);
-        buffer = buffer.slice(newlineIdx + 1);
+        if (newlineIdx - cursor > maxLineBytes) {
+          terminateChild(true);
+          yield events.error(
+            new GatewayClientError(
+              "upstream_error",
+              `"${binary}" stdout line exceeded maximum allowed size (${maxLineBytes} bytes)`,
+              { provider, model },
+            ),
+          );
+          return;
+        }
+        let line = buffer.slice(cursor, newlineIdx);
+        cursor = newlineIdx + 1;
         if (line.endsWith("\r")) {
           line = line.slice(0, -1);
         }
@@ -350,14 +504,22 @@ export async function* streamCliProcess(
           step = gen.next();
         }
         if (step.value) {
-          terminateChild();
+          terminateChild(true);
           return;
         }
-        newlineIdx = buffer.indexOf("\n");
+        newlineIdx = buffer.indexOf("\n", cursor);
       }
+      buffer = cursor < buffer.length ? buffer.slice(cursor) : "";
+      searchStart = buffer.length;
     }
 
-    if (buffer.length > 0 && !emittedError && !managedAbort.signal.aborted) {
+    if (managedAbort.signal.aborted) {
+      terminateChild(true);
+      yield events.error(managedAbort.toError(provider, model));
+      return;
+    }
+
+    if (buffer.length > 0 && !emittedError) {
       const trailing = buffer.endsWith("\r") ? buffer.slice(0, -1) : buffer;
       const gen = processLine(trailing);
       let step = gen.next();
@@ -381,8 +543,8 @@ export async function* streamCliProcess(
       yield events.error(
         new GatewayClientError(
           "provider_unavailable",
-          `Failed to run "${binary}" CLI: ${spawnError.message}`,
-          { provider, model, cause: spawnError },
+          redactSecrets(`Failed to run "${binary}" CLI: ${spawnError.message}`),
+          { provider, model },
         ),
       );
       return;
@@ -393,7 +555,7 @@ export async function* streamCliProcess(
     }
 
     if (exitResult.code !== 0) {
-      const stderrText = stderrChunks.join("").trim();
+      const stderrText = redactSecrets(stderrChunks.join("").trim());
       yield events.error(
         normalizeError(
           new Error(
@@ -415,6 +577,12 @@ export async function* streamCliProcess(
         durationMs: events.elapsed(),
       },
     });
+  } catch (err) {
+    if (managedAbort.signal.aborted) {
+      yield events.error(managedAbort.toError(provider, model));
+      return;
+    }
+    yield events.error(normalizeError(err, { provider, model }));
   } finally {
     if (killTimer !== undefined) {
       clearTimeout(killTimer);
@@ -422,7 +590,7 @@ export async function* streamCliProcess(
     }
     managedAbort.signal.removeEventListener("abort", onAbort);
     if (!exited) {
-      terminateChild();
+      terminateChild(true);
     }
   }
 }

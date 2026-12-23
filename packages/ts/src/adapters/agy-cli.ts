@@ -5,6 +5,7 @@ import type {
   InferenceRequest,
   ProviderId,
 } from "../contract.js";
+import { GatewayClientError } from "../errors.js";
 import { createEventFactory, type StreamEvent } from "../events.js";
 import { createRequestAbortController } from "../internal/abort.js";
 import { streamCliProcess, type SpawnFn } from "../internal/cli-process.js";
@@ -20,10 +21,16 @@ export interface AgyCliAdapterOptions {
   readonly extraArgs?: readonly string[];
   /** Working directory for the child process. */
   readonly cwd?: string;
-  /** Optional environment overrides. */
+  /** Optional environment overrides merged over a minimal safe base environment. */
   readonly env?: NodeJS.ProcessEnv;
+  /** Inherit full process.env instead of the minimal safe allowlist (default: false). */
+  readonly inheritProcessEnv?: boolean;
   /** Grace period in ms between SIGTERM and SIGKILL on abort. */
   readonly killGraceMs?: number;
+  /** Maximum stdout line size in bytes (default: 1 MiB). */
+  readonly maxLineBytes?: number;
+  /** Maximum captured stderr size in bytes (default: 64 KiB). */
+  readonly maxStderrBytes?: number;
   /** Injectable spawn implementation for deterministic tests. */
   readonly spawn?: SpawnFn;
   /** Injectable clock for deterministic timing tests. */
@@ -46,10 +53,18 @@ export class AgyCliAdapter implements GatewayAdapter {
   }
 
   buildArgs(request: InferenceRequest): readonly string[] {
+    const model = request.model.trim();
+    if (model.startsWith("-") || /[\r\n\0]/.test(model)) {
+      throw new GatewayClientError(
+        "invalid_request",
+        "InferenceRequest.model must not start with '-' or contain control characters",
+        { provider: request.provider, model: request.model },
+      );
+    }
     const args: string[] = [
       ...(this.options.extraArgs ?? []),
       "--model",
-      request.model,
+      model,
       "--output-format",
       "stream-json",
     ];
@@ -77,7 +92,10 @@ export class AgyCliAdapter implements GatewayAdapter {
         stdinText: prompt,
         cwd: this.options.cwd,
         env: this.options.env,
+        inheritProcessEnv: this.options.inheritProcessEnv,
         killGraceMs: this.options.killGraceMs,
+        maxLineBytes: this.options.maxLineBytes,
+        maxStderrBytes: this.options.maxStderrBytes,
         spawn: this.options.spawn,
         provider: request.provider,
         model: request.model,
