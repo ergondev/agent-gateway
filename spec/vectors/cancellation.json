@@ -1,0 +1,150 @@
+{
+  "version": "1.0.0",
+  "description": "Golden cancellation vectors covering terminal error events, cancelled done events, and native abort error normalisation.",
+  "cases": [
+    {
+      "id": "stream-error-cancelled",
+      "description": "Stream emits start, partial thinking and text, then a terminal cancelled error event. Response collection must reject with code cancelled and retryable false.",
+      "request": {
+        "provider": "agy",
+        "model": "gemini-3-pro",
+        "prompt": "Generate a long report.",
+        "authMode": "cli"
+      },
+      "events": [
+        {
+          "type": "start",
+          "timestampMs": 1735000030000,
+          "elapsedMs": 0,
+          "provider": "agy",
+          "model": "gemini-3-pro",
+          "authMode": "cli"
+        },
+        {
+          "type": "thinking_delta",
+          "timestampMs": 1735000030020,
+          "elapsedMs": 20,
+          "provider": "agy",
+          "model": "gemini-3-pro",
+          "delta": "Planning outline"
+        },
+        {
+          "type": "text_delta",
+          "timestampMs": 1735000030050,
+          "elapsedMs": 50,
+          "provider": "agy",
+          "model": "gemini-3-pro",
+          "delta": "Section 1: "
+        },
+        {
+          "type": "error",
+          "timestampMs": 1735000030090,
+          "elapsedMs": 90,
+          "provider": "agy",
+          "model": "gemini-3-pro",
+          "error": {
+            "name": "GatewayClientError",
+            "code": "cancelled",
+            "message": "Request cancelled by caller",
+            "provider": "agy",
+            "model": "gemini-3-pro",
+            "retryable": false
+          }
+        }
+      ],
+      "expectedOutcome": "error",
+      "expectedError": {
+        "code": "cancelled",
+        "retryable": false
+      }
+    },
+    {
+      "id": "stream-done-cancelled",
+      "description": "Stream ends gracefully with finishReason cancelled and returns partial text, usage, and timing.",
+      "request": {
+        "provider": "grok",
+        "model": "grok-3",
+        "prompt": "Draft release notes.",
+        "authMode": "cli"
+      },
+      "events": [
+        {
+          "type": "start",
+          "timestampMs": 1735000040000,
+          "elapsedMs": 0,
+          "provider": "grok",
+          "model": "grok-3",
+          "authMode": "cli"
+        },
+        {
+          "type": "text_delta",
+          "timestampMs": 1735000040035,
+          "elapsedMs": 35,
+          "provider": "grok",
+          "model": "grok-3",
+          "delta": "Partial draft"
+        },
+        {
+          "type": "done",
+          "timestampMs": 1735000040080,
+          "elapsedMs": 80,
+          "provider": "grok",
+          "model": "grok-3",
+          "finishReason": "cancelled",
+          "usage": {
+            "inputTokens": 24,
+            "outputTokens": 4,
+            "reasoningTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "costUsdMicros": 0
+          },
+          "timing": {
+            "startedAtMs": 1735000040000,
+            "ttftMs": 35,
+            "durationMs": 80
+          }
+        }
+      ],
+      "expectedOutcome": "response",
+      "expectedResponse": {
+        "text": "Partial draft",
+        "thinking": "",
+        "toolCalls": [],
+        "finishReason": "cancelled",
+        "usage": {
+          "inputTokens": 24,
+          "outputTokens": 4,
+          "reasoningTokens": 0,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsdMicros": 0
+        },
+        "timing": {
+          "startedAtMs": 1735000040000,
+          "ttftMs": 35,
+          "durationMs": 80
+        },
+        "provider": "grok",
+        "model": "grok-3"
+      }
+    },
+    {
+      "id": "abort-error-normalisation",
+      "description": "Runtime AbortError normalises to GatewayClientError with code cancelled and retryable false.",
+      "nativeError": {
+        "name": "AbortError",
+        "message": "The operation was aborted"
+      },
+      "context": {
+        "provider": "openai",
+        "model": "gpt-4o-mini"
+      },
+      "expectedOutcome": "error",
+      "expectedError": {
+        "code": "cancelled",
+        "retryable": false
+      }
+    }
+  ]
+}
