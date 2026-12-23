@@ -3,5 +3,12 @@ dist/
 coverage/
 *.tsbuildinfo
 .DS_Store
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
 target/
 Cargo.lock
