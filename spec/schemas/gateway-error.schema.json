@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-gateway/spec/schemas/gateway-error.schema.json",
+  "title": "GatewayError",
+  "description": "Normalised error payload emitted by agent-gateway SDKs and error stream events.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "message", "retryable"],
+  "properties": {
+    "name": {
+      "const": "GatewayClientError",
+      "description": "Optional error class name."
+    },
+    "code": {
+      "$ref": "#/$defs/GatewayErrorCode"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Redacted human-readable error message."
+    },
+    "provider": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Provider identifier associated with the error."
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Model identifier associated with the error."
+    },
+    "statusCode": {
+      "type": "integer",
+      "minimum": 100,
+      "maximum": 599,
+      "description": "Optional upstream HTTP status code."
+    },
+    "retryable": {
+      "type": "boolean",
+      "description": "Whether callers may retry this error."
+    }
+  },
+  "$defs": {
+    "GatewayErrorCode": {
+      "type": "string",
+      "enum": [
+        "oauth_direct_http_forbidden",
+        "cancelled",
+        "timeout",
+        "rate_limited",
+        "overload",
+        "auth_failed",
+        "provider_unavailable",
+        "invalid_request",
+        "upstream_error"
+      ]
+    }
+  }
+}

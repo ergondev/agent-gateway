@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-gateway/spec/schemas/usage-metrics.schema.json",
+  "title": "UsageMetrics",
+  "description": "Normalised token and cost accounting metrics for an inference call.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "inputTokens",
+    "outputTokens",
+    "reasoningTokens",
+    "cacheReadTokens",
+    "cacheWriteTokens",
+    "costUsdMicros"
+  ],
+  "properties": {
+    "inputTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total input prompt tokens."
+    },
+    "outputTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total generated output tokens."
+    },
+    "reasoningTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Tokens spent on reasoning or thinking."
+    },
+    "cacheReadTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Prompt tokens served from provider cache."
+    },
+    "cacheWriteTokens": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Prompt tokens written to provider cache."
+    },
+    "costUsdMicros": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Total estimated or reported cost in micro-USD (1 USD = 1,000,000 micros)."
+    }
+  },
+  "$defs": {
+    "PartialUsageMetrics": {
+      "title": "PartialUsageMetrics",
+      "description": "Incremental usage update emitted on a stream usage event.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "inputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outputTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "reasoningTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheReadTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cacheWriteTokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "costUsdMicros": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-gateway/spec/schemas/stream-event.schema.json",
+  "title": "StreamEvent",
+  "description": "Normalised discriminated union of streaming inference events.",
+  "oneOf": [
+    { "$ref": "#/$defs/StartEvent" },
+    { "$ref": "#/$defs/ThinkingDeltaEvent" },
+    { "$ref": "#/$defs/TextDeltaEvent" },
+    { "$ref": "#/$defs/ToolCallDeltaEvent" },
+    { "$ref": "#/$defs/ToolCallEvent" },
+    { "$ref": "#/$defs/UsageEvent" },
+    { "$ref": "#/$defs/DoneEvent" },
+    { "$ref": "#/$defs/ErrorEvent" }
+  ],
+  "$defs": {
+    "StartEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model"],
+      "properties": {
+        "type": { "const": "start" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "authMode": { "$ref": "./inference-request.schema.json#/$defs/AuthMode" },
+        "requestId": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ThinkingDeltaEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "delta"],
+      "properties": {
+        "type": { "const": "thinking_delta" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "delta": { "type": "string" },
+        "index": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "TextDeltaEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "delta"],
+      "properties": {
+        "type": { "const": "text_delta" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "delta": { "type": "string" },
+        "index": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "ToolCallDeltaEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "timestampMs",
+        "elapsedMs",
+        "provider",
+        "model",
+        "index",
+        "argumentsDelta"
+      ],
+      "properties": {
+        "type": { "const": "tool_call_delta" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "index": { "type": "integer", "minimum": 0 },
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "argumentsDelta": { "type": "string" }
+      }
+    },
+    "ToolCallEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "toolCall"],
+      "properties": {
+        "type": { "const": "tool_call" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "toolCall": { "$ref": "./inference-request.schema.json#/$defs/ToolCall" },
+        "index": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "UsageEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "usage"],
+      "properties": {
+        "type": { "const": "usage" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "usage": { "$ref": "./usage-metrics.schema.json#/$defs/PartialUsageMetrics" }
+      }
+    },
+    "DoneEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "finishReason"],
+      "properties": {
+        "type": { "const": "done" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "finishReason": { "$ref": "./inference-response.schema.json#/$defs/FinishReason" },
+        "usage": { "$ref": "./usage-metrics.schema.json" },
+        "timing": { "$ref": "./inference-response.schema.json#/$defs/TimingMetrics" }
+      }
+    },
+    "ErrorEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "timestampMs", "elapsedMs", "provider", "model", "error"],
+      "properties": {
+        "type": { "const": "error" },
+        "timestampMs": { "type": "number", "minimum": 0 },
+        "elapsedMs": { "type": "number", "minimum": 0 },
+        "provider": { "$ref": "./inference-request.schema.json#/$defs/ProviderId" },
+        "model": { "type": "string", "minLength": 1 },
+        "error": { "$ref": "./gateway-error.schema.json" }
+      }
+    }
+  }
+}

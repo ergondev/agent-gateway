@@ -1,0 +1,328 @@
+{
+  "version": "1.0.0",
+  "description": "Golden streaming event sequences and expected aggregated InferenceResponse outputs.",
+  "cases": [
+    {
+      "id": "thinking-text-usage-timing",
+      "description": "Thinking deltas, output text deltas, incremental usage merges, and explicit done timing.",
+      "request": {
+        "provider": "claude",
+        "model": "claude-sonnet-4-5",
+        "prompt": "Summarise the deployment status.",
+        "reasoningEffort": "medium",
+        "authMode": "sdk",
+        "metadata": {
+          "project": "agent-gateway",
+          "issue": "mo-gynw9u",
+          "requestId": "req-stream-001",
+          "tags": {
+            "suite": "conformance"
+          }
+        }
+      },
+      "events": [
+        {
+          "type": "start",
+          "timestampMs": 1735000000000,
+          "elapsedMs": 0,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "authMode": "sdk",
+          "requestId": "req-stream-001"
+        },
+        {
+          "type": "thinking_delta",
+          "timestampMs": 1735000000045,
+          "elapsedMs": 45,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "delta": "Inspecting service health. ",
+          "index": 0
+        },
+        {
+          "type": "thinking_delta",
+          "timestampMs": 1735000000080,
+          "elapsedMs": 80,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "delta": "All checks pass.",
+          "index": 0
+        },
+        {
+          "type": "text_delta",
+          "timestampMs": 1735000000120,
+          "elapsedMs": 120,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "delta": "Deployment ",
+          "index": 0
+        },
+        {
+          "type": "text_delta",
+          "timestampMs": 1735000000160,
+          "elapsedMs": 160,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "delta": "is healthy.",
+          "index": 0
+        },
+        {
+          "type": "usage",
+          "timestampMs": 1735000000170,
+          "elapsedMs": 170,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "usage": {
+            "inputTokens": 120,
+            "reasoningTokens": 42,
+            "cacheReadTokens": 80
+          }
+        },
+        {
+          "type": "usage",
+          "timestampMs": 1735000000190,
+          "elapsedMs": 190,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "usage": {
+            "outputTokens": 18,
+            "cacheWriteTokens": 10,
+            "costUsdMicros": 540
+          }
+        },
+        {
+          "type": "done",
+          "timestampMs": 1735000000210,
+          "elapsedMs": 210,
+          "provider": "claude",
+          "model": "claude-sonnet-4-5",
+          "finishReason": "stop",
+          "timing": {
+            "startedAtMs": 1735000000000,
+            "ttftMs": 45,
+            "durationMs": 210
+          }
+        }
+      ],
+      "expectedResponse": {
+        "text": "Deployment is healthy.",
+        "thinking": "Inspecting service health. All checks pass.",
+        "toolCalls": [],
+        "finishReason": "stop",
+        "usage": {
+          "inputTokens": 120,
+          "outputTokens": 18,
+          "reasoningTokens": 42,
+          "cacheReadTokens": 80,
+          "cacheWriteTokens": 10,
+          "costUsdMicros": 540
+        },
+        "timing": {
+          "startedAtMs": 1735000000000,
+          "ttftMs": 45,
+          "durationMs": 210
+        },
+        "provider": "claude",
+        "model": "claude-sonnet-4-5"
+      }
+    },
+    {
+      "id": "streamed-tool-call-deltas",
+      "description": "Streamed tool_call_delta fragments assembled into a single ToolCall with parsed JSON arguments.",
+      "request": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Check the weather in Bangkok."
+          }
+        ],
+        "tools": [
+          {
+            "name": "get_weather",
+            "description": "Return current weather for a city.",
+            "inputSchema": {
+              "type": "object",
+              "required": ["city"],
+              "properties": {
+                "city": { "type": "string" }
+              }
+            },
+            "strict": true
+          }
+        ],
+        "authMode": "api_key"
+      },
+      "events": [
+        {
+          "type": "start",
+          "timestampMs": 1735000010000,
+          "elapsedMs": 0,
+          "provider": "openai",
+          "model": "gpt-4o-mini",
+          "authMode": "api_key"
+        },
+        {
+          "type": "tool_call_delta",
+          "timestampMs": 1735000010030,
+          "elapsedMs": 30,
+          "provider": "openai",
+          "model": "gpt-4o-mini",
+          "index": 0,
+          "id": "call_weather_1",
+          "name": "get_weather",
+          "argumentsDelta": "{\"city\":"
+        },
+        {
+          "type": "tool_call_delta",
+          "timestampMs": 1735000010055,
+          "elapsedMs": 55,
+          "provider": "openai",
+          "model": "gpt-4o-mini",
+          "index": 0,
+          "argumentsDelta": "\"Bangkok\"}"
+        },
+        {
+          "type": "done",
+          "timestampMs": 1735000010090,
+          "elapsedMs": 90,
+          "provider": "openai",
+          "model": "gpt-4o-mini",
+          "finishReason": "tool_calls",
+          "usage": {
+            "inputTokens": 64,
+            "outputTokens": 12,
+            "reasoningTokens": 0,
+            "cacheReadTokens": 0,
+            "cacheWriteTokens": 0,
+            "costUsdMicros": 120
+          }
+        }
+      ],
+      "expectedResponse": {
+        "text": "",
+        "thinking": "",
+        "toolCalls": [
+          {
+            "id": "call_weather_1",
+            "name": "get_weather",
+            "argumentsJson": "{\"city\":\"Bangkok\"}",
+            "arguments": {
+              "city": "Bangkok"
+            }
+          }
+        ],
+        "finishReason": "tool_calls",
+        "usage": {
+          "inputTokens": 64,
+          "outputTokens": 12,
+          "reasoningTokens": 0,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsdMicros": 120
+        },
+        "timing": {
+          "startedAtMs": 1735000010000,
+          "ttftMs": 30,
+          "durationMs": 90
+        },
+        "provider": "openai",
+        "model": "gpt-4o-mini"
+      }
+    },
+    {
+      "id": "deduplicated-tool-call-delta-and-complete",
+      "description": "When an adapter emits both tool_call_delta and a final tool_call for the same index, the collected response includes the tool call once.",
+      "request": {
+        "provider": "codex",
+        "model": "gpt-5.3-codex",
+        "prompt": "Run the linter.",
+        "authMode": "sdk"
+      },
+      "events": [
+        {
+          "type": "start",
+          "timestampMs": 1735000020000,
+          "elapsedMs": 0,
+          "provider": "codex",
+          "model": "gpt-5.3-codex",
+          "authMode": "sdk"
+        },
+        {
+          "type": "text_delta",
+          "timestampMs": 1735000020025,
+          "elapsedMs": 25,
+          "provider": "codex",
+          "model": "gpt-5.3-codex",
+          "delta": "Running linter."
+        },
+        {
+          "type": "tool_call_delta",
+          "timestampMs": 1735000020040,
+          "elapsedMs": 40,
+          "provider": "codex",
+          "model": "gpt-5.3-codex",
+          "index": 0,
+          "id": "call_lint_1",
+          "name": "run_command",
+          "argumentsDelta": "{\"cmd\":\"npm run lint\"}"
+        },
+        {
+          "type": "tool_call",
+          "timestampMs": 1735000020050,
+          "elapsedMs": 50,
+          "provider": "codex",
+          "model": "gpt-5.3-codex",
+          "index": 0,
+          "toolCall": {
+            "id": "call_lint_1",
+            "name": "run_command",
+            "argumentsJson": "{\"cmd\":\"npm run lint\"}",
+            "arguments": {
+              "cmd": "npm run lint"
+            }
+          }
+        },
+        {
+          "type": "done",
+          "timestampMs": 1735000020075,
+          "elapsedMs": 75,
+          "provider": "codex",
+          "model": "gpt-5.3-codex",
+          "finishReason": "tool_calls"
+        }
+      ],
+      "expectedResponse": {
+        "text": "Running linter.",
+        "thinking": "",
+        "toolCalls": [
+          {
+            "id": "call_lint_1",
+            "name": "run_command",
+            "argumentsJson": "{\"cmd\":\"npm run lint\"}",
+            "arguments": {
+              "cmd": "npm run lint"
+            }
+          }
+        ],
+        "finishReason": "tool_calls",
+        "usage": {
+          "inputTokens": 0,
+          "outputTokens": 0,
+          "reasoningTokens": 0,
+          "cacheReadTokens": 0,
+          "cacheWriteTokens": 0,
+          "costUsdMicros": 0
+        },
+        "timing": {
+          "startedAtMs": 1735000020000,
+          "ttftMs": 25,
+          "durationMs": 75
+        },
+        "provider": "codex",
+        "model": "gpt-5.3-codex"
+      }
+    }
+  ]
+}
