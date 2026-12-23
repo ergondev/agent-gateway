@@ -94,6 +94,7 @@ const BLOCKED_METADATA_DOMAINS = new Set([
   "instance-data.ec2.internal",
   "metadata.google.internal",
   "metadata.goog",
+  "metadata.tencentyun.com",
 ]);
 
 function parseIpv4Part(part: string): number | undefined {
@@ -160,6 +161,10 @@ function isBlockedMetadataIpv4(octets: readonly [number, number, number, number]
   }
   // Oracle Cloud metadata
   if (a === 192 && b === 0 && c === 0 && d === 192) {
+    return true;
+  }
+  // Azure WireServer
+  if (a === 168 && b === 63 && c === 129 && d === 16) {
     return true;
   }
   return false;
@@ -261,9 +266,21 @@ function isBlockedMetadataIpv6(groups: readonly number[]): boolean {
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
     return isBlockedMetadataIpv4(tailIpv4);
   }
-  // NAT64 well-known prefix (64:ff9b::/96)
-  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+  // NAT64 well-known prefix (64:ff9b::/96) and local-use NAT64 (64:ff9b:1::/48)
+  if (g0 === 0x0064 && g1 === 0xff9b && ((g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) || g2 === 1)) {
     return true;
+  }
+  // 6to4 prefix (2002::/16) embedding an IPv4 address in g1..g2
+  if (g0 === 0x2002) {
+    const embedded6to4: readonly [number, number, number, number] = [
+      (g1 >>> 8) & 0xff,
+      g1 & 0xff,
+      (g2 >>> 8) & 0xff,
+      g2 & 0xff,
+    ];
+    if (isBlockedMetadataIpv4(embedded6to4)) {
+      return true;
+    }
   }
   // Deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
   if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
@@ -276,7 +293,7 @@ function isBlockedMetadataIpv6(groups: readonly number[]): boolean {
   if ((g0 & 0xffc0) === 0xfe80) {
     return true;
   }
-  // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+  // AWS EC2 IPv6 IMDS (fd00:ec2::254) and EKS Pod Identity (fd00:ec2::23)
   if (
     g0 === 0xfd00 &&
     g1 === 0x0ec2 &&
@@ -285,7 +302,7 @@ function isBlockedMetadataIpv6(groups: readonly number[]): boolean {
     g4 === 0 &&
     g5 === 0 &&
     g6 === 0 &&
-    g7 === 0x0254
+    (g7 === 0x0254 || g7 === 0x0023)
   ) {
     return true;
   }
@@ -660,24 +677,30 @@ export class HttpApiAdapter implements GatewayAdapter {
       }
     }
 
-    // Never send defaultApiKey to an arbitrary unconfigured vendor.
+    // Never send defaultApiKey or defaultHeaders to an arbitrary unconfigured vendor
+    // or to a provider whose origin differs from defaultBaseUrl.
+    let defaultOriginMatchesTarget = false;
+    if (!isCrossOriginOverride) {
+      if (this.options.defaultBaseUrl !== undefined) {
+        try {
+          const parsedDefault = new URL(this.options.defaultBaseUrl);
+          if (parsedDefault.origin === parsedTarget.origin) {
+            defaultOriginMatchesTarget = true;
+          }
+        } catch {
+          defaultOriginMatchesTarget = false;
+        }
+      } else if (providerCfg !== undefined) {
+        defaultOriginMatchesTarget = true;
+      }
+    }
+
     let configuredApiKey: string | undefined;
     if (!isCrossOriginOverride) {
       if (providerCfg?.apiKey !== undefined) {
         configuredApiKey = providerCfg.apiKey;
-      } else if (this.options.defaultApiKey !== undefined) {
-        if (this.options.defaultBaseUrl !== undefined) {
-          try {
-            const parsedDefault = new URL(this.options.defaultBaseUrl);
-            if (parsedDefault.origin === parsedTarget.origin) {
-              configuredApiKey = this.options.defaultApiKey;
-            }
-          } catch {
-            configuredApiKey = undefined;
-          }
-        } else if (providerCfg !== undefined) {
-          configuredApiKey = this.options.defaultApiKey;
-        }
+      } else if (this.options.defaultApiKey !== undefined && defaultOriginMatchesTarget) {
+        configuredApiKey = this.options.defaultApiKey;
       }
     }
 
@@ -695,7 +718,7 @@ export class HttpApiAdapter implements GatewayAdapter {
     const headers: Record<string, string> = isCrossOriginOverride
       ? { ...perRequestHeaders }
       : {
-          ...this.options.defaultHeaders,
+          ...(defaultOriginMatchesTarget ? this.options.defaultHeaders : undefined),
           ...providerCfg?.headers,
           ...perRequestHeaders,
         };
@@ -714,9 +737,37 @@ export class HttpApiAdapter implements GatewayAdapter {
       request.model,
       "oauth_direct_http_forbidden",
     );
+    const topCredentialTypeCamel = extractOptString(
+      request as unknown as Readonly<Record<string, unknown>>,
+      "credentialType",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const topCredentialTypeSnake = extractOptString(
+      request as unknown as Readonly<Record<string, unknown>>,
+      "credential_type",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
     const providerCredentialTypeSnake = extractOptString(
       providerCfg as unknown as Readonly<Record<string, unknown>> | undefined,
       "credential_type",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const providerAuthModeCamel = extractOptString(
+      providerCfg as unknown as Readonly<Record<string, unknown>> | undefined,
+      "authMode",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const providerAuthModeSnake = extractOptString(
+      providerCfg as unknown as Readonly<Record<string, unknown>> | undefined,
+      "auth_mode",
       request.provider,
       request.model,
       "oauth_direct_http_forbidden",
@@ -752,10 +803,18 @@ export class HttpApiAdapter implements GatewayAdapter {
       credentialTypes: [
         providerCfg?.credentialType,
         providerCredentialTypeSnake,
+        topCredentialTypeCamel,
+        topCredentialTypeSnake,
         reqCredentialTypeCamel,
         reqCredentialTypeSnake,
       ],
-      overrideAuthModes: [requestAuthModeSnake, reqAuthModeCamel, reqAuthModeSnake],
+      overrideAuthModes: [
+        providerAuthModeCamel,
+        providerAuthModeSnake,
+        requestAuthModeSnake,
+        reqAuthModeCamel,
+        reqAuthModeSnake,
+      ],
       anthropicVersion: providerCfg?.anthropicVersion ?? "2023-06-01",
     };
   }
@@ -935,9 +994,21 @@ export class HttpApiAdapter implements GatewayAdapter {
 
     try {
       const endpoint = this.resolveEndpoint(request);
+      const urlQuerySecrets: string[] = [];
+      try {
+        const parsedEndpointUrl = new URL(endpoint.baseUrl);
+        for (const [, val] of parsedEndpointUrl.searchParams.entries()) {
+          if (val.length >= 6) {
+            urlQuerySecrets.push(val);
+          }
+        }
+      } catch {
+        // Ignored; assertDirectHttpAllowed handles malformed URLs.
+      }
       secretsToRedact = collectSecretsWithBareTokens([
         endpoint.apiKey,
         ...Object.values(endpoint.headers),
+        ...urlQuerySecrets,
       ]);
 
       // Hard P0 OAuth guard: runs BEFORE any network I/O.
@@ -1021,11 +1092,12 @@ export class HttpApiAdapter implements GatewayAdapter {
         const maxErrorBytes = this.options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES;
         const rawBody = await readBoundedText(response, maxErrorBytes);
         const errorBody = redactSecrets(rawBody, secretsToRedact).slice(0, 500);
+        const safeStatusText = redactSecrets(response.statusText, secretsToRedact).slice(0, 200);
         const code = classifyHttpStatus(response.status);
         yield events.error(
           new GatewayClientError(
             code,
-            `HTTP ${response.status} from ${request.provider}: ${errorBody || response.statusText}`,
+            `HTTP ${response.status} from ${request.provider}: ${errorBody || safeStatusText}`,
             {
               provider: request.provider,
               model: request.model,

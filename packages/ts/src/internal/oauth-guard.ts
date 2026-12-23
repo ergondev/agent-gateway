@@ -170,9 +170,13 @@ export function looksLikeOAuthCredential(rawValue: string | undefined): boolean 
   if (jwtPayload) {
     const hasOAuthClaim =
       "scope" in jwtPayload ||
+      "scopes" in jwtPayload ||
       "scp" in jwtPayload ||
       "azp" in jwtPayload ||
       "client_id" in jwtPayload ||
+      "appid" in jwtPayload ||
+      jwtPayload["idtyp"] === "app" ||
+      ("roles" in jwtPayload && "tid" in jwtPayload) ||
       "https://api.openai.com/auth" in jwtPayload;
     const iss = typeof jwtPayload["iss"] === "string" ? jwtPayload["iss"].toLowerCase() : "";
     const isProviderOAuthIssuer =
@@ -200,11 +204,15 @@ function scanEmbeddedOAuthToken(raw: string, depth: number): boolean {
       if (scanEmbeddedOAuthToken(decodedBasic, depth + 1)) {
         return true;
       }
+      const unescapedBasic = percentDecodeStr(decodedBasic);
+      if (unescapedBasic !== decodedBasic && scanEmbeddedOAuthToken(unescapedBasic, depth + 1)) {
+        return true;
+      }
     }
   }
 
   // Pass 1: split on separators excluding '/' so Google refresh tokens (`1//...`) remain intact.
-  const segments = raw.split(/[\s;,&=#?"':{}()[\]]+/);
+  const segments = raw.split(/[\s;,&=#?"':{}()[\]|<>\\@!~*`$]+/);
   for (const segment of segments) {
     if (segment.length >= 5 && looksLikeOAuthCredential(segment)) {
       return true;
@@ -234,11 +242,18 @@ function containsEmbeddedOAuthToken(rawValue: string | undefined): boolean {
   if (!rawValue) {
     return false;
   }
-  if (scanEmbeddedOAuthToken(rawValue, 0)) {
-    return true;
+  let current = rawValue;
+  for (let pass = 0; pass < 4; pass++) {
+    if (scanEmbeddedOAuthToken(current, 0)) {
+      return true;
+    }
+    const next = percentDecodeStr(current);
+    if (next === current) {
+      break;
+    }
+    current = next;
   }
-  const decoded = percentDecodeStr(rawValue);
-  return decoded !== rawValue && scanEmbeddedOAuthToken(decoded, 0);
+  return false;
 }
 
 interface UrlInspectionResult {
@@ -289,7 +304,7 @@ function inspectUrlForOAuth(rawUrl: string | undefined): UrlInspectionResult {
       containsEmbeddedOAuthToken(decodedKey) ||
       containsEmbeddedOAuthToken(decodedVal)
     ) {
-      return { oauthHit: `URL query parameter "${decodedKey}"` };
+      return { oauthHit: "URL query parameter" };
     }
   }
 

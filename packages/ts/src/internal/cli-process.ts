@@ -67,7 +67,7 @@ export function validateCliRequestArgs(request: InferenceRequest): {
   readonly maxTokens?: number;
 } {
   const model = request.model.trim();
-  if (!model || model.startsWith("-") || /[\r\n\0]/.test(model)) {
+  if (!model || model.startsWith("-") || /[\x00-\x1f\x7f]/.test(model)) {
     throw new GatewayClientError(
       "invalid_request",
       "InferenceRequest.model must not start with '-' or contain control characters",

@@ -145,6 +145,45 @@ export function collectSecretsWithBareTokens(
   return out;
 }
 
+const MAX_REDACT_REGEX_LENGTH = 65_536;
+
+function redactUrlsLinear(input: string): string {
+  if (!input.includes("://")) {
+    return input;
+  }
+  return input.replace(/\S+/g, (token) => {
+    const schemeIdx = token.indexOf("://");
+    if (schemeIdx <= 0 || schemeIdx > 32) {
+      return token;
+    }
+    const scheme = token.slice(0, schemeIdx);
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*$/.test(scheme)) {
+      return token;
+    }
+    let out = token;
+    const afterScheme = schemeIdx + 3;
+    const slashIdx = out.indexOf("/", afterScheme);
+    const queryIdx = out.indexOf("?", afterScheme);
+    const hashIdx = out.indexOf("#", afterScheme);
+    const authorityEnd = [slashIdx, queryIdx, hashIdx]
+      .filter((i) => i !== -1)
+      .reduce((min, i) => Math.min(min, i), out.length);
+    const atIdx = out.lastIndexOf("@", authorityEnd - 1);
+    if (atIdx >= afterScheme) {
+      out = `${out.slice(0, afterScheme)}[REDACTED]${out.slice(atIdx)}`;
+    }
+    const qIdx = out.indexOf("?", afterScheme);
+    if (qIdx !== -1) {
+      const hIdx = out.indexOf("#", qIdx + 1);
+      const qEnd = hIdx !== -1 ? hIdx : out.length;
+      if (qEnd > qIdx + 1) {
+        out = `${out.slice(0, qIdx + 1)}[REDACTED]${out.slice(qEnd)}`;
+      }
+    }
+    return out;
+  });
+}
+
 /**
  * Redacts credentials, URL userinfo/query, and explicit secret values from error text.
  */
@@ -158,13 +197,15 @@ export function redactSecrets(
       result = result.split(secret).join("[REDACTED]");
     }
   }
+  result = redactUrlsLinear(result);
+  // Cap regex scan length to bound CPU on oversized adversarial payloads.
+  const suffix = result.length > MAX_REDACT_REGEX_LENGTH ? "…[TRUNCATED]" : "";
+  if (result.length > MAX_REDACT_REGEX_LENGTH) {
+    result = result.slice(0, MAX_REDACT_REGEX_LENGTH);
+  }
   result = result.replace(
-    /([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi,
-    "$1[REDACTED]@",
-  );
-  result = result.replace(
-    /([a-z][a-z0-9+.-]*:\/\/[^\s?#"'<>()]+)\?[^\s#"'<>()\]]+/gi,
-    "$1?[REDACTED]",
+    /("(?:x-api-key|api[_-]?key|authorization)"\s*:\s*")[^"]+(")/gi,
+    "$1[REDACTED]$2",
   );
   for (const pattern of SECRET_PATTERNS) {
     result = result.replace(pattern, (...args: string[]) => {
@@ -176,7 +217,7 @@ export function redactSecrets(
       return "[REDACTED]";
     });
   }
-  return result;
+  return suffix ? `${result}${suffix}` : result;
 }
 
 export function normalizeError(

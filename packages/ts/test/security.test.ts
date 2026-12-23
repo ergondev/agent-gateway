@@ -742,7 +742,7 @@ describe("Security hardening regressions", () => {
     // 2. Bare token X from `Authorization: Bearer <X>` header is redacted when echoed bare
     const bearerAdapter = new HttpApiAdapter({
       fetch: async () => new Response(`rejected token ${opaqueSecret}`, { status: 401 }),
-      defaultHeaders: { Authorization: `Bearer ${opaqueSecret}` },
+      providers: { openai: { headers: { Authorization: `Bearer ${opaqueSecret}` } } },
     });
     const bearerEvents = await collectEvents(
       bearerAdapter.stream({ provider: "openai", model: "gpt-4o-mini", prompt: "hi" }),
@@ -760,7 +760,7 @@ describe("Security hardening regressions", () => {
     const basicAdapter = new HttpApiAdapter({
       fetch: async () =>
         new Response(`failed basic ${basicEncoded} and pass ${basicPass}`, { status: 401 }),
-      defaultHeaders: { Authorization: `Basic ${basicEncoded}` },
+      providers: { openai: { headers: { Authorization: `Basic ${basicEncoded}` } } },
     });
     const basicEvents = await collectEvents(
       basicAdapter.stream({ provider: "openai", model: "gpt-4o-mini", prompt: "hi" }),
@@ -885,5 +885,196 @@ describe("Security hardening regressions", () => {
         expect((caught as GatewayClientError).code).toBe("invalid_request");
       }
     }
+  });
+
+  it("blocks defaultHeaders cross-vendor leaks, ReDoS in redactSecrets, and remaining PR #7 review findings (mo-hlasvy)", async () => {
+    // H1 Case A: defaultHeaders must not be sent to unconfigured vendors
+    let capturedHeaders: Record<string, string> = {};
+    const adapterA = new HttpApiAdapter({
+      defaultHeaders: { authorization: "Bearer GW_SECRET_TOKEN" },
+      providers: { openai: { baseUrl: "https://gw.test/v1", apiKey: "sk-openai-ok" } },
+      fetch: async (_url, init) => {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response("data: [DONE]\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    await collectEvents(
+      adapterA.stream({ provider: "xai", model: "grok-2", prompt: "hi" }),
+    );
+    expect(capturedHeaders["authorization"]).toBeUndefined();
+
+    // H1 Case B: defaultBaseUrl != provider.baseUrl must not send defaultHeaders to provider
+    capturedHeaders = {};
+    const adapterB = new HttpApiAdapter({
+      defaultBaseUrl: "https://gw.test/v1",
+      defaultHeaders: { authorization: "Bearer GW_SECRET_TOKEN" },
+      providers: { openai: { baseUrl: "https://api.openai.com/v1", apiKey: "sk-openai-ok" } },
+      fetch: async (_url, init) => {
+        capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+        return new Response("data: [DONE]\n\n", {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+    await collectEvents(
+      adapterB.stream({ provider: "openai", model: "gpt-4o-mini", prompt: "hi" }),
+    );
+    expect(capturedHeaders["authorization"]).toBe("Bearer sk-openai-ok");
+
+    // H2: redactSecrets must stay linear on long letter runs and `a://` repeats
+    const t0 = performance.now();
+    const longA = "a".repeat(65_536);
+    const longScheme = "a://".repeat(16_384);
+    redactSecrets(longA);
+    redactSecrets(longScheme);
+    expect(performance.now() - t0).toBeLessThan(250);
+
+    // M1: percent-encoding inside Basic auth is blocked
+    const encodedBasic = Buffer.from("user:ya29%2Erealtoken12345").toString("base64");
+    const m1Adapter = new HttpApiAdapter({
+      fetch: async () => new Response("ok", { status: 200 }),
+    });
+    const m1Events = await collectEvents(
+      m1Adapter.stream({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prompt: "hi",
+        adapterOptions: { headers: { authorization: `Basic ${encodedBasic}` } },
+      }),
+    );
+    expect(m1Events[0]?.type).toBe("error");
+    if (m1Events[0]?.type === "error") {
+      expect(m1Events[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    // M2: top-level request.credentialType="oauth" and providers.x.authMode="oauth" are blocked
+    const m2aEvents = await collectEvents(
+      m1Adapter.stream({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prompt: "hi",
+        credentialType: "oauth",
+      } as unknown as Parameters<HttpApiAdapter["stream"]>[0]),
+    );
+    expect(m2aEvents[0]?.type).toBe("error");
+    if (m2aEvents[0]?.type === "error") {
+      expect(m2aEvents[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    const m2bAdapter = new HttpApiAdapter({
+      providers: {
+        openai: { authMode: "oauth", apiKey: "opaque-token" } as unknown as { apiKey: string },
+      },
+      fetch: async () => new Response("ok", { status: 200 }),
+    });
+    const m2bEvents = await collectEvents(
+      m2bAdapter.stream({ provider: "openai", model: "gpt-4o-mini", prompt: "hi" }),
+    );
+    expect(m2bEvents[0]?.type).toBe("error");
+    if (m2bEvents[0]?.type === "error") {
+      expect(m2bEvents[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    // M3: Entra app-only JWT and `scopes` JWT are blocked
+    const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
+    const entraJwt = `${hdr}.${Buffer.from(JSON.stringify({ appid: "app-1", idtyp: "app", roles: ["Read"] })).toString("base64url")}.sig`;
+    const scopesJwt = `${hdr}.${Buffer.from(JSON.stringify({ scopes: ["read"] })).toString("base64url")}.sig`;
+    for (const jwt of [entraJwt, scopesJwt]) {
+      const ev = await collectEvents(
+        m1Adapter.stream({
+          provider: "openai",
+          model: "gpt-4o-mini",
+          prompt: "hi",
+          adapterOptions: { apiKey: jwt },
+        }),
+      );
+      expect(ev[0]?.type).toBe("error");
+      if (ev[0]?.type === "error") {
+        expect(ev[0].error.code).toBe("oauth_direct_http_forbidden");
+      }
+    }
+
+    // M4: additional cloud metadata hosts are blocked
+    const m4Adapter = new HttpApiAdapter({
+      allowPerRequestBaseUrl: true,
+      fetch: async () => new Response("ok", { status: 200 }),
+    });
+    for (const hostUrl of [
+      "http://[fd00:ec2::23]/v1",
+      "http://168.63.129.16/v1",
+      "http://metadata.tencentyun.com/v1",
+      "http://[64:ff9b:1::a9fe:a9fe]/v1",
+      "http://[2002:a9fe:a9fe::1]/v1",
+    ]) {
+      const ev = await collectEvents(
+        m4Adapter.stream({
+          provider: "openai",
+          model: "gpt-4o-mini",
+          prompt: "hi",
+          adapterOptions: { baseUrl: hostUrl },
+        }),
+      );
+      expect(ev[0]?.type, hostUrl).toBe("error");
+      if (ev[0]?.type === "error") {
+        expect(ev[0].error.code, hostUrl).toBe("invalid_request");
+      }
+    }
+
+    // M5: statusText redaction, JSON x-api-key redaction, and JWT query key not echoed
+    const m5Adapter = new HttpApiAdapter({
+      providers: {
+        openai: { baseUrl: "https://api.openai.com/v1?token=opaqueQuerySecret99", apiKey: "sk-proj-secret99" },
+      },
+      fetch: async () =>
+        new Response("", {
+          status: 401,
+          statusText: "bad opaqueQuerySecret99",
+        }),
+    });
+    const m5Events = await collectEvents(
+      m5Adapter.stream({ provider: "openai", model: "gpt-4o-mini", prompt: "hi" }),
+    );
+    const m5Last = m5Events[m5Events.length - 1];
+    expect(m5Last?.type).toBe("error");
+    if (m5Last?.type === "error") {
+      expect(m5Last.error.message).not.toContain("opaqueQuerySecret99");
+    }
+    expect(redactSecrets('{"x-api-key":"opaqueHeaderSecret"}')).toBe('{"x-api-key":"[REDACTED]"}');
+
+    const jwtKeyEv = await collectEvents(
+      m4Adapter.stream({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prompt: "hi",
+        adapterOptions: { baseUrl: `https://api.openai.com/v1?${entraJwt}=1` },
+      }),
+    );
+    expect(jwtKeyEv[0]?.type).toBe("error");
+    if (jwtKeyEv[0]?.type === "error") {
+      expect(jwtKeyEv[0].error.message).not.toContain(entraJwt);
+    }
+
+    // L1 & L2: extra delimiters, triple percent-encoding, and ESC in CLI model
+    const l1Events = await collectEvents(
+      m1Adapter.stream({
+        provider: "openai",
+        model: "gpt-4o-mini",
+        prompt: "hi",
+        adapterOptions: { headers: { "x-custom": "foo|aisg_pool_token_123" } },
+      }),
+    );
+    expect(l1Events[0]?.type).toBe("error");
+    if (l1Events[0]?.type === "error") {
+      expect(l1Events[0].error.code).toBe("oauth_direct_http_forbidden");
+    }
+
+    const agy = new AgyCliAdapter();
+    expect(() =>
+      agy.buildArgs({ provider: "agy", model: "gemini\x1b[31m", prompt: "hi" }),
+    ).toThrow(GatewayClientError);
   });
 });
