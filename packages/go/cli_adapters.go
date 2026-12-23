@@ -33,6 +33,28 @@ func validateCLIModel(provider ProviderId, model string) (string, error) {
 	return trimmed, nil
 }
 
+func validateCLIReasoningEffort(provider ProviderId, model string, effort ReasoningEffort) (ReasoningEffort, error) {
+	if effort == "" {
+		return "", nil
+	}
+	switch effort {
+	case ReasoningEffortNone,
+		ReasoningEffortMinimal,
+		ReasoningEffortLow,
+		ReasoningEffortMedium,
+		ReasoningEffortHigh,
+		ReasoningEffortXHigh:
+		return effort, nil
+	default:
+		return "", NewGatewayClientError(
+			ErrorCodeInvalidRequest,
+			"InferenceRequest.reasoningEffort must be one of none, minimal, low, medium, high, xhigh",
+			WithProvider(string(provider)),
+			WithModel(model),
+		)
+	}
+}
+
 func singleErrorStream(provider ProviderId, model string, clock ClockFn, err *GatewayClientError) <-chan StreamEvent {
 	ch := make(chan StreamEvent, 1)
 	events := NewEventFactory(provider, model, clock)
@@ -58,17 +80,21 @@ func (a *AgyCLIAdapter) Name() string                     { return "agy-cli" }
 func (a *AgyCLIAdapter) SupportedProviders() []ProviderId { return []ProviderId{ProviderAgy} }
 func (a *AgyCLIAdapter) SupportedAuthModes() []AuthMode   { return []AuthMode{AuthModeCLI} }
 
-// BuildArgs constructs the argv slice for `agy`, rejecting leading-dash model names.
+// BuildArgs constructs the argv slice for `agy`, rejecting leading-dash model names and invalid effort values.
 func (a *AgyCLIAdapter) BuildArgs(req InferenceRequest) ([]string, error) {
 	model, err := validateCLIModel(req.Provider, req.Model)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := validateCLIReasoningEffort(req.Provider, req.Model, req.ReasoningEffort)
 	if err != nil {
 		return nil, err
 	}
 	args := make([]string, 0, len(a.opts.ExtraArgs)+8)
 	args = append(args, a.opts.ExtraArgs...)
 	args = append(args, "--model", model, "--output-format", "stream-json")
-	if req.ReasoningEffort != "" {
-		args = append(args, "--thought-level", string(req.ReasoningEffort))
+	if effort != "" {
+		args = append(args, "--thought-level", string(effort))
 	}
 	if req.MaxTokens != nil {
 		args = append(args, "--max-tokens", strconv.Itoa(*req.MaxTokens))
@@ -113,7 +139,7 @@ func (a *AgyCLIAdapter) Stream(ctx context.Context, req InferenceRequest) <-chan
 		RequestID:         reqID,
 		Clock:             a.opts.Clock,
 	})
-	return cancelOnClose(rawCh, cancel)
+	return cancelOnClose(reqCtx, rawCh, cancel)
 }
 
 // GrokCLIAdapterOptions configures GrokCLIAdapter.
@@ -133,17 +159,21 @@ func (a *GrokCLIAdapter) Name() string                     { return "grok-cli" }
 func (a *GrokCLIAdapter) SupportedProviders() []ProviderId { return []ProviderId{ProviderGrok} }
 func (a *GrokCLIAdapter) SupportedAuthModes() []AuthMode   { return []AuthMode{AuthModeCLI} }
 
-// BuildArgs constructs the argv slice for `grok`, rejecting leading-dash model names.
+// BuildArgs constructs the argv slice for `grok`, rejecting leading-dash model names and invalid effort values.
 func (a *GrokCLIAdapter) BuildArgs(req InferenceRequest) ([]string, error) {
 	model, err := validateCLIModel(req.Provider, req.Model)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := validateCLIReasoningEffort(req.Provider, req.Model, req.ReasoningEffort)
 	if err != nil {
 		return nil, err
 	}
 	args := make([]string, 0, len(a.opts.ExtraArgs)+9)
 	args = append(args, a.opts.ExtraArgs...)
 	args = append(args, "--model", model, "--stream", "--output-format", "jsonl")
-	if req.ReasoningEffort != "" {
-		args = append(args, "--reasoning-effort", string(req.ReasoningEffort))
+	if effort != "" {
+		args = append(args, "--reasoning-effort", string(effort))
 	}
 	if req.MaxTokens != nil {
 		args = append(args, "--max-tokens", strconv.Itoa(*req.MaxTokens))
@@ -188,7 +218,7 @@ func (a *GrokCLIAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 		RequestID:         reqID,
 		Clock:             a.opts.Clock,
 	})
-	return cancelOnClose(rawCh, cancel)
+	return cancelOnClose(reqCtx, rawCh, cancel)
 }
 
 // ClaudeCLIAdapterOptions configures ClaudeCLIAdapter.
@@ -208,17 +238,21 @@ func (a *ClaudeCLIAdapter) Name() string                     { return "claude-cl
 func (a *ClaudeCLIAdapter) SupportedProviders() []ProviderId { return []ProviderId{ProviderClaude} }
 func (a *ClaudeCLIAdapter) SupportedAuthModes() []AuthMode   { return []AuthMode{AuthModeCLI} }
 
-// BuildArgs constructs the argv slice for `claude`, rejecting leading-dash model names.
+// BuildArgs constructs the argv slice for `claude`, rejecting leading-dash model names and invalid effort values.
 func (a *ClaudeCLIAdapter) BuildArgs(req InferenceRequest) ([]string, error) {
 	model, err := validateCLIModel(req.Provider, req.Model)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := validateCLIReasoningEffort(req.Provider, req.Model, req.ReasoningEffort)
 	if err != nil {
 		return nil, err
 	}
 	args := make([]string, 0, len(a.opts.ExtraArgs)+9)
 	args = append(args, a.opts.ExtraArgs...)
 	args = append(args, "-p", "--model", model, "--output-format", "stream-json", "--verbose")
-	if req.ReasoningEffort != "" {
-		args = append(args, "--effort", string(req.ReasoningEffort))
+	if effort != "" {
+		args = append(args, "--effort", string(effort))
 	}
 	return args, nil
 }
@@ -260,7 +294,7 @@ func (a *ClaudeCLIAdapter) Stream(ctx context.Context, req InferenceRequest) <-c
 		RequestID:         reqID,
 		Clock:             a.opts.Clock,
 	})
-	return cancelOnClose(rawCh, cancel)
+	return cancelOnClose(reqCtx, rawCh, cancel)
 }
 
 // CodexCLIAdapterOptions configures CodexCLIAdapter.
@@ -280,17 +314,21 @@ func (a *CodexCLIAdapter) Name() string                     { return "codex-cli"
 func (a *CodexCLIAdapter) SupportedProviders() []ProviderId { return []ProviderId{ProviderCodex} }
 func (a *CodexCLIAdapter) SupportedAuthModes() []AuthMode   { return []AuthMode{AuthModeCLI} }
 
-// BuildArgs constructs the argv slice for `codex`, rejecting leading-dash model names.
+// BuildArgs constructs the argv slice for `codex`, rejecting leading-dash model names and invalid effort values.
 func (a *CodexCLIAdapter) BuildArgs(req InferenceRequest) ([]string, error) {
 	model, err := validateCLIModel(req.Provider, req.Model)
+	if err != nil {
+		return nil, err
+	}
+	effort, err := validateCLIReasoningEffort(req.Provider, req.Model, req.ReasoningEffort)
 	if err != nil {
 		return nil, err
 	}
 	args := make([]string, 0, len(a.opts.ExtraArgs)+8)
 	args = append(args, a.opts.ExtraArgs...)
 	args = append(args, "exec", "--json", "--model", model)
-	if req.ReasoningEffort != "" {
-		args = append(args, "-c", "model_reasoning_effort="+string(req.ReasoningEffort))
+	if effort != "" {
+		args = append(args, "-c", "model_reasoning_effort="+string(effort))
 	}
 	args = append(args, "-")
 	return args, nil
@@ -333,16 +371,32 @@ func (a *CodexCLIAdapter) Stream(ctx context.Context, req InferenceRequest) <-ch
 		RequestID:         reqID,
 		Clock:             a.opts.Clock,
 	})
-	return cancelOnClose(rawCh, cancel)
+	return cancelOnClose(reqCtx, rawCh, cancel)
 }
 
-func cancelOnClose(src <-chan StreamEvent, cancel context.CancelFunc) <-chan StreamEvent {
+func cancelOnClose(ctx context.Context, src <-chan StreamEvent, cancel context.CancelFunc) <-chan StreamEvent {
 	out := make(chan StreamEvent, 32)
 	go func() {
 		defer close(out)
 		defer cancel()
 		for ev := range src {
-			out <- ev
+			if ctx != nil && ctx.Err() != nil {
+				if ev.Type == EventTypeError {
+					trySendEvent(out, ev)
+				}
+				continue
+			}
+			if ctx == nil {
+				out <- ev
+				continue
+			}
+			select {
+			case out <- ev:
+			case <-ctx.Done():
+				if ev.Type == EventTypeError {
+					trySendEvent(out, ev)
+				}
+			}
 		}
 	}()
 	return out

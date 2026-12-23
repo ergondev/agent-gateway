@@ -155,10 +155,11 @@ func ClassifyHTTPStatus(status int) GatewayErrorCode {
 
 var (
 	reURLCreds     = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)([^/@\s:]+):([^/@\s]+)@`)
-	reAuthHeader   = regexp.MustCompile(`(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:bearer\s+)?)\S+`)
+	reAuthHeader   = regexp.MustCompile(`(?i)(\b(?:authorization|proxy-authorization)\s*:\s*(?:(?:bearer|basic|token)\s+)?)\S+`)
 	reAPIKeyHeader = regexp.MustCompile(`(?i)(\b(?:x-api-key|x-goog-api-key|api-key)\s*:\s*)\S+`)
+	reJSONAPIKey   = regexp.MustCompile(`(?i)("(?:x-api-key|x-goog-api-key|api-key|api_key|authorization|proxy-authorization)"\s*:\s*")([^"]*)(")`)
 	reBearerToken  = regexp.MustCompile(`(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}`)
-	reProviderKey  = regexp.MustCompile(`\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oups]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b`)
+	reProviderKey  = regexp.MustCompile(`\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|xai-[A-Za-z0-9._-]{6,}|ya29\.[A-Za-z0-9._-]+|gh[ouprs]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b`)
 )
 
 // RedactSecrets removes credentials, URL userinfo, and explicit secret values from text.
@@ -174,6 +175,7 @@ func RedactSecrets(text string, extraSecrets ...string) string {
 		}
 	}
 	result = reURLCreds.ReplaceAllString(result, "${1}[REDACTED]:[REDACTED]@")
+	result = reJSONAPIKey.ReplaceAllString(result, "${1}[REDACTED]${3}")
 	result = reAuthHeader.ReplaceAllString(result, "${1}[REDACTED]")
 	result = reAPIKeyHeader.ReplaceAllString(result, "${1}[REDACTED]")
 	result = reBearerToken.ReplaceAllString(result, "${1}[REDACTED]")
@@ -216,9 +218,6 @@ func NormalizeError(err error, opts NormalizeErrorOptions) *GatewayClientError {
 
 	if gwErr, ok := IsGatewayClientError(err); ok {
 		redacted := RedactSecrets(gwErr.Message, opts.Secrets...)
-		if redacted == gwErr.Message {
-			return gwErr
-		}
 		provider := gwErr.Provider
 		if provider == "" {
 			provider = opts.Provider
@@ -226,6 +225,10 @@ func NormalizeError(err error, opts NormalizeErrorOptions) *GatewayClientError {
 		model := gwErr.Model
 		if model == "" {
 			model = opts.Model
+		}
+		causeNeedsDrop := gwErr.Cause != nil && RedactSecrets(gwErr.Cause.Error(), opts.Secrets...) != gwErr.Cause.Error()
+		if redacted == gwErr.Message && provider == gwErr.Provider && model == gwErr.Model && !causeNeedsDrop {
+			return gwErr
 		}
 		errOpts := []ErrorOption{
 			WithProvider(provider),
@@ -247,7 +250,7 @@ func NormalizeError(err error, opts NormalizeErrorOptions) *GatewayClientError {
 		return NewGatewayClientError(ErrorCodeCancelled, safeMessage,
 			WithProvider(opts.Provider),
 			WithModel(opts.Model),
-			WithCause(err),
+			WithCause(context.Canceled),
 		)
 	}
 
@@ -259,7 +262,7 @@ func NormalizeError(err error, opts NormalizeErrorOptions) *GatewayClientError {
 		return NewGatewayClientError(ErrorCodeCancelled, safeMessage,
 			WithProvider(opts.Provider),
 			WithModel(opts.Model),
-			WithCause(err),
+			WithCause(&AbortError{Message: safeMessage}),
 		)
 	}
 
@@ -270,7 +273,7 @@ func NormalizeError(err error, opts NormalizeErrorOptions) *GatewayClientError {
 		return NewGatewayClientError(ErrorCodeTimeout, safeMessage,
 			WithProvider(opts.Provider),
 			WithModel(opts.Model),
-			WithCause(err),
+			WithCause(context.DeadlineExceeded),
 		)
 	}
 

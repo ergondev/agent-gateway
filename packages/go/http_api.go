@@ -7,10 +7,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"reflect"
 	"sort"
+	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // HttpProtocolDialect identifies the wire protocol spoken by an HTTP inference endpoint.
@@ -60,11 +66,197 @@ const defaultMaxErrorBodyBytes = 8_192
 var blockedMetadataHosts = map[string]struct{}{
 	"169.254.169.254":          {},
 	"169.254.170.2":            {},
+	"169.254.170.23":           {},
+	"100.100.100.200":          {},
+	"192.0.0.192":              {},
 	"fd00:ec2::254":            {},
-	"[fd00:ec2::254]":          {},
+	"metadata":                 {},
+	"instance-data":            {},
 	"metadata.google.internal": {},
 	"metadata.goog":            {},
 }
+
+var blockedMetadataAddrs = []netip.Addr{
+	netip.MustParseAddr("169.254.169.254"),
+	netip.MustParseAddr("169.254.170.2"),
+	netip.MustParseAddr("169.254.170.23"),
+	netip.MustParseAddr("100.100.100.200"),
+	netip.MustParseAddr("192.0.0.192"),
+	netip.MustParseAddr("fd00:ec2::254"),
+}
+
+var linkLocalIPv4Prefix = netip.MustParsePrefix("169.254.0.0/16")
+
+func isBlockedMetadataAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	unmapped := addr.WithZone("").Unmap()
+	if linkLocalIPv4Prefix.Contains(unmapped) {
+		return true
+	}
+	for _, blocked := range blockedMetadataAddrs {
+		if unmapped == blocked {
+			return true
+		}
+	}
+	return false
+}
+
+// parseLegacyIPv4 parses decimal, octal, hex, or short dotted IPv4 forms (inet_aton syntax).
+func parseLegacyIPv4(host string) (netip.Addr, bool) {
+	if host == "" || strings.ContainsRune(host, ':') || strings.ContainsRune(host, '_') {
+		return netip.Addr{}, false
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return netip.Addr{}, false
+	}
+	vals := make([]uint64, len(parts))
+	for i, part := range parts {
+		if part == "" || strings.HasPrefix(part, "+") || strings.HasPrefix(part, "-") {
+			return netip.Addr{}, false
+		}
+		lower := strings.ToLower(part)
+		var v uint64
+		var err error
+		switch {
+		case strings.HasPrefix(lower, "0x"):
+			v, err = strconv.ParseUint(lower[2:], 16, 64)
+		case len(lower) > 1 && lower[0] == '0':
+			v, err = strconv.ParseUint(lower[1:], 8, 64)
+		default:
+			v, err = strconv.ParseUint(lower, 10, 64)
+		}
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		vals[i] = v
+	}
+	var ip uint32
+	switch len(vals) {
+	case 1:
+		if vals[0] > 0xffffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32(vals[0])
+	case 2:
+		if vals[0] > 0xff || vals[1] > 0xffffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32((vals[0] << 24) | vals[1])
+	case 3:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return netip.Addr{}, false
+		}
+		ip = uint32((vals[0] << 24) | (vals[1] << 16) | vals[2])
+	case 4:
+		if vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return netip.Addr{}, false
+		}
+		ip = uint32((vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3])
+	}
+	return netip.AddrFrom4([4]byte{
+		byte(ip >> 24),
+		byte(ip >> 16),
+		byte(ip >> 8),
+		byte(ip),
+	}), true
+}
+
+func isNonCanonicalLegacyIPv4(rawHost string) bool {
+	host := strings.TrimRight(strings.ToLower(strings.TrimSpace(rawHost)), ".")
+	if host == "" {
+		return false
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	_, ok := parseLegacyIPv4(host)
+	return ok
+}
+
+func isBlockedMetadataHost(rawHost string) bool {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	host = strings.TrimPrefix(host, "[")
+	host = strings.TrimSuffix(host, "]")
+	host = strings.TrimRight(host, ".")
+	if host == "" {
+		return false
+	}
+	if _, blocked := blockedMetadataHosts[host]; blocked {
+		return true
+	}
+	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx > 0 {
+		host = host[:zoneIdx]
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return isBlockedMetadataAddr(addr)
+	}
+	if _, ok := parseLegacyIPv4(host); ok {
+		// Reject all non-canonical decimal/octal/hex/short IPv4 forms as SSRF vectors.
+		return true
+	}
+	return false
+}
+
+type metadataHostGuardTransport struct {
+	base http.RoundTripper
+}
+
+func (t *metadataHostGuardTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r != nil && r.URL != nil && isBlockedMetadataHost(r.URL.Hostname()) {
+		return nil, NewGatewayClientError(
+			ErrorCodeInvalidRequest,
+			"Blocked connection to cloud metadata host",
+		)
+	}
+	return t.base.RoundTrip(r)
+}
+
+func metadataGuardedTransport() *http.Transport {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	var tr *http.Transport
+	if ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control: func(_, address string, _ syscall.RawConn) error {
+			host, _, err := net.SplitHostPort(address)
+			if err != nil {
+				host = address
+			}
+			if isBlockedMetadataHost(host) {
+				return NewGatewayClientError(
+					ErrorCodeInvalidRequest,
+					"Blocked connection to cloud metadata IP",
+				)
+			}
+			if addr, err := netip.ParseAddr(host); err == nil && isBlockedMetadataAddr(addr) {
+				return NewGatewayClientError(
+					ErrorCodeInvalidRequest,
+					"Blocked connection to cloud metadata IP",
+				)
+			}
+			return nil
+		},
+	}
+	tr.DialContext = dialer.DialContext
+	return tr
+}
+
+var defaultMetadataGuardedTransport = metadataGuardedTransport()
 
 type defaultEndpoint struct {
 	BaseURL string
@@ -100,6 +292,7 @@ type resolvedEndpoint struct {
 	Dialect          HttpProtocolDialect
 	APIKey           string
 	Headers          map[string]string
+	AuthModes        []string
 	CredentialTypes  []string
 	AnthropicVersion string
 }
@@ -146,11 +339,14 @@ func parseAndValidateBaseURL(rawURL string, isPerRequestOverride bool, provider 
 			WithModel(model),
 		)
 	}
-	hostLower := strings.ToLower(parsed.Hostname())
-	if _, blocked := blockedMetadataHosts[hostLower]; isPerRequestOverride && blocked {
+	if isBlockedMetadataHost(parsed.Hostname()) || (isPerRequestOverride && isNonCanonicalLegacyIPv4(parsed.Hostname())) {
+		msg := fmt.Sprintf("Blocked metadata host in baseUrl for provider %q", provider)
+		if isPerRequestOverride {
+			msg = fmt.Sprintf("Blocked metadata host in per-request baseUrl for provider %q", provider)
+		}
 		return nil, NewGatewayClientError(
 			ErrorCodeInvalidRequest,
-			fmt.Sprintf("Blocked metadata host in per-request baseUrl for provider %q", provider),
+			msg,
 			WithProvider(string(provider)),
 			WithModel(model),
 		)
@@ -158,9 +354,28 @@ func parseAndValidateBaseURL(rawURL string, isPerRequestOverride bool, provider 
 	return parsed, nil
 }
 
+func extractAdapterOptionString(val any) (string, bool) {
+	if val == nil {
+		return "", false
+	}
+	if s, ok := val.(string); ok {
+		return s, true
+	}
+	rv := reflect.ValueOf(val)
+	if rv.Kind() == reflect.String {
+		return rv.String(), true
+	}
+	return "", false
+}
+
 func urlOrigin(u *url.URL) string {
 	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
+	host := strings.TrimRight(strings.ToLower(u.Hostname()), ".")
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.Unmap().String()
+	} else if addr, ok := parseLegacyIPv4(host); ok {
+		host = addr.String()
+	}
 	port := u.Port()
 	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
 		port = ""
@@ -172,13 +387,15 @@ func urlOrigin(u *url.URL) string {
 }
 
 func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoint, error) {
-	providerCfg := a.opts.Providers[req.Provider]
+	providerCfg, hasProviderCfg := a.opts.Providers[req.Provider]
 	defaults := defaultEndpoints[req.Provider]
 	adapterOpts := req.AdapterOptions
 
 	configuredBaseURL := providerCfg.BaseURL
-	if configuredBaseURL == "" {
+	usedDefaultBaseURL := false
+	if configuredBaseURL == "" && a.opts.DefaultBaseURL != "" {
 		configuredBaseURL = a.opts.DefaultBaseURL
+		usedDefaultBaseURL = true
 	}
 	if configuredBaseURL == "" {
 		configuredBaseURL = defaults.BaseURL
@@ -187,8 +404,17 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 	var requestedBaseURL string
 	hasRequestedBaseURL := false
 	if adapterOpts != nil {
-		if raw, ok := adapterOpts["baseUrl"].(string); ok {
-			requestedBaseURL = raw
+		if raw, exists := adapterOpts["baseUrl"]; exists && raw != nil {
+			s, ok := extractAdapterOptionString(raw)
+			if !ok {
+				return nil, NewGatewayClientError(
+					ErrorCodeInvalidRequest,
+					"adapterOptions.baseUrl must be a string",
+					WithProvider(string(req.Provider)),
+					WithModel(req.Model),
+				)
+			}
+			requestedBaseURL = s
 			hasRequestedBaseURL = true
 		}
 	}
@@ -234,23 +460,44 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 	var requestedAPIKey string
 	hasRequestedAPIKey := false
 	if adapterOpts != nil {
-		if raw, ok := adapterOpts["apiKey"].(string); ok {
-			requestedAPIKey = raw
+		if raw, exists := adapterOpts["apiKey"]; exists && raw != nil {
+			s, ok := extractAdapterOptionString(raw)
+			if !ok {
+				return nil, NewGatewayClientError(
+					ErrorCodeInvalidRequest,
+					"adapterOptions.apiKey must be a string",
+					WithProvider(string(req.Provider)),
+					WithModel(req.Model),
+				)
+			}
+			requestedAPIKey = s
 			hasRequestedAPIKey = true
 		}
 	}
 
 	configuredAPIKey := providerCfg.APIKey
-	if configuredAPIKey == "" {
-		configuredAPIKey = a.opts.DefaultAPIKey
+	if configuredAPIKey == "" && a.opts.DefaultAPIKey != "" {
+		// Only apply DefaultAPIKey when routing to DefaultBaseURL or an explicitly configured provider.
+		if usedDefaultBaseURL || hasProviderCfg {
+			configuredAPIKey = a.opts.DefaultAPIKey
+		}
 	}
 
-	// Never forward a configured API key to a different origin via per-request baseUrl override.
-	if hasRequestedBaseURL && configuredBaseURL != "" && !hasRequestedAPIKey {
-		parsedConfigured, err := url.Parse(configuredBaseURL)
-		if err != nil || urlOrigin(parsedConfigured) != urlOrigin(parsedTarget) {
-			configuredAPIKey = ""
+	// Detect cross-origin override or missing configured base URL when per-request baseUrl is supplied.
+	dropConfiguredAuthAndHeaders := false
+	if hasRequestedBaseURL {
+		if configuredBaseURL == "" {
+			dropConfiguredAuthAndHeaders = true
+		} else {
+			parsedConfigured, parseErr := url.Parse(configuredBaseURL)
+			if parseErr != nil || urlOrigin(parsedConfigured) != urlOrigin(parsedTarget) {
+				dropConfiguredAuthAndHeaders = true
+			}
 		}
+	}
+
+	if dropConfiguredAuthAndHeaders {
+		configuredAPIKey = ""
 	}
 
 	apiKey := configuredAPIKey
@@ -259,11 +506,13 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 	}
 
 	headers := make(map[string]string)
-	for k, v := range a.opts.DefaultHeaders {
-		headers[k] = v
-	}
-	for k, v := range providerCfg.Headers {
-		headers[k] = v
+	if !dropConfiguredAuthAndHeaders {
+		for k, v := range a.opts.DefaultHeaders {
+			headers[k] = v
+		}
+		for k, v := range providerCfg.Headers {
+			headers[k] = v
+		}
 	}
 	if adapterOpts != nil {
 		switch rawHeaders := adapterOpts["headers"].(type) {
@@ -273,7 +522,7 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 			}
 		case map[string]any:
 			for k, v := range rawHeaders {
-				if s, ok := v.(string); ok {
+				if s, ok := extractAdapterOptionString(v); ok {
 					headers[k] = s
 				}
 			}
@@ -284,9 +533,29 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 	if providerCfg.CredentialType != "" {
 		credTypes = append(credTypes, providerCfg.CredentialType)
 	}
+	var authModes []string
 	if adapterOpts != nil {
-		if ct, ok := adapterOpts["credentialType"].(string); ok && ct != "" {
-			credTypes = append(credTypes, ct)
+		for _, key := range []string{"credentialType", "credential_type"} {
+			if raw, exists := adapterOpts[key]; exists && raw != nil {
+				if s, ok := extractAdapterOptionString(raw); ok {
+					if s != "" {
+						credTypes = append(credTypes, s)
+					}
+				} else {
+					credTypes = append(credTypes, fmt.Sprintf("%v", raw))
+				}
+			}
+		}
+		for _, key := range []string{"authMode", "auth_mode"} {
+			if raw, exists := adapterOpts[key]; exists && raw != nil {
+				if s, ok := extractAdapterOptionString(raw); ok {
+					if s != "" {
+						authModes = append(authModes, s)
+					}
+				} else {
+					authModes = append(authModes, fmt.Sprintf("%v", raw))
+				}
+			}
 		}
 	}
 
@@ -300,6 +569,7 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 		Dialect:          dialect,
 		APIKey:           apiKey,
 		Headers:          headers,
+		AuthModes:        authModes,
 		CredentialTypes:  credTypes,
 		AnthropicVersion: anthropicVersion,
 	}, nil
@@ -582,6 +852,87 @@ func readBoundedErrorBody(r io.Reader, maxBytes int) string {
 	return string(data)
 }
 
+func appendHeaderSecrets(dst []string, headerVal string) []string {
+	trimmed := strings.TrimSpace(headerVal)
+	if trimmed == "" {
+		return dst
+	}
+	dst = append(dst, trimmed)
+	// Strip auth schemes like "Bearer <token>", "Token <token>", "ApiKey <token>", "Basic <b64>".
+	if scheme, rest, ok := strings.Cut(trimmed, " "); ok {
+		restTrimmed := strings.TrimSpace(rest)
+		if restTrimmed != "" {
+			dst = append(dst, restTrimmed)
+			if strings.EqualFold(scheme, "basic") {
+				if decoded, ok := decodeBase64Flexible(restTrimmed); ok {
+					dst = append(dst, decoded)
+					if user, pass, hasColon := strings.Cut(decoded, ":"); hasColon {
+						if len(user) >= 4 {
+							dst = append(dst, user)
+						}
+						if len(pass) >= 4 {
+							dst = append(dst, pass)
+						}
+					}
+				}
+			}
+		}
+	}
+	return dst
+}
+
+func appendURLSecrets(dst []string, rawURL string) []string {
+	if rawURL == "" {
+		return dst
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed == nil {
+		return dst
+	}
+	if parsed.User != nil {
+		if u := parsed.User.Username(); len(u) >= 4 {
+			dst = append(dst, u)
+		}
+		if p, ok := parsed.User.Password(); ok && len(p) >= 4 {
+			dst = append(dst, p)
+		}
+	}
+	if parsed.RawQuery != "" {
+		vals, _ := url.ParseQuery(parsed.RawQuery)
+		for _, vs := range vals {
+			for _, v := range vs {
+				if len(v) >= 4 {
+					dst = append(dst, v)
+					if esc := url.QueryEscape(v); esc != v && len(esc) >= 4 {
+						dst = append(dst, esc)
+					}
+				}
+			}
+		}
+	}
+	return dst
+}
+
+func collectHTTPSecrets(endpoint *resolvedEndpoint, opts HttpApiAdapterOptions, providerCfg HttpProviderEndpointConfig) []string {
+	secrets := make([]string, 0, 8+len(endpoint.Headers))
+	for _, k := range []string{endpoint.APIKey, opts.DefaultAPIKey, providerCfg.APIKey} {
+		if k != "" {
+			secrets = append(secrets, k)
+		}
+	}
+	for _, v := range endpoint.Headers {
+		secrets = appendHeaderSecrets(secrets, v)
+	}
+	for _, v := range opts.DefaultHeaders {
+		secrets = appendHeaderSecrets(secrets, v)
+	}
+	for _, v := range providerCfg.Headers {
+		secrets = appendHeaderSecrets(secrets, v)
+	}
+	secrets = appendURLSecrets(secrets, endpoint.BaseURL)
+	return secrets
+}
+
 // Stream performs a direct HTTP streaming inference request and returns a channel of StreamEvents.
 func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-chan StreamEvent {
 	ch := make(chan StreamEvent, 32)
@@ -599,32 +950,25 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 
 		if err := ValidateInferenceRequest(req); err != nil {
 			gwErr, _ := IsGatewayClientError(err)
-			sendEvent(ch, events.Error(gwErr))
+			sendEvent(reqCtx, ch, events.Error(gwErr))
 			return
 		}
 
 		endpoint, err := a.resolveEndpoint(req)
 		if err != nil {
 			gwErr, _ := IsGatewayClientError(err)
-			sendEvent(ch, events.Error(gwErr))
+			sendEvent(reqCtx, ch, events.Error(gwErr))
 			return
 		}
 
-		secretsToRedact := make([]string, 0, 1+len(endpoint.Headers))
-		if endpoint.APIKey != "" {
-			secretsToRedact = append(secretsToRedact, endpoint.APIKey)
-		}
-		for _, v := range endpoint.Headers {
-			if v != "" {
-				secretsToRedact = append(secretsToRedact, v)
-			}
-		}
+		secretsToRedact := collectHTTPSecrets(endpoint, a.opts, a.opts.Providers[req.Provider])
 
 		// Hard P0 OAuth guard: runs BEFORE any network I/O.
 		if err := AssertDirectHTTPAllowed(OAuthGuardInput{
 			Provider:                   string(req.Provider),
 			Model:                      req.Model,
 			AuthMode:                   string(req.AuthMode),
+			AuthModes:                  endpoint.AuthModes,
 			CredentialTypes:            endpoint.CredentialTypes,
 			APIKey:                     endpoint.APIKey,
 			BaseURL:                    endpoint.BaseURL,
@@ -632,13 +976,13 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			UnsafeAllowOAuthDirectHTTP: a.opts.UnsafeAllowOAuthDirectHTTP,
 		}); err != nil {
 			gwErr, _ := IsGatewayClientError(err)
-			sendEvent(ch, events.Error(gwErr))
+			sendEvent(reqCtx, ch, events.Error(gwErr))
 			return
 		}
 
 		// Reject CR/LF in API key or header names/values.
 		if strings.ContainsAny(endpoint.APIKey, "\r\n") {
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(reqCtx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeInvalidRequest,
 				fmt.Sprintf("Invalid API key for provider %q: header values must not contain CR or LF characters", req.Provider),
 				WithProvider(string(req.Provider)),
@@ -649,7 +993,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 		for hName, hVal := range endpoint.Headers {
 			if strings.ContainsAny(hName, "\r\n") || strings.ContainsAny(hVal, "\r\n") {
 				cleanName := strings.NewReplacer("\r", "", "\n", "").Replace(hName)
-				sendEvent(ch, events.Error(NewGatewayClientError(
+				sendEvent(reqCtx, ch, events.Error(NewGatewayClientError(
 					ErrorCodeInvalidRequest,
 					fmt.Sprintf("Invalid HTTP header %q: must not contain CR or LF characters", cleanName),
 					WithProvider(string(req.Provider)),
@@ -660,7 +1004,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 		}
 
 		if err := reqCtx.Err(); err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -670,7 +1014,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 
 		targetURL, headers, bodyBytes, err := a.buildRequest(req, endpoint)
 		if err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			sendEvent(reqCtx, ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -680,7 +1024,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 
 		httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
 		if err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			sendEvent(reqCtx, ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -703,10 +1047,16 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 		if req.Metadata != nil {
 			reqID = req.Metadata.RequestID
 		}
-		sendEvent(ch, events.Start(effectiveAuthMode, reqID))
+		if !sendEvent(reqCtx, ch, events.Start(effectiveAuthMode, reqID)) {
+			return
+		}
 
+		var transport http.RoundTripper = defaultMetadataGuardedTransport
+		if a.opts.Transport != nil {
+			transport = &metadataHostGuardTransport{base: a.opts.Transport}
+		}
 		httpClient := &http.Client{
-			Transport: a.opts.Transport,
+			Transport: transport,
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -714,7 +1064,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 
 		resp, err := httpClient.Do(httpReq)
 		if err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -722,9 +1072,13 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			return
 		}
 		defer func() { _ = resp.Body.Close() }()
+		stopBodyClose := context.AfterFunc(reqCtx, func() {
+			_ = resp.Body.Close()
+		})
+		defer stopBodyClose()
 
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(reqCtx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeUpstreamError,
 				fmt.Sprintf("HTTP %d redirect from %s rejected to prevent credential forwarding", resp.StatusCode, req.Provider),
 				WithProvider(string(req.Provider)),
@@ -737,15 +1091,15 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			rawBody := readBoundedErrorBody(resp.Body, a.opts.MaxErrorBodyBytes)
-			if len(rawBody) > 500 {
-				rawBody = rawBody[:500]
-			}
 			errorBody := RedactSecrets(rawBody, secretsToRedact...)
+			if len(errorBody) > 500 {
+				errorBody = errorBody[:500]
+			}
 			if errorBody == "" {
 				errorBody = http.StatusText(resp.StatusCode)
 			}
 			code := ClassifyHTTPStatus(resp.StatusCode)
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(reqCtx, ch, events.Error(NewGatewayClientError(
 				code,
 				fmt.Sprintf("HTTP %d from %s: %s", resp.StatusCode, req.Provider, errorBody),
 				WithProvider(string(req.Provider)),
@@ -770,6 +1124,15 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 		}
 
 		errAbortStream := errors.New("stream error emitted")
+		emit := func(ev StreamEvent) error {
+			if !sendEvent(reqCtx, ch, ev) {
+				if err := reqCtx.Err(); err != nil {
+					return err
+				}
+				return context.Canceled
+			}
+			return nil
+		}
 
 		sseErr := parseSSEStream(reqCtx, resp.Body, sseParseOptions{
 			MaxLineBytes:  a.opts.MaxLineBytes,
@@ -814,7 +1177,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 							}
 							if hasAny {
 								usage = MergeUsage(usage, patch)
-								sendEvent(ch, events.Usage(patch))
+								if err := emit(events.Usage(patch)); err != nil {
+									return err
+								}
 							}
 						}
 					}
@@ -839,19 +1204,25 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 						case "thinking_delta":
 							if t, ok := asString(delta["thinking"]); ok {
 								recordFirstToken()
-								sendEvent(ch, events.ThinkingDelta(t, intPtr(idx)))
+								if err := emit(events.ThinkingDelta(t, intPtr(idx))); err != nil {
+									return err
+								}
 							}
 						case "text_delta":
 							if t, ok := asString(delta["text"]); ok {
 								recordFirstToken()
-								sendEvent(ch, events.TextDelta(t, intPtr(idx)))
+								if err := emit(events.TextDelta(t, intPtr(idx))); err != nil {
+									return err
+								}
 							}
 						case "input_json_delta":
 							if pj, ok := asString(delta["partial_json"]); ok {
 								recordFirstToken()
 								if pending, exists := pendingTools[idx]; exists {
 									pending.argumentsJSON.WriteString(pj)
-									sendEvent(ch, events.ToolCallDelta(idx, pending.id, pending.name, pj))
+									if err := emit(events.ToolCallDelta(idx, pending.id, pending.name, pj)); err != nil {
+										return err
+									}
 								}
 							}
 						}
@@ -863,12 +1234,14 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 						if argsJSON == "" {
 							argsJSON = "{}"
 						}
-						sendEvent(ch, events.ToolCall(ToolCall{
+						if err := emit(events.ToolCall(ToolCall{
 							ID:            pending.id,
 							Name:          pending.name,
 							ArgumentsJSON: argsJSON,
 							Arguments:     safeParseJSON(argsJSON),
-						}, intPtr(idx)))
+						}, intPtr(idx))); err != nil {
+							return err
+						}
 					}
 				case "message_delta":
 					if delta, ok := asMap(parsed["delta"]); ok {
@@ -880,7 +1253,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 						if v, ok := asInt64(u["output_tokens"]); ok {
 							patch := PartialUsageMetrics{OutputTokens: int64Ptr(v)}
 							usage = MergeUsage(usage, patch)
-							sendEvent(ch, events.Usage(patch))
+							if err := emit(events.Usage(patch)); err != nil {
+								return err
+							}
 						}
 					}
 				case "error":
@@ -891,7 +1266,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 						}
 					}
 					emittedError = true
-					sendEvent(ch, events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
+					_ = emit(events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
 						Provider: string(req.Provider),
 						Model:    req.Model,
 						Secrets:  secretsToRedact,
@@ -913,11 +1288,15 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 									if isThought {
 										if t, ok := asString(part["text"]); ok {
 											recordFirstToken()
-											sendEvent(ch, events.ThinkingDelta(t, intPtr(i)))
+											if err := emit(events.ThinkingDelta(t, intPtr(i))); err != nil {
+												return err
+											}
 										}
 									} else if t, ok := asString(part["text"]); ok {
 										recordFirstToken()
-										sendEvent(ch, events.TextDelta(t, intPtr(i)))
+										if err := emit(events.TextDelta(t, intPtr(i))); err != nil {
+											return err
+										}
 									} else if fc, ok := asMap(part["functionCall"]); ok {
 										recordFirstToken()
 										args := fc["args"]
@@ -942,12 +1321,14 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 										if name == "" {
 											name = "unknown"
 										}
-										sendEvent(ch, events.ToolCall(ToolCall{
+										if err := emit(events.ToolCall(ToolCall{
 											ID:            id,
 											Name:          name,
 											ArgumentsJSON: argsJSON,
 											Arguments:     parsedArgs,
-										}, intPtr(i)))
+										}, intPtr(i))); err != nil {
+											return err
+										}
 									}
 								}
 							}
@@ -978,7 +1359,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 					}
 					if hasAny {
 						usage = MergeUsage(usage, patch)
-						sendEvent(ch, events.Usage(patch))
+						if err := emit(events.Usage(patch)); err != nil {
+							return err
+						}
 					}
 				}
 
@@ -993,11 +1376,15 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 							}
 							if reasoning != "" {
 								recordFirstToken()
-								sendEvent(ch, events.ThinkingDelta(reasoning, nil))
+								if err := emit(events.ThinkingDelta(reasoning, nil)); err != nil {
+									return err
+								}
 							}
 							if content, ok := asString(delta["content"]); ok && content != "" {
 								recordFirstToken()
-								sendEvent(ch, events.TextDelta(content, nil))
+								if err := emit(events.TextDelta(content, nil)); err != nil {
+									return err
+								}
 							}
 							if tcs, ok := delta["tool_calls"].([]any); ok {
 								for _, rawTC := range tcs {
@@ -1029,7 +1416,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 									}
 									pending.argumentsJSON.WriteString(argDelta)
 									recordFirstToken()
-									sendEvent(ch, events.ToolCallDelta(idx, pending.id, pending.name, argDelta))
+									if err := emit(events.ToolCallDelta(idx, pending.id, pending.name, argDelta)); err != nil {
+										return err
+									}
 								}
 							}
 						}
@@ -1063,7 +1452,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 					}
 					if hasAny {
 						usage = MergeUsage(usage, patch)
-						sendEvent(ch, events.Usage(patch))
+						if err := emit(events.Usage(patch)); err != nil {
+							return err
+						}
 					}
 				}
 			}
@@ -1075,7 +1466,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			return
 		}
 		if sseErr != nil {
-			sendEvent(ch, events.Error(NormalizeError(sseErr, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(sseErr, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -1083,7 +1474,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			return
 		}
 		if err := reqCtx.Err(); err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(req.Provider),
 				Model:    req.Model,
 				Secrets:  secretsToRedact,
@@ -1108,12 +1499,14 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 				if argsJSON == "" {
 					argsJSON = "{}"
 				}
-				sendEvent(ch, events.ToolCall(ToolCall{
+				if !sendEvent(reqCtx, ch, events.ToolCall(ToolCall{
 					ID:            pending.id,
 					Name:          name,
 					ArgumentsJSON: argsJSON,
 					Arguments:     safeParseJSON(argsJSON),
-				}, intPtr(idx)))
+				}, intPtr(idx))) {
+					return
+				}
 			}
 		}
 
@@ -1122,7 +1515,9 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			if computed != usage.CostUsdMicros {
 				patch := PartialUsageMetrics{CostUsdMicros: int64Ptr(computed)}
 				usage = MergeUsage(usage, patch)
-				sendEvent(ch, events.Usage(patch))
+				if !sendEvent(reqCtx, ch, events.Usage(patch)) {
+					return
+				}
 			}
 		}
 
@@ -1131,7 +1526,7 @@ func (a *HttpApiAdapter) Stream(ctx context.Context, req InferenceRequest) <-cha
 			TtftMs:      ttftMs,
 			DurationMs:  events.Elapsed(),
 		}
-		sendEvent(ch, events.Done(finishReason, &usage, &timing))
+		sendEvent(reqCtx, ch, events.Done(finishReason, &usage, &timing))
 	}()
 
 	return ch

@@ -284,8 +284,26 @@ func mapClaudeStopReason(reason string) FinishReason {
 	}
 }
 
-func sendEvent(ch chan<- StreamEvent, ev StreamEvent) {
-	ch <- ev
+func sendEvent(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
+	if ctx == nil {
+		ch <- ev
+		return true
+	}
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func trySendEvent(ch chan<- StreamEvent, ev StreamEvent) bool {
+	select {
+	case ch <- ev:
+		return true
+	default:
+		return false
+	}
 }
 
 // streamCLIProcess executes an unmodified CLI binary with argv-only execution,
@@ -297,12 +315,24 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 	go func() {
 		defer close(ch)
 
+		if ctx == nil {
+			ctx = context.Background()
+		}
+
+		envSecrets := make([]string, 0, len(opts.Env))
+		for _, v := range opts.Env {
+			if v != "" {
+				envSecrets = appendHeaderSecrets(envSecrets, v)
+			}
+		}
+
 		events := NewEventFactory(opts.Provider, opts.Model, opts.Clock)
 
 		if err := ctx.Err(); err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(opts.Provider),
 				Model:    opts.Model,
+				Secrets:  envSecrets,
 			})))
 			return
 		}
@@ -343,9 +373,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 
 		stdinPipe, err := cmd.StdinPipe()
 		if err != nil {
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(ctx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeProviderUnavailable,
-				RedactSecrets(fmt.Sprintf("Failed to open stdin for %q: %v", opts.Binary, err)),
+				RedactSecrets(fmt.Sprintf("Failed to open stdin for %q: %v", opts.Binary, err), envSecrets...),
 				WithProvider(string(opts.Provider)),
 				WithModel(opts.Model),
 			)))
@@ -354,9 +384,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		stdoutPipe, err := cmd.StdoutPipe()
 		if err != nil {
 			_ = stdinPipe.Close()
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(ctx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeProviderUnavailable,
-				RedactSecrets(fmt.Sprintf("Failed to open stdout for %q: %v", opts.Binary, err)),
+				RedactSecrets(fmt.Sprintf("Failed to open stdout for %q: %v", opts.Binary, err), envSecrets...),
 				WithProvider(string(opts.Provider)),
 				WithModel(opts.Model),
 			)))
@@ -366,9 +396,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		if err != nil {
 			_ = stdinPipe.Close()
 			_ = stdoutPipe.Close()
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(ctx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeProviderUnavailable,
-				RedactSecrets(fmt.Sprintf("Failed to open stderr for %q: %v", opts.Binary, err)),
+				RedactSecrets(fmt.Sprintf("Failed to open stderr for %q: %v", opts.Binary, err), envSecrets...),
 				WithProvider(string(opts.Provider)),
 				WithModel(opts.Model),
 			)))
@@ -376,9 +406,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		}
 
 		if err := cmd.Start(); err != nil {
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(ctx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeProviderUnavailable,
-				RedactSecrets(fmt.Sprintf("Failed to spawn %q: %v", opts.Binary, err)),
+				RedactSecrets(fmt.Sprintf("Failed to spawn %q: %v", opts.Binary, err), envSecrets...),
 				WithProvider(string(opts.Provider)),
 				WithModel(opts.Model),
 			)))
@@ -394,10 +424,12 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				signalProcessGroup(cmd, syscall.SIGTERM)
 				cancelCmd()
 				go func() {
+					timer := time.NewTimer(msToDuration(killGraceMs))
+					defer timer.Stop()
 					select {
 					case <-exitedCh:
 						return
-					case <-time.After(msToDuration(killGraceMs)):
+					case <-timer.C:
 						signalProcessGroup(cmd, syscall.SIGKILL)
 					}
 				}()
@@ -433,7 +465,14 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		if authMode == "" {
 			authMode = AuthModeCLI
 		}
-		sendEvent(ch, events.Start(authMode, opts.RequestID))
+		if !sendEvent(ctx, ch, events.Start(authMode, opts.RequestID)) {
+			terminateChild()
+			_ = stdoutPipe.Close()
+			stderrWG.Wait()
+			_ = cmd.Wait()
+			close(exitedCh)
+			return
+		}
 
 		if err := ctx.Err(); err != nil {
 			terminateChild()
@@ -441,9 +480,10 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			stderrWG.Wait()
 			_ = cmd.Wait()
 			close(exitedCh)
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(opts.Provider),
 				Model:    opts.Model,
+				Secrets:  envSecrets,
 			})))
 			return
 		}
@@ -466,6 +506,10 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			}
 		}
 
+		emit := func(ev StreamEvent) bool {
+			return sendEvent(ctx, ch, ev)
+		}
+
 		processLine := func(line string) bool {
 			if line == "" {
 				return false
@@ -473,8 +517,7 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			obj, isJSON := parseJSONObjectLine(line)
 			if !isJSON {
 				recordFirstToken()
-				sendEvent(ch, events.TextDelta(line+"\n", nil))
-				return false
+				return !emit(events.TextDelta(line+"\n", nil))
 			}
 
 			evType, _ := asString(obj["type"])
@@ -495,7 +538,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					if msgObj, ok := asMap(rawEvent["message"]); ok {
 						if patch := extractCLIUsage(msgObj["usage"]); patch != nil {
 							usage = MergeUsage(usage, *patch)
-							sendEvent(ch, events.Usage(*patch))
+							if !emit(events.Usage(*patch)) {
+								return true
+							}
 						}
 					}
 				case "content_block_start":
@@ -520,13 +565,17 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 							if t, ok := asString(delta["thinking"]); ok {
 								sawStreamDelta = true
 								recordFirstToken()
-								sendEvent(ch, events.ThinkingDelta(t, intPtr(idx)))
+								if !emit(events.ThinkingDelta(t, intPtr(idx))) {
+									return true
+								}
 							}
 						case "text_delta":
 							if t, ok := asString(delta["text"]); ok {
 								sawStreamDelta = true
 								recordFirstToken()
-								sendEvent(ch, events.TextDelta(t, intPtr(idx)))
+								if !emit(events.TextDelta(t, intPtr(idx))) {
+									return true
+								}
 							}
 						case "input_json_delta":
 							if pj, ok := asString(delta["partial_json"]); ok {
@@ -534,7 +583,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 								recordFirstToken()
 								if pending, exists := pendingTools[idx]; exists {
 									pending.argumentsJSON.WriteString(pj)
-									sendEvent(ch, events.ToolCallDelta(idx, pending.id, pending.name, pj))
+									if !emit(events.ToolCallDelta(idx, pending.id, pending.name, pj)) {
+										return true
+									}
 								}
 							}
 						}
@@ -546,12 +597,14 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 						if argsJSON == "" {
 							argsJSON = "{}"
 						}
-						sendEvent(ch, events.ToolCall(ToolCall{
+						if !emit(events.ToolCall(ToolCall{
 							ID:            pending.id,
 							Name:          pending.name,
 							ArgumentsJSON: argsJSON,
 							Arguments:     safeParseJSON(argsJSON),
-						}, intPtr(idx)))
+						}, intPtr(idx))) {
+							return true
+						}
 					}
 				case "message_delta":
 					if delta, ok := asMap(rawEvent["delta"]); ok {
@@ -561,7 +614,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					}
 					if patch := extractCLIUsage(rawEvent["usage"]); patch != nil {
 						usage = MergeUsage(usage, *patch)
-						sendEvent(ch, events.Usage(*patch))
+						if !emit(events.Usage(*patch)) {
+							return true
+						}
 					}
 				}
 				return false
@@ -580,12 +635,16 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 							case "thinking":
 								if t, ok := asString(block["thinking"]); ok {
 									recordFirstToken()
-									sendEvent(ch, events.ThinkingDelta(t, intPtr(i)))
+									if !emit(events.ThinkingDelta(t, intPtr(i))) {
+										return true
+									}
 								}
 							case "text":
 								if t, ok := asString(block["text"]); ok {
 									recordFirstToken()
-									sendEvent(ch, events.TextDelta(t, intPtr(i)))
+									if !emit(events.TextDelta(t, intPtr(i))) {
+										return true
+									}
 								}
 							case "tool_use":
 								recordFirstToken()
@@ -611,18 +670,22 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 								if name == "" {
 									name = "unknown"
 								}
-								sendEvent(ch, events.ToolCall(ToolCall{
+								if !emit(events.ToolCall(ToolCall{
 									ID:            id,
 									Name:          name,
 									ArgumentsJSON: argsJSON,
 									Arguments:     parsedArgs,
-								}, intPtr(i)))
+								}, intPtr(i))) {
+									return true
+								}
 							}
 						}
 					}
 					if patch := extractCLIUsage(msgObj["usage"]); patch != nil {
 						usage = MergeUsage(usage, *patch)
-						sendEvent(ch, events.Usage(*patch))
+						if !emit(events.Usage(*patch)) {
+							return true
+						}
 					}
 				}
 				return false
@@ -646,7 +709,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					if delta != "" {
 						itemTextState[itemID] = fullText
 						recordFirstToken()
-						sendEvent(ch, events.ThinkingDelta(delta, nil))
+						if !emit(events.ThinkingDelta(delta, nil)) {
+							return true
+						}
 					}
 				case "agent_message", "message":
 					fullText, _ := asString(item["text"])
@@ -654,7 +719,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					if delta != "" {
 						itemTextState[itemID] = fullText
 						recordFirstToken()
-						sendEvent(ch, events.TextDelta(delta, nil))
+						if !emit(events.TextDelta(delta, nil)) {
+							return true
+						}
 					}
 				case "mcp_tool_call", "function_call", "command_execution":
 					if evType == "item.completed" {
@@ -690,12 +757,14 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 								argsJSON = string(b)
 								parsedArgs = rawArgs
 							}
-							sendEvent(ch, events.ToolCall(ToolCall{
+							if !emit(events.ToolCall(ToolCall{
 								ID:            itemID,
 								Name:          name,
 								ArgumentsJSON: argsJSON,
 								Arguments:     parsedArgs,
-							}, nil))
+							}, nil)) {
+								return true
+							}
 						}
 					}
 				}
@@ -705,7 +774,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			if evType == "turn.completed" {
 				if patch := extractCLIUsage(obj["usage"]); patch != nil {
 					usage = MergeUsage(usage, *patch)
-					sendEvent(ch, events.Usage(*patch))
+					if !emit(events.Usage(*patch)) {
+						return true
+					}
 				}
 				return false
 			}
@@ -720,9 +791,10 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					msg = m
 				}
 				emittedError = true
-				sendEvent(ch, events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
+				_ = emit(events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
 					Provider: string(opts.Provider),
 					Model:    opts.Model,
+					Secrets:  envSecrets,
 				})))
 				return true
 			}
@@ -739,7 +811,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				}
 				if text != "" {
 					recordFirstToken()
-					sendEvent(ch, events.ThinkingDelta(text, nil))
+					if !emit(events.ThinkingDelta(text, nil)) {
+						return true
+					}
 				}
 				return false
 
@@ -753,7 +827,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				}
 				if text != "" {
 					recordFirstToken()
-					sendEvent(ch, events.TextDelta(text, nil))
+					if !emit(events.TextDelta(text, nil)) {
+						return true
+					}
 				}
 				return false
 
@@ -784,12 +860,14 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				if name == "" {
 					name = "unknown"
 				}
-				sendEvent(ch, events.ToolCall(ToolCall{
+				if !emit(events.ToolCall(ToolCall{
 					ID:            id,
 					Name:          name,
 					ArgumentsJSON: argsJSON,
 					Arguments:     parsedArgs,
-				}, nil))
+				}, nil)) {
+					return true
+				}
 				return false
 
 			case "usage":
@@ -799,7 +877,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				}
 				if patch := extractCLIUsage(raw); patch != nil {
 					usage = MergeUsage(usage, *patch)
-					sendEvent(ch, events.Usage(*patch))
+					if !emit(events.Usage(*patch)) {
+						return true
+					}
 				}
 				return false
 
@@ -809,11 +889,15 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 						patch.CostUsdMicros = int64Ptr(USDToMicros(totalCost))
 					}
 					usage = MergeUsage(usage, *patch)
-					sendEvent(ch, events.Usage(*patch))
+					if !emit(events.Usage(*patch)) {
+						return true
+					}
 				} else if totalCost, ok := asFloat64(obj["total_cost_usd"]); ok {
 					patch := PartialUsageMetrics{CostUsdMicros: int64Ptr(USDToMicros(totalCost))}
 					usage = MergeUsage(usage, patch)
-					sendEvent(ch, events.Usage(patch))
+					if !emit(events.Usage(patch)) {
+						return true
+					}
 				}
 				if isErr, ok := obj["is_error"].(bool); ok && isErr {
 					errText, _ := asString(obj["result"])
@@ -821,9 +905,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 						errText = fmt.Sprintf("%s CLI returned an error result", opts.Binary)
 					}
 					emittedError = true
-					sendEvent(ch, events.Error(NewGatewayClientError(
+					_ = emit(events.Error(NewGatewayClientError(
 						ErrorCodeUpstreamError,
-						RedactSecrets(errText),
+						RedactSecrets(errText, envSecrets...),
 						WithProvider(string(opts.Provider)),
 						WithModel(opts.Model),
 					)))
@@ -831,7 +915,9 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 				}
 				if text, ok := asString(obj["text"]); ok && text != "" {
 					recordFirstToken()
-					sendEvent(ch, events.TextDelta(text, nil))
+					if !emit(events.TextDelta(text, nil)) {
+						return true
+					}
 				}
 				if fr, ok := asString(obj["finishReason"]); ok && fr != "" {
 					finishReason = FinishReason(fr)
@@ -851,9 +937,10 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 					msg = fmt.Sprintf("%s CLI emitted an error event", opts.Binary)
 				}
 				emittedError = true
-				sendEvent(ch, events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
+				_ = emit(events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
 					Provider: string(opts.Provider),
 					Model:    opts.Model,
+					Secrets:  envSecrets,
 				})))
 				return true
 			}
@@ -861,10 +948,14 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			// Fallback for generic JSON objects with text/content field.
 			if text, ok := asString(obj["text"]); ok && text != "" {
 				recordFirstToken()
-				sendEvent(ch, events.TextDelta(text, nil))
+				if !emit(events.TextDelta(text, nil)) {
+					return true
+				}
 			} else if content, ok := asString(obj["content"]); ok && content != "" {
 				recordFirstToken()
-				sendEvent(ch, events.TextDelta(content, nil))
+				if !emit(events.TextDelta(content, nil)) {
+					return true
+				}
 			}
 			return false
 		}
@@ -904,17 +995,18 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		close(exitedCh)
 
 		if err := ctx.Err(); err != nil {
-			sendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
+			trySendEvent(ch, events.Error(NormalizeError(err, NormalizeErrorOptions{
 				Provider: string(opts.Provider),
 				Model:    opts.Model,
+				Secrets:  envSecrets,
 			})))
 			return
 		}
 
 		if lineTooLong {
-			sendEvent(ch, events.Error(NewGatewayClientError(
+			sendEvent(ctx, ch, events.Error(NewGatewayClientError(
 				ErrorCodeUpstreamError,
-				fmt.Sprintf("%q stdout line exceeded maximum allowed size (%d bytes)", opts.Binary, maxLineBytes),
+				RedactSecrets(fmt.Sprintf("%q stdout line exceeded maximum allowed size (%d bytes)", opts.Binary, maxLineBytes), envSecrets...),
 				WithProvider(string(opts.Provider)),
 				WithModel(opts.Model),
 			)))
@@ -926,22 +1018,24 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 		}
 
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			sendEvent(ch, events.Error(NormalizeError(readErr, NormalizeErrorOptions{
+			sendEvent(ctx, ch, events.Error(NormalizeError(readErr, NormalizeErrorOptions{
 				Provider: string(opts.Provider),
 				Model:    opts.Model,
+				Secrets:  envSecrets,
 			})))
 			return
 		}
 
 		if waitErr != nil {
-			safeStderr := RedactSecrets(strings.TrimSpace(stderrText))
+			safeStderr := RedactSecrets(strings.TrimSpace(stderrText), envSecrets...)
 			msg := safeStderr
 			if msg == "" {
-				msg = RedactSecrets(fmt.Sprintf("%q exited with error: %v", opts.Binary, waitErr))
+				msg = RedactSecrets(fmt.Sprintf("%q exited with error: %v", opts.Binary, waitErr), envSecrets...)
 			}
-			sendEvent(ch, events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
+			sendEvent(ctx, ch, events.Error(NormalizeError(errors.New(msg), NormalizeErrorOptions{
 				Provider: string(opts.Provider),
 				Model:    opts.Model,
+				Secrets:  envSecrets,
 			})))
 			return
 		}
@@ -951,7 +1045,7 @@ func streamCLIProcess(ctx context.Context, opts CLIStreamOptions) <-chan StreamE
 			TtftMs:      ttftMs,
 			DurationMs:  events.Elapsed(),
 		}
-		sendEvent(ch, events.Done(finishReason, &usage, &timing))
+		sendEvent(ctx, ch, events.Done(finishReason, &usage, &timing))
 	}()
 
 	return ch

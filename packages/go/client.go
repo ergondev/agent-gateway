@@ -110,7 +110,9 @@ func (c *Client) ResolveAdapter(req InferenceRequest) (GatewayAdapter, error) {
 		return nil, err
 	}
 
-	if strings.EqualFold(strings.TrimSpace(string(req.AuthMode)), "oauth") {
+	normalizedAuthMode := strings.ToLower(strings.TrimSpace(string(req.AuthMode)))
+	if normalizedAuthMode == "oauth" || normalizedAuthMode == "oauth2" ||
+		strings.HasPrefix(normalizedAuthMode, "oauth_") || strings.HasPrefix(normalizedAuthMode, "oauth-") {
 		if err := AssertDirectHTTPAllowed(OAuthGuardInput{
 			Provider:                   string(req.Provider),
 			Model:                      req.Model,

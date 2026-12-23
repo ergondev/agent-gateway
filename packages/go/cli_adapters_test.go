@@ -50,6 +50,20 @@ func TestHelperProcess(t *testing.T) {
 		fmt.Println(strings.Repeat("A", 10_000))
 	case "hang":
 		time.Sleep(30 * time.Second)
+	case "stderr-secret":
+		_, _ = os.Stderr.WriteString("upstream rejected key=" + os.Getenv("CUSTOM_SECRET_ENV") + "\n")
+		os.Exit(1)
+	case "turn-failed-secret":
+		fmt.Printf(`{"type":"turn.failed","error":{"message":"bad cred %s"}}`+"\n", os.Getenv("CUSTOM_SECRET_ENV"))
+	case "result-error-secret":
+		fmt.Printf(`{"type":"result","is_error":true,"result":"denied for %s"}`+"\n", os.Getenv("CUSTOM_SECRET_ENV"))
+	case "error-event-secret":
+		fmt.Printf(`{"type":"error","message":"failed with %s"}`+"\n", os.Getenv("CUSTOM_SECRET_ENV"))
+	case "flood-deltas":
+		for i := 0; i < 500; i++ {
+			fmt.Printf(`{"type":"text_delta","delta":"chunk-%d"}`+"\n", i)
+		}
+		time.Sleep(5 * time.Second)
 	}
 	os.Exit(0)
 }

@@ -18,7 +18,10 @@ var OAuthTokenPrefixes = []string{
 	"oauth2_",
 	"gho_",
 	"ghu_",
+	"ghs_",
+	"ghr_",
 	"aisg_",
+	"1//",
 }
 
 // OAuthGuardInput contains all credential and transport fields inspected by AssertDirectHTTPAllowed.
@@ -26,6 +29,7 @@ type OAuthGuardInput struct {
 	Provider                   string            `json:"provider"`
 	Model                      string            `json:"model,omitempty"`
 	AuthMode                   string            `json:"authMode,omitempty"`
+	AuthModes                  []string          `json:"authModes,omitempty"`
 	CredentialType             string            `json:"credentialType,omitempty"`
 	CredentialTypes            []string          `json:"credentialTypes,omitempty"`
 	APIKey                     string            `json:"apiKey,omitempty"`
@@ -35,9 +39,73 @@ type OAuthGuardInput struct {
 }
 
 var (
-	reBearerPrefix  = regexp.MustCompile(`(?i)^bearer\s+`)
-	reTokenSegments = regexp.MustCompile(`[;\s,&=#?]+`)
+	reBearerPrefix      = regexp.MustCompile(`(?i)^bearer\s+`)
+	reBasicAuthExact    = regexp.MustCompile(`(?i)^basic\s+([A-Za-z0-9+/=_-]{4,})$`)
+	reBasicAuthEmbedded = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])basic[\s:]+([A-Za-z0-9+/=_-]{4,})`)
+	reTokenSegments     = regexp.MustCompile(`[^A-Za-z0-9._~+-]+`)
 )
+
+func isASCIIAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func isTokenBodyChar(b byte) bool {
+	return isASCIIAlphaNum(b) || b == '_' || b == '-' || b == '.'
+}
+
+func fromHexChar(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// bestEffortPercentDecode decodes valid %XX sequences while preserving malformed escapes like %zz.
+func bestEffortPercentDecode(s string) string {
+	if !strings.ContainsRune(s, '%') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHexChar(s[i+1])
+			lo, ok2 := fromHexChar(s[i+2])
+			if ok1 && ok2 {
+				b.WriteByte((hi << 4) | lo)
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func decodeBase64Flexible(encoded string) (string, bool) {
+	trimmed := strings.TrimSpace(encoded)
+	if len(trimmed) < 4 {
+		return "", false
+	}
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	for _, enc := range encodings {
+		if decoded, err := enc.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+			return string(decoded), true
+		}
+	}
+	return "", false
+}
 
 func stripBearerPrefix(value string) string {
 	trimmed := strings.TrimSpace(value)
@@ -45,6 +113,33 @@ func stripBearerPrefix(value string) string {
 		return strings.TrimSpace(reBearerPrefix.ReplaceAllString(trimmed, ""))
 	}
 	return trimmed
+}
+
+func hasOAuthPrefixAtBoundary(value string) bool {
+	lower := strings.ToLower(value)
+	for _, prefix := range OAuthTokenPrefixes {
+		offset := 0
+		for {
+			idx := strings.Index(lower[offset:], prefix)
+			if idx < 0 {
+				break
+			}
+			pos := offset + idx
+			boundaryBefore := pos == 0 || !isASCIIAlphaNum(lower[pos-1])
+			if boundaryBefore {
+				after := pos + len(prefix)
+				if prefix == "1//" {
+					if after < len(lower) && isTokenBodyChar(lower[after]) {
+						return true
+					}
+				} else {
+					return true
+				}
+			}
+			offset = pos + 1
+		}
+	}
+	return false
 }
 
 func decodeJWTPayload(token string) map[string]any {
@@ -67,18 +162,32 @@ func decodeJWTPayload(token string) map[string]any {
 	return parsed
 }
 
-// LooksLikeOAuthCredential reports whether rawValue matches a known OAuth token prefix or OAuth JWT shape.
+// LooksLikeOAuthCredential reports whether rawValue matches a known OAuth token prefix,
+// Basic-encoded OAuth credential, or OAuth JWT shape.
 func LooksLikeOAuthCredential(rawValue string) bool {
 	if rawValue == "" {
 		return false
 	}
-	token := stripBearerPrefix(rawValue)
+	trimmed := strings.TrimSpace(rawValue)
+	if m := reBasicAuthExact.FindStringSubmatch(trimmed); len(m) == 2 {
+		if decoded, ok := decodeBase64Flexible(m[1]); ok && containsEmbeddedOAuthToken(decoded, false) {
+			return true
+		}
+	}
+
+	token := stripBearerPrefix(trimmed)
 	if token == "" {
 		return false
 	}
 	lower := strings.ToLower(token)
 	for _, prefix := range OAuthTokenPrefixes {
 		if strings.HasPrefix(lower, prefix) {
+			if prefix == "1//" {
+				if len(lower) > len(prefix) && isTokenBodyChar(lower[len(prefix)]) {
+					return true
+				}
+				continue
+			}
 			return true
 		}
 	}
@@ -106,20 +215,50 @@ func LooksLikeOAuthCredential(rawValue string) bool {
 	return false
 }
 
-// ContainsEmbeddedOAuthToken checks rawValue and any delimiter-separated segments for OAuth tokens.
-func ContainsEmbeddedOAuthToken(rawValue string) bool {
+func containsEmbeddedOAuthToken(rawValue string, allowBasicDecode bool) bool {
 	if rawValue == "" {
 		return false
 	}
-	if LooksLikeOAuthCredential(rawValue) {
-		return true
+
+	candidates := []string{rawValue}
+	decoded1 := bestEffortPercentDecode(rawValue)
+	if decoded1 != rawValue {
+		candidates = append(candidates, decoded1)
+		decoded2 := bestEffortPercentDecode(decoded1)
+		if decoded2 != decoded1 {
+			candidates = append(candidates, decoded2)
+		}
 	}
-	for _, seg := range reTokenSegments.Split(rawValue, -1) {
-		if len(seg) >= 5 && LooksLikeOAuthCredential(seg) {
+
+	for _, candidate := range candidates {
+		if LooksLikeOAuthCredential(candidate) {
 			return true
+		}
+		if hasOAuthPrefixAtBoundary(candidate) {
+			return true
+		}
+		if allowBasicDecode {
+			for _, m := range reBasicAuthEmbedded.FindAllStringSubmatch(candidate, -1) {
+				if len(m) == 2 {
+					if decoded, ok := decodeBase64Flexible(m[1]); ok && containsEmbeddedOAuthToken(decoded, false) {
+						return true
+					}
+				}
+			}
+		}
+		for _, seg := range reTokenSegments.Split(candidate, -1) {
+			if len(seg) >= 5 && LooksLikeOAuthCredential(seg) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+// ContainsEmbeddedOAuthToken checks rawValue, percent-decoded variants, Basic auth payloads,
+// boundary-delimited prefixes, and token segments for OAuth tokens.
+func ContainsEmbeddedOAuthToken(rawValue string) bool {
+	return containsEmbeddedOAuthToken(rawValue, true)
 }
 
 func inspectURLForOAuth(rawURL string) string {
@@ -131,47 +270,102 @@ func inspectURLForOAuth(rawURL string) string {
 		if ContainsEmbeddedOAuthToken(rawURL) {
 			return "URL"
 		}
+		if err != nil {
+			return "malformed URL"
+		}
 		return ""
 	}
 	if parsed.User != nil {
 		user := parsed.User.Username()
 		pass, _ := parsed.User.Password()
-		if ContainsEmbeddedOAuthToken(user) || ContainsEmbeddedOAuthToken(pass) {
+		if ContainsEmbeddedOAuthToken(user) || ContainsEmbeddedOAuthToken(pass) || ContainsEmbeddedOAuthToken(parsed.User.String()) {
 			return "URL credentials"
 		}
 	}
-	for key, values := range parsed.Query() {
-		lowerKey := strings.ToLower(key)
-		if lowerKey == "access_token" || lowerKey == "oauth_token" || lowerKey == "id_token" {
-			return fmt.Sprintf("URL query parameter %q", key)
+	for _, pathCandidate := range []string{parsed.Path, parsed.RawPath, parsed.EscapedPath()} {
+		if pathCandidate == "" {
+			continue
 		}
-		for _, v := range values {
-			if ContainsEmbeddedOAuthToken(v) {
-				return fmt.Sprintf("URL query parameter %q", key)
+		if ContainsEmbeddedOAuthToken(pathCandidate) {
+			return "URL path"
+		}
+		for _, seg := range strings.Split(pathCandidate, "/") {
+			if seg != "" && ContainsEmbeddedOAuthToken(seg) {
+				return "URL path"
 			}
 		}
 	}
-	if parsed.Fragment != "" && ContainsEmbeddedOAuthToken(parsed.Fragment) {
+	if parsed.RawQuery != "" {
+		if ContainsEmbeddedOAuthToken(parsed.RawQuery) {
+			return "URL query"
+		}
+		values, qErr := url.ParseQuery(parsed.RawQuery)
+		for key, vals := range values {
+			lowerKey := strings.ToLower(strings.TrimSpace(key))
+			if lowerKey == "access_token" || lowerKey == "oauth_token" || lowerKey == "id_token" || ContainsEmbeddedOAuthToken(key) {
+				return fmt.Sprintf("URL query parameter %q", key)
+			}
+			for _, v := range vals {
+				if ContainsEmbeddedOAuthToken(v) {
+					return fmt.Sprintf("URL query parameter %q", key)
+				}
+			}
+		}
+		if qErr != nil {
+			return "malformed URL query"
+		}
+	}
+	if (parsed.Fragment != "" && ContainsEmbeddedOAuthToken(parsed.Fragment)) ||
+		(parsed.RawFragment != "" && ContainsEmbeddedOAuthToken(parsed.RawFragment)) {
 		return "URL fragment"
 	}
 	return ""
 }
 
+func isAllowedDirectHTTPAuthMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "api_key", "local":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedDirectHTTPCredentialType(credType string) bool {
+	switch strings.ToLower(strings.TrimSpace(credType)) {
+	case "api_key", "local", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // AssertDirectHTTPAllowed enforces the hard P0 OAuth guard for direct HTTP adapters.
-// It rejects OAuth authMode, OAuth credentialTypes, or OAuth tokens in API keys, headers, or URLs
-// unless UnsafeAllowOAuthDirectHTTP is explicitly set to true.
+// It rejects non-allowlisted authMode values, non-allowlisted credentialTypes, or OAuth tokens
+// in API keys, headers, or URLs unless UnsafeAllowOAuthDirectHTTP is explicitly set to true.
 func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 	if input.UnsafeAllowOAuthDirectHTTP {
 		return nil
 	}
 
-	if strings.EqualFold(strings.TrimSpace(input.AuthMode), "oauth") {
-		return NewGatewayClientError(
-			ErrorCodeOAuthDirectHTTPForbidden,
-			`Direct HTTP inference is forbidden for authMode "oauth". Use the official provider SDK or unmodified CLI adapter instead.`,
-			WithProvider(input.Provider),
-			WithModel(input.Model),
-		)
+	allAuthModes := make([]string, 0, 1+len(input.AuthModes))
+	if input.AuthMode != "" {
+		allAuthModes = append(allAuthModes, input.AuthMode)
+	}
+	allAuthModes = append(allAuthModes, input.AuthModes...)
+	for _, rawMode := range allAuthModes {
+		trimmed := strings.TrimSpace(rawMode)
+		if trimmed == "" {
+			continue
+		}
+		if !isAllowedDirectHTTPAuthMode(trimmed) {
+			return NewGatewayClientError(
+				ErrorCodeOAuthDirectHTTPForbidden,
+				fmt.Sprintf("Direct HTTP inference is forbidden for authMode %q. Use the official provider SDK or unmodified CLI adapter instead.", trimmed),
+				WithProvider(input.Provider),
+				WithModel(input.Model),
+			)
+		}
 	}
 
 	allCredTypes := make([]string, 0, 1+len(input.CredentialTypes))
@@ -180,11 +374,14 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 	}
 	allCredTypes = append(allCredTypes, input.CredentialTypes...)
 	for _, rawType := range allCredTypes {
-		normalized := strings.ToLower(strings.TrimSpace(rawType))
-		if normalized == "oauth" || normalized == "oauth2" {
+		trimmed := strings.TrimSpace(rawType)
+		if trimmed == "" {
+			continue
+		}
+		if !isAllowedDirectHTTPCredentialType(trimmed) {
 			return NewGatewayClientError(
 				ErrorCodeOAuthDirectHTTPForbidden,
-				"Direct HTTP inference is forbidden for OAuth credentials. Use the official provider SDK or unmodified CLI adapter instead.",
+				fmt.Sprintf("Direct HTTP inference is forbidden for credentialType %q. Use the official provider SDK or unmodified CLI adapter instead.", trimmed),
 				WithProvider(input.Provider),
 				WithModel(input.Model),
 			)
@@ -210,7 +407,7 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 	}
 
 	for headerName, headerValue := range input.Headers {
-		if ContainsEmbeddedOAuthToken(headerValue) {
+		if ContainsEmbeddedOAuthToken(headerName) || ContainsEmbeddedOAuthToken(headerValue) {
 			return NewGatewayClientError(
 				ErrorCodeOAuthDirectHTTPForbidden,
 				fmt.Sprintf("Detected an OAuth token in HTTP header %q. Direct HTTP calls with OAuth credentials are forbidden.", headerName),
