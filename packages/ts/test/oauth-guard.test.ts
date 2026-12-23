@@ -5,6 +5,7 @@ import {
   GatewayClientError,
   HttpApiAdapter,
   looksLikeOAuthCredential,
+  OAUTH_TOKEN_PREFIXES,
   type InferenceRequest,
 } from "../src/index.js";
 
@@ -167,5 +168,103 @@ describe("P0 OAuth direct HTTP guard", () => {
         unsafeAllowOAuthDirectHttp: true,
       }),
     ).not.toThrow();
+  });
+
+  it("detects ghs_, ghr_, 1// prefixes and auth.x.ai / securetoken.google.com JWT issuers", () => {
+    expect(OAUTH_TOKEN_PREFIXES).toContain("ghs_");
+    expect(OAUTH_TOKEN_PREFIXES).toContain("ghr_");
+    expect(OAUTH_TOKEN_PREFIXES).toContain("1//");
+
+    expect(looksLikeOAuthCredential("ghs_installToken12345")).toBe(true);
+    expect(looksLikeOAuthCredential("ghr_refreshToken12345")).toBe(true);
+    expect(looksLikeOAuthCredential("1//0gGoogleRefreshToken12345")).toBe(true);
+    expect(
+      looksLikeOAuthCredential(makeJwt({ iss: "https://auth.x.ai", sub: "u_123" })),
+    ).toBe(true);
+    expect(
+      looksLikeOAuthCredential(
+        makeJwt({ iss: "https://securetoken.google.com/my-project", sub: "u_456" }),
+      ),
+    ).toBe(true);
+
+    // Non-OAuth paid keys remain allowed
+    expect(looksLikeOAuthCredential("xai-paid-api-key-12345")).toBe(false);
+  });
+
+  it("enforces strict authMode/credentialType allowlists, snake_case aliases, and conflict rejection", () => {
+    // Allowlisted combinations pass
+    for (const [authMode, credentialType] of [
+      ["api_key", "api_key"],
+      ["local", "local"],
+      ["local", "none"],
+    ] as const) {
+      expect(() =>
+        assertDirectHttpAllowed({
+          provider: "openai",
+          authMode,
+          auth_mode: authMode,
+          credentialType,
+          credential_type: credentialType,
+          apiKey: "sk-proj-paid-key-12345",
+        }),
+      ).not.toThrow();
+    }
+
+    // Disallowed values and conflicts fail with oauth_direct_http_forbidden
+    const badInputs = [
+      { provider: "openai", authMode: "oauth2" },
+      { provider: "openai", auth_mode: "session" },
+      { provider: "openai", authMode: "" },
+      { provider: "openai", authMode: "api_key", auth_mode: "local" },
+      { provider: "openai", credentialType: "oauth_token" },
+      { provider: "openai", credential_type: "bearer" },
+      { provider: "openai", credentialType: "" },
+      { provider: "openai", credentialType: "api_key", credential_type: "local" },
+      { provider: "openai", credentialType: "api_key", credential_type: "oauth" },
+    ];
+
+    for (const input of badInputs) {
+      let caught: unknown;
+      try {
+        assertDirectHttpAllowed(input);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, JSON.stringify(input)).toBeInstanceOf(GatewayClientError);
+      expect((caught as GatewayClientError).code, JSON.stringify(input)).toBe(
+        "oauth_direct_http_forbidden",
+      );
+    }
+  });
+
+  it("rejects malformed baseUrl and URL fragments in assertDirectHttpAllowed", () => {
+    for (const badUrl of [
+      "not-a-valid-url",
+      "://missing-scheme",
+      "https://api.openai.com/v1#fragment",
+      "https://api.openai.com/v1#",
+    ]) {
+      let caught: unknown;
+      try {
+        assertDirectHttpAllowed({ provider: "openai", baseUrl: badUrl });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, badUrl).toBeInstanceOf(GatewayClientError);
+      expect((caught as GatewayClientError).code, badUrl).toBe("invalid_request");
+    }
+
+    // Fragment containing an OAuth token still raises oauth_direct_http_forbidden
+    let oauthFragErr: unknown;
+    try {
+      assertDirectHttpAllowed({
+        provider: "openai",
+        baseUrl: "https://api.openai.com/v1#ya29.secret_oauth_token",
+      });
+    } catch (err) {
+      oauthFragErr = err;
+    }
+    expect(oauthFragErr).toBeInstanceOf(GatewayClientError);
+    expect((oauthFragErr as GatewayClientError).code).toBe("oauth_direct_http_forbidden");
   });
 });

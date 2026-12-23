@@ -5,11 +5,17 @@ import {
 } from "node:child_process";
 import type {
   FinishReason,
+  InferenceRequest,
   ProviderId,
   ToolCall,
   UsageMetrics,
 } from "../contract.js";
-import { GatewayClientError, normalizeError, redactSecrets } from "../errors.js";
+import {
+  collectSecretsWithBareTokens,
+  GatewayClientError,
+  normalizeError,
+  redactSecrets,
+} from "../errors.js";
 import type { EventFactory, StreamEvent } from "../events.js";
 import type { ManagedAbortController } from "./abort.js";
 import { safeParseJson } from "./messages.js";
@@ -42,6 +48,70 @@ export interface CliStreamOptions {
 
 const DEFAULT_MAX_LINE_BYTES = 1_048_576;
 const DEFAULT_MAX_STDERR_BYTES = 65_536;
+
+export const ALLOWED_CLI_REASONING_EFFORTS = new Set([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "none",
+]);
+
+/**
+ * Validates CLI request arguments (`model`, `reasoningEffort`, `maxTokens`)
+ * to prevent flag injection or malformed numeric parameters.
+ */
+export function validateCliRequestArgs(request: InferenceRequest): {
+  readonly model: string;
+  readonly reasoningEffort?: string;
+  readonly maxTokens?: number;
+} {
+  const model = request.model.trim();
+  if (!model || model.startsWith("-") || /[\r\n\0]/.test(model)) {
+    throw new GatewayClientError(
+      "invalid_request",
+      "InferenceRequest.model must not start with '-' or contain control characters",
+      { provider: request.provider, model: request.model },
+    );
+  }
+
+  let validatedEffort: string | undefined;
+  if (request.reasoningEffort !== undefined) {
+    if (
+      typeof request.reasoningEffort !== "string" ||
+      !ALLOWED_CLI_REASONING_EFFORTS.has(request.reasoningEffort)
+    ) {
+      throw new GatewayClientError(
+        "invalid_request",
+        `InferenceRequest.reasoningEffort must be one of: low, medium, high, xhigh, none`,
+        { provider: request.provider, model: request.model },
+      );
+    }
+    validatedEffort = request.reasoningEffort;
+  }
+
+  let validatedMaxTokens: number | undefined;
+  if (request.maxTokens !== undefined) {
+    if (
+      typeof request.maxTokens !== "number" ||
+      !Number.isSafeInteger(request.maxTokens) ||
+      request.maxTokens <= 0
+    ) {
+      throw new GatewayClientError(
+        "invalid_request",
+        "InferenceRequest.maxTokens must be a positive integer",
+        { provider: request.provider, model: request.model },
+      );
+    }
+    validatedMaxTokens = request.maxTokens;
+  }
+
+  return {
+    model,
+    reasoningEffort: validatedEffort,
+    maxTokens: validatedMaxTokens,
+  };
+}
 
 const SAFE_BASE_ENV_KEYS = new Set([
   "PATH",
@@ -168,6 +238,7 @@ export async function* streamCliProcess(
     managedAbort,
   } = opts;
   const spawnImpl: SpawnFn = opts.spawn ?? ((cmd, args, options) => nodeSpawn(cmd, [...args], options));
+  const envSecrets = env ? collectSecretsWithBareTokens(Object.values(env)) : [];
 
   if (managedAbort.signal.aborted) {
     yield events.error(managedAbort.toError(provider, model));
@@ -200,6 +271,7 @@ export async function* streamCliProcess(
         "provider_unavailable",
         redactSecrets(
           `Failed to spawn "${binary}": ${error instanceof Error ? error.message : String(error)}`,
+          envSecrets,
         ),
         { provider, model },
       ),
@@ -419,7 +491,7 @@ export async function* streamCliProcess(
             ? json["error"]
             : `${binary} CLI emitted an error event`;
       emittedError = true;
-      yield events.error(normalizeError(new Error(msg), { provider, model }));
+      yield events.error(normalizeError(new Error(msg), { provider, model, secrets: envSecrets }));
       return true;
     }
 
@@ -543,7 +615,7 @@ export async function* streamCliProcess(
       yield events.error(
         new GatewayClientError(
           "provider_unavailable",
-          redactSecrets(`Failed to run "${binary}" CLI: ${spawnError.message}`),
+          redactSecrets(`Failed to run "${binary}" CLI: ${spawnError.message}`, envSecrets),
           { provider, model },
         ),
       );
@@ -555,14 +627,14 @@ export async function* streamCliProcess(
     }
 
     if (exitResult.code !== 0) {
-      const stderrText = redactSecrets(stderrChunks.join("").trim());
+      const stderrText = redactSecrets(stderrChunks.join("").trim(), envSecrets);
       yield events.error(
         normalizeError(
           new Error(
             stderrText ||
               `"${binary}" exited with code ${exitResult.code ?? "null"} (signal: ${exitResult.signal ?? "none"})`,
           ),
-          { provider, model },
+          { provider, model, secrets: envSecrets },
         ),
       );
       return;
@@ -582,7 +654,7 @@ export async function* streamCliProcess(
       yield events.error(managedAbort.toError(provider, model));
       return;
     }
-    yield events.error(normalizeError(err, { provider, model }));
+    yield events.error(normalizeError(err, { provider, model, secrets: envSecrets }));
   } finally {
     if (killTimer !== undefined) {
       clearTimeout(killTimer);

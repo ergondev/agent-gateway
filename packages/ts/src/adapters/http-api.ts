@@ -10,7 +10,9 @@ import type {
 } from "../contract.js";
 import {
   classifyHttpStatus,
+  collectSecretsWithBareTokens,
   GatewayClientError,
+  type GatewayErrorCode,
   normalizeError,
   redactSecrets,
 } from "../errors.js";
@@ -38,7 +40,7 @@ export interface HttpProviderEndpointConfig {
   readonly apiKey?: string;
   readonly dialect?: HttpProtocolDialect;
   readonly headers?: Readonly<Record<string, string>>;
-  readonly credentialType?: "api_key" | "local" | "oauth";
+  readonly credentialType?: "api_key" | "local" | "none" | "oauth" | string;
   readonly anthropicVersion?: string;
 }
 
@@ -81,22 +83,252 @@ interface ResolvedEndpoint {
   readonly apiKey?: string;
   readonly headers: Record<string, string>;
   readonly credentialTypes: readonly (string | undefined)[];
+  readonly overrideAuthModes: readonly (string | undefined)[];
   readonly anthropicVersion: string;
 }
 
 const DEFAULT_MAX_ERROR_BODY_BYTES = 8_192;
-const BLOCKED_METADATA_HOSTS = new Set([
-  "169.254.169.254",
-  "169.254.170.2",
-  "fd00:ec2::254",
-  "[fd00:ec2::254]",
+const BLOCKED_METADATA_DOMAINS = new Set([
+  "metadata",
+  "instance-data",
+  "instance-data.ec2.internal",
   "metadata.google.internal",
   "metadata.goog",
 ]);
 
+function parseIpv4Part(part: string): number | undefined {
+  if (!part) {
+    return undefined;
+  }
+  if (/^0[xX][0-9a-fA-F]+$/.test(part)) {
+    const val = Number.parseInt(part.slice(2), 16);
+    return Number.isSafeInteger(val) && val >= 0 ? val : undefined;
+  }
+  if (/^0[0-7]+$/.test(part)) {
+    const val = Number.parseInt(part.slice(1), 8);
+    return Number.isSafeInteger(val) && val >= 0 ? val : undefined;
+  }
+  if (/^(?:0|[1-9][0-9]*)$/.test(part)) {
+    const val = Number.parseInt(part, 10);
+    return Number.isSafeInteger(val) && val >= 0 ? val : undefined;
+  }
+  return undefined;
+}
+
+function parseIpv4Loose(host: string): readonly [number, number, number, number] | undefined {
+  const parts = host.split(".");
+  if (parts.length < 1 || parts.length > 4) {
+    return undefined;
+  }
+  const nums: number[] = [];
+  for (const part of parts) {
+    const parsed = parseIpv4Part(part);
+    if (parsed === undefined) {
+      return undefined;
+    }
+    nums.push(parsed);
+  }
+  if (nums.length === 1) {
+    const n = nums[0]!;
+    if (n > 0xffffffff) return undefined;
+    return [(n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+  }
+  if (nums.length === 2) {
+    const [a, b] = nums as [number, number];
+    if (a > 0xff || b > 0xffffff) return undefined;
+    return [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff];
+  }
+  if (nums.length === 3) {
+    const [a, b, c] = nums as [number, number, number];
+    if (a > 0xff || b > 0xff || c > 0xffff) return undefined;
+    return [a, b, (c >>> 8) & 0xff, c & 0xff];
+  }
+  const [a, b, c, d] = nums as [number, number, number, number];
+  if (a > 0xff || b > 0xff || c > 0xff || d > 0xff) return undefined;
+  return [a, b, c, d];
+}
+
+function isBlockedMetadataIpv4(octets: readonly [number, number, number, number]): boolean {
+  const [a, b, c, d] = octets;
+  // 169.254.0.0/16: AWS/GCP/Azure IMDS (169.254.169.254), ECS (169.254.170.2), EKS Pod Identity (169.254.170.23), link-local
+  if (a === 169 && b === 254) {
+    return true;
+  }
+  // Alibaba Cloud metadata
+  if (a === 100 && b === 100 && c === 100 && d === 200) {
+    return true;
+  }
+  // Oracle Cloud metadata
+  if (a === 192 && b === 0 && c === 0 && d === 192) {
+    return true;
+  }
+  return false;
+}
+
+function parseIpv6(rawHost: string): readonly number[] | undefined {
+  let host = rawHost;
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  const zoneIdx = host.indexOf("%");
+  if (zoneIdx !== -1) {
+    host = host.slice(0, zoneIdx);
+  }
+  if (!host.includes(":")) {
+    return undefined;
+  }
+
+  let tailGroups: number[] = [];
+  const lastColon = host.lastIndexOf(":");
+  const lastPart = host.slice(lastColon + 1);
+  if (lastPart.includes(".")) {
+    const v4 = parseIpv4Loose(lastPart);
+    if (!v4) {
+      return undefined;
+    }
+    tailGroups = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
+    host = host.slice(0, lastColon);
+    if (host.endsWith(":")) {
+      host += ":";
+    }
+  }
+
+  const targetTotal = 8 - tailGroups.length;
+  const doubleColonParts = host.split("::");
+  if (doubleColonParts.length > 2) {
+    return undefined;
+  }
+
+  const parseSide = (side: string): number[] | undefined => {
+    if (!side) return [];
+    const segs = side.split(":");
+    const out: number[] = [];
+    for (const seg of segs) {
+      if (!/^[0-9a-fA-F]{1,4}$/.test(seg)) {
+        return undefined;
+      }
+      out.push(Number.parseInt(seg, 16));
+    }
+    return out;
+  };
+
+  if (doubleColonParts.length === 1) {
+    const groups = parseSide(doubleColonParts[0]!);
+    if (!groups || groups.length !== targetTotal) {
+      return undefined;
+    }
+    return [...groups, ...tailGroups];
+  }
+
+  const left = parseSide(doubleColonParts[0]!);
+  const right = parseSide(doubleColonParts[1]!);
+  if (!left || !right) {
+    return undefined;
+  }
+  const missing = targetTotal - (left.length + right.length);
+  if (missing < 1) {
+    return undefined;
+  }
+  return [...left, ...new Array<number>(missing).fill(0), ...right, ...tailGroups];
+}
+
+function isBlockedMetadataIpv6(groups: readonly number[]): boolean {
+  if (groups.length !== 8) {
+    return false;
+  }
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+    number,
+  ];
+  const tailIpv4: readonly [number, number, number, number] = [
+    (g6 >>> 8) & 0xff,
+    g6 & 0xff,
+    (g7 >>> 8) & 0xff,
+    g7 & 0xff,
+  ];
+
+  // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+    return isBlockedMetadataIpv4(tailIpv4);
+  }
+  // IPv4-translated IPv6 (::ffff:0:a.b.c.d)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) {
+    return isBlockedMetadataIpv4(tailIpv4);
+  }
+  // NAT64 well-known prefix (64:ff9b::/96)
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    return true;
+  }
+  // Deprecated IPv4-compatible IPv6 (::a.b.c.d), excluding :: and ::1
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) {
+    const isUnspecifiedOrLoopback = g6 === 0 && (g7 === 0 || g7 === 1);
+    if (!isUnspecifiedOrLoopback && isBlockedMetadataIpv4(tailIpv4)) {
+      return true;
+    }
+  }
+  // Link-local IPv6 (fe80::/10)
+  if ((g0 & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+  if (
+    g0 === 0xfd00 &&
+    g1 === 0x0ec2 &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0 &&
+    g6 === 0 &&
+    g7 === 0x0254
+  ) {
+    return true;
+  }
+  // Cloud IPv6 metadata (fd20:ce::254)
+  if (
+    g0 === 0xfd20 &&
+    g1 === 0x00ce &&
+    g2 === 0 &&
+    g3 === 0 &&
+    g4 === 0 &&
+    g5 === 0 &&
+    g6 === 0 &&
+    g7 === 0x0254
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isBlockedMetadataHost(rawHostname: string): boolean {
+  const trimmed = rawHostname.trim();
+  if (!trimmed) {
+    return false;
+  }
+  const normalized = trimmed.replace(/\.+$/, "").toLowerCase();
+  const ipv6 = parseIpv6(normalized);
+  if (ipv6) {
+    return isBlockedMetadataIpv6(ipv6);
+  }
+  const ipv4 = parseIpv4Loose(normalized);
+  if (ipv4) {
+    return isBlockedMetadataIpv4(ipv4);
+  }
+  return (
+    BLOCKED_METADATA_DOMAINS.has(normalized) ||
+    normalized.endsWith(".metadata.google.internal") ||
+    normalized.endsWith(".metadata.goog") ||
+    normalized.endsWith(".instance-data.ec2.internal")
+  );
+}
+
 function parseAndValidateBaseUrl(
   rawUrl: string,
-  isPerRequestOverride: boolean,
   provider: ProviderId,
   model: string,
 ): URL {
@@ -117,14 +349,62 @@ function parseAndValidateBaseUrl(
       { provider, model },
     );
   }
-  if (isPerRequestOverride && BLOCKED_METADATA_HOSTS.has(parsed.hostname.toLowerCase())) {
+  if (parsed.hash.length > 0 || rawUrl.includes("#")) {
     throw new GatewayClientError(
       "invalid_request",
-      `Blocked metadata host in per-request baseUrl for provider "${provider}"`,
+      `HTTP baseUrl for provider "${provider}" must not contain a URL fragment`,
+      { provider, model },
+    );
+  }
+  if (!parsed.hostname) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `HTTP baseUrl for provider "${provider}" is missing a host`,
+      { provider, model },
+    );
+  }
+  if (isBlockedMetadataHost(parsed.hostname)) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Blocked metadata host in baseUrl for provider "${provider}"`,
       { provider, model },
     );
   }
   return parsed;
+}
+
+function extractOptString(
+  record: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+  provider: ProviderId,
+  model: string,
+  errorCode: GatewayErrorCode,
+): string | undefined {
+  if (!record || !(key in record)) {
+    return undefined;
+  }
+  const val = record[key];
+  if (val === undefined || val === null) {
+    return undefined;
+  }
+  if (typeof val !== "string") {
+    throw new GatewayClientError(
+      errorCode,
+      `adapterOptions.${key} must be a string`,
+      { provider, model },
+    );
+  }
+  return val;
+}
+
+function hasHeaderCaseInsensitive(headers: Readonly<Record<string, string>>, target: string): boolean {
+  const lowerTarget = target.toLowerCase();
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerTarget) {
+      return true;
+    }
+  }
+  return false;
 }
 
 async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
@@ -266,14 +546,47 @@ export class HttpApiAdapter implements GatewayAdapter {
   }
 
   private resolveEndpoint(request: InferenceRequest): ResolvedEndpoint {
+    if (!HTTP_SUPPORTED_PROVIDERS.includes(request.provider)) {
+      throw new GatewayClientError(
+        "provider_unavailable",
+        `HttpApiAdapter does not support provider "${request.provider}"`,
+        { provider: request.provider, model: request.model },
+      );
+    }
+
     const providerCfg = this.options.providers?.[request.provider];
     const defaults = DEFAULT_ENDPOINTS[request.provider];
     const adapterOpts = request.adapterOptions ?? {};
 
     const configuredBaseUrl =
       providerCfg?.baseUrl ?? this.options.defaultBaseUrl ?? defaults?.baseUrl;
-    const requestedBaseUrl =
-      typeof adapterOpts["baseUrl"] === "string" ? adapterOpts["baseUrl"] : undefined;
+
+    const reqBaseUrlCamel = extractOptString(
+      adapterOpts,
+      "baseUrl",
+      request.provider,
+      request.model,
+      "invalid_request",
+    );
+    const reqBaseUrlSnake = extractOptString(
+      adapterOpts,
+      "base_url",
+      request.provider,
+      request.model,
+      "invalid_request",
+    );
+    if (
+      reqBaseUrlCamel !== undefined &&
+      reqBaseUrlSnake !== undefined &&
+      reqBaseUrlCamel !== reqBaseUrlSnake
+    ) {
+      throw new GatewayClientError(
+        "invalid_request",
+        "Conflicting adapterOptions.baseUrl and adapterOptions.base_url values",
+        { provider: request.provider, model: request.model },
+      );
+    }
+    const requestedBaseUrl = reqBaseUrlCamel ?? reqBaseUrlSnake;
 
     if (requestedBaseUrl !== undefined && !this.options.allowPerRequestBaseUrl) {
       throw new GatewayClientError(
@@ -292,53 +605,157 @@ export class HttpApiAdapter implements GatewayAdapter {
       );
     }
 
-    const parsedTarget = parseAndValidateBaseUrl(
-      baseUrl,
-      requestedBaseUrl !== undefined,
-      request.provider,
-      request.model,
-    );
+    const parsedTarget = parseAndValidateBaseUrl(baseUrl, request.provider, request.model);
 
     const dialect: HttpProtocolDialect =
       providerCfg?.dialect ?? this.options.defaultDialect ?? defaults?.dialect ?? "openai";
 
-    const requestedApiKey =
-      typeof adapterOpts["apiKey"] === "string" ? adapterOpts["apiKey"] : undefined;
-    let configuredApiKey = providerCfg?.apiKey ?? this.options.defaultApiKey;
+    const reqApiKeyCamel = extractOptString(
+      adapterOpts,
+      "apiKey",
+      request.provider,
+      request.model,
+      "invalid_request",
+    );
+    const reqApiKeySnake = extractOptString(
+      adapterOpts,
+      "api_key",
+      request.provider,
+      request.model,
+      "invalid_request",
+    );
+    if (
+      reqApiKeyCamel !== undefined &&
+      reqApiKeySnake !== undefined &&
+      reqApiKeyCamel !== reqApiKeySnake
+    ) {
+      throw new GatewayClientError(
+        "invalid_request",
+        "Conflicting adapterOptions.apiKey and adapterOptions.api_key values",
+        { provider: request.provider, model: request.model },
+      );
+    }
+    const requestedApiKey = reqApiKeyCamel ?? reqApiKeySnake;
 
-    // Never forward a configured API key to a different origin via per-request baseUrl override.
-    if (requestedBaseUrl !== undefined && configuredBaseUrl && requestedApiKey === undefined) {
-      try {
-        const parsedConfigured = new URL(configuredBaseUrl);
-        if (parsedConfigured.origin !== parsedTarget.origin) {
-          configuredApiKey = undefined;
+    // When a per-request baseUrl override targets a different origin (or no configured baseUrl
+    // exists), drop ALL configured headers and configured/default API keys even if the request
+    // supplies its own apiKey.
+    const originAnchorBaseUrl =
+      providerCfg?.baseUrl ??
+      this.options.defaultBaseUrl ??
+      (providerCfg !== undefined ? defaults?.baseUrl : undefined);
+    let isCrossOriginOverride = false;
+    if (requestedBaseUrl !== undefined) {
+      if (!originAnchorBaseUrl) {
+        isCrossOriginOverride = true;
+      } else {
+        try {
+          const parsedConfigured = new URL(originAnchorBaseUrl);
+          if (parsedConfigured.origin !== parsedTarget.origin) {
+            isCrossOriginOverride = true;
+          }
+        } catch {
+          isCrossOriginOverride = true;
         }
-      } catch {
-        configuredApiKey = undefined;
+      }
+    }
+
+    // Never send defaultApiKey to an arbitrary unconfigured vendor.
+    let configuredApiKey: string | undefined;
+    if (!isCrossOriginOverride) {
+      if (providerCfg?.apiKey !== undefined) {
+        configuredApiKey = providerCfg.apiKey;
+      } else if (this.options.defaultApiKey !== undefined) {
+        if (this.options.defaultBaseUrl !== undefined) {
+          try {
+            const parsedDefault = new URL(this.options.defaultBaseUrl);
+            if (parsedDefault.origin === parsedTarget.origin) {
+              configuredApiKey = this.options.defaultApiKey;
+            }
+          } catch {
+            configuredApiKey = undefined;
+          }
+        } else if (providerCfg !== undefined) {
+          configuredApiKey = this.options.defaultApiKey;
+        }
       }
     }
 
     const apiKey = requestedApiKey ?? configuredApiKey;
 
-    const headers: Record<string, string> = {
-      ...this.options.defaultHeaders,
-      ...providerCfg?.headers,
-      ...(typeof adapterOpts["headers"] === "object" && adapterOpts["headers"] !== null
-        ? (adapterOpts["headers"] as Record<string, string>)
-        : {}),
-    };
+    const perRequestHeaders: Record<string, string> = {};
+    if (typeof adapterOpts["headers"] === "object" && adapterOpts["headers"] !== null) {
+      for (const [k, v] of Object.entries(adapterOpts["headers"] as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          perRequestHeaders[k] = v;
+        }
+      }
+    }
 
-    const requestCredentialType =
-      typeof adapterOpts["credentialType"] === "string"
-        ? adapterOpts["credentialType"]
-        : undefined;
+    const headers: Record<string, string> = isCrossOriginOverride
+      ? { ...perRequestHeaders }
+      : {
+          ...this.options.defaultHeaders,
+          ...providerCfg?.headers,
+          ...perRequestHeaders,
+        };
+
+    const reqCredentialTypeCamel = extractOptString(
+      adapterOpts,
+      "credentialType",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const reqCredentialTypeSnake = extractOptString(
+      adapterOpts,
+      "credential_type",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const providerCredentialTypeSnake = extractOptString(
+      providerCfg as unknown as Readonly<Record<string, unknown>> | undefined,
+      "credential_type",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+
+    const reqAuthModeCamel = extractOptString(
+      adapterOpts,
+      "authMode",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const reqAuthModeSnake = extractOptString(
+      adapterOpts,
+      "auth_mode",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
+    const requestAuthModeSnake = extractOptString(
+      request as unknown as Readonly<Record<string, unknown>>,
+      "auth_mode",
+      request.provider,
+      request.model,
+      "oauth_direct_http_forbidden",
+    );
 
     return {
       baseUrl: trimTrailingSlash(baseUrl),
       dialect,
       apiKey,
       headers,
-      credentialTypes: [providerCfg?.credentialType, requestCredentialType],
+      credentialTypes: [
+        providerCfg?.credentialType,
+        providerCredentialTypeSnake,
+        reqCredentialTypeCamel,
+        reqCredentialTypeSnake,
+      ],
+      overrideAuthModes: [requestAuthModeSnake, reqAuthModeCamel, reqAuthModeSnake],
       anthropicVersion: providerCfg?.anthropicVersion ?? "2023-06-01",
     };
   }
@@ -355,10 +772,10 @@ export class HttpApiAdapter implements GatewayAdapter {
     };
 
     if (endpoint.dialect === "anthropic") {
-      if (endpoint.apiKey && !headers["x-api-key"]) {
+      if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, "x-api-key")) {
         headers["x-api-key"] = endpoint.apiKey;
       }
-      if (!headers["anthropic-version"]) {
+      if (!hasHeaderCaseInsensitive(headers, "anthropic-version")) {
         headers["anthropic-version"] = endpoint.anthropicVersion;
       }
       const payload: Record<string, unknown> = {
@@ -393,7 +810,7 @@ export class HttpApiAdapter implements GatewayAdapter {
     }
 
     if (endpoint.dialect === "gemini") {
-      if (endpoint.apiKey && !headers["x-goog-api-key"]) {
+      if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, "x-goog-api-key")) {
         headers["x-goog-api-key"] = endpoint.apiKey;
       }
       const payload: Record<string, unknown> = {
@@ -438,7 +855,7 @@ export class HttpApiAdapter implements GatewayAdapter {
     }
 
     // OpenAI-compatible dialect
-    if (endpoint.apiKey && !headers["authorization"] && !headers["Authorization"]) {
+    if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, "authorization")) {
       headers["authorization"] = `Bearer ${endpoint.apiKey}`;
     }
 
@@ -518,13 +935,17 @@ export class HttpApiAdapter implements GatewayAdapter {
 
     try {
       const endpoint = this.resolveEndpoint(request);
-      secretsToRedact = [endpoint.apiKey, ...Object.values(endpoint.headers)];
+      secretsToRedact = collectSecretsWithBareTokens([
+        endpoint.apiKey,
+        ...Object.values(endpoint.headers),
+      ]);
 
       // Hard P0 OAuth guard: runs BEFORE any network I/O.
       assertDirectHttpAllowed({
         provider: request.provider,
         model: request.model,
         authMode: request.authMode as string | undefined,
+        authModes: endpoint.overrideAuthModes,
         credentialTypes: endpoint.credentialTypes,
         apiKey: endpoint.apiKey,
         baseUrl: endpoint.baseUrl,
@@ -599,7 +1020,7 @@ export class HttpApiAdapter implements GatewayAdapter {
       if (!response.ok) {
         const maxErrorBytes = this.options.maxErrorBodyBytes ?? DEFAULT_MAX_ERROR_BODY_BYTES;
         const rawBody = await readBoundedText(response, maxErrorBytes);
-        const errorBody = redactSecrets(rawBody.slice(0, 500), secretsToRedact);
+        const errorBody = redactSecrets(rawBody, secretsToRedact).slice(0, 500);
         const code = classifyHttpStatus(response.status);
         yield events.error(
           new GatewayClientError(
@@ -744,6 +1165,7 @@ export class HttpApiAdapter implements GatewayAdapter {
               normalizeError(new Error(msg), {
                 provider: request.provider,
                 model: request.model,
+                secrets: secretsToRedact,
               }),
             );
             return;

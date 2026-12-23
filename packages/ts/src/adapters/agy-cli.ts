@@ -5,10 +5,13 @@ import type {
   InferenceRequest,
   ProviderId,
 } from "../contract.js";
-import { GatewayClientError } from "../errors.js";
 import { createEventFactory, type StreamEvent } from "../events.js";
 import { createRequestAbortController } from "../internal/abort.js";
-import { streamCliProcess, type SpawnFn } from "../internal/cli-process.js";
+import {
+  streamCliProcess,
+  validateCliRequestArgs,
+  type SpawnFn,
+} from "../internal/cli-process.js";
 import {
   buildSinglePrompt,
   validateInferenceRequest,
@@ -53,14 +56,7 @@ export class AgyCliAdapter implements GatewayAdapter {
   }
 
   buildArgs(request: InferenceRequest): readonly string[] {
-    const model = request.model.trim();
-    if (model.startsWith("-") || /[\r\n\0]/.test(model)) {
-      throw new GatewayClientError(
-        "invalid_request",
-        "InferenceRequest.model must not start with '-' or contain control characters",
-        { provider: request.provider, model: request.model },
-      );
-    }
+    const { model, reasoningEffort, maxTokens } = validateCliRequestArgs(request);
     const args: string[] = [
       ...(this.options.extraArgs ?? []),
       "--model",
@@ -68,11 +64,11 @@ export class AgyCliAdapter implements GatewayAdapter {
       "--output-format",
       "stream-json",
     ];
-    if (request.reasoningEffort) {
-      args.push("--thought-level", request.reasoningEffort);
+    if (reasoningEffort !== undefined) {
+      args.push("--thought-level", reasoningEffort);
     }
-    if (request.maxTokens !== undefined) {
-      args.push("--max-tokens", String(request.maxTokens));
+    if (maxTokens !== undefined) {
+      args.push("--max-tokens", String(maxTokens));
     }
     return args;
   }

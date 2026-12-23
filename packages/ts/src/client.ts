@@ -220,11 +220,20 @@ export function createAgentGatewayClient(
     validateInferenceRequest(request);
 
     const rawAuthMode = request.authMode as string | undefined;
-    if (rawAuthMode === "oauth") {
+    const rawAuthModeSnake = (request as unknown as Readonly<Record<string, unknown>>)["auth_mode"];
+    const standardAuthModes = new Set(["sdk", "cli", "api_key", "local"]);
+    if (
+      (rawAuthMode !== undefined &&
+        (typeof rawAuthMode !== "string" || !standardAuthModes.has(rawAuthMode.trim().toLowerCase()))) ||
+      (rawAuthModeSnake !== undefined &&
+        (typeof rawAuthModeSnake !== "string" ||
+          !standardAuthModes.has(rawAuthModeSnake.trim().toLowerCase())))
+    ) {
       assertDirectHttpAllowed({
         provider: request.provider,
         model: request.model,
         authMode: rawAuthMode,
+        auth_mode: rawAuthModeSnake as string | undefined,
         unsafeAllowOAuthDirectHttp: config.http?.unsafeAllowOAuthDirectHttp,
       });
     }
