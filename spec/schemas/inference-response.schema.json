@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-gateway/spec/schemas/inference-response.schema.json",
+  "title": "InferenceResponse",
+  "description": "Normalised aggregated response produced by collecting a StreamEvent sequence.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "text",
+    "thinking",
+    "toolCalls",
+    "finishReason",
+    "usage",
+    "timing",
+    "provider",
+    "model"
+  ],
+  "properties": {
+    "text": {
+      "type": "string"
+    },
+    "thinking": {
+      "type": "string"
+    },
+    "toolCalls": {
+      "type": "array",
+      "items": {
+        "$ref": "./inference-request.schema.json#/$defs/ToolCall"
+      }
+    },
+    "finishReason": {
+      "$ref": "#/$defs/FinishReason"
+    },
+    "usage": {
+      "$ref": "./usage-metrics.schema.json"
+    },
+    "timing": {
+      "$ref": "#/$defs/TimingMetrics"
+    },
+    "provider": {
+      "$ref": "./inference-request.schema.json#/$defs/ProviderId"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    }
+  },
+  "$defs": {
+    "FinishReason": {
+      "type": "string",
+      "enum": [
+        "stop",
+        "length",
+        "tool_calls",
+        "content_filter",
+        "cancelled",
+        "error",
+        "unknown"
+      ]
+    },
+    "TimingMetrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["startedAtMs", "ttftMs", "durationMs"],
+      "properties": {
+        "startedAtMs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "ttftMs": {
+          "type": ["number", "null"],
+          "minimum": 0
+        },
+        "durationMs": {
+          "type": "number",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

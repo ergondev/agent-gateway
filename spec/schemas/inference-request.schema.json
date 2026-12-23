@@ -1,0 +1,257 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ergondev.github.io/agent-gateway/spec/schemas/inference-request.schema.json",
+  "title": "InferenceRequest",
+  "description": "Normalised cross-language inference request. Runtime cancellation handles (AbortSignal, Context, CancellationToken) are out-of-band and omitted from wire payloads.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["provider", "model"],
+  "anyOf": [
+    {
+      "required": ["prompt"],
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    {
+      "required": ["messages"],
+      "properties": {
+        "messages": {
+          "type": "array",
+          "minItems": 1
+        }
+      }
+    }
+  ],
+  "properties": {
+    "provider": {
+      "$ref": "#/$defs/ProviderId"
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "messages": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/InferenceMessage"
+      }
+    },
+    "prompt": {
+      "type": "string"
+    },
+    "system": {
+      "type": "string"
+    },
+    "tools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ToolDefinition"
+      }
+    },
+    "responseFormat": {
+      "$ref": "#/$defs/ResponseFormat"
+    },
+    "temperature": {
+      "type": "number"
+    },
+    "maxTokens": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reasoningEffort": {
+      "$ref": "#/$defs/ReasoningEffort"
+    },
+    "metadata": {
+      "$ref": "#/$defs/RequestMetadata"
+    },
+    "timeoutMs": {
+      "type": "number",
+      "exclusiveMinimum": 0
+    },
+    "authMode": {
+      "$ref": "#/$defs/AuthMode"
+    },
+    "adapterOptions": {
+      "type": "object",
+      "additionalProperties": true
+    }
+  },
+  "$defs": {
+    "ProviderId": {
+      "type": "string",
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "grok",
+        "openai",
+        "anthropic",
+        "gemini",
+        "xai",
+        "zai",
+        "opencode",
+        "subq",
+        "bedrock-mantle",
+        "local"
+      ]
+    },
+    "AuthMode": {
+      "type": "string",
+      "enum": ["sdk", "cli", "api_key", "local"]
+    },
+    "ReasoningEffort": {
+      "type": "string",
+      "enum": ["none", "minimal", "low", "medium", "high", "xhigh"]
+    },
+    "MessageRole": {
+      "type": "string",
+      "enum": ["system", "user", "assistant", "tool"]
+    },
+    "TextContentPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "text" },
+        "text": { "type": "string" }
+      }
+    },
+    "ImageUrlContentPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "url"],
+      "properties": {
+        "type": { "const": "image_url" },
+        "url": { "type": "string", "minLength": 1 },
+        "mimeType": { "type": "string", "minLength": 1 }
+      }
+    },
+    "ToolResultContentPart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "toolCallId", "content"],
+      "properties": {
+        "type": { "const": "tool_result" },
+        "toolCallId": { "type": "string", "minLength": 1 },
+        "content": { "type": "string" },
+        "isError": { "type": "boolean" }
+      }
+    },
+    "MessageContentPart": {
+      "oneOf": [
+        { "$ref": "#/$defs/TextContentPart" },
+        { "$ref": "#/$defs/ImageUrlContentPart" },
+        { "$ref": "#/$defs/ToolResultContentPart" }
+      ]
+    },
+    "ToolCall": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "argumentsJson"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "argumentsJson": { "type": "string" },
+        "arguments": {}
+      }
+    },
+    "InferenceMessage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "content"],
+      "properties": {
+        "role": { "$ref": "#/$defs/MessageRole" },
+        "content": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/MessageContentPart" }
+            }
+          ]
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "toolCallId": { "type": "string", "minLength": 1 },
+        "toolCalls": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ToolCall" }
+        }
+      }
+    },
+    "ToolDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "inputSchema"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "inputSchema": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "strict": { "type": "boolean" }
+      }
+    },
+    "ResponseFormat": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "text" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "json_object" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "jsonSchema"],
+          "properties": {
+            "type": { "const": "json_schema" },
+            "jsonSchema": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "schema"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "description": { "type": "string" },
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": true
+                },
+                "strict": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "RequestMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "project": { "type": "string" },
+        "issue": { "type": "string" },
+        "agent": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "tags": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    }
+  }
+}

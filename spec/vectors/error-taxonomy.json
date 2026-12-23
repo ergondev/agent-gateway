@@ -1,0 +1,261 @@
+{
+  "version": "1.0.0",
+  "description": "Golden error taxonomy, HTTP status classification, and P0 OAuth direct HTTP guard vectors.",
+  "retryableDefaults": {
+    "oauth_direct_http_forbidden": false,
+    "cancelled": false,
+    "timeout": true,
+    "rate_limited": true,
+    "overload": true,
+    "auth_failed": false,
+    "provider_unavailable": true,
+    "invalid_request": false,
+    "upstream_error": true
+  },
+  "httpStatusMappings": [
+    { "status": 400, "code": "invalid_request", "retryable": false },
+    { "status": 401, "code": "auth_failed", "retryable": false },
+    { "status": 403, "code": "auth_failed", "retryable": false },
+    { "status": 404, "code": "invalid_request", "retryable": false },
+    { "status": 408, "code": "timeout", "retryable": true },
+    { "status": 422, "code": "invalid_request", "retryable": false },
+    { "status": 429, "code": "rate_limited", "retryable": true },
+    { "status": 500, "code": "upstream_error", "retryable": true },
+    { "status": 502, "code": "upstream_error", "retryable": true },
+    { "status": 503, "code": "overload", "retryable": true },
+    { "status": 504, "code": "timeout", "retryable": true },
+    { "status": 529, "code": "overload", "retryable": true }
+  ],
+  "errorPayloadSamples": [
+    {
+      "name": "GatewayClientError",
+      "code": "oauth_direct_http_forbidden",
+      "message": "Direct HTTP inference is forbidden for authMode \"oauth\".",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "retryable": false
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "cancelled",
+      "message": "Request cancelled",
+      "provider": "agy",
+      "model": "gemini-3-pro",
+      "retryable": false
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "timeout",
+      "message": "Upstream request timed out",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "statusCode": 504,
+      "retryable": true
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "rate_limited",
+      "message": "Too many requests",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "statusCode": 429,
+      "retryable": true
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "overload",
+      "message": "Service temporarily overloaded",
+      "provider": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "statusCode": 529,
+      "retryable": true
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "auth_failed",
+      "message": "Invalid API key [REDACTED]",
+      "provider": "gemini",
+      "model": "gemini-2.5-pro",
+      "statusCode": 401,
+      "retryable": false
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "provider_unavailable",
+      "message": "No adapter registered for provider \"subq\" with authMode \"cli\"",
+      "provider": "subq",
+      "model": "default",
+      "retryable": true
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "invalid_request",
+      "message": "InferenceRequest requires either a non-empty prompt or messages array",
+      "provider": "openai",
+      "model": "gpt-4o-mini",
+      "statusCode": 400,
+      "retryable": false
+    },
+    {
+      "name": "GatewayClientError",
+      "code": "upstream_error",
+      "message": "Unexpected upstream HTTP 500",
+      "provider": "xai",
+      "model": "grok-3",
+      "statusCode": 500,
+      "retryable": true
+    }
+  ],
+  "oauthGuardCases": [
+    {
+      "id": "reject-aisg-oauth-pool-token",
+      "description": "Rejects aisg_ OAuth pool app tokens on direct HTTP before any network call.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "apiKey": "aisg_example_oauth_pool_token"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-auth-mode-oauth",
+      "description": "Rejects authMode oauth even when a paid API key is configured.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "oauth",
+        "apiKey": "sk-proj-paid-openai-key"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-provider-request-credential-type-conflict",
+      "description": "Rejects when provider config declares oauth even if request overrides credentialType to api_key.",
+      "input": {
+        "provider": "xai",
+        "model": "grok-3",
+        "authMode": "api_key",
+        "credentialType": "api_key",
+        "credentialTypes": ["oauth", "api_key"],
+        "apiKey": "opaque-token-value"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-apikey",
+      "description": "Rejects Anthropic OAuth access token prefix in apiKey.",
+      "input": {
+        "provider": "anthropic",
+        "model": "claude-sonnet-4-5",
+        "authMode": "api_key",
+        "apiKey": "sk-ant-oat01-example-token"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-authorization-header",
+      "description": "Rejects Google OAuth bearer token in Authorization header.",
+      "input": {
+        "provider": "gemini",
+        "model": "gemini-2.5-pro",
+        "authMode": "api_key",
+        "headers": {
+          "Authorization": "Bearer ya29.a0AfB_example_google_oauth"
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-cookie-header",
+      "description": "Rejects embedded OAuth token inside Cookie header.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "cookie": "session=ya29.a0AfB_example_google_oauth; theme=dark"
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-proxy-authorization-header",
+      "description": "Rejects OAuth token inside Proxy-Authorization header.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "headers": {
+          "proxy-authorization": "Bearer oauth_live_example_token"
+        }
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-url-query",
+      "description": "Rejects OAuth access_token query parameter in baseUrl.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "baseUrl": "https://example.test/v1?access_token=ya29.a0AfB_example_google_oauth"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "reject-oauth-token-in-url-userinfo",
+      "description": "Rejects OAuth token embedded in URL userinfo.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "baseUrl": "https://user:sk-ant-ort01-example-refresh@example.test/v1"
+      },
+      "expected": "reject",
+      "expectedCode": "oauth_direct_http_forbidden",
+      "expectedRetryable": false
+    },
+    {
+      "id": "allow-paid-api-key",
+      "description": "Allows standard paid API key over direct HTTP.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "api_key",
+        "credentialType": "api_key",
+        "apiKey": "sk-proj-paid-openai-key",
+        "baseUrl": "https://api.openai.com/v1"
+      },
+      "expected": "allow"
+    },
+    {
+      "id": "allow-explicit-unsafe-override",
+      "description": "Permits direct HTTP OAuth only when unsafeAllowOAuthDirectHttp is explicitly true.",
+      "input": {
+        "provider": "openai",
+        "model": "gpt-4o-mini",
+        "authMode": "oauth",
+        "apiKey": "sk-ant-oat01-example-token",
+        "unsafeAllowOAuthDirectHttp": true
+      },
+      "expected": "allow"
+    }
+  ]
+}

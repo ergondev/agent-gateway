@@ -88,7 +88,7 @@ const SECRET_PATTERNS: readonly RegExp[] = [
   // Bearer tokens
   /(\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi,
   // Provider keys and OAuth tokens
-  /\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oups]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b/g,
+  /\b(?:sk-(?:ant-(?:oat|ort|api\d*)|proj|live|test|)[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|gh[oups]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{10,})\b/g,
 ];
 
 /**
