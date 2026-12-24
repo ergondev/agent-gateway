@@ -1,13 +1,59 @@
 use std::collections::BTreeMap;
 
 use async_trait::async_trait;
-use chrono::Duration as ChronoDuration;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::RwLock;
 
 use crate::traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,
     UpsertAppTokenResult, UsageEvent, UsageLedgerStore, UsageQueryFilter, UsageSummaryRollup,
 };
+
+pub(crate) fn compute_overlap_expiry(
+    now: DateTime<Utc>,
+    overlap_secs: u64,
+) -> Result<Option<DateTime<Utc>>, StoreError> {
+    if overlap_secs == 0 {
+        return Ok(None);
+    }
+    let overlap_i64 = i64::try_from(overlap_secs)
+        .map_err(|_| StoreError::InvalidInput("overlap_secs exceeds i64::MAX".to_string()))?;
+    let dur = ChronoDuration::try_seconds(overlap_i64)
+        .ok_or_else(|| StoreError::InvalidInput("overlap_secs overflowed duration".to_string()))?;
+    let expires_at = now
+        .checked_add_signed(dur)
+        .ok_or_else(|| StoreError::InvalidInput("overlap_secs overflowed timestamp".to_string()))?;
+    Ok(Some(expires_at))
+}
+
+pub(crate) fn validate_usage_event(event: &UsageEvent) -> Result<(), StoreError> {
+    if event.input_tokens < 0 {
+        return Err(StoreError::InvalidInput(
+            "input_tokens must be non-negative".to_string(),
+        ));
+    }
+    if event.output_tokens < 0 {
+        return Err(StoreError::InvalidInput(
+            "output_tokens must be non-negative".to_string(),
+        ));
+    }
+    if event.cached_tokens < 0 {
+        return Err(StoreError::InvalidInput(
+            "cached_tokens must be non-negative".to_string(),
+        ));
+    }
+    if event.voice_usd_micros < 0 {
+        return Err(StoreError::InvalidInput(
+            "voice_usd_micros must be non-negative".to_string(),
+        ));
+    }
+    if event.latency_ms < 0 {
+        return Err(StoreError::InvalidInput(
+            "latency_ms must be non-negative".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 struct MemoryInner {
@@ -55,29 +101,34 @@ impl AppTokenStore for InMemoryStore {
         &self,
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
+        let computed_expiry = compute_overlap_expiry(req.now, req.overlap_secs)?;
         let mut inner = self.inner.write().await;
-        let overlap_i64 = i64::try_from(req.overlap_secs)
-            .map_err(|_| StoreError::InvalidInput("overlap_secs exceeds i64::MAX".to_string()))?;
 
         match inner.apps.get_mut(&req.app_name) {
             Some(existing) => {
-                let previous_hash = existing.current_token_hash.clone();
-                existing.current_token_hash = req.new_token_hash;
-                if req.overlap_secs > 0 {
-                    let expires_at = req
-                        .now
-                        .checked_add_signed(ChronoDuration::seconds(overlap_i64))
-                        .ok_or_else(|| {
-                            StoreError::InvalidInput(
-                                "overlap_secs overflowed timestamp".to_string(),
-                            )
-                        })?;
-                    existing.previous_token_hash = Some(previous_hash);
-                    existing.previous_expires_at = Some(expires_at);
-                } else {
-                    existing.previous_token_hash = None;
-                    existing.previous_expires_at = None;
+                if req.rotate {
+                    let has_active_overlap = existing.previous_token_hash.is_some()
+                        && existing
+                            .previous_expires_at
+                            .is_some_and(|exp| exp > req.now);
+                    if has_active_overlap && !req.force {
+                        return Err(StoreError::Conflict(
+                            "previous token overlap window is still active; pass force=true to rotate anyway"
+                                .to_string(),
+                        ));
+                    }
+
+                    let previous_hash = existing.current_token_hash.clone();
+                    existing.current_token_hash = req.new_token_hash;
+                    if let Some(expires_at) = computed_expiry {
+                        existing.previous_token_hash = Some(previous_hash);
+                        existing.previous_expires_at = Some(expires_at);
+                    } else {
+                        existing.previous_token_hash = None;
+                        existing.previous_expires_at = None;
+                    }
                 }
+
                 if let Some(models) = req.allowed_models {
                     existing.allowed_models = models;
                 }
@@ -94,6 +145,7 @@ impl AppTokenStore for InMemoryStore {
 
                 Ok(UpsertAppTokenResult {
                     created: false,
+                    rotated: req.rotate,
                     metadata: existing.to_metadata(),
                 })
             }
@@ -114,6 +166,7 @@ impl AppTokenStore for InMemoryStore {
                 inner.apps.insert(req.app_name, record);
                 Ok(UpsertAppTokenResult {
                     created: true,
+                    rotated: false,
                     metadata,
                 })
             }
@@ -134,6 +187,7 @@ impl AppTokenStore for InMemoryStore {
 #[async_trait]
 impl UsageLedgerStore for InMemoryStore {
     async fn record_usage(&self, event: UsageEvent) -> Result<(), StoreError> {
+        validate_usage_event(&event)?;
         let mut inner = self.inner.write().await;
         inner.usage_events.push(event);
         Ok(())
@@ -189,11 +243,13 @@ impl UsageLedgerStore for InMemoryStore {
                 cached_tokens: 0,
                 voice_usd_micros: 0,
             });
-            entry.request_count += 1;
-            entry.input_tokens += event.input_tokens;
-            entry.output_tokens += event.output_tokens;
-            entry.cached_tokens += event.cached_tokens;
-            entry.voice_usd_micros += event.voice_usd_micros;
+            entry.request_count = entry.request_count.saturating_add(1);
+            entry.input_tokens = entry.input_tokens.saturating_add(event.input_tokens);
+            entry.output_tokens = entry.output_tokens.saturating_add(event.output_tokens);
+            entry.cached_tokens = entry.cached_tokens.saturating_add(event.cached_tokens);
+            entry.voice_usd_micros = entry
+                .voice_usd_micros
+                .saturating_add(event.voice_usd_micros);
         }
 
         Ok(grouped.into_values().collect())

@@ -15,10 +15,14 @@ async-trait.workspace = true
 chrono.workspace = true
 deadpool-postgres.workspace = true
 gateway-core = { path = "../gateway-core" }
+rustls.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["sync"] }
 tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

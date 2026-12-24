@@ -1,8 +1,8 @@
 use gateway_core::{
-    hash_token, parse_bearer_token, sanitize_attribution_value, validate_app_name,
-    verify_admin_token, verify_app_token_hashes, verify_token_hash, AdminAuthResult, AdminToken,
-    AppToken, AttributionError, RequestAttribution, TokenVerification, APP_TOKEN_PREFIX,
-    HEADER_GATEWAY_PROJECT, MAX_ATTRIBUTION_LEN,
+    has_valid_app_token_shape, hash_token, parse_bearer_token, redact_secrets,
+    sanitize_attribution_value, validate_app_name, verify_admin_token, verify_app_token_hashes,
+    verify_token_hash, AdminAuthResult, AdminToken, AppToken, AttributionError, RequestAttribution,
+    TokenVerification, APP_TOKEN_PREFIX, HEADER_GATEWAY_PROJECT, MAX_ATTRIBUTION_LEN,
 };
 
 #[test]
@@ -138,13 +138,13 @@ fn attribution_validation_and_injection_rejection() {
     let attr = RequestAttribution::from_raw_headers(
         "planner",
         Some("  ergondev/agent-gateway "),
-        Some("mo-pqpfit"),
+        Some("issue-123"),
         Some("worker:1"),
         Some("sess_abc-123"),
     )
     .expect("valid attribution");
     assert_eq!(attr.project.as_deref(), Some("ergondev/agent-gateway"));
-    assert_eq!(attr.issue.as_deref(), Some("mo-pqpfit"));
+    assert_eq!(attr.issue.as_deref(), Some("issue-123"));
     assert_eq!(attr.agent.as_deref(), Some("worker:1"));
     assert_eq!(attr.session.as_deref(), Some("sess_abc-123"));
 
@@ -165,4 +165,24 @@ fn attribution_validation_and_injection_rejection() {
         sanitize_attribution_value(HEADER_GATEWAY_PROJECT, &"x".repeat(MAX_ATTRIBUTION_LEN + 1)),
         Err(AttributionError::HeaderTooLong { .. })
     ));
+}
+
+#[test]
+fn redact_secrets_scrubs_agw_tokens() {
+    let tok = AppToken::generate().expect("generate token");
+    let raw = format!("failed auth with {} and agw_abc-123_XYZ", tok.expose());
+    let redacted = redact_secrets(&raw, &[]);
+    assert!(!redacted.contains(tok.expose()));
+    assert!(!redacted.contains("agw_abc-123_XYZ"));
+    assert!(redacted.contains("[REDACTED]"));
+}
+
+#[test]
+fn app_token_shape_precheck() {
+    let tok = AppToken::generate().expect("generate token");
+    assert!(has_valid_app_token_shape(tok.expose()));
+    assert!(has_valid_app_token_shape("agw_abc-123_XYZ"));
+    assert!(!has_valid_app_token_shape("agw_"));
+    assert!(!has_valid_app_token_shape("sk-proj-123456"));
+    assert!(!has_valid_app_token_shape("agw_bad!char"));
 }

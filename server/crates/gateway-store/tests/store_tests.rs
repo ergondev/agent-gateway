@@ -1,16 +1,17 @@
 use chrono::{Duration, Utc};
 use gateway_core::hash_token;
 use gateway_store::{
-    AppTokenStore, InMemoryStore, UpsertAppTokenRequest, UsageEvent, UsageLedgerStore,
-    UsageQueryFilter, INITIAL_SCHEMA_SQL,
+    validate_tls_policy, AppTokenStore, InMemoryStore, StoreError, UpsertAppTokenRequest,
+    UsageEvent, UsageLedgerStore, UsageQueryFilter, INITIAL_SCHEMA_SQL,
 };
 
 #[tokio::test]
-async fn in_memory_app_token_create_rotate_list_revoke() {
+async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() {
     let store = InMemoryStore::new();
     let t0 = Utc::now();
     let h1 = hash_token("agw_first");
     let h2 = hash_token("agw_second");
+    let h3 = hash_token("agw_third");
 
     // Create
     let created = store
@@ -18,6 +19,8 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
             app_name: "app-one".to_string(),
             new_token_hash: h1.clone(),
             overlap_secs: 300,
+            rotate: false,
+            force: false,
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: Some(Some(100_000)),
             daily_usd_micros_cap: None,
@@ -27,15 +30,37 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
         .await
         .expect("create app");
     assert!(created.created);
+    assert!(!created.rotated);
     assert!(!created.metadata.has_previous_token);
 
-    // Lookup by hash
-    let found = store
+    // Policy-only update keeps existing token hash unchanged
+    let updated = store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "app-one".to_string(),
+            new_token_hash: h2.clone(),
+            overlap_secs: 300,
+            rotate: false,
+            force: false,
+            allowed_models: Some(vec!["gpt-5".to_string(), "gpt-5-mini".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0 + Duration::seconds(5),
+        })
+        .await
+        .expect("policy update");
+    assert!(!updated.created);
+    assert!(!updated.rotated);
+    assert!(store
         .lookup_by_token_hash(h1.as_str())
         .await
-        .expect("lookup")
-        .expect("app exists");
-    assert_eq!(found.app_name, "app-one");
+        .unwrap()
+        .is_some());
+    assert!(store
+        .lookup_by_token_hash(h2.as_str())
+        .await
+        .unwrap()
+        .is_none());
 
     // Rotate with 300s overlap
     let rotated = store
@@ -43,6 +68,8 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
             app_name: "app-one".to_string(),
             new_token_hash: h2.clone(),
             overlap_secs: 300,
+            rotate: true,
+            force: false,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -52,15 +79,32 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
         .await
         .expect("rotate app");
     assert!(!rotated.created);
+    assert!(rotated.rotated);
     assert!(rotated.metadata.has_previous_token);
     assert_eq!(
         rotated.metadata.previous_expires_at,
         Some(t0 + Duration::seconds(310))
     );
-    assert_eq!(rotated.metadata.allowed_models, vec!["gpt-5".to_string()]);
     assert_eq!(rotated.metadata.daily_token_cap, Some(100_000));
 
-    // Both hashes resolve the app record
+    // Rotating again while overlap is active without force -> Conflict
+    let conflict = store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "app-one".to_string(),
+            new_token_hash: h3.clone(),
+            overlap_secs: 300,
+            rotate: true,
+            force: false,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0 + Duration::seconds(20),
+        })
+        .await;
+    assert!(matches!(conflict, Err(StoreError::Conflict(_))));
+
+    // Both h1 and h2 still resolve after conflict
     assert!(store
         .lookup_by_token_hash(h1.as_str())
         .await
@@ -72,12 +116,36 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
         .unwrap()
         .is_some());
 
+    // Forced rotation succeeds
+    let forced = store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "app-one".to_string(),
+            new_token_hash: h3.clone(),
+            overlap_secs: 300,
+            rotate: true,
+            force: true,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0 + Duration::seconds(25),
+        })
+        .await
+        .expect("forced rotate");
+    assert!(forced.rotated);
+    assert!(store
+        .lookup_by_token_hash(h3.as_str())
+        .await
+        .unwrap()
+        .is_some());
+
     // List metadata never contains hashes
     let listed = store.list_apps().await.unwrap();
     assert_eq!(listed.len(), 1);
     let json = serde_json::to_string(&listed).unwrap();
     assert!(!json.contains(h1.as_str()));
     assert!(!json.contains(h2.as_str()));
+    assert!(!json.contains(h3.as_str()));
     assert!(!json.contains("token_hash"));
 
     // Revoke
@@ -87,16 +155,120 @@ async fn in_memory_app_token_create_rotate_list_revoke() {
 }
 
 #[tokio::test]
-async fn in_memory_usage_ledger_record_and_rollups() {
+async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
     let store = InMemoryStore::new();
     let t0 = Utc::now();
+    let h1 = hash_token("agw_live");
+    let h2 = hash_token("agw_next");
+
+    store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "safe-app".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: t0,
+        })
+        .await
+        .unwrap();
+
+    for bad_overlap in [i64::MAX as u64, 9_000_000_000_000_u64] {
+        let err = store
+            .upsert_or_rotate_app(UpsertAppTokenRequest {
+                app_name: "safe-app".to_string(),
+                new_token_hash: h2.clone(),
+                overlap_secs: bad_overlap,
+                rotate: true,
+                force: true,
+                allowed_models: None,
+                daily_token_cap: None,
+                daily_usd_micros_cap: None,
+                enabled: None,
+                now: t0,
+            })
+            .await;
+        assert!(matches!(err, Err(StoreError::InvalidInput(_))));
+    }
+
+    // Live token remains untouched
+    assert!(store
+        .lookup_by_token_hash(h1.as_str())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .lookup_by_token_hash(h2.as_str())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn postgres_tls_policy_enforcement() {
+    // TLS enabled by default
+    assert!(validate_tls_policy("postgres://user:pass@db.example.com/app", false).unwrap());
+    // Plaintext to non-loopback rejected by default
+    assert!(matches!(
+        validate_tls_policy(
+            "postgres://user:pass@db.example.com/app?sslmode=disable",
+            false
+        ),
+        Err(StoreError::InvalidInput(_))
+    ));
+    // Plaintext to non-loopback allowed when explicitly opted in
+    assert!(!validate_tls_policy(
+        "postgres://user:pass@db.example.com/app?sslmode=disable",
+        true
+    )
+    .unwrap());
+    // Plaintext to loopback allowed with sslmode=disable
+    assert!(
+        !validate_tls_policy("postgres://user:pass@127.0.0.1/app?sslmode=disable", false).unwrap()
+    );
+    assert!(
+        !validate_tls_policy("postgres://user:pass@localhost/app?sslmode=disable", false).unwrap()
+    );
+    assert!(!validate_tls_policy("postgres://user:pass@[::1]/app?sslmode=disable", false).unwrap());
+}
+
+#[tokio::test]
+async fn in_memory_usage_ledger_record_validation_and_rollups() {
+    let store = InMemoryStore::new();
+    let t0 = Utc::now();
+
+    let negative_err = store
+        .record_usage(UsageEvent {
+            app_name: "app-a".to_string(),
+            project_id: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "openai".to_string(),
+            model: "gpt-5".to_string(),
+            track: "direct_http".to_string(),
+            input_tokens: -1,
+            output_tokens: 0,
+            cached_tokens: 0,
+            voice_usd_micros: 0,
+            status_code: 200,
+            latency_ms: 10,
+            timestamp: t0,
+        })
+        .await;
+    assert!(matches!(negative_err, Err(StoreError::InvalidInput(_))));
 
     let events = vec![
         UsageEvent {
             app_name: "app-a".to_string(),
             project_id: Some("proj-1".to_string()),
-            issue_id: Some("mo-aaa111".to_string()),
+            issue_id: Some("issue-123".to_string()),
             agent_id: Some("agent-1".to_string()),
+            session_id: Some("sess-1".to_string()),
             provider: "openai".to_string(),
             model: "gpt-5".to_string(),
             track: "direct_http".to_string(),
@@ -111,8 +283,9 @@ async fn in_memory_usage_ledger_record_and_rollups() {
         UsageEvent {
             app_name: "app-a".to_string(),
             project_id: Some("proj-1".to_string()),
-            issue_id: Some("mo-aaa111".to_string()),
+            issue_id: Some("issue-123".to_string()),
             agent_id: Some("agent-2".to_string()),
+            session_id: Some("sess-2".to_string()),
             provider: "openai".to_string(),
             model: "gpt-5".to_string(),
             track: "direct_http".to_string(),
@@ -129,6 +302,7 @@ async fn in_memory_usage_ledger_record_and_rollups() {
             project_id: Some("proj-2".to_string()),
             issue_id: None,
             agent_id: None,
+            session_id: None,
             provider: "elevenlabs".to_string(),
             model: "tts-1".to_string(),
             track: "direct_http".to_string(),
@@ -156,7 +330,7 @@ async fn in_memory_usage_ledger_record_and_rollups() {
         .query_usage_summary(UsageQueryFilter {
             app_name: Some("app-a".to_string()),
             project_id: Some("proj-1".to_string()),
-            issue_id: Some("mo-aaa111".to_string()),
+            issue_id: Some("issue-123".to_string()),
             since: Some(t0),
             until: Some(t0 + Duration::seconds(45)),
         })
@@ -175,6 +349,7 @@ fn initial_sql_migration_defines_expected_tables_and_syntax() {
     let sql = INITIAL_SCHEMA_SQL;
     for table in [
         "CREATE TABLE IF NOT EXISTS app_tokens",
+        "CREATE TABLE IF NOT EXISTS pools",
         "CREATE TABLE IF NOT EXISTS provider_accounts",
         "CREATE TABLE IF NOT EXISTS usage_ledger",
         "CREATE TABLE IF NOT EXISTS runaway_state",
@@ -189,7 +364,9 @@ fn initial_sql_migration_defines_expected_tables_and_syntax() {
         "allowed_models TEXT[]",
         "daily_token_cap BIGINT",
         "daily_usd_micros_cap BIGINT",
+        "reserve_threshold_pct INT",
         "encrypted_credentials BYTEA",
+        "session_id TEXT",
         "voice_usd_micros BIGINT",
         "scope_key TEXT PRIMARY KEY",
         "tripped_until TIMESTAMPTZ",

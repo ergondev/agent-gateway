@@ -148,7 +148,7 @@ fn redaction_patterns() -> &'static RedactionPatterns {
         jwt: Regex::new(r"\bey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*")
             .expect("valid jwt regex"),
         tokens: Regex::new(
-            r"(?i)(?:(?:sk-(?:ant-(?:oat|ort|api\d*|admin)|proj|svcacct|admin|or-v1|live|test|)[A-Za-z0-9._-]{4,}|sk_[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oupsr]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|xai-[A-Za-z0-9._-]{6,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{8,}|1//[A-Za-z0-9._-]{4,}|(?:aisg|oauth2?|gh[oupsr])%5f[A-Za-z0-9._%-]+|(?:sk|xai)%2d[A-Za-z0-9._%-]+|ya29%2e[A-Za-z0-9._%-]+|1%2f%2f[A-Za-z0-9._%-]+))",
+            r"(?i)(?:(?:agw_[A-Za-z0-9_-]+|agw%5f[A-Za-z0-9._%-]+|sk-(?:ant-(?:oat|ort|api\d*|admin)|proj|svcacct|admin|or-v1|live|test|)[A-Za-z0-9._-]{4,}|sk_[A-Za-z0-9._-]{4,}|ya29\.[A-Za-z0-9._-]+|gh[oupsr]_[A-Za-z0-9_]+|oauth2?_[A-Za-z0-9._-]+|aisg_[A-Za-z0-9._-]+|xai-[A-Za-z0-9._-]{6,}|AIza[A-Za-z0-9_-]{10,}|AKIA[0-9A-Z]{8,}|1//[A-Za-z0-9._-]{4,}|(?:aisg|oauth2?|gh[oupsr])%5f[A-Za-z0-9._%-]+|(?:sk|xai)%2d[A-Za-z0-9._%-]+|ya29%2e[A-Za-z0-9._%-]+|1%2f%2f[A-Za-z0-9._%-]+))",
         )
         .expect("valid tokens regex"),
     })
@@ -419,7 +419,7 @@ fn decode_base64url_json_object(segment: &str) -> Option<serde_json::Map<String,
         .or_else(|_| URL_SAFE.decode(segment))
         .or_else(|_| {
             let mut standard = segment.replace('-', "+").replace('_', "/");
-            while standard.len() % 4 != 0 {
+            while !standard.len().is_multiple_of(4) {
                 standard.push('=');
             }
             STANDARD.decode(standard)

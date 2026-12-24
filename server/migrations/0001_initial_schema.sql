@@ -20,6 +20,15 @@ CREATE INDEX IF NOT EXISTS idx_app_tokens_previous_hash
     ON app_tokens (previous_token_hash)
     WHERE previous_token_hash IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS pools (
+    name TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    reserve_threshold_pct INT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS provider_accounts (
     id TEXT PRIMARY KEY,
     provider TEXT NOT NULL,
@@ -44,6 +53,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
     project_id TEXT,
     issue_id TEXT,
     agent_id TEXT,
+    session_id TEXT,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     track TEXT NOT NULL,

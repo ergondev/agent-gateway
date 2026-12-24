@@ -39,16 +39,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut state = AppState::new(config).with_admin_token(admin_token);
-    if let Ok(database_url) = std::env::var("DATABASE_URL") {
-        let trimmed = database_url.trim();
-        if !trimmed.is_empty() {
-            let pg = Arc::new(PostgresStore::from_url(trimmed)?);
-            pg.run_migrations().await?;
-            info!("connected to Postgres store and applied migrations");
-            state = state.with_stores(pg.clone(), pg);
-        }
+    let database_url = std::env::var("DATABASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(database_url) = database_url {
+        let pg = Arc::new(PostgresStore::from_url(&database_url)?);
+        pg.run_migrations().await?;
+        info!("connected to Postgres store and applied migrations");
+        state = state.with_stores(pg.clone(), pg);
     } else {
-        info!("DATABASE_URL not set; using in-memory store");
+        eprintln!(
+            "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+        );
+        warn!(
+            "DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+        );
         let mem = Arc::new(InMemoryStore::new());
         state = state.with_stores(mem.clone(), mem);
     }

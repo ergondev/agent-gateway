@@ -14,9 +14,10 @@ pub use attribution::{
     MAX_APP_NAME_LEN, MAX_ATTRIBUTION_LEN,
 };
 pub use auth::{
-    hash_token, parse_bearer_token, verify_admin_token, verify_app_token_hashes, verify_token_hash,
-    AdminAuthResult, AdminToken, AppToken, TokenHash, TokenVerification, APP_TOKEN_PREFIX,
-    APP_TOKEN_RANDOM_BYTES, DEFAULT_ROTATION_OVERLAP_SECS, ENV_GATEWAY_ADMIN_TOKEN,
+    has_valid_app_token_shape, hash_token, parse_bearer_token, verify_admin_token,
+    verify_app_token_hashes, verify_token_hash, AdminAuthResult, AdminToken, AppToken, TokenHash,
+    TokenVerification, APP_TOKEN_PREFIX, APP_TOKEN_RANDOM_BYTES, DEFAULT_ROTATION_OVERLAP_SECS,
+    ENV_GATEWAY_ADMIN_TOKEN,
 };
 
 pub use config::{

@@ -14,6 +14,12 @@ pub enum StoreError {
     #[error("storage backend error: {0}")]
     Backend(String),
 
+    #[error("storage backend unavailable: {0}")]
+    Unavailable(String),
+
+    #[error("storage conflict: {0}")]
+    Conflict(String),
+
     #[error("invalid storage input: {0}")]
     InvalidInput(String),
 }
@@ -88,6 +94,12 @@ pub struct UpsertAppTokenRequest {
     pub app_name: String,
     pub new_token_hash: TokenHash,
     pub overlap_secs: u64,
+    /// When `true`, rotates an existing app's token. When `false`, existing apps receive a
+    /// policy-only update and keep their current token (and any active overlap token) unchanged.
+    /// Creating a new app always mints a token regardless of this flag.
+    pub rotate: bool,
+    /// When `true`, permits rotating an existing app even if a previous overlap token is still active.
+    pub force: bool,
     pub allowed_models: Option<Vec<String>>,
     pub daily_token_cap: Option<Option<i64>>,
     pub daily_usd_micros_cap: Option<Option<i64>>,
@@ -101,6 +113,8 @@ impl fmt::Debug for UpsertAppTokenRequest {
             .field("app_name", &self.app_name)
             .field("new_token_hash", &self.new_token_hash)
             .field("overlap_secs", &self.overlap_secs)
+            .field("rotate", &self.rotate)
+            .field("force", &self.force)
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
@@ -110,10 +124,11 @@ impl fmt::Debug for UpsertAppTokenRequest {
     }
 }
 
-/// Result of creating or rotating an app token.
+/// Result of creating, updating, or rotating an app token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpsertAppTokenResult {
     pub created: bool,
+    pub rotated: bool,
     pub metadata: AppTokenMetadata,
 }
 
@@ -149,6 +164,7 @@ pub struct UsageEvent {
     pub project_id: Option<String>,
     pub issue_id: Option<String>,
     pub agent_id: Option<String>,
+    pub session_id: Option<String>,
     pub provider: String,
     pub model: String,
     pub track: String,

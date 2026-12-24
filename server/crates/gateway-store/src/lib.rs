@@ -5,7 +5,7 @@ pub mod postgres;
 pub mod traits;
 
 pub use memory::InMemoryStore;
-pub use postgres::PostgresStore;
+pub use postgres::{validate_tls_policy, PostgresOptions, PostgresStore};
 pub use traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,
     UpsertAppTokenResult, UsageEvent, UsageLedgerStore, UsageQueryFilter, UsageSummaryRollup,

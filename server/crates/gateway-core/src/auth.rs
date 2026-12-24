@@ -198,6 +198,17 @@ pub fn verify_admin_token(
     }
 }
 
+/// Fast shape check for `agw_` app bearer tokens before querying the store.
+pub fn has_valid_app_token_shape(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix(APP_TOKEN_PREFIX) else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Extracts the bearer token from an HTTP `Authorization` header value.
 pub fn parse_bearer_token(header_value: &str) -> Option<&str> {
     let trimmed = header_value.trim();

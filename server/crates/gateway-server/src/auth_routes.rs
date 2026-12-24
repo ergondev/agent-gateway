@@ -1,3 +1,5 @@
+use std::fmt;
+
 use axum::body::Bytes;
 use axum::extract::{Path, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, PRAGMA, WWW_AUTHENTICATE};
@@ -8,12 +10,12 @@ use axum::routing::{get, put};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_core::{
-    hash_token, parse_bearer_token, validate_app_name, verify_admin_token, verify_app_token_hashes,
-    AdminAuthResult, AppToken, RequestAttribution, TokenVerification,
-    DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
+    has_valid_app_token_shape, hash_token, parse_bearer_token, validate_app_name,
+    verify_admin_token, verify_app_token_hashes, AdminAuthResult, AppToken, RequestAttribution,
+    TokenVerification, DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
     HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
 };
-use gateway_store::{AppTokenMetadata, UpsertAppTokenRequest};
+use gateway_store::{AppTokenMetadata, StoreError, UpsertAppTokenRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::AppState;
@@ -28,26 +30,40 @@ pub struct AuthenticatedApp {
     pub used_previous_token: bool,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpsertAppBody {
     #[serde(default)]
     pub overlap_secs: Option<u64>,
     #[serde(default)]
+    pub rotate: Option<bool>,
+    #[serde(default)]
+    pub force: Option<bool>,
+    #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_token_cap: Option<Option<i64>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_usd_micros_cap: Option<Option<i64>>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 pub struct UpsertAppResponse {
     pub app_name: String,
-    pub token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     pub created: bool,
+    pub rotated: bool,
     pub overlap_secs: u64,
     pub previous_expires_at: Option<DateTime<Utc>>,
     pub allowed_models: Vec<String>,
@@ -56,6 +72,25 @@ pub struct UpsertAppResponse {
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for UpsertAppResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpsertAppResponse")
+            .field("app_name", &self.app_name)
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("created", &self.created)
+            .field("rotated", &self.rotated)
+            .field("overlap_secs", &self.overlap_secs)
+            .field("previous_expires_at", &self.previous_expires_at)
+            .field("allowed_models", &self.allowed_models)
+            .field("daily_token_cap", &self.daily_token_cap)
+            .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
+            .field("enabled", &self.enabled)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -86,11 +121,45 @@ fn json_error(status: StatusCode, error: &'static str, message: impl Into<String
         .into_response()
 }
 
+fn store_error_response(err: StoreError, fallback_msg: &'static str) -> Response {
+    match err {
+        StoreError::InvalidInput(msg) => json_error(StatusCode::BAD_REQUEST, "invalid_input", msg),
+        StoreError::Conflict(msg) => json_error(StatusCode::CONFLICT, "conflict", msg),
+        StoreError::Unavailable(msg) => {
+            tracing::error!(error = %msg, "storage backend unavailable");
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "storage backend is temporarily unavailable",
+            )
+        }
+        StoreError::Backend(msg) => {
+            tracing::error!(error = %msg, "{fallback_msg}");
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                fallback_msg,
+            )
+        }
+    }
+}
+
 fn set_no_store_headers(resp: &mut Response) {
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     resp.headers_mut()
         .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+}
+
+fn get_single_auth_header(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let mut iter = headers.get_all(AUTHORIZATION).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err("duplicate Authorization headers are not allowed");
+    }
+    Ok(first.to_str().ok().map(str::to_owned))
 }
 
 /// Builds the `/v1/admin/*` router protected by constant-time `GATEWAY_ADMIN_TOKEN` verification.
@@ -112,11 +181,13 @@ pub async fn admin_auth_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    let provided = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_bearer_token);
+    let raw_auth = match get_single_auth_header(req.headers()) {
+        Ok(val) => val,
+        Err(msg) => {
+            return json_error(StatusCode::BAD_REQUEST, "duplicate_header", msg);
+        }
+    };
+    let provided = raw_auth.as_deref().and_then(parse_bearer_token);
 
     match verify_admin_token(provided, state.admin_token.as_ref()) {
         AdminAuthResult::Authorized => next.run(req).await,
@@ -147,15 +218,18 @@ pub async fn app_auth_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let raw_auth = req
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let auth_header_result = get_single_auth_header(req.headers());
 
-    // Strip the caller Authorization header immediately so downstream proxy handlers
+    // Strip all caller Authorization headers immediately so downstream proxy handlers
     // can never accidentally forward an app token to an upstream provider.
     req.headers_mut().remove(AUTHORIZATION);
+
+    let raw_auth = match auth_header_result {
+        Ok(val) => val,
+        Err(msg) => {
+            return json_error(StatusCode::BAD_REQUEST, "duplicate_header", msg);
+        }
+    };
 
     let Some(token) = raw_auth.as_deref().and_then(parse_bearer_token) else {
         let mut resp = json_error(
@@ -169,6 +243,20 @@ pub async fn app_auth_middleware(
         );
         return resp;
     };
+
+    // Fast-reject tokens that do not match the expected `agw_` prefix/shape before hitting the store.
+    if !has_valid_app_token_shape(token) {
+        let mut resp = json_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "invalid app bearer token",
+        );
+        resp.headers_mut().insert(
+            WWW_AUTHENTICATE,
+            HeaderValue::from_static("Bearer realm=\"gateway\""),
+        );
+        return resp;
+    }
 
     let token_hash = hash_token(token);
     let record = match state
@@ -185,23 +273,12 @@ pub async fn app_auth_middleware(
             );
         }
         Err(err) => {
-            tracing::error!(error = %err, "app token lookup failed");
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to verify app token",
-            );
+            return store_error_response(err, "failed to verify app token");
         }
     };
 
-    if !record.enabled {
-        return json_error(
-            StatusCode::FORBIDDEN,
-            "app_disabled",
-            "application token is disabled",
-        );
-    }
-
+    // Verify token hash and expiry BEFORE checking enabled status so expired tokens
+    // on disabled apps consistently return 401 rather than 403.
     let now_unix = Utc::now().timestamp();
     let verification = verify_app_token_hashes(
         token,
@@ -222,6 +299,14 @@ pub async fn app_auth_middleware(
             );
         }
     };
+
+    if !record.enabled {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "app_disabled",
+            "application token is disabled",
+        );
+    }
 
     let attribution = match extract_attribution_headers(&record.app_name, req.headers()) {
         Ok(attr) => attr,
@@ -259,13 +344,17 @@ fn get_optional_utf8_header<'a>(
     headers: &'a HeaderMap,
     name: &'static str,
 ) -> Result<Option<&'a str>, String> {
-    match headers.get(name) {
-        Some(value) => value
-            .to_str()
-            .map(Some)
-            .map_err(|_| format!("header \"{name}\" must be valid UTF-8")),
-        None => Ok(None),
+    let mut iter = headers.get_all(name).iter();
+    let Some(value) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(format!("duplicate header \"{name}\" is not allowed"));
     }
+    value
+        .to_str()
+        .map(Some)
+        .map_err(|_| format!("header \"{name}\" must be valid UTF-8"))
 }
 
 async fn upsert_or_rotate_app(
@@ -311,6 +400,8 @@ async fn upsert_or_rotate_app(
         }
     }
 
+    let rotate = payload.rotate.unwrap_or(false);
+    let force = payload.force.unwrap_or(false);
     let overlap_secs = payload
         .overlap_secs
         .unwrap_or(DEFAULT_ROTATION_OVERLAP_SECS);
@@ -333,6 +424,8 @@ async fn upsert_or_rotate_app(
             app_name: name,
             new_token_hash: token_hash,
             overlap_secs,
+            rotate,
+            force,
             allowed_models: payload.allowed_models,
             daily_token_cap: payload.daily_token_cap,
             daily_usd_micros_cap: payload.daily_usd_micros_cap,
@@ -343,12 +436,7 @@ async fn upsert_or_rotate_app(
     {
         Ok(res) => res,
         Err(err) => {
-            tracing::error!(error = %err, "failed to upsert or rotate app token");
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to persist app token",
-            );
+            return store_error_response(err, "failed to persist app token");
         }
     };
 
@@ -357,13 +445,20 @@ async fn upsert_or_rotate_app(
     } else {
         StatusCode::OK
     };
+    let issued_token = if result.created || result.rotated {
+        Some(token.expose().to_string())
+    } else {
+        None
+    };
+    let response_overlap_secs = if result.rotated { overlap_secs } else { 0 };
     let mut resp = (
         status,
         Json(UpsertAppResponse {
             app_name: result.metadata.app_name,
-            token: token.expose().to_string(),
+            token: issued_token,
             created: result.created,
-            overlap_secs,
+            rotated: result.rotated,
+            overlap_secs: response_overlap_secs,
             previous_expires_at: result.metadata.previous_expires_at,
             allowed_models: result.metadata.allowed_models,
             daily_token_cap: result.metadata.daily_token_cap,
@@ -385,14 +480,7 @@ async fn list_apps(State(state): State<AppState>) -> Response {
             set_no_store_headers(&mut resp);
             resp
         }
-        Err(err) => {
-            tracing::error!(error = %err, "failed to list apps");
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to list apps",
-            )
-        }
+        Err(err) => store_error_response(err, "failed to list apps"),
     }
 }
 
@@ -415,13 +503,6 @@ async fn revoke_app(State(state): State<AppState>, Path(name): Path<String>) -> 
             "not_found",
             format!("app \"{name}\" not found"),
         ),
-        Err(err) => {
-            tracing::error!(error = %err, "failed to revoke app");
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to revoke app",
-            )
-        }
+        Err(err) => store_error_response(err, "failed to revoke app"),
     }
 }
