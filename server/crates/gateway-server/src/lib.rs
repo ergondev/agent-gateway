@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod proxy_routes;
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -17,6 +19,7 @@ use gateway_core::{
     normalize_http_method, DrainController, GatewayConfig, InflightGuard, MetricsRegistry,
     PROMETHEUS_CONTENT_TYPE,
 };
+use gateway_proxy::DirectHttpProxy;
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
 
@@ -25,6 +28,7 @@ pub struct AppState {
     pub config: Arc<GatewayConfig>,
     pub drain: DrainController,
     pub metrics: Arc<MetricsRegistry>,
+    pub proxy: Arc<DirectHttpProxy>,
 }
 
 impl AppState {
@@ -36,10 +40,16 @@ impl AppState {
         );
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_upstreams_configured(config.enabled_upstream_count());
+        let config_arc = Arc::new(config);
+        let proxy = Arc::new(
+            DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
+                .expect("failed to initialize DirectHttpProxy"),
+        );
         Self {
-            config: Arc::new(config),
+            config: config_arc,
             drain,
             metrics,
+            proxy,
         }
     }
 
@@ -49,11 +59,21 @@ impl AppState {
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
+        let proxy = Arc::new(
+            DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
+                .expect("failed to initialize DirectHttpProxy"),
+        );
         Self {
             config,
             drain,
             metrics,
+            proxy,
         }
+    }
+
+    pub fn with_proxy(mut self, proxy: Arc<DirectHttpProxy>) -> Self {
+        self.proxy = proxy;
+        self
     }
 }
 
@@ -63,6 +83,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/meta", get(meta))
+        .merge(proxy_routes::proxy_router())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_inflight_and_metrics,

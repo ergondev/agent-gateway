@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/gateway-core",
+    "crates/gateway-proxy",
     "crates/gateway-server",
 ]
 
@@ -18,10 +19,17 @@ unsafe_code = "forbid"
 [workspace.dependencies]
 axum = "0.8"
 base64 = "0.22"
+bytes = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1"
 http-body = "1"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"

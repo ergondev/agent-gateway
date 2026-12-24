@@ -1,0 +1,32 @@
+[package]
+name = "gateway-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Track A direct HTTP text passthrough, SSRF protection, SSE inspection, failover, AI cloud auth, and opt-in cross-dialect translation for agent-gateway"
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+gateway-core = { path = "../gateway-core" }
+hex.workspace = true
+hmac.workspace = true
+http.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync", "time"] }
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }

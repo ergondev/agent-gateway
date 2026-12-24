@@ -14,6 +14,7 @@ pub const METRIC_INFLIGHT_REQUESTS: &str = "agent_gateway_inflight_requests";
 pub const METRIC_READY: &str = "agent_gateway_ready";
 pub const METRIC_DRAIN_PHASE: &str = "agent_gateway_drain_phase";
 pub const METRIC_GUARD_REJECTIONS_TOTAL: &str = "agent_gateway_guard_rejections_total";
+pub const METRIC_STREAM_ERRORS_TOTAL: &str = "agent_gateway_stream_errors_total";
 pub const METRIC_UPSTREAMS_CONFIGURED: &str = "agent_gateway_upstreams_configured";
 
 /// Single source of truth for every exported Prometheus metric family name.
@@ -24,6 +25,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_READY,
     METRIC_DRAIN_PHASE,
     METRIC_GUARD_REJECTIONS_TOTAL,
+    METRIC_STREAM_ERRORS_TOTAL,
     METRIC_UPSTREAMS_CONFIGURED,
 ];
 
@@ -64,6 +66,12 @@ struct GuardRejectionKey {
     reason: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct StreamErrorKey {
+    provider: String,
+    upstream: String,
+}
+
 struct HistogramState {
     buckets: Vec<u64>,
     count: u64,
@@ -97,6 +105,7 @@ struct MetricsInner {
     requests_total: BTreeMap<RequestKey, u64>,
     request_duration: BTreeMap<RouteKey, HistogramState>,
     guard_rejections: BTreeMap<GuardRejectionKey, u64>,
+    stream_errors: BTreeMap<StreamErrorKey, u64>,
 }
 
 pub struct MetricsRegistry {
@@ -157,6 +166,18 @@ impl MetricsRegistry {
             reason: reason.to_string(),
         };
         *inner.guard_rejections.entry(key).or_insert(0) += 1;
+    }
+
+    pub fn record_stream_error(&self, provider: &str, upstream: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = StreamErrorKey {
+            provider: provider.to_string(),
+            upstream: upstream.to_string(),
+        };
+        *inner.stream_errors.entry(key).or_insert(0) += 1;
     }
 
     pub fn render_prometheus(&self, drain: &DrainController) -> String {
@@ -252,6 +273,20 @@ impl MetricsRegistry {
                 "{METRIC_GUARD_REJECTIONS_TOTAL}{{track=\"{}\",reason=\"{}\"}} {count}",
                 escape_label(&key.track),
                 escape_label(&key.reason),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_STREAM_ERRORS_TOTAL} Total mid-stream error events observed inside HTTP 200 SSE responses."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_STREAM_ERRORS_TOTAL} counter");
+        for (key, count) in &inner.stream_errors {
+            let _ = writeln!(
+                out,
+                "{METRIC_STREAM_ERRORS_TOTAL}{{provider=\"{}\",upstream=\"{}\"}} {count}",
+                escape_label(&key.provider),
+                escape_label(&key.upstream),
             );
         }
 
