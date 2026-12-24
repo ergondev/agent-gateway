@@ -151,3 +151,96 @@ async fn drain_flips_readyz_to_503_with_retry_after_while_healthz_stays_200() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn h1_custom_http_method_collapses_to_other_in_metrics() {
+    let app = build_router(AppState::new(GatewayConfig::default()));
+
+    let _ = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("XCUSTOMMETHOD")
+                .uri("/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/metrics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let metrics_text = get_body_string(resp).await;
+    assert!(!metrics_text.contains("XCUSTOMMETHOD"));
+    assert!(metrics_text.contains("method=\"OTHER\""));
+}
+
+#[tokio::test]
+async fn m5_inflight_guard_held_until_streaming_body_dropped_or_consumed() {
+    use axum::body::{Bytes, HttpBody};
+    use axum::middleware;
+    use axum::routing::get;
+    use axum::Router;
+    use http_body::Frame;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct PendingOnceBody {
+        yielded: bool,
+    }
+
+    impl HttpBody for PendingOnceBody {
+        type Data = Bytes;
+        type Error = axum::Error;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            let this = self.get_mut();
+            if !this.yielded {
+                this.yielded = true;
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"chunk1")))))
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    let state = AppState::new(GatewayConfig::default());
+    let drain = state.drain.clone();
+    let app = Router::new()
+        .route(
+            "/stream",
+            get(|| async { Body::new(PendingOnceBody { yielded: false }) }),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gateway_server::track_inflight_and_metrics,
+        ))
+        .with_state(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // Body has not been consumed or dropped yet -> still inflight
+    assert_eq!(drain.inflight_count(), 1);
+
+    // Drop the unread body -> inflight drops to 0
+    drop(resp);
+    assert_eq!(drain.inflight_count(), 0);
+}

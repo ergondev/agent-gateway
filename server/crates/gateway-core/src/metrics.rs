@@ -27,6 +27,20 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_UPSTREAMS_CONFIGURED,
 ];
 
+/// Maps HTTP method strings to a fixed low-cardinality allowlist.
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
 const DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
 ];
@@ -110,19 +124,20 @@ impl MetricsRegistry {
     }
 
     pub fn record_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
+        let normalized_method = normalize_http_method(method);
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let req_key = RequestKey {
-            method: method.to_string(),
+            method: normalized_method.to_string(),
             route: route.to_string(),
             status: status.to_string(),
         };
         *inner.requests_total.entry(req_key).or_insert(0) += 1;
 
         let route_key = RouteKey {
-            method: method.to_string(),
+            method: normalized_method.to_string(),
             route: route.to_string(),
         };
         inner

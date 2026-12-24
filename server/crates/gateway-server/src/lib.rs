@@ -1,8 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
@@ -10,7 +13,11 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use gateway_core::{DrainController, GatewayConfig, MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
+use gateway_core::{
+    normalize_http_method, DrainController, GatewayConfig, InflightGuard, MetricsRegistry,
+    PROMETHEUS_CONTENT_TYPE,
+};
+use http_body::{Frame, SizeHint};
 use serde::Serialize;
 
 #[derive(Clone)]
@@ -63,28 +70,63 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn track_inflight_and_metrics(
+struct GuardedBody {
+    inner: Body,
+    guard: Option<InflightGuard>,
+}
+
+impl HttpBody for GuardedBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        if matches!(poll, Poll::Ready(None) | Poll::Ready(Some(Err(_)))) {
+            this.guard.take();
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+pub async fn track_inflight_and_metrics(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
-    let method = req.method().to_string();
+    let method = normalize_http_method(req.method().as_str());
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map(|p| p.as_str().to_string())
         .unwrap_or_else(|| "unmatched".to_string());
 
-    let _guard = state.drain.acquire();
+    let guard = state.drain.acquire();
     let start = Instant::now();
     let response = next.run(req).await;
     let duration = start.elapsed();
 
     state
         .metrics
-        .record_request(&method, &route, response.status().as_u16(), duration);
+        .record_request(method, &route, response.status().as_u16(), duration);
 
-    response
+    response.map(|body| {
+        Body::new(GuardedBody {
+            inner: body,
+            guard: Some(guard),
+        })
+    })
 }
 
 #[derive(Serialize)]

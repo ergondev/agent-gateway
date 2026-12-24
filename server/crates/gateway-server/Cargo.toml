@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 axum.workspace = true
 gateway-core = { path = "../gateway-core" }
+http-body.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

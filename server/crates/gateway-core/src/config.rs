@@ -130,6 +130,7 @@ fn default_true() -> bool {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpstreamConfig {
     pub name: String,
     pub provider: ProviderKind,
@@ -137,7 +138,7 @@ pub struct UpstreamConfig {
     pub credential_kind: CredentialKind,
     #[serde(default)]
     pub auth_mode: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
@@ -176,6 +177,10 @@ impl UpstreamConfig {
                 field: "upstreams.name".to_string(),
                 message: "upstream name must not be empty".to_string(),
             });
+        }
+
+        if let Some(base_url) = self.base_url.as_deref() {
+            validate_base_url(self.provider, base_url)?;
         }
 
         let guard_input = OAuthGuardInput {
@@ -256,6 +261,7 @@ fn default_retry_after_secs() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GatewayConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
@@ -289,14 +295,15 @@ impl Default for GatewayConfig {
 
 impl GatewayConfig {
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self = toml::from_str(input).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+        let cfg: Self = toml::from_str(input)
+            .map_err(|e| ConfigError::TomlParse(format_toml_parse_error(input, &e)))?;
         cfg.validate()?;
         Ok(cfg)
     }
 
     pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
-        let cfg: Self =
-            serde_json::from_str(input).map_err(|e| ConfigError::JsonParse(e.to_string()))?;
+        let cfg: Self = serde_json::from_str(input)
+            .map_err(|e| ConfigError::JsonParse(format_json_parse_error(&e)))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -359,6 +366,20 @@ impl GatewayConfig {
             });
         }
 
+        let total_drain = self.drain_delay_secs.checked_add(self.drain_inflight_secs);
+        match total_drain {
+            Some(total) if total <= self.shutdown_grace_secs => {}
+            _ => {
+                return Err(ConfigError::InvalidValue {
+                    field: "shutdown_grace_secs".to_string(),
+                    message: format!(
+                        "drain_delay_secs ({}) + drain_inflight_secs ({}) must be <= shutdown_grace_secs ({})",
+                        self.drain_delay_secs, self.drain_inflight_secs, self.shutdown_grace_secs
+                    ),
+                });
+            }
+        }
+
         let mut names = BTreeSet::new();
         for upstream in &self.upstreams {
             upstream.validate()?;
@@ -375,6 +396,84 @@ impl GatewayConfig {
 
     pub fn enabled_upstream_count(&self) -> usize {
         self.upstreams.iter().filter(|u| u.enabled).count()
+    }
+}
+
+fn format_toml_parse_error(input: &str, err: &toml::de::Error) -> String {
+    let location = if let Some(span) = err.span() {
+        let prefix = &input[..span.start.min(input.len())];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix.rsplit('\n').next().map(|s| s.len() + 1).unwrap_or(1);
+        format!("invalid TOML configuration at line {line}, column {col}")
+    } else {
+        "invalid TOML configuration".to_string()
+    };
+    if err.message().contains("is retired and rejected by policy") {
+        format!("{location}: retired provider is disabled by policy")
+    } else {
+        location
+    }
+}
+
+fn format_json_parse_error(err: &serde_json::Error) -> String {
+    let location = format!(
+        "invalid JSON configuration at line {}, column {}",
+        err.line(),
+        err.column()
+    );
+    if err
+        .to_string()
+        .contains("is retired and rejected by policy")
+    {
+        format!("{location}: retired provider is disabled by policy")
+    } else {
+        location
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let unbracketed = lower
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&lower);
+    unbracketed == "localhost" || unbracketed == "127.0.0.1" || unbracketed == "::1"
+}
+
+fn validate_base_url(provider: ProviderKind, raw_url: &str) -> Result<(), ConfigError> {
+    let parsed = url::Url::parse(raw_url).map_err(|_| ConfigError::InvalidValue {
+        field: "upstreams.base_url".to_string(),
+        message: "invalid URL".to_string(),
+    })?;
+    let host = parsed.host_str().unwrap_or("");
+    if is_retired_provider(host) {
+        return Err(ConfigError::GuardViolation {
+            upstream: provider.as_str().to_string(),
+            source: GuardError::RetiredProvider {
+                provider: provider.as_str().to_string(),
+                message: "Kimi and Moonshot hosts are retired and rejected by policy.".to_string(),
+            },
+        });
+    }
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if matches!(provider, ProviderKind::LocalLlm | ProviderKind::Basalt)
+                || is_loopback_host(host)
+            {
+                Ok(())
+            } else {
+                Err(ConfigError::InvalidValue {
+                    field: "upstreams.base_url".to_string(),
+                    message: "remote base_url must use https://".to_string(),
+                })
+            }
+        }
+        _ => Err(ConfigError::InvalidValue {
+            field: "upstreams.base_url".to_string(),
+            message: "base_url scheme must be https (or http for local/loopback upstreams)"
+                .to_string(),
+        }),
     }
 }
 

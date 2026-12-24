@@ -12,3 +12,4 @@ __pycache__/
 .venv/
 target/
 Cargo.lock
+!server/Cargo.lock
