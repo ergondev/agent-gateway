@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_routes;
+pub mod proxy_routes;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use gateway_core::{
     normalize_http_method, AdminToken, DrainController, GatewayConfig, InflightGuard,
     MetricsRegistry, PROMETHEUS_CONTENT_TYPE,
 };
+use gateway_proxy::DirectHttpProxy;
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
@@ -36,6 +38,7 @@ pub struct AppState {
     pub app_store: Arc<dyn AppTokenStore>,
     pub usage_store: Arc<dyn UsageLedgerStore>,
     pub admin_token: Option<AdminToken>,
+    pub proxy: Arc<DirectHttpProxy>,
 }
 
 impl AppState {
@@ -48,13 +51,19 @@ impl AppState {
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
+        let config_arc = Arc::new(config);
+        let proxy = Arc::new(
+            DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
+                .expect("failed to initialize DirectHttpProxy"),
+        );
         Self {
-            config: Arc::new(config),
+            config: config_arc,
             drain,
             metrics,
             app_store: store.clone(),
             usage_store: store,
             admin_token: None,
+            proxy,
         }
     }
 
@@ -65,6 +74,10 @@ impl AppState {
     ) -> Self {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
+        let proxy = Arc::new(
+            DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
+                .expect("failed to initialize DirectHttpProxy"),
+        );
         Self {
             config,
             drain,
@@ -72,6 +85,7 @@ impl AppState {
             app_store: store.clone(),
             usage_store: store,
             admin_token: None,
+            proxy,
         }
     }
 
@@ -89,16 +103,26 @@ impl AppState {
         self.usage_store = usage_store;
         self
     }
+
+    pub fn with_proxy(mut self, proxy: Arc<DirectHttpProxy>) -> Self {
+        self.proxy = proxy;
+        self
+    }
 }
 
 pub fn build_router(state: AppState) -> Router {
     let admin = admin_router(state.clone());
+    let proxy = proxy_routes::proxy_router().route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        app_auth_middleware,
+    ));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/meta", get(meta))
         .merge(admin)
+        .merge(proxy)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_inflight_and_metrics,

@@ -241,14 +241,24 @@ fn check_retired_target(
         }
     }
     if let Some(raw_url) = base_url {
-        let retired_host = match Url::parse(raw_url) {
-            Ok(parsed) => parsed.host_str().map(is_retired_provider).unwrap_or(false),
-            Err(_) => is_retired_provider(raw_url),
+        let retired_url = match Url::parse(raw_url) {
+            Ok(parsed) => {
+                let host_retired = parsed.host_str().map(is_retired_provider).unwrap_or(false);
+                let decoded_path =
+                    percent_decode_checked(parsed.path()).unwrap_or_else(|_| parsed.path().into());
+                let path_retired = is_retired_provider(&decoded_path);
+                host_retired || path_retired
+            }
+            Err(_) => {
+                let decoded = percent_decode_checked(raw_url).unwrap_or_else(|_| raw_url.into());
+                is_retired_provider(&decoded)
+            }
         };
-        if retired_host {
+        if retired_url {
             return Err(GuardError::RetiredProvider {
                 provider: provider.to_string(),
-                message: "Kimi and Moonshot hosts are retired and rejected by policy.".to_string(),
+                message: "Kimi and Moonshot hosts or paths are retired and rejected by policy."
+                    .to_string(),
             });
         }
     }

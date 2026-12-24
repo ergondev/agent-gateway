@@ -38,11 +38,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         warn!("GATEWAY_ADMIN_TOKEN is not set; /v1/admin/* routes will fail closed with 503");
     }
 
-    let mut state = AppState::new(config).with_admin_token(admin_token);
     let database_url = std::env::var("DATABASE_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let has_track_a_upstreams = config
+        .upstreams
+        .iter()
+        .any(|u| u.enabled && u.track == gateway_core::Track::DirectHttp);
+    if has_track_a_upstreams && database_url.is_none() && admin_token.is_none() {
+        return Err(
+            "refusing to start: Track A direct_http upstreams are configured without app auth (set DATABASE_URL or GATEWAY_ADMIN_TOKEN)"
+                .into(),
+        );
+    }
+
+    let mut state = AppState::new(config).with_admin_token(admin_token);
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
