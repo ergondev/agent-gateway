@@ -1,0 +1,107 @@
+#![forbid(unsafe_code)]
+
+use std::future::IntoFuture;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use gateway_core::GatewayConfig;
+use gateway_server::{build_router, AppState};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tracing::{info, warn};
+use tracing_subscriber::EnvFilter;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let mut config = match std::env::var("GATEWAY_CONFIG_PATH") {
+        Ok(path) if !path.trim().is_empty() => GatewayConfig::from_file(path)?,
+        _ => GatewayConfig::default(),
+    };
+    config.apply_env_overrides()?;
+    config.validate()?;
+
+    let addr: SocketAddr = config.bind_addr.parse()?;
+    let admin_ui_enabled = config.admin_ui_enabled;
+    let upstream_count = config.enabled_upstream_count();
+    let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+
+    let state = AppState::new(config);
+    let drain = state.drain.clone();
+    let app = build_router(state);
+
+    let listener = TcpListener::bind(addr).await?;
+    info!(
+        %addr,
+        admin_ui_enabled,
+        upstream_count,
+        shutdown_grace_secs = shutdown_grace.as_secs(),
+        "agent-gateway server listening"
+    );
+
+    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
+    let mut serve = std::pin::pin!(axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal(drain, shutdown_started_tx))
+        .into_future());
+
+    tokio::select! {
+        res = &mut serve => {
+            res?;
+        }
+        _ = shutdown_started_rx => {
+            match tokio::time::timeout(shutdown_grace, &mut serve).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    warn!(
+                        shutdown_grace_secs = shutdown_grace.as_secs(),
+                        "shutdown grace period exceeded with open connections; forcing exit"
+                    );
+                }
+            }
+        }
+    }
+
+    info!("agent-gateway server stopped");
+    Ok(())
+}
+
+async fn shutdown_signal(
+    drain: gateway_core::DrainController,
+    shutdown_started_tx: oneshot::Sender<()>,
+) {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to install Ctrl+C handler");
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("failed to install SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => info!("received SIGINT, starting 3-phase graceful drain"),
+        _ = terminate => info!("received SIGTERM, starting 3-phase graceful drain"),
+    }
+
+    let _ = shutdown_started_tx.send(());
+
+    let drained_cleanly = drain.run_graceful_drain().await;
+    if drained_cleanly {
+        info!("graceful drain completed with zero inflight requests");
+    } else {
+        warn!("graceful drain timed out with inflight requests remaining");
+    }
+}

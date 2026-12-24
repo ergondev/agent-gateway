@@ -1,0 +1,800 @@
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::Engine;
+use gateway_core::{
+    assert_direct_http_allowed, assert_oauth_track_allowed, redact_secrets, ConfigError,
+    DrainController, DrainPhase, GatewayConfig, GuardError, MetricsRegistry, OAuthGuardInput,
+    METRIC_NAMES,
+};
+
+fn make_jwt(payload_json: &str) -> String {
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+    let payload = URL_SAFE_NO_PAD.encode(payload_json);
+    let sig = URL_SAFE_NO_PAD.encode("signature-bytes");
+    format!("{header}.{payload}.{sig}")
+}
+
+#[test]
+fn config_defaults_admin_ui_disabled() {
+    let cfg = GatewayConfig::default();
+    assert!(!cfg.admin_ui_enabled);
+    assert_eq!(cfg.bind_addr, "0.0.0.0:8080");
+    cfg.validate().expect("default config should validate");
+
+    let from_empty = GatewayConfig::from_toml_str("").expect("empty TOML should parse");
+    assert!(!from_empty.admin_ui_enabled);
+}
+
+#[test]
+fn config_env_overrides_work() {
+    let mut cfg = GatewayConfig::default();
+    cfg.apply_env_lookup(|k| match k {
+        "GATEWAY_BIND_ADDR" => Some("127.0.0.1:9090".to_string()),
+        "ADMIN_UI_ENABLED" => Some("true".to_string()),
+        "GATEWAY_DRAIN_DELAY_SECS" => Some("7".to_string()),
+        "GATEWAY_DRAIN_INFLIGHT_SECS" => Some("15".to_string()),
+        "GATEWAY_SHUTDOWN_GRACE_SECS" => Some("25".to_string()),
+        "GATEWAY_RETRY_AFTER_SECS" => Some("3".to_string()),
+        _ => None,
+    })
+    .expect("valid env overrides");
+
+    assert_eq!(cfg.bind_addr, "127.0.0.1:9090");
+    assert!(cfg.admin_ui_enabled);
+    assert_eq!(cfg.drain_delay_secs, 7);
+    assert_eq!(cfg.drain_inflight_secs, 15);
+    assert_eq!(cfg.shutdown_grace_secs, 25);
+    assert_eq!(cfg.retry_after_secs, 3);
+    cfg.validate().expect("overridden config should validate");
+}
+
+#[test]
+fn config_rejects_retired_kimi_and_moonshot() {
+    let kimi_toml = r#"
+[[upstreams]]
+name = "kimi-main"
+provider = "kimi"
+track = "direct_http"
+credential_kind = "api_key"
+api_key = "sk-proj-example123456"
+"#;
+    let err = GatewayConfig::from_toml_str(kimi_toml).expect_err("kimi must be rejected");
+    assert!(err.to_string().to_lowercase().contains("retired"));
+
+    let moonshot_json = r#"{
+        "upstreams": [{
+            "name": "moonshot-main",
+            "provider": "moonshot",
+            "track": "direct_http",
+            "credential_kind": "api_key",
+            "api_key": "sk-proj-example123456"
+        }]
+    }"#;
+    let err = GatewayConfig::from_json_str(moonshot_json).expect_err("moonshot must be rejected");
+    assert!(err.to_string().to_lowercase().contains("retired"));
+}
+
+#[test]
+fn config_validates_bidirectional_guard_at_load_time() {
+    let oauth_on_direct = r#"
+[[upstreams]]
+name = "bad-direct-oauth-kind"
+provider = "openai"
+track = "direct_http"
+credential_kind = "oauth"
+"#;
+    let err = GatewayConfig::from_toml_str(oauth_on_direct)
+        .expect_err("oauth credential_kind on direct_http must fail");
+    assert!(matches!(
+        err,
+        ConfigError::GuardViolation {
+            source: GuardError::OAuthOnDirectHttp { .. },
+            ..
+        }
+    ));
+
+    let aisg_on_direct = r#"
+[[upstreams]]
+name = "bad-direct-aisg-token"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+api_key = "aisg_secret_token_123456"
+"#;
+    let err = GatewayConfig::from_toml_str(aisg_on_direct)
+        .expect_err("aisg_ token on direct_http must fail");
+    assert!(matches!(
+        err,
+        ConfigError::GuardViolation {
+            source: GuardError::OAuthOnDirectHttp { .. },
+            ..
+        }
+    ));
+    assert!(
+        !err.to_string().contains("aisg_secret_token_123456"),
+        "error must not leak secret token"
+    );
+
+    let api_key_on_oauth = r#"
+[[upstreams]]
+name = "bad-oauth-apikey-kind"
+provider = "anthropic"
+track = "oauth_official_sdk_cli"
+credential_kind = "api_key"
+"#;
+    let err = GatewayConfig::from_toml_str(api_key_on_oauth)
+        .expect_err("api_key credential_kind on oauth track must fail");
+    assert!(matches!(
+        err,
+        ConfigError::GuardViolation {
+            source: GuardError::PaidApiKeyOnOAuthTrack { .. },
+            ..
+        }
+    ));
+
+    let paid_key_on_oauth = r#"
+[[upstreams]]
+name = "bad-oauth-paid-key"
+provider = "openai"
+track = "oauth_official_sdk_cli"
+credential_kind = "oauth"
+api_key = "sk-proj-verysecretvalue999"
+"#;
+    let err = GatewayConfig::from_toml_str(paid_key_on_oauth)
+        .expect_err("sk-proj- key on oauth track must fail");
+    assert!(matches!(
+        err,
+        ConfigError::GuardViolation {
+            source: GuardError::PaidApiKeyOnOAuthTrack { .. },
+            ..
+        }
+    ));
+    assert!(
+        !err.to_string().contains("sk-proj-verysecretvalue999"),
+        "error must not leak secret token"
+    );
+}
+
+#[test]
+fn config_accepts_valid_direct_and_oauth_upstreams() {
+    let toml_cfg = r#"
+[[upstreams]]
+name = "openai-api"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+auth_mode = "api_key"
+api_key = "sk-proj-validkey123456789"
+base_url = "https://api.openai.com/v1"
+
+[[upstreams]]
+name = "local-vllm"
+provider = "local_llm"
+track = "direct_http"
+credential_kind = "local"
+auth_mode = "local"
+base_url = "http://127.0.0.1:8000/v1"
+
+[[upstreams]]
+name = "cf-sso"
+provider = "cloudflare_ai_gateway"
+track = "direct_http"
+credential_kind = "ai_cloud_sso"
+auth_mode = "ai_cloud_sso"
+
+[[upstreams]]
+name = "gemini-cli"
+provider = "gemini"
+track = "oauth_official_sdk_cli"
+credential_kind = "oauth"
+"#;
+    let cfg = GatewayConfig::from_toml_str(toml_cfg).expect("valid config should pass");
+    assert_eq!(cfg.enabled_upstream_count(), 4);
+}
+
+#[test]
+fn direct_http_guard_blocks_oauth_variants() {
+    let jwt_entra = make_jwt(r#"{"tid":"tenant-1","oid":"obj-1","scp":"api.read"}"#);
+    let jwt_openai = make_jwt(r#"{"iss":"https://auth.openai.com","sub":"user-1"}"#);
+    let basic_ya29 = format!("Basic {}", STANDARD.encode("user:ya29.a0AfH6SMB_secret"));
+    let percent_encoded = "aisg%5Fsecret%5Fvalue";
+    let quoted_colon = "Bearer:\"sk-ant-oat01-secret\"";
+
+    let bad_tokens = [
+        "aisg_1234567890",
+        "ya29.a0ARrdaM_example",
+        "1//0gExampleRefreshToken",
+        "gho_1234567890abcdef",
+        "ghu_1234567890abcdef",
+        "ghs_1234567890abcdef",
+        "ghr_1234567890abcdef",
+        "sk-ant-oat01-secretvalue",
+        "sk-ant-ort01-secretvalue",
+        jwt_entra.as_str(),
+        jwt_openai.as_str(),
+        basic_ya29.as_str(),
+        percent_encoded,
+        quoted_colon,
+    ];
+
+    for token in bad_tokens {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            auth_mode: Some("api_key".to_string()),
+            credential_type: Some("api_key".to_string()),
+            api_key: Some(token.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                assert_direct_http_allowed(&input),
+                Err(GuardError::OAuthOnDirectHttp { .. })
+            ),
+            "expected direct HTTP guard to block token variant: {token}"
+        );
+    }
+
+    // URL query param
+    let url_input = OAuthGuardInput {
+        provider: "gemini".to_string(),
+        auth_mode: Some("api_key".to_string()),
+        base_url: Some("https://generativelanguage.googleapis.com/v1?access_token=abc".to_string()),
+        ..Default::default()
+    };
+    assert!(assert_direct_http_allowed(&url_input).is_err());
+
+    // Header
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        "Bearer ya29.secret".to_string(),
+    );
+    let header_input = OAuthGuardInput {
+        provider: "gemini".to_string(),
+        auth_mode: Some("api_key".to_string()),
+        headers,
+        ..Default::default()
+    };
+    assert!(assert_direct_http_allowed(&header_input).is_err());
+
+    // Non-allowlisted auth_mode
+    let mode_input = OAuthGuardInput {
+        provider: "openai".to_string(),
+        auth_mode: Some("oauth".to_string()),
+        ..Default::default()
+    };
+    assert!(assert_direct_http_allowed(&mode_input).is_err());
+
+    // Retired provider
+    let kimi_input = OAuthGuardInput {
+        provider: "kimi-k2".to_string(),
+        auth_mode: Some("api_key".to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        assert_direct_http_allowed(&kimi_input),
+        Err(GuardError::RetiredProvider { .. })
+    ));
+}
+
+#[test]
+fn oauth_track_guard_blocks_paid_api_keys() {
+    let basic_sk = format!("Basic {}", STANDARD.encode("key:sk-proj-secret123456"));
+    let percent_xai = "xai%2Dsecretkey123456";
+
+    let bad_keys = [
+        "sk-proj-1234567890abcdef",
+        "sk-ant-api03-1234567890abcdef",
+        "AIzaSyDummyKeyForTesting123",
+        "xai-1234567890abcdef",
+        basic_sk.as_str(),
+        percent_xai,
+    ];
+
+    for key in bad_keys {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                assert_oauth_track_allowed(&input),
+                Err(GuardError::PaidApiKeyOnOAuthTrack { .. })
+            ),
+            "expected OAuth track guard to block paid key: {key}"
+        );
+    }
+
+    let api_key_type = OAuthGuardInput {
+        provider: "anthropic".to_string(),
+        credential_type: Some("api_key".to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        assert_oauth_track_allowed(&api_key_type),
+        Err(GuardError::PaidApiKeyOnOAuthTrack { .. })
+    ));
+
+    let valid_oauth = OAuthGuardInput {
+        provider: "gemini".to_string(),
+        credential_type: Some("oauth".to_string()),
+        api_key: Some("ya29.valid_oauth_token".to_string()),
+        ..Default::default()
+    };
+    assert!(assert_oauth_track_allowed(&valid_oauth).is_ok());
+}
+
+#[test]
+fn redact_secrets_scrubs_tokens_and_headers() {
+    let raw = "Authorization: Bearer aisg_supersecret https://user:pass@example.com/v1?key=AIzaSy1234567890 sk-proj-abcdef1234";
+    let redacted = redact_secrets(raw, &["custom_secret_xyz"]);
+    assert!(!redacted.contains("aisg_supersecret"));
+    assert!(!redacted.contains("user:pass"));
+    assert!(!redacted.contains("AIzaSy1234567890"));
+    assert!(!redacted.contains("sk-proj-abcdef1234"));
+    assert!(redacted.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn drain_controller_waits_for_inflight_then_stops() {
+    let drain = DrainController::new(Duration::from_millis(20), Duration::from_secs(2), 5);
+    assert_eq!(drain.phase(), DrainPhase::Serving);
+    assert!(drain.is_ready());
+    assert!(drain.is_alive());
+
+    let guard = drain.acquire();
+    assert_eq!(drain.inflight_count(), 1);
+
+    let drain_clone = drain.clone();
+    let task = tokio::spawn(async move { drain_clone.run_graceful_drain().await });
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(drain.phase(), DrainPhase::DrainingInflight);
+    assert!(!drain.is_ready());
+    assert!(drain.is_alive());
+
+    drop(guard);
+    let drained_cleanly = task.await.expect("drain task panicked");
+    assert!(drained_cleanly);
+    assert_eq!(drain.phase(), DrainPhase::Stopped);
+    assert!(!drain.is_alive());
+}
+
+#[tokio::test]
+async fn drain_controller_times_out_when_inflight_stuck() {
+    let drain = DrainController::new(Duration::from_millis(10), Duration::from_millis(40), 5);
+    let _stuck_guard = drain.acquire();
+
+    let drained_cleanly = drain.run_graceful_drain().await;
+    assert!(!drained_cleanly);
+    assert_eq!(drain.phase(), DrainPhase::Stopped);
+    assert_eq!(drain.inflight_count(), 1);
+}
+
+#[test]
+fn metrics_registry_exports_all_declared_metric_names() {
+    let drain = DrainController::new(Duration::from_secs(1), Duration::from_secs(1), 5);
+    let registry = MetricsRegistry::new();
+    registry.set_upstreams_configured(3);
+    registry.record_request("GET", "/healthz", 200, Duration::from_millis(12));
+    registry.record_guard_rejection("direct_http", "oauth_token");
+
+    let rendered = registry.render_prometheus(&drain);
+    for name in METRIC_NAMES {
+        assert!(
+            rendered.contains(&format!("# HELP {name} ")),
+            "missing HELP for {name}"
+        );
+        assert!(
+            rendered.contains(&format!("# TYPE {name} ")),
+            "missing TYPE for {name}"
+        );
+        assert!(rendered.contains(name), "missing metric series for {name}");
+    }
+}
+
+#[test]
+fn h1_metrics_collapses_unknown_http_methods_to_other() {
+    let drain = DrainController::new(Duration::from_secs(1), Duration::from_secs(1), 5);
+    let registry = MetricsRegistry::new();
+    registry.record_request("FOOBAR", "/healthz", 405, Duration::from_millis(1));
+    registry.record_request("INVENTED_METHOD", "/healthz", 405, Duration::from_millis(1));
+    registry.record_request("GET", "/healthz", 200, Duration::from_millis(1));
+
+    let rendered = registry.render_prometheus(&drain);
+    assert!(!rendered.contains("FOOBAR"));
+    assert!(!rendered.contains("INVENTED_METHOD"));
+    assert!(rendered.contains("method=\"OTHER\""));
+    assert!(rendered.contains("method=\"GET\""));
+}
+
+#[test]
+fn h2_oauth_track_blocks_paid_keys_modes_headers_and_url_leaks() {
+    let paid_keys = [
+        "sk-svcacct-1234567890abcdef",
+        "sk-admin-1234567890abcdef",
+        "sk-legacy1234567890abcdef",
+        "sk-ant-admin01-1234567890",
+        "sk-or-v1-1234567890abcdef",
+        "sk_live_1234567890abcdef",
+        "AKIAIOSFODNN7EXAMPLE",
+    ];
+    for key in paid_keys {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                assert_oauth_track_allowed(&input),
+                Err(GuardError::PaidApiKeyOnOAuthTrack { .. })
+            ),
+            "expected Track B to reject paid key: {key}"
+        );
+    }
+
+    // Explicit Anthropic OAuth tokens remain allowed on Track B
+    for oauth_tok in ["sk-ant-oat01-validtoken", "sk-ant-ort01-validtoken"] {
+        let input = OAuthGuardInput {
+            provider: "anthropic".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(oauth_tok.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_ok(),
+            "expected Track B to allow OAuth token: {oauth_tok}"
+        );
+    }
+
+    // Non-allowlisted modes rejected
+    for bad_mode in ["apiKey", "api-key", "apikey", "api_key", "bogus"] {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            auth_mode: Some(bad_mode.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_err(),
+            "expected Track B to reject mode: {bad_mode}"
+        );
+    }
+
+    // API-key headers rejected by name regardless of opaque value
+    for hdr in [
+        "x-api-key",
+        "x-goog-api-key",
+        "api-key",
+        "anthropic-api-key",
+    ] {
+        let mut headers = BTreeMap::new();
+        headers.insert(hdr.to_string(), "opaque-value-123".to_string());
+        let input = OAuthGuardInput {
+            provider: "anthropic".to_string(),
+            credential_type: Some("oauth".to_string()),
+            headers,
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_err(),
+            "expected Track B to reject header: {hdr}"
+        );
+    }
+
+    // URL fragment and query param name
+    for bad_url in [
+        "https://api.example.com/v1?api_key=opaque",
+        "https://api.example.com/v1?apikey=opaque",
+        "https://api.example.com/v1#api_key=opaque",
+        "https://api.example.com/v1#sk-proj-secret1234",
+    ] {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            base_url: Some(bad_url.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_err(),
+            "expected Track B to reject URL: {bad_url}"
+        );
+    }
+}
+
+#[test]
+fn h3_config_parse_errors_do_not_leak_secrets() {
+    let secret = "opaque_super_secret_token_987654321";
+    let bad_toml = format!("bind_addr = \"127.0.0.1:8080\"\napi_key = \"{secret}\"\nbroken = [");
+    let err = GatewayConfig::from_toml_str(&bad_toml).expect_err("malformed TOML must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains(secret), "TOML error leaked secret: {msg}");
+    assert!(msg.to_lowercase().contains("toml"));
+
+    let bad_json = format!(r#"{{"unknown": "{secret}", broken}}"#);
+    let err = GatewayConfig::from_json_str(&bad_json).expect_err("malformed JSON must fail");
+    let msg = err.to_string();
+    assert!(!msg.contains(secret), "JSON error leaked secret: {msg}");
+    assert!(msg.to_lowercase().contains("json"));
+}
+
+#[test]
+fn m1_direct_http_blocks_jwt_jwe_nested_encoding_boundaries_and_url_parts() {
+    // Generic 3-part JWT without eyJ prefix (whitespace before `{`)
+    let header_non_eyj = URL_SAFE_NO_PAD.encode(r#" {"alg":"HS256"}"#);
+    let payload_generic = URL_SAFE_NO_PAD.encode(r#"{"sub":"user-1"}"#);
+    let sig = URL_SAFE_NO_PAD.encode("sig");
+    let non_eyj_jwt = format!("{header_non_eyj}.{payload_generic}.{sig}");
+
+    // 5-part JWE
+    let jwe = format!(
+        "{}.{}.{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(r#"{"alg":"dir","enc":"A256GCM"}"#),
+        "",
+        URL_SAFE_NO_PAD.encode("ivbytes12345"),
+        URL_SAFE_NO_PAD.encode("ciphertext12345"),
+        URL_SAFE_NO_PAD.encode("authtag12345678"),
+    );
+
+    // JWT with auth.x.ai, sts.windows.net, and aud+roles
+    let jwt_xai = make_jwt(r#"{"iss":"https://auth.x.ai","sub":"u1"}"#);
+    let jwt_sts = make_jwt(r#"{"iss":"https://sts.windows.net/tenant","sub":"u1"}"#);
+    let jwt_roles = make_jwt(r#"{"aud":"api://app","roles":["admin"]}"#);
+
+    // Nested percent-encoding exceeding max iterations (fails closed)
+    let mut deeply_encoded = "opaque".to_string();
+    for _ in 0..8 {
+        deeply_encoded = deeply_encoded.replace('%', "%25");
+        deeply_encoded = format!("%25{deeply_encoded}");
+    }
+
+    // Token Basic wrapper and bare base64 payload
+    let token_basic = format!("Token Basic {}", STANDARD.encode("user:aisg_secret_token"));
+    let bare_b64 = STANDARD.encode("aisg_secret_token_99");
+
+    // Non-alphanumeric boundaries including zero-width space
+    let boundary_variants = [
+        "prefix|aisg_secret_123",
+        "prefix<ya29.secret_123>",
+        "user@gho_secret12345",
+        "dir\\oauth_secret1234",
+        "`sk-ant-oat01-secret`",
+        "prefix\u{200B}aisg_zwsp_secret",
+    ];
+
+    for val in [
+        non_eyj_jwt.as_str(),
+        jwe.as_str(),
+        jwt_xai.as_str(),
+        jwt_sts.as_str(),
+        jwt_roles.as_str(),
+        deeply_encoded.as_str(),
+        token_basic.as_str(),
+        bare_b64.as_str(),
+    ]
+    .into_iter()
+    .chain(boundary_variants)
+    {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            auth_mode: Some("api_key".to_string()),
+            api_key: Some(val.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_direct_http_allowed(&input).is_err(),
+            "expected Track A to block: {val}"
+        );
+    }
+
+    // URL hostname, fragment, query param names
+    for bad_url in [
+        "https://aisg_sub.example.com/v1",
+        "https://example.com/v1#access_token=opaque",
+        "https://example.com/v1?token=opaque",
+        "https://example.com/v1?access_token=opaque",
+        "https://example.com/v1?id_token=opaque",
+    ] {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            auth_mode: Some("api_key".to_string()),
+            base_url: Some(bad_url.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_direct_http_allowed(&input).is_err(),
+            "expected Track A to block URL: {bad_url}"
+        );
+    }
+}
+
+#[test]
+fn m2_config_rejects_unknown_fields() {
+    let toml_cfg = r#"
+access_token = "secret"
+"#;
+    assert!(GatewayConfig::from_toml_str(toml_cfg).is_err());
+
+    let upstream_unknown = r#"
+[[upstreams]]
+name = "openai-api"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+extra_field = "nope"
+"#;
+    assert!(GatewayConfig::from_toml_str(upstream_unknown).is_err());
+}
+
+#[test]
+fn m3_retired_providers_blocked_in_model_and_base_url() {
+    let model_kimi = OAuthGuardInput {
+        provider: "openai".to_string(),
+        model: Some("kimi-k2".to_string()),
+        auth_mode: Some("api_key".to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        assert_direct_http_allowed(&model_kimi),
+        Err(GuardError::RetiredProvider { .. })
+    ));
+
+    let model_moonshot = OAuthGuardInput {
+        provider: "openai".to_string(),
+        model: Some("moonshot-v1-8k".to_string()),
+        credential_type: Some("oauth".to_string()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        assert_oauth_track_allowed(&model_moonshot),
+        Err(GuardError::RetiredProvider { .. })
+    ));
+
+    for host in [
+        "https://api.moonshot.cn/v1",
+        "https://api.moonshot.ai/v1",
+        "https://gw.kimi.example.com/v1",
+    ] {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            auth_mode: Some("api_key".to_string()),
+            base_url: Some(host.to_string()),
+            ..Default::default()
+        };
+        assert!(
+            matches!(
+                assert_direct_http_allowed(&input),
+                Err(GuardError::RetiredProvider { .. })
+            ),
+            "expected retired host rejection for {host}"
+        );
+    }
+}
+
+#[test]
+fn m4_config_validates_drain_within_shutdown_grace() {
+    let cfg = GatewayConfig {
+        drain_delay_secs: 10,
+        drain_inflight_secs: 25,
+        shutdown_grace_secs: 30,
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_err());
+}
+
+#[test]
+fn m6_l2_redact_secrets_comprehensive() {
+    let jwt = make_jwt(r#"{"sub":"u1"}"#);
+    let raw = format!(
+        "Authorization: Basic dXNlcjpzZWNyZXQ= \"x-api-key\":\"k123456\" \"authorization\":\"Bearer tok1234\" \"api_key\":\"mykey123\" {jwt} https://ex.com/#access_token=fragsecret aisg%5Fpct AISG_UPPER sk_live_abc123 AKIAIOSFODNN7EXAMPLE"
+    );
+    let redacted = redact_secrets(&raw, &["abcd", "abcdefghij"]);
+    assert!(!redacted.contains("dXNlcjpzZWNyZXQ="));
+    assert!(!redacted.contains("k123456"));
+    assert!(!redacted.contains("tok1234"));
+    assert!(!redacted.contains("mykey123"));
+    assert!(!redacted.contains(&jwt));
+    assert!(!redacted.contains("fragsecret"));
+    assert!(!redacted.contains("aisg%5Fpct"));
+    assert!(!redacted.contains("AISG_UPPER"));
+    assert!(!redacted.contains("sk_live_abc123"));
+    assert!(!redacted.contains("AKIAIOSFODNN7EXAMPLE"));
+
+    // L2: longest extra secret replaced first
+    let l2 = redact_secrets("token=abcdefghij", &["abcd", "abcdefghij"]);
+    assert_eq!(l2, "token=[REDACTED]");
+}
+
+#[test]
+fn m7_ai_cloud_sso_restricted_to_cloud_providers() {
+    for allowed in ["bedrock", "vertex_ai", "cloudflare_ai_gateway"] {
+        let input = OAuthGuardInput {
+            provider: allowed.to_string(),
+            auth_mode: Some("ai_cloud_sso".to_string()),
+            credential_type: Some("ai_cloud_sso".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_direct_http_allowed(&input).is_ok(),
+            "expected ai_cloud_sso allowed for {allowed}"
+        );
+    }
+    for disallowed in ["openai", "anthropic", "gemini"] {
+        let input = OAuthGuardInput {
+            provider: disallowed.to_string(),
+            auth_mode: Some("ai_cloud_sso".to_string()),
+            credential_type: Some("ai_cloud_sso".to_string()),
+            ..Default::default()
+        };
+        assert!(
+            assert_direct_http_allowed(&input).is_err(),
+            "expected ai_cloud_sso rejected for {disallowed}"
+        );
+    }
+}
+
+#[test]
+fn l1_api_key_omitted_from_serialize_and_redacted_in_debug() {
+    let secret = "sk-proj-do-not-serialize-me";
+    let input = OAuthGuardInput {
+        provider: "openai".to_string(),
+        api_key: Some(secret.to_string()),
+        ..Default::default()
+    };
+    let json = serde_json::to_string(&input).expect("serialize OAuthGuardInput");
+    assert!(!json.contains(secret));
+    assert!(!format!("{input:?}").contains(secret));
+
+    let toml_cfg = format!(
+        r#"
+[[upstreams]]
+name = "openai-api"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+api_key = "{secret}"
+"#
+    );
+    let cfg = GatewayConfig::from_toml_str(&toml_cfg).expect("parse config");
+    let cfg_json = serde_json::to_string(&cfg).expect("serialize GatewayConfig");
+    assert!(!cfg_json.contains(secret));
+    assert!(!format!("{cfg:?}").contains(secret));
+}
+
+#[test]
+fn l5_remote_base_url_requires_https() {
+    let remote_http = r#"
+[[upstreams]]
+name = "openai-http"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+base_url = "http://api.openai.com/v1"
+"#;
+    assert!(GatewayConfig::from_toml_str(remote_http).is_err());
+
+    let loopback_http = r#"
+[[upstreams]]
+name = "openai-loopback"
+provider = "openai"
+track = "direct_http"
+credential_kind = "api_key"
+base_url = "http://localhost:8081/v1"
+"#;
+    assert!(GatewayConfig::from_toml_str(loopback_http).is_ok());
+
+    let local_provider_http = r#"
+[[upstreams]]
+name = "basalt-http"
+provider = "basalt"
+track = "direct_http"
+credential_kind = "local"
+base_url = "http://10.0.0.5:8000/v1"
+"#;
+    assert!(GatewayConfig::from_toml_str(local_provider_http).is_ok());
+}

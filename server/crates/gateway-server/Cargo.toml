@@ -1,0 +1,25 @@
+[package]
+name = "gateway-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP server binary and router for agent-gateway"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+gateway-core = { path = "../gateway-core" }
+http-body.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

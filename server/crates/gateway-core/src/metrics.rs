@@ -1,0 +1,284 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::drain::DrainController;
+
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+pub const METRIC_REQUESTS_TOTAL: &str = "agent_gateway_requests_total";
+pub const METRIC_REQUEST_DURATION_SECONDS: &str = "agent_gateway_request_duration_seconds";
+pub const METRIC_INFLIGHT_REQUESTS: &str = "agent_gateway_inflight_requests";
+pub const METRIC_READY: &str = "agent_gateway_ready";
+pub const METRIC_DRAIN_PHASE: &str = "agent_gateway_drain_phase";
+pub const METRIC_GUARD_REJECTIONS_TOTAL: &str = "agent_gateway_guard_rejections_total";
+pub const METRIC_UPSTREAMS_CONFIGURED: &str = "agent_gateway_upstreams_configured";
+
+/// Single source of truth for every exported Prometheus metric family name.
+pub const METRIC_NAMES: &[&str] = &[
+    METRIC_REQUESTS_TOTAL,
+    METRIC_REQUEST_DURATION_SECONDS,
+    METRIC_INFLIGHT_REQUESTS,
+    METRIC_READY,
+    METRIC_DRAIN_PHASE,
+    METRIC_GUARD_REJECTIONS_TOTAL,
+    METRIC_UPSTREAMS_CONFIGURED,
+];
+
+/// Maps HTTP method strings to a fixed low-cardinality allowlist.
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+const DURATION_BUCKETS: &[f64] = &[
+    0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0,
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RequestKey {
+    method: String,
+    route: String,
+    status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RouteKey {
+    method: String,
+    route: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GuardRejectionKey {
+    track: String,
+    reason: String,
+}
+
+struct HistogramState {
+    buckets: Vec<u64>,
+    count: u64,
+    sum: f64,
+}
+
+impl Default for HistogramState {
+    fn default() -> Self {
+        Self {
+            buckets: vec![0; DURATION_BUCKETS.len()],
+            count: 0,
+            sum: 0.0,
+        }
+    }
+}
+
+impl HistogramState {
+    fn observe(&mut self, secs: f64) {
+        for (idx, bound) in DURATION_BUCKETS.iter().enumerate() {
+            if secs <= *bound {
+                self.buckets[idx] += 1;
+            }
+        }
+        self.count += 1;
+        self.sum += secs;
+    }
+}
+
+#[derive(Default)]
+struct MetricsInner {
+    requests_total: BTreeMap<RequestKey, u64>,
+    request_duration: BTreeMap<RouteKey, HistogramState>,
+    guard_rejections: BTreeMap<GuardRejectionKey, u64>,
+}
+
+pub struct MetricsRegistry {
+    inner: Mutex<MetricsInner>,
+    upstreams_configured: AtomicU64,
+}
+
+impl Default for MetricsRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MetricsRegistry {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(MetricsInner::default()),
+            upstreams_configured: AtomicU64::new(0),
+        }
+    }
+
+    pub fn set_upstreams_configured(&self, count: usize) {
+        self.upstreams_configured
+            .store(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
+        let normalized_method = normalize_http_method(method);
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let req_key = RequestKey {
+            method: normalized_method.to_string(),
+            route: route.to_string(),
+            status: status.to_string(),
+        };
+        *inner.requests_total.entry(req_key).or_insert(0) += 1;
+
+        let route_key = RouteKey {
+            method: normalized_method.to_string(),
+            route: route.to_string(),
+        };
+        inner
+            .request_duration
+            .entry(route_key)
+            .or_default()
+            .observe(duration.as_secs_f64());
+    }
+
+    pub fn record_guard_rejection(&self, track: &str, reason: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let key = GuardRejectionKey {
+            track: track.to_string(),
+            reason: reason.to_string(),
+        };
+        *inner.guard_rejections.entry(key).or_insert(0) += 1;
+    }
+
+    pub fn render_prometheus(&self, drain: &DrainController) -> String {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut out = String::with_capacity(1024);
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_REQUESTS_TOTAL} Total HTTP requests handled by agent-gateway."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_REQUESTS_TOTAL} counter");
+        for (key, count) in &inner.requests_total {
+            let _ = writeln!(
+                out,
+                "{METRIC_REQUESTS_TOTAL}{{method=\"{}\",route=\"{}\",status=\"{}\"}} {count}",
+                escape_label(&key.method),
+                escape_label(&key.route),
+                escape_label(&key.status),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_REQUEST_DURATION_SECONDS} HTTP request duration in seconds."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_REQUEST_DURATION_SECONDS} histogram");
+        for (key, hist) in &inner.request_duration {
+            let method = escape_label(&key.method);
+            let route = escape_label(&key.route);
+            for (bound, bucket_count) in DURATION_BUCKETS.iter().zip(hist.buckets.iter()) {
+                let _ = writeln!(
+                    out,
+                    "{METRIC_REQUEST_DURATION_SECONDS}_bucket{{method=\"{method}\",route=\"{route}\",le=\"{bound}\"}} {bucket_count}"
+                );
+            }
+            let _ = writeln!(
+                out,
+                "{METRIC_REQUEST_DURATION_SECONDS}_bucket{{method=\"{method}\",route=\"{route}\",le=\"+Inf\"}} {}",
+                hist.count
+            );
+            let _ = writeln!(
+                out,
+                "{METRIC_REQUEST_DURATION_SECONDS}_sum{{method=\"{method}\",route=\"{route}\"}} {}",
+                hist.sum
+            );
+            let _ = writeln!(
+                out,
+                "{METRIC_REQUEST_DURATION_SECONDS}_count{{method=\"{method}\",route=\"{route}\"}} {}",
+                hist.count
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_INFLIGHT_REQUESTS} Current number of in-flight HTTP requests."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_INFLIGHT_REQUESTS} gauge");
+        let _ = writeln!(out, "{METRIC_INFLIGHT_REQUESTS} {}", drain.inflight_count());
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_READY} Whether the gateway is ready to accept traffic (1=ready, 0=not ready)."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_READY} gauge");
+        let _ = writeln!(
+            out,
+            "{METRIC_READY} {}",
+            if drain.is_ready() { 1 } else { 0 }
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_DRAIN_PHASE} Current drain phase (0=serving, 1=draining_readiness, 2=draining_inflight, 3=stopped)."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_DRAIN_PHASE} gauge");
+        let _ = writeln!(
+            out,
+            "{METRIC_DRAIN_PHASE} {}",
+            drain.phase().as_gauge_value()
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_GUARD_REJECTIONS_TOTAL} Total credential/provider guard rejections."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_GUARD_REJECTIONS_TOTAL} counter");
+        for (key, count) in &inner.guard_rejections {
+            let _ = writeln!(
+                out,
+                "{METRIC_GUARD_REJECTIONS_TOTAL}{{track=\"{}\",reason=\"{}\"}} {count}",
+                escape_label(&key.track),
+                escape_label(&key.reason),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_UPSTREAMS_CONFIGURED} Number of configured upstream providers."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_UPSTREAMS_CONFIGURED} gauge");
+        let _ = writeln!(
+            out,
+            "{METRIC_UPSTREAMS_CONFIGURED} {}",
+            self.upstreams_configured.load(Ordering::Relaxed)
+        );
+
+        out
+    }
+}
+
+fn escape_label(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
