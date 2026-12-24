@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod auth_routes;
+
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -14,17 +16,26 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use gateway_core::{
-    normalize_http_method, DrainController, GatewayConfig, InflightGuard, MetricsRegistry,
-    PROMETHEUS_CONTENT_TYPE,
+    normalize_http_method, AdminToken, DrainController, GatewayConfig, InflightGuard,
+    MetricsRegistry, PROMETHEUS_CONTENT_TYPE,
 };
+use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
+
+pub use auth_routes::{
+    admin_auth_middleware, admin_router, app_auth_middleware, AuthenticatedApp, ListAppsResponse,
+    RevokeAppResponse, UpsertAppBody, UpsertAppResponse,
+};
 
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<GatewayConfig>,
     pub drain: DrainController,
     pub metrics: Arc<MetricsRegistry>,
+    pub app_store: Arc<dyn AppTokenStore>,
+    pub usage_store: Arc<dyn UsageLedgerStore>,
+    pub admin_token: Option<AdminToken>,
 }
 
 impl AppState {
@@ -36,10 +47,14 @@ impl AppState {
         );
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_upstreams_configured(config.enabled_upstream_count());
+        let store = Arc::new(InMemoryStore::new());
         Self {
             config: Arc::new(config),
             drain,
             metrics,
+            app_store: store.clone(),
+            usage_store: store,
+            admin_token: None,
         }
     }
 
@@ -49,20 +64,41 @@ impl AppState {
         metrics: Arc<MetricsRegistry>,
     ) -> Self {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
+        let store = Arc::new(InMemoryStore::new());
         Self {
             config,
             drain,
             metrics,
+            app_store: store.clone(),
+            usage_store: store,
+            admin_token: None,
         }
+    }
+
+    pub fn with_admin_token(mut self, admin_token: Option<AdminToken>) -> Self {
+        self.admin_token = admin_token;
+        self
+    }
+
+    pub fn with_stores(
+        mut self,
+        app_store: Arc<dyn AppTokenStore>,
+        usage_store: Arc<dyn UsageLedgerStore>,
+    ) -> Self {
+        self.app_store = app_store;
+        self.usage_store = usage_store;
+        self
     }
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let admin = admin_router(state.clone());
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/meta", get(meta))
+        .merge(admin)
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_inflight_and_metrics,

@@ -12,7 +12,9 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 gateway-core = { path = "../gateway-core" }
+gateway-store = { path = "../gateway-store" }
 http-body.workspace = true
 serde.workspace = true
 serde_json.workspace = true

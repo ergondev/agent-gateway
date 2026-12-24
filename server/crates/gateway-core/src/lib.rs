@@ -1,10 +1,23 @@
 #![forbid(unsafe_code)]
 
+pub mod attribution;
+pub mod auth;
 pub mod config;
 pub mod drain;
 pub mod error;
 pub mod guard;
 pub mod metrics;
+
+pub use attribution::{
+    sanitize_attribution_value, validate_app_name, AttributionError, RequestAttribution,
+    HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE, HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
+    MAX_APP_NAME_LEN, MAX_ATTRIBUTION_LEN,
+};
+pub use auth::{
+    hash_token, parse_bearer_token, verify_admin_token, verify_app_token_hashes, verify_token_hash,
+    AdminAuthResult, AdminToken, AppToken, TokenHash, TokenVerification, APP_TOKEN_PREFIX,
+    APP_TOKEN_RANDOM_BYTES, DEFAULT_ROTATION_OVERLAP_SECS, ENV_GATEWAY_ADMIN_TOKEN,
+};
 
 pub use config::{
     CredentialKind, GatewayConfig, ProviderKind, Track, UpstreamConfig, DEFAULT_ADMIN_UI_ENABLED,

@@ -1,0 +1,207 @@
+use chrono::{Duration, Utc};
+use gateway_core::hash_token;
+use gateway_store::{
+    AppTokenStore, InMemoryStore, UpsertAppTokenRequest, UsageEvent, UsageLedgerStore,
+    UsageQueryFilter, INITIAL_SCHEMA_SQL,
+};
+
+#[tokio::test]
+async fn in_memory_app_token_create_rotate_list_revoke() {
+    let store = InMemoryStore::new();
+    let t0 = Utc::now();
+    let h1 = hash_token("agw_first");
+    let h2 = hash_token("agw_second");
+
+    // Create
+    let created = store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "app-one".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 300,
+            allowed_models: Some(vec!["gpt-5".to_string()]),
+            daily_token_cap: Some(Some(100_000)),
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: t0,
+        })
+        .await
+        .expect("create app");
+    assert!(created.created);
+    assert!(!created.metadata.has_previous_token);
+
+    // Lookup by hash
+    let found = store
+        .lookup_by_token_hash(h1.as_str())
+        .await
+        .expect("lookup")
+        .expect("app exists");
+    assert_eq!(found.app_name, "app-one");
+
+    // Rotate with 300s overlap
+    let rotated = store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "app-one".to_string(),
+            new_token_hash: h2.clone(),
+            overlap_secs: 300,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0 + Duration::seconds(10),
+        })
+        .await
+        .expect("rotate app");
+    assert!(!rotated.created);
+    assert!(rotated.metadata.has_previous_token);
+    assert_eq!(
+        rotated.metadata.previous_expires_at,
+        Some(t0 + Duration::seconds(310))
+    );
+    assert_eq!(rotated.metadata.allowed_models, vec!["gpt-5".to_string()]);
+    assert_eq!(rotated.metadata.daily_token_cap, Some(100_000));
+
+    // Both hashes resolve the app record
+    assert!(store
+        .lookup_by_token_hash(h1.as_str())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .lookup_by_token_hash(h2.as_str())
+        .await
+        .unwrap()
+        .is_some());
+
+    // List metadata never contains hashes
+    let listed = store.list_apps().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let json = serde_json::to_string(&listed).unwrap();
+    assert!(!json.contains(h1.as_str()));
+    assert!(!json.contains(h2.as_str()));
+    assert!(!json.contains("token_hash"));
+
+    // Revoke
+    assert!(store.revoke_app("app-one").await.unwrap());
+    assert!(!store.revoke_app("app-one").await.unwrap());
+    assert!(store.get_app_auth("app-one").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn in_memory_usage_ledger_record_and_rollups() {
+    let store = InMemoryStore::new();
+    let t0 = Utc::now();
+
+    let events = vec![
+        UsageEvent {
+            app_name: "app-a".to_string(),
+            project_id: Some("proj-1".to_string()),
+            issue_id: Some("mo-aaa111".to_string()),
+            agent_id: Some("agent-1".to_string()),
+            provider: "openai".to_string(),
+            model: "gpt-5".to_string(),
+            track: "direct_http".to_string(),
+            input_tokens: 100,
+            output_tokens: 50,
+            cached_tokens: 20,
+            voice_usd_micros: 0,
+            status_code: 200,
+            latency_ms: 120,
+            timestamp: t0,
+        },
+        UsageEvent {
+            app_name: "app-a".to_string(),
+            project_id: Some("proj-1".to_string()),
+            issue_id: Some("mo-aaa111".to_string()),
+            agent_id: Some("agent-2".to_string()),
+            provider: "openai".to_string(),
+            model: "gpt-5".to_string(),
+            track: "direct_http".to_string(),
+            input_tokens: 200,
+            output_tokens: 100,
+            cached_tokens: 40,
+            voice_usd_micros: 500,
+            status_code: 200,
+            latency_ms: 150,
+            timestamp: t0 + Duration::seconds(30),
+        },
+        UsageEvent {
+            app_name: "app-b".to_string(),
+            project_id: Some("proj-2".to_string()),
+            issue_id: None,
+            agent_id: None,
+            provider: "elevenlabs".to_string(),
+            model: "tts-1".to_string(),
+            track: "direct_http".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cached_tokens: 0,
+            voice_usd_micros: 2500,
+            status_code: 200,
+            latency_ms: 300,
+            timestamp: t0 + Duration::seconds(60),
+        },
+    ];
+
+    for ev in events {
+        store.record_usage(ev).await.unwrap();
+    }
+
+    let all = store
+        .query_usage_summary(UsageQueryFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 2);
+
+    let filtered = store
+        .query_usage_summary(UsageQueryFilter {
+            app_name: Some("app-a".to_string()),
+            project_id: Some("proj-1".to_string()),
+            issue_id: Some("mo-aaa111".to_string()),
+            since: Some(t0),
+            until: Some(t0 + Duration::seconds(45)),
+        })
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].request_count, 2);
+    assert_eq!(filtered[0].input_tokens, 300);
+    assert_eq!(filtered[0].output_tokens, 150);
+    assert_eq!(filtered[0].cached_tokens, 60);
+    assert_eq!(filtered[0].voice_usd_micros, 500);
+}
+
+#[test]
+fn initial_sql_migration_defines_expected_tables_and_syntax() {
+    let sql = INITIAL_SCHEMA_SQL;
+    for table in [
+        "CREATE TABLE IF NOT EXISTS app_tokens",
+        "CREATE TABLE IF NOT EXISTS provider_accounts",
+        "CREATE TABLE IF NOT EXISTS usage_ledger",
+        "CREATE TABLE IF NOT EXISTS runaway_state",
+    ] {
+        assert!(sql.contains(table), "missing statement: {table}");
+    }
+
+    for col in [
+        "current_token_hash",
+        "previous_token_hash",
+        "previous_expires_at",
+        "allowed_models TEXT[]",
+        "daily_token_cap BIGINT",
+        "daily_usd_micros_cap BIGINT",
+        "encrypted_credentials BYTEA",
+        "voice_usd_micros BIGINT",
+        "scope_key TEXT PRIMARY KEY",
+        "tripped_until TIMESTAMPTZ",
+    ] {
+        assert!(sql.contains(col), "missing column definition: {col}");
+    }
+
+    let open_parens = sql.chars().filter(|&c| c == '(').count();
+    let close_parens = sql.chars().filter(|&c| c == ')').count();
+    assert_eq!(
+        open_parens, close_parens,
+        "unbalanced parentheses in SQL migration"
+    );
+    assert!(sql.trim_end().ends_with(';'));
+}
