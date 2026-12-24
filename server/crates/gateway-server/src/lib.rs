@@ -1,0 +1,162 @@
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use axum::extract::{MatchedPath, Request, State};
+use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use gateway_core::{DrainController, GatewayConfig, MetricsRegistry, PROMETHEUS_CONTENT_TYPE};
+use serde::Serialize;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: Arc<GatewayConfig>,
+    pub drain: DrainController,
+    pub metrics: Arc<MetricsRegistry>,
+}
+
+impl AppState {
+    pub fn new(config: GatewayConfig) -> Self {
+        let drain = DrainController::new(
+            std::time::Duration::from_secs(config.drain_delay_secs),
+            std::time::Duration::from_secs(config.drain_inflight_secs),
+            config.retry_after_secs,
+        );
+        let metrics = Arc::new(MetricsRegistry::new());
+        metrics.set_upstreams_configured(config.enabled_upstream_count());
+        Self {
+            config: Arc::new(config),
+            drain,
+            metrics,
+        }
+    }
+
+    pub fn with_components(
+        config: Arc<GatewayConfig>,
+        drain: DrainController,
+        metrics: Arc<MetricsRegistry>,
+    ) -> Self {
+        metrics.set_upstreams_configured(config.enabled_upstream_count());
+        Self {
+            config,
+            drain,
+            metrics,
+        }
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(metrics))
+        .route("/v1/meta", get(meta))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            track_inflight_and_metrics,
+        ))
+        .with_state(state)
+}
+
+async fn track_inflight_and_metrics(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().to_string();
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|p| p.as_str().to_string())
+        .unwrap_or_else(|| "unmatched".to_string());
+
+    let _guard = state.drain.acquire();
+    let start = Instant::now();
+    let response = next.run(req).await;
+    let duration = start.elapsed();
+
+    state
+        .metrics
+        .record_request(&method, &route, response.status().as_u16(), duration);
+
+    response
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    if state.drain.is_alive() {
+        (StatusCode::OK, Json(HealthResponse { status: "ok" }))
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(HealthResponse { status: "stopped" }),
+        )
+    }
+}
+
+#[derive(Serialize)]
+struct ReadyResponse {
+    status: &'static str,
+    phase: &'static str,
+}
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    let phase = state.drain.phase();
+    if phase.is_ready() {
+        (
+            StatusCode::OK,
+            Json(ReadyResponse {
+                status: "ready",
+                phase: phase.as_str(),
+            }),
+        )
+            .into_response()
+    } else {
+        let mut resp = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ReadyResponse {
+                status: "not_ready",
+                phase: phase.as_str(),
+            }),
+        )
+            .into_response();
+        if let Ok(val) = HeaderValue::from_str(&state.drain.retry_after_secs().to_string()) {
+            resp.headers_mut().insert(RETRY_AFTER, val);
+        }
+        resp
+    }
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    let body = state.metrics.render_prometheus(&state.drain);
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(PROMETHEUS_CONTENT_TYPE),
+    );
+    resp
+}
+
+#[derive(Serialize)]
+struct MetaResponse {
+    version: &'static str,
+    admin_ui_enabled: bool,
+    upstreams_configured: usize,
+}
+
+async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
+    Json(MetaResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        admin_ui_enabled: state.config.admin_ui_enabled,
+        upstreams_configured: state.config.enabled_upstream_count(),
+    })
+}

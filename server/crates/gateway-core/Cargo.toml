@@ -1,0 +1,24 @@
+[package]
+name = "gateway-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core configuration, bidirectional OAuth/API-key guard, graceful drain, and metrics for agent-gateway server"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["sync", "time"] }
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
