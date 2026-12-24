@@ -2,10 +2,12 @@
 
 use std::future::IntoFuture;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_core::GatewayConfig;
+use gateway_core::{AdminToken, GatewayConfig};
 use gateway_server::{build_router, AppState};
+use gateway_store::{InMemoryStore, PostgresStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
@@ -31,7 +33,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
 
-    let state = AppState::new(config);
+    let admin_token = AdminToken::from_env();
+    if admin_token.is_none() {
+        warn!("GATEWAY_ADMIN_TOKEN is not set; /v1/admin/* routes will fail closed with 503");
+    }
+
+    let mut state = AppState::new(config).with_admin_token(admin_token);
+    let database_url = std::env::var("DATABASE_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(database_url) = database_url {
+        let pg = Arc::new(PostgresStore::from_url(&database_url)?);
+        pg.run_migrations().await?;
+        info!("connected to Postgres store and applied migrations");
+        state = state.with_stores(pg.clone(), pg);
+    } else {
+        eprintln!(
+            "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+        );
+        warn!(
+            "DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+        );
+        let mem = Arc::new(InMemoryStore::new());
+        state = state.with_stores(mem.clone(), mem);
+    }
+
     let drain = state.drain.clone();
     let app = build_router(state);
 
