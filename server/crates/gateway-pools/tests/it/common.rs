@@ -24,18 +24,27 @@ macro_rules! on_every_store {
         mod in_memory {
             $(#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
             async fn $scenario() {
-                super::$scenario(std::sync::Arc::new(gateway_pools::InMemoryPoolStore::new())).await;
+                let store = std::sync::Arc::new(gateway_pools::InMemoryPoolStore::new());
+                crate::common::in_a_minute(super::$scenario(store)).await;
             })+
         }
         mod postgres {
             $(#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
             async fn $scenario() {
                 if let Some(db) = crate::common::Database::with_tables().await {
-                    super::$scenario(std::sync::Arc::new(db.store())).await;
+                    let store = std::sync::Arc::new(db.store());
+                    crate::common::in_a_minute(super::$scenario(store)).await;
                 }
             })+
         }
     };
+}
+
+/// Fails a scenario that hangs. Without this, the whole CI job runs out of time and names no test.
+pub async fn in_a_minute(scenario: impl std::future::Future<Output = ()>) {
+    let limit = Duration::from_secs(60);
+    let done = tokio::time::timeout(limit, scenario).await;
+    done.expect("the scenario hangs");
 }
 
 /// A fixed start time: 15 January 2027, 15:00 in Bangkok.
