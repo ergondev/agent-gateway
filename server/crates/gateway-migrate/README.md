@@ -1,13 +1,13 @@
 # gateway-migrate
 
-`agent-gateway-migrate` moves the data of a legacy gateway to `agent-gateway`.
+`agent-gateway-migrate` moves the data of a legacy gateway to `agent-gateway`, and checks that both gateways give their clients the same contract.
 
-It prints its report as JSON on standard output and as text on standard error.
+Each command prints its report as JSON on standard output and as text on standard error.
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Every row was accepted |
-| 1 | A row was rejected, or the command failed |
+| 0 | Every row was accepted, or every parity gate passed |
+| 1 | A row was rejected, a gate failed, or the command failed |
 | 2 | The arguments are wrong |
 
 ## Import
@@ -88,3 +88,30 @@ DELETE FROM usage_ledger WHERE id IN (SELECT ledger_id FROM legacy_import_usage)
 DELETE FROM legacy_import_usage;
 COMMIT;
 ```
+
+## Parity
+
+```sh
+# The recorded suite, against the code of this build.
+agent-gateway-migrate parity
+
+# The same, plus a comparison of two running gateways.
+agent-gateway-migrate parity --legacy-url http://legacy:8080 --candidate-url http://candidate:8080
+```
+
+The recorded suite runs the real router, guard and importer in process. It compares them with [`fixtures/parity/scenarios.json`](fixtures/parity/scenarios.json), which records what the legacy gateway does. Use `--fixtures <file>` for another one. A difference between the gateways fails its gate, unless the file declares it with a reason. The report lists the declared differences.
+
+| Gate | Checks |
+|---|---|
+| `health_readiness` | `/healthz` and `/readyz`, while serving and while draining |
+| `guard_direct_http` | OAuth credentials are refused on direct HTTP |
+| `guard_oauth_track` | Paid API keys are refused on the official SDK and CLI track |
+| `route_selection` | Each app reaches the same accounts, on the only track the guard allows |
+| `app_auth`, `token_rotation` | App tokens, the overlap of a rotation, and the first token of an imported app |
+| `usage_attribution` | Totals by app and project, and the attribution headers |
+| `metrics` | Every metric, and the counterpart of each legacy metric |
+| `live_probes`, `live_app_auth`, `live_metrics`, `live_version` | The same questions for the two URLs |
+
+The live gates send no credentials and no model request that a gateway may accept. The legacy gateway gets `GET` requests only. Use internal addresses, because a public host can hide `/metrics`.
+
+The report ends with what it does not cover. Read that list before a cutover.

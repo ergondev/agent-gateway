@@ -1,7 +1,7 @@
 use gateway_core::redact_secrets;
 use thiserror::Error;
 
-/// Failure of an import.
+/// Failure of an import or of the parity harness.
 ///
 /// Messages never carry a source value, a connection URL or a credential.
 #[derive(Debug, Error)]
@@ -17,6 +17,9 @@ pub enum MigrateError {
 
     #[error("reconciliation failed, nothing was committed: {0}")]
     Reconcile(String),
+
+    #[error("parity harness failed: {0}")]
+    Parity(String),
 }
 
 /// Describes a Postgres error by its code and message only.

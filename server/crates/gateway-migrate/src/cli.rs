@@ -4,10 +4,12 @@ use std::fmt::Display;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+use reqwest::Url;
 use serde::Serialize;
 
 use crate::error::MigrateError;
 use crate::import;
+use crate::parity::{self, LiveUrls, Scenarios};
 use crate::pg::{connect, ConnectOptions};
 use crate::registry::{read_registries, Registries};
 use crate::report::{ImportReport, Mode};
@@ -15,7 +17,7 @@ use crate::source::{DirSource, PostgresSource, Source};
 use crate::target::MemoryTarget;
 use crate::target_postgres::PostgresTarget;
 
-/// Moves the data of a legacy gateway to agent-gateway.
+/// Moves the data of a legacy gateway to agent-gateway, and checks that both behave the same.
 ///
 /// The result goes to standard output as JSON and to standard error as text.
 #[derive(Debug, Parser)]
@@ -29,6 +31,8 @@ pub struct Cli {
 enum Command {
     /// Import apps, account pools and the usage history. Without --apply, nothing is written.
     Import(ImportArgs),
+    /// Compare agent-gateway with the recorded contract of the legacy gateway, and with live URLs.
+    Parity(ParityArgs),
 }
 
 #[derive(Debug, Args)]
@@ -82,13 +86,41 @@ struct ImportArgs {
     allow_insecure_plaintext_db: bool,
 }
 
-/// Runs a command and prints its report. Returns `false` when rows were rejected.
+#[derive(Debug, Args)]
+struct ParityArgs {
+    /// Compare with recorded scenarios, which every run does. FILE replaces those of this build.
+    #[arg(long, value_name = "FILE")]
+    fixtures: Option<Option<PathBuf>>,
+
+    /// Base URL of the running legacy gateway.
+    #[arg(long, value_name = "URL", requires = "candidate_url")]
+    legacy_url: Option<Url>,
+
+    /// Base URL of the running agent-gateway.
+    #[arg(long, value_name = "URL", requires = "legacy_url")]
+    candidate_url: Option<Url>,
+}
+
+/// Runs a command and prints its report. Returns `false` when rows were rejected or a gate failed.
 pub async fn run(cli: Cli) -> Result<bool, MigrateError> {
     match cli.command {
         Command::Import(args) => {
             let report = run_import(&args).await?;
             print(&report)?;
             Ok(accepted(&report, &args))
+        }
+        Command::Parity(args) => {
+            let scenarios = match args.fixtures.flatten() {
+                Some(path) => Scenarios::read(&path)?,
+                None => Scenarios::recorded()?,
+            };
+            let live = args
+                .legacy_url
+                .zip(args.candidate_url)
+                .map(|(legacy, candidate)| LiveUrls { legacy, candidate });
+            let report = parity::run(&scenarios, live.as_ref()).await?;
+            print(&report)?;
+            Ok(report.passed)
         }
     }
 }
@@ -163,7 +195,9 @@ mod tests {
     #[test]
     fn an_import_writes_only_with_apply_and_a_target() {
         let dir = ["import", "--source-dir", "x"];
-        let Command::Import(args) = parse(&dir).unwrap().command;
+        let Command::Import(args) = parse(&dir).unwrap().command else {
+            panic!("not an import");
+        };
         assert!(!args.apply);
         assert!(parse(&["import"]).is_err());
         assert!(parse(&["import", "--source-dir", "x", "--apply"]).is_err());
@@ -177,5 +211,13 @@ mod tests {
             "--dry-run",
         ];
         assert!(parse(&both).is_err());
+    }
+
+    #[test]
+    fn a_live_comparison_needs_both_urls() {
+        assert!(parse(&["parity"]).is_ok());
+        assert!(parse(&["parity", "--fixtures"]).is_ok());
+        assert!(parse(&["parity", "--legacy-url", "http://127.0.0.1:1"]).is_err());
+        assert!(parse(&["parity", "--candidate-url", "http://127.0.0.1:1"]).is_err());
     }
 }

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Legacy gateway data importer for agent-gateway"
+description = "Legacy gateway data importer and parity harness for agent-gateway"
 
 [lib]
 name = "gateway_migrate"
@@ -19,10 +19,13 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
+axum.workspace = true
 chrono.workspace = true
 clap = { version = "4", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 gateway-core = { path = "../gateway-core" }
+gateway-server = { path = "../gateway-server" }
 gateway-store = { path = "../gateway-store" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -31,6 +34,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
+tower = { version = "0.5", default-features = false, features = ["util"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]

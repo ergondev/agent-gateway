@@ -73,6 +73,23 @@ fn a_rejected_row_fails_the_command_until_it_is_accepted() {
 }
 
 #[test]
+fn parity_succeeds_only_when_every_gate_passes() {
+    let output = migrate(&["parity"]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(json(&output)["passed"], true);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("health_readiness"));
+
+    let recorded = std::fs::read_to_string(fixture("parity/scenarios.json")).unwrap();
+    let mut scenarios: Value = serde_json::from_str(&recorded).unwrap();
+    scenarios["app_auth"][3]["legacy"] = Value::from(500);
+    let changed = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changed-scenarios.json");
+    std::fs::write(&changed, scenarios.to_string()).unwrap();
+    let output = migrate(&["parity", "--fixtures", changed.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(json(&output)["passed"], false);
+}
+
+#[test]
 fn a_failure_never_prints_a_connection_url() {
     let url = "postgres://user:hunter2@db.example.com/legacy?sslmode=disable";
     let output = migrate(&["import", "--source-pg-url", url]);

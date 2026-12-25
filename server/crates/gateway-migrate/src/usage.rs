@@ -2,6 +2,7 @@
 
 use chrono::{DateTime, Utc};
 use gateway_core::{sanitize_attribution_value, HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION};
+use gateway_store::UsageEvent;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{track_name, LegacyProvider};
@@ -178,6 +179,27 @@ impl UsageRecord {
             .opt_int(self.reasoning_tokens)
             .opt_int(self.cost_usd_micros)
             .finish()
+    }
+
+    /// The part of the row that `usage_ledger` holds, as the gateway itself writes it.
+    pub fn to_event(&self) -> UsageEvent {
+        UsageEvent {
+            app_name: self.app_name.clone(),
+            project_id: self.project_id.clone(),
+            issue_id: None,
+            agent_id: None,
+            session_id: self.session_id.clone(),
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            track: self.track.clone(),
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
+            voice_usd_micros: 0,
+            status_code: self.status_code,
+            latency_ms: self.latency_ms,
+            timestamp: self.created_at,
+        }
     }
 }
 
