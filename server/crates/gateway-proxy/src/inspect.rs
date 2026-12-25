@@ -329,7 +329,7 @@ fn folded(key: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
-fn is_credential_key(key: &str) -> bool {
+pub(crate) fn is_credential_key(key: &str) -> bool {
     if key.len() > MAX_CREDENTIAL_KEY_BYTES {
         return false;
     }

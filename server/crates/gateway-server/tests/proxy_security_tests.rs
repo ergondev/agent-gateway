@@ -720,6 +720,91 @@ async fn no_answer_shows_a_configured_secret_or_an_internal_address() {
 }
 
 #[tokio::test]
+async fn a_broken_answer_does_not_end_with_a_part_of_the_key() {
+    for content_type in ["application/json", "text/event-stream"] {
+        let broken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", broken.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = broken.accept().await.unwrap();
+            let _ = stream.read(&mut [0; 4096]).await;
+            let part = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: 9999\r\n\r\n\
+                 data: hello\n\ndata: {}",
+                &KEY[..KEY.len() - 1]
+            );
+            stream.write_all(part.as_bytes()).await.unwrap();
+        });
+        let gateway = Gateway::start(config(vec![upstream("u", ProviderKind::OpenAi, &url)])).await;
+        let mut body = gateway
+            .send(CHAT, &[], r#"{"model":"m"}"#)
+            .await
+            .into_body();
+        let mut received = Vec::new();
+        let is_broken = loop {
+            match body.frame().await {
+                Some(Ok(frame)) => received.extend(frame.into_data().unwrap()),
+                Some(Err(_)) => break true,
+                None => break false,
+            }
+        };
+        let received = String::from_utf8(received).unwrap();
+        assert!(is_broken, "{content_type}");
+        assert!(received.starts_with("data: hello\n\n"), "{received}");
+        assert!(!received.contains("opaque"), "{received}");
+    }
+}
+
+#[tokio::test]
+async fn a_status_that_can_follow_a_paid_answer_does_not_repeat_the_request() {
+    for (status, is_repeated) in [
+        (429, true),
+        (500, true),
+        (502, true),
+        (503, true),
+        (504, true),
+        (525, true),
+        (529, true),
+        // The proxy in front of the first upstream stopped waiting. The upstream can still work.
+        (524, false),
+        (520, false),
+        (501, false),
+        (400, false),
+    ] {
+        let status = StatusCode::from_u16(status).unwrap();
+        let first = Mock::start(move |_| status.into_response()).await;
+        let second = Mock::json(json!({})).await;
+        let gateway = Gateway::start(config(vec![
+            first.upstream("first", ProviderKind::OpenAi),
+            second.upstream("second", ProviderKind::OpenAi),
+        ]))
+        .await;
+        let response = gateway.send(CHAT, &[], r#"{"model":"m"}"#).await;
+        let expected = if is_repeated { StatusCode::OK } else { status };
+        assert_eq!(response.status(), expected, "{status}");
+        assert_eq!((first.hits(), second.hits()), (1, usize::from(is_repeated)));
+    }
+}
+
+#[tokio::test]
+async fn the_check_of_a_large_body_does_not_stop_other_requests() {
+    let gateway = Gateway::start(config(Vec::new())).await;
+    // Each string looks like a token until the gateway has decoded it.
+    let strings = vec![r#""eyJhIjoxfQ.eyJhIjoxfQ.x""#; 20_000].join(",");
+    let body = format!(r#"{{"model":"m","x":[{strings}]}}"#);
+    let mut check = std::pin::pin!(gateway.send(CHAT, &[], body));
+    // This test has one thread. A check on that thread would leave no time for the ticks.
+    let mut ticks = 0;
+    let response = loop {
+        tokio::select! {
+            response = &mut check => break response,
+            () = tokio::time::sleep(Duration::from_millis(1)) => ticks += 1,
+        }
+    };
+    assert_eq!(error_code(response).await, "no_matching_upstream");
+    assert!(ticks > 0);
+}
+
+#[tokio::test]
 async fn only_the_operator_can_let_apps_select_an_upstream() {
     let mock = Mock::json(json!({})).await;
     let upstreams = vec![

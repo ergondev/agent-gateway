@@ -41,8 +41,15 @@ impl Default for CooldownPolicy {
 }
 
 /// Whether another upstream can try the request after this status.
+///
+/// An answer costs money, so this names each status and does not take all of 5xx. Cloudflare sends 521 to
+/// 523, 525, 526 and 530 when it cannot reach the upstream. It sends 520 and 524 when the upstream has the
+/// request already, and can still work on it.
 pub fn should_failover_status(status: u16) -> bool {
-    status == 429 || (500..=599).contains(&status)
+    matches!(
+        status,
+        429 | 500 | 502..=504 | 521..=523 | 525 | 526 | 529 | 530
+    )
 }
 
 /// Who a failure counts for.

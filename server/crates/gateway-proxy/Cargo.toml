@@ -11,6 +11,7 @@ description = "Track A direct HTTP text passthrough, SSRF protection, SSE inspec
 workspace = true
 
 [dependencies]
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 gateway-core = { path = "../gateway-core" }

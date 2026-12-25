@@ -490,6 +490,26 @@ async fn read_capped(
     Ok(true)
 }
 
+/// Does work that can take long for a large request, away from the threads that serve the connections.
+/// The work keeps the permit to its end, also when the client goes away before that.
+async fn run_blocking<T: Send + 'static>(
+    permit: &Arc<ProxyPermit>,
+    work: impl FnOnce(&ProxyPermit) -> T + Send + 'static,
+) -> T {
+    let permit = Arc::clone(permit);
+    match tokio::task::spawn_blocking(move || work(&permit)).await {
+        Ok(result) => result,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
+/// What the gateway needs to know about a request that passed the policy.
+struct Checked {
+    model: Option<String>,
+    /// The allowed part of the query string.
+    query: Option<String>,
+}
+
 /// A request in the form that the upstreams expect. All candidates have the same provider, so there is
 /// one form for all of them.
 struct Outbound {
@@ -604,13 +624,16 @@ impl DirectHttpProxy {
         let deadline = tokio::time::Instant::now()
             + Duration::from_secs(limits.upstream_total_timeout_secs.into());
 
-        let model = check_request(&permit, &req)?;
-        let model = model.as_deref();
+        let (permit, req) = (Arc::new(permit), Arc::new(req));
+        let request = Arc::clone(&req);
+        let checked = run_blocking(&permit, move |permit| check_request(permit, &request)).await?;
+        let model = checked.model.as_deref();
         let candidates = self.select_upstreams(&req)?;
         for candidate in &candidates {
             assert_upstream_track_a(candidate, model)?;
         }
-        let outbound = prepare_outbound(&req, &candidates, model, limits.max_body_bytes)?;
+        let outbound =
+            prepare_outbound(&permit, &req, &checked, &candidates, limits.max_body_bytes).await?;
 
         let app = permit.app().to_string();
         let cooldowns = self.cooldowns.for_app(&app);
@@ -656,7 +679,7 @@ impl DirectHttpProxy {
             };
 
             let status = response.status();
-            if should_failover_status(status.as_u16()) {
+            if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
                 let retry_after = response
                     .headers()
                     .get(RETRY_AFTER)
@@ -673,9 +696,9 @@ impl DirectHttpProxy {
                     status = status.as_u16(),
                     cooldown_secs = cooldown.as_secs(),
                     has_more,
-                    "upstream returned failover status"
+                    "upstream returned an error status"
                 );
-                if has_more {
+                if has_more && should_failover_status(status.as_u16()) {
                     last_status = Some(status.as_u16());
                     continue;
                 }
@@ -694,7 +717,9 @@ impl DirectHttpProxy {
                     .await?,
             });
         }
-        Err(ProxyError::NoMatchingUpstream { route: req.path })
+        Err(ProxyError::NoMatchingUpstream {
+            route: req.path.clone(),
+        })
     }
 
     /// Selects the enabled upstreams of one provider, so that a request never goes to another vendor
@@ -802,18 +827,17 @@ impl DirectHttpProxy {
         secrets: Secrets,
         outbound: &Outbound,
         model: Option<&str>,
-        permit: ProxyPermit,
+        permit: Arc<ProxyPermit>,
         deadline: tokio::time::Instant,
     ) -> Result<ProxyResponseBody, ProxyError> {
         if !response.status().is_success() {
             let mut body = Vec::new();
             let read = read_capped(&mut response, &mut body, MAX_ERROR_BODY_BYTES);
             let is_complete = matches!(timeout_at(deadline, read).await, Ok(Ok(true)));
-            return Ok(ProxyResponseBody::Buffered(secrets.redact_error_body(
-                body,
-                is_complete,
-                MAX_ERROR_BODY_BYTES,
-            )));
+            let clean = run_blocking(&permit, move |_| {
+                secrets.redact_error_body(body, is_complete, MAX_ERROR_BODY_BYTES)
+            });
+            return Ok(ProxyResponseBody::Buffered(clean.await));
         }
 
         let is_event_stream = is_event_stream(response.headers());
@@ -850,40 +874,29 @@ impl DirectHttpProxy {
         if !is_complete {
             return unusable(format!("the body has more than {max_bytes} bytes"));
         }
-        if json_size_bound(&body) > MAX_TRANSLATED_JSON_VALUES {
-            return unusable("the body has too many values".to_string());
-        }
-        let Ok(json) = serde_json::from_slice(&body) else {
-            return unusable("the body is not valid JSON".to_string());
-        };
-        drop(body);
-        let translated = translate_response(translation.upstream, translation.caller, &json, model)
-            .map_err(|error| match error {
-                ProxyError::UpstreamResponse(reason) => {
-                    ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
-                }
-                other => other,
-            })?;
-        let clean = secrets.filter().clean(translated.to_string().as_bytes());
+        let model = model.map(str::to_string);
+        let answer = run_blocking(&permit, move |_| {
+            translate_response_body(body, translation, model.as_deref(), &secrets)
+        })
+        .await?;
         Ok(ProxyResponseBody::Streaming(send_all(
-            clean.into(),
-            permit,
-            deadline,
+            answer, permit, deadline,
         )))
     }
 }
 
-/// Applies the policy to a request. Returns the model that it is for.
-fn check_request(permit: &ProxyPermit, req: &ProxyRequest) -> Result<Option<String>, ProxyError> {
+/// Applies the policy to a request.
+fn check_request(permit: &ProxyPermit, req: &ProxyRequest) -> Result<Checked, ProxyError> {
     check_retired_identifier(&req.path, "models/paths")?;
     let path_model = match req.path.strip_prefix(GEMINI_MODELS_PATH) {
         Some(tail) => Some(validate_gemini_model_path(tail)?.0),
         None => None,
     };
     check_caller_auth_headers(&req.headers, "direct_http")?;
-    if let Some(query) = &req.query {
-        sanitize_query_string(&req.path, query)?;
-    }
+    let query = match &req.query {
+        Some(query) => sanitize_query_string(&req.path, query)?,
+        None => None,
+    };
 
     let body = inspect_request_body_json(&req.body)?;
     let models: Vec<&str> = path_model
@@ -895,14 +908,16 @@ fn check_request(permit: &ProxyPermit, req: &ProxyRequest) -> Result<Option<Stri
         check_retired_identifier(model, "models")?;
     }
     permit.check_models(models.iter().copied())?;
-    Ok(path_model.or(body.model.as_deref()).map(str::to_string))
+    let model = path_model.or(body.model.as_deref()).map(str::to_string);
+    Ok(Checked { model, query })
 }
 
 /// Translates the request when the candidates use another dialect than the caller.
-fn prepare_outbound(
+async fn prepare_outbound(
+    permit: &Arc<ProxyPermit>,
     req: &ProxyRequest,
+    checked: &Checked,
     candidates: &[&UpstreamConfig],
-    model: Option<&str>,
     max_body_bytes: usize,
 ) -> Result<Outbound, ProxyError> {
     let translation = req
@@ -915,7 +930,7 @@ fn prepare_outbound(
     let Some(translation) = translation else {
         return Ok(Outbound {
             path: req.path.clone(),
-            query: req.query.clone(),
+            query: checked.query.clone(),
             body: req.body.clone(),
             translation: None,
         });
@@ -932,32 +947,99 @@ fn prepare_outbound(
             return Err(failed(format!("the action \"{action}\" is not supported")));
         }
     }
-    if let Some(query) = &req.query {
-        if !matches!(
-            sanitize_query_string(&req.path, query)?.as_deref(),
-            None | Some("alt=json")
-        ) {
-            return Err(failed("query parameters are not supported".to_string()));
-        }
+    if !matches!(checked.query.as_deref(), None | Some("alt=json")) {
+        return Err(failed("query parameters are not supported".to_string()));
     }
-    if json_size_bound(&req.body) > MAX_TRANSLATED_JSON_VALUES {
+    let (body, model) = (req.body.clone(), checked.model.clone());
+    let body = run_blocking(permit, move |_| {
+        translate_request_body(&body, translation, model.as_deref(), max_body_bytes)
+    })
+    .await?;
+    Ok(Outbound {
+        path: target_path(translation.upstream, checked.model.as_deref())?,
+        query: None,
+        body,
+        translation: Some(translation),
+    })
+}
+
+/// Translates a request body, and limits the memory that this takes.
+fn translate_request_body(
+    body: &[u8],
+    translation: Translation,
+    model: Option<&str>,
+    max_body_bytes: usize,
+) -> Result<Bytes, ProxyError> {
+    let failed = |reason: String| ProxyError::TranslationFailed(reason);
+    if json_size_bound(body) > MAX_TRANSLATED_JSON_VALUES {
         return Err(failed(format!(
             "the body has more than {MAX_TRANSLATED_JSON_VALUES} keys and values"
         )));
     }
-    let json = serde_json::from_slice(&req.body)
+    let json = serde_json::from_slice(body)
         .map_err(|e| failed(format!("invalid JSON request body: {e}")))?;
-    let body =
+    let translated =
         translate_request(translation.caller, translation.upstream, &json, model)?.to_string();
-    if body.len() > max_body_bytes {
+    if translated.len() > max_body_bytes {
         return Err(failed(format!(
             "the translated body has more than {max_body_bytes} bytes"
         )));
     }
-    Ok(Outbound {
-        path: target_path(translation.upstream, model)?,
-        query: None,
-        body: body.into(),
-        translation: Some(translation),
-    })
+    Ok(translated.into())
+}
+
+/// Translates the body of an answer, and removes the credentials of the upstream from it.
+fn translate_response_body(
+    body: Vec<u8>,
+    translation: Translation,
+    model: Option<&str>,
+    secrets: &Secrets,
+) -> Result<Bytes, ProxyError> {
+    let unusable = |reason: &str| ProxyError::UpstreamResponse(reason.to_string());
+    if json_size_bound(&body) > MAX_TRANSLATED_JSON_VALUES {
+        return Err(unusable("the body has too many values"));
+    }
+    let json = serde_json::from_slice(&body).map_err(|_| unusable("the body is not valid JSON"))?;
+    drop(body);
+    let translated = translate_response(translation.upstream, translation.caller, &json, model)
+        .map_err(|error| match error {
+            ProxyError::UpstreamResponse(reason) => {
+                ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
+            }
+            other => other,
+        })?;
+    let clean = secrets.filter().clean(translated.to_string().as_bytes());
+    Ok(clean.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use gateway_core::LimitsConfig;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn blocking_work_keeps_its_slot_after_the_client_goes_away() {
+        let admission = Admission::new(&LimitsConfig {
+            max_concurrent_requests: 1,
+            queue_timeout_secs: 0,
+            ..LimitsConfig::default()
+        });
+        let permit = Arc::new(admission.admit(Caller::default()).await.unwrap());
+        let (finish, wait) = std::sync::mpsc::channel::<()>();
+        let work = run_blocking(&permit, move |_| wait.recv());
+        let answer = tokio::time::timeout(Duration::from_millis(20), work).await;
+        assert!(answer.is_err());
+        drop(permit);
+        assert!(admission.admit(Caller::default()).await.is_none());
+
+        finish.send(()).unwrap();
+        let next = async {
+            while admission.admit(Caller::default()).await.is_none() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(10), next).await;
+        assert!(answer.is_ok());
+    }
 }

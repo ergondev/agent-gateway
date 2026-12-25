@@ -358,7 +358,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_once(input: &str) -> String {
+/// Decodes percent-encoding one time.
+pub fn percent_decode_once(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

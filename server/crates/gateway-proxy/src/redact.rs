@@ -1,20 +1,27 @@
 //! Removes the credentials and the address of an upstream from what the client receives.
 
+use std::cmp::Reverse;
 use std::net::{IpAddr, SocketAddr};
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use bytes::Bytes;
 use gateway_core::{
-    address_scope, is_localhost_name, redact_secrets, AddressScope, UpstreamConfig,
+    address_scope, is_localhost_name, percent_decode_once, redact_secrets, AddressScope,
+    UpstreamConfig,
 };
 use serde_json::Value;
 use url::{form_urlencoded, Url};
 
+use crate::inspect::is_credential_key;
 use crate::passthrough::HEADER_ALLOWLIST;
 
 const REDACTED: &str = "[REDACTED]";
 const MIN_SECRET_BYTES: usize = 4;
 /// A shorter value, such as the key `EMPTY` of a local server, can be a normal word in an answer.
 const MIN_OPAQUE_BYTES: usize = 16;
+/// A longer word is neither an address nor a token.
+const MAX_WORD_BYTES: usize = 8 * 1024;
 
 /// Name endings that only a private network resolves.
 const PRIVATE_ZONES: &[&str] = &[
@@ -27,7 +34,8 @@ const PRIVATE_ZONES: &[&str] = &[
     ".home.arpa",
 ];
 
-/// The values that an upstream must not repeat to the client.
+/// The values that an upstream must not repeat to the client. The longest ones are first, because a short
+/// value can be a part of a longer one.
 #[derive(Default)]
 pub(crate) struct Secrets {
     /// Every configured value. All of them are removed from error text.
@@ -35,17 +43,19 @@ pub(crate) struct Secrets {
     /// Long values without spaces. An answer cannot contain them by chance, so they are removed from
     /// answers too.
     opaque: Vec<String>,
+    /// The values that are a JSON number, array or object. An upstream can repeat them without quotes.
+    documents: Vec<Value>,
     host: Option<String>,
 }
 
 impl Secrets {
     /// `sign_in` has the credentials that the configuration of the upstream does not hold.
     pub fn new(upstream: &UpstreamConfig, sign_in: &[String]) -> Self {
+        let base_url = upstream.base_url.as_deref();
+        let url = base_url.and_then(|url| Url::parse(url).ok());
         let mut secrets = Self {
-            host: upstream
-                .base_url
-                .as_deref()
-                .and_then(|url| Url::parse(url).ok())
+            host: url
+                .as_ref()
                 .and_then(|url| url.host_str().map(str::to_ascii_lowercase)),
             ..Self::default()
         };
@@ -56,12 +66,46 @@ impl Secrets {
         for value in upstream.api_key.iter().chain(sign_in) {
             secrets.add(value, true);
         }
+        if let Some(url) = &url {
+            secrets.add_login(url);
+        }
+        for values in [&mut secrets.all, &mut secrets.opaque] {
+            values.sort_by_key(|value| Reverse(value.len()));
+        }
         secrets
+    }
+
+    /// Adds the user name and password of a URL. The HTTP client sends them as `Authorization: Basic`.
+    fn add_login(&mut self, url: &Url) {
+        let user = percent_decode_once(url.username());
+        let password = percent_decode_once(url.password().unwrap_or_default());
+        if user.is_empty() && password.is_empty() {
+            return;
+        }
+        self.add(&STANDARD.encode(format!("{user}:{password}")), true);
+        // Some services take the key as the user name.
+        self.add(
+            if password.is_empty() {
+                &user
+            } else {
+                &password
+            },
+            true,
+        );
     }
 
     fn add(&mut self, value: &str, is_credential: bool) {
         let value = value.trim();
         self.add_forms(value, is_credential);
+        if value.len() >= MIN_SECRET_BYTES {
+            let document = serde_json::from_str(value).unwrap_or_default();
+            if matches!(
+                document,
+                Value::Number(_) | Value::Array(_) | Value::Object(_)
+            ) {
+                self.documents.push(document);
+            }
+        }
         // An upstream can repeat the key without `Bearer`, or one part of `token="..."`.
         if let Some((_, key)) = value.split_once(char::is_whitespace) {
             self.add_forms(key.trim(), is_credential);
@@ -79,13 +123,16 @@ impl Secrets {
             return;
         }
         let quoted = Value::from(value).to_string();
-        let json = quoted.trim_matches('"').to_string();
-        let slashes = json.replace('/', "\\/");
+        let json = &quoted[1..quoted.len() - 1];
+        // PHP, .NET and Gson also escape one of the characters of base64 text.
+        let [slash, plus, equals] = [('/', "\\/"), ('+', "\\u002B"), ('=', "\\u003d")]
+            .map(|(plain, escape)| json.replace(plain, escape));
         let query = form_urlencoded::byte_serialize(value.as_bytes()).collect();
         let is_opaque = is_credential
             && value.len() >= MIN_OPAQUE_BYTES
             && !value.contains(char::is_whitespace);
-        for form in [value.to_string(), json, slashes, query] {
+        let forms = [value.to_string(), json.to_string(), slash, plus, equals];
+        for form in forms.into_iter().chain([query]) {
             if is_opaque && !self.opaque.contains(&form) {
                 self.opaque.push(form.clone());
             }
@@ -96,35 +143,77 @@ impl Secrets {
     }
 
     /// Cleans text that explains a failure. It removes every configured value, every known token format
-    /// and internal addresses.
+    /// and internal addresses. JSON stays valid.
     pub fn redact_error_text(&self, text: &str) -> String {
-        // An escape such as `\u002b` hides a value from a text search, so look at the decoded strings.
-        let decoded = serde_json::from_str::<Value>(text)
-            .ok()
-            .and_then(|mut json| self.redact_json(&mut json).then(|| json.to_string()));
-        let all: Vec<&str> = self.all.iter().map(String::as_str).collect();
-        let text = redact_secrets(decoded.as_deref().unwrap_or(text), &all);
-        self.redact_addresses(&text)
+        let clean = self.redact_text(text);
+        let Ok(mut json) = serde_json::from_str::<Value>(text) else {
+            return clean;
+        };
+        // An escape such as `\u002b` hides a value from a text search, and a value such as `true` is also
+        // JSON syntax. In both cases the client gets the decoded document.
+        if self.redact_json(&mut json) || clean != text || text.contains("\\u") {
+            json.to_string()
+        } else {
+            clean
+        }
     }
 
+    /// Does the same for text that is not a complete JSON document.
+    pub fn redact_text(&self, text: &str) -> String {
+        let all: Vec<&str> = self.all.iter().map(String::as_str).collect();
+        self.redact_addresses(&redact_secrets(text, &all))
+    }
+
+    /// Cleans the start of a text, and returns it. The end stays in `text`, because it can be the first
+    /// part of a secret, of a token or of an address, which no search finds.
+    pub fn redact_start(&self, text: &mut Vec<u8>) -> String {
+        let mut filter = SecretFilter::new(&self.all);
+        let mut clean = filter.push(text);
+        let is_in_word = |byte: &&u8| byte.is_ascii_graphic() && !b"\"'<>()".contains(byte);
+        let word = clean.iter().rev().take_while(is_in_word).count();
+        let mut end = clean.len() - if word > MAX_WORD_BYTES { 0 } else { word };
+        // The last character can be incomplete too.
+        if let Err(error) = std::str::from_utf8(&clean[..end]) {
+            if error.error_len().is_none() {
+                end = error.valid_up_to();
+            }
+        }
+        *text = clean.split_off(end);
+        text.append(&mut filter.take_held());
+        self.redact_text(&String::from_utf8_lossy(&clean))
+    }
+
+    /// Returns whether it changed the document.
     fn redact_json(&self, json: &mut Value) -> bool {
+        if self.documents.contains(json) {
+            *json = REDACTED.into();
+            return true;
+        }
         match json {
             Value::String(text) => {
-                let mut changed = false;
-                for secret in &self.all {
-                    if text.contains(secret.as_str()) {
-                        *text = text.replace(secret.as_str(), REDACTED);
-                        changed = true;
-                    }
-                }
-                changed
+                let clean = self.redact_text(text);
+                let is_changed = clean != *text;
+                *text = clean;
+                is_changed
             }
             Value::Array(items) => items
                 .iter_mut()
                 .fold(false, |changed, item| self.redact_json(item) | changed),
-            Value::Object(fields) => fields
-                .values_mut()
-                .fold(false, |changed, field| self.redact_json(field) | changed),
+            Value::Object(fields) => {
+                let mut is_changed = false;
+                for (name, mut value) in std::mem::take(fields) {
+                    if value.is_string() && is_credential_key(&name) {
+                        value = REDACTED.into();
+                        is_changed = true;
+                    } else {
+                        is_changed |= self.redact_json(&mut value);
+                    }
+                    let clean = self.redact_text(&name);
+                    is_changed |= clean != name;
+                    fields.insert(clean, value);
+                }
+                is_changed
+            }
             Value::Null | Value::Bool(_) | Value::Number(_) => false,
         }
     }
@@ -168,18 +257,11 @@ impl Secrets {
     /// Cleans an error body and shortens it to `max_bytes`. `complete` is false when the upstream sent
     /// more than the gateway read.
     pub fn redact_error_body(&self, mut body: Vec<u8>, complete: bool, max_bytes: usize) -> Bytes {
-        if !complete {
-            // The end can hold the first part of a secret, which no search finds.
-            let partial = self
-                .all
-                .iter()
-                .flat_map(|secret| (1..secret.len()).map(move |len| &secret.as_bytes()[..len]))
-                .filter(|start| body.ends_with(start))
-                .map(<[u8]>::len)
-                .max();
-            body.truncate(body.len() - partial.unwrap_or(0));
-        }
-        let mut text = self.redact_error_text(&String::from_utf8_lossy(&body));
+        let mut text = if complete {
+            self.redact_error_text(&String::from_utf8_lossy(&body))
+        } else {
+            self.redact_start(&mut body)
+        };
         let mut end = max_bytes.min(text.len());
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -188,27 +270,14 @@ impl Secrets {
         text.into()
     }
 
+    /// The filter for answers.
     pub fn filter(&self) -> SecretFilter {
-        let mut patterns: Vec<Vec<u8>> = self
-            .opaque
-            .iter()
-            .map(|secret| secret.as_bytes().to_vec())
-            .collect();
-        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
-        let mut starts = [false; 256];
-        for first in patterns.iter().filter_map(|pattern| pattern.first()) {
-            starts[usize::from(*first)] = true;
-        }
-        SecretFilter {
-            patterns,
-            starts,
-            held: Vec::new(),
-        }
+        SecretFilter::new(&self.opaque)
     }
 }
 
-/// Removes the opaque secrets from a body that arrives in parts. It holds bytes back only while they
-/// can be the start of a secret.
+/// Removes secrets from a body that arrives in parts. It holds bytes back only while they can be the
+/// start of a secret.
 pub(crate) struct SecretFilter {
     /// The longest one is first.
     patterns: Vec<Vec<u8>>,
@@ -218,6 +287,24 @@ pub(crate) struct SecretFilter {
 }
 
 impl SecretFilter {
+    /// `values` has the longest one first.
+    fn new(values: &[String]) -> Self {
+        let mut starts = [false; 256];
+        for first in values.iter().filter_map(|value| value.bytes().next()) {
+            starts[usize::from(first)] = true;
+        }
+        Self {
+            patterns: values.iter().map(|v| v.as_bytes().to_vec()).collect(),
+            starts,
+            held: Vec::new(),
+        }
+    }
+
+    /// Takes the bytes that can be the start of a secret.
+    pub fn take_held(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.held)
+    }
+
     pub fn push(&mut self, part: &[u8]) -> Vec<u8> {
         self.held.extend_from_slice(part);
         self.release(false)
@@ -366,6 +453,126 @@ mod tests {
         }
         let long = secrets.redact_error_body("é".repeat(100).into_bytes(), true, 33);
         assert_eq!(long, "é".repeat(16));
+    }
+
+    fn with_values(api_key: &str, base_url: &str, headers: &[(&str, &str)]) -> Secrets {
+        let upstream = UpstreamConfig {
+            name: "u".to_string(),
+            provider: ProviderKind::LocalLlm,
+            track: Track::DirectHttp,
+            credential_kind: CredentialKind::ApiKey,
+            auth_mode: None,
+            api_key: Some(api_key.to_string()),
+            base_url: Some(base_url.to_string()),
+            headers: headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .collect(),
+            enabled: true,
+        };
+        Secrets::new(&upstream, &[])
+    }
+
+    #[test]
+    fn a_cut_body_shows_no_part_of_a_secret_that_repeats_its_own_start() {
+        for key in [
+            "opaque-key-1234567-o",
+            "opaque-key-1234-opaque-key",
+            "abcabcabcabcabcabcabc",
+            "ab+c/ab+c/ab+c/ab+c/a",
+        ] {
+            let secrets = with_values(key, "https://llm.example.com", &[]);
+            for form in [key.to_string(), key.replace('+', "\\u002B")] {
+                for cut in 1..=form.len() {
+                    let body = format!("{{\"error\":\"{}", &form[..cut]);
+                    let clean = secrets.redact_error_body(body.into_bytes(), false, 1024);
+                    let clean = String::from_utf8(clean.to_vec()).unwrap();
+                    let shown = clean
+                        .strip_prefix("{\"error\":\"")
+                        .unwrap()
+                        .replace(REDACTED, "");
+                    assert_eq!(shown, "", "{form} cut at {cut}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_value_inside_a_key_does_not_hide_the_rest_of_the_key() {
+        let secrets = with_values(
+            "tenant-1-secret-part",
+            "https://llm.example.com",
+            &[("x-tenant", "tenant-1")],
+        );
+        for text in [
+            "bad key tenant-1-secret-part",
+            r#"{"error":"bad key tenant-1-secret-part"}"#,
+        ] {
+            let clean = secrets.redact_error_text(text);
+            assert!(!clean.contains("secret-part"), "{clean}");
+        }
+    }
+
+    #[test]
+    fn a_setting_in_a_header_does_not_break_a_json_error() {
+        let secrets = with_values(
+            KEY,
+            "https://llm.example.com",
+            &[
+                ("cf-aig-skip-cache", "true"),
+                ("cf-aig-cache-ttl", "3600"),
+                ("cf-aig-metadata", r#"{"team": "internal-7"}"#),
+            ],
+        );
+        let error = r#"{"error":{"message":"the ttl is 3600","retry":true,"ttl":3600,"wait":36001,"meta":{"team":"internal-7"}}}"#;
+        let clean = secrets.redact_error_text(error);
+        assert_eq!(
+            serde_json::from_str::<Value>(&clean).unwrap(),
+            serde_json::json!({ "error": {
+                "message": "the ttl is [REDACTED]",
+                "retry": true,
+                "ttl": "[REDACTED]",
+                "wait": 36001,
+                "meta": "[REDACTED]",
+            } })
+        );
+    }
+
+    #[test]
+    fn json_does_not_hide_a_secret_in_a_key_or_a_repeated_field() {
+        let secrets = with_values(KEY, "https://llm.example.com", &[]);
+        let escaped = KEY.replace('-', "\\u002d");
+        for (text, clean) in [
+            (
+                format!(r#"{{"error":"{escaped}","error":"x"}}"#),
+                r#"{"error":"x"}"#,
+            ),
+            (format!(r#"{{"{escaped}":1}}"#), r#"{"[REDACTED]":1}"#),
+            (
+                r#"{"Session-Token":"any text"}"#.to_string(),
+                r#"{"Session-Token":"[REDACTED]"}"#,
+            ),
+            // A document without a secret stays as it is.
+            (r#"{"b": 1, "a": "x"}"#.to_string(), r#"{"b": 1, "a": "x"}"#),
+        ] {
+            assert_eq!(secrets.redact_error_text(&text), clean);
+        }
+    }
+
+    #[test]
+    fn a_password_in_the_base_url_is_a_secret() {
+        let secrets = with_values(
+            KEY,
+            "https://gateway:pass%2Bword-of-the-operator@llm.example.com",
+            &[],
+        );
+        // gateway:pass+word-of-the-operator
+        let basic = "Z2F0ZXdheTpwYXNzK3dvcmQtb2YtdGhlLW9wZXJhdG9y";
+        for secret in ["pass+word-of-the-operator", basic] {
+            assert_eq!(secrets.redact_error_text(secret), REDACTED);
+            let answer = secrets.filter().clean(format!("a {secret} b").as_bytes());
+            assert_eq!(answer, format!("a {REDACTED} b").as_bytes());
+        }
     }
 
     #[test]

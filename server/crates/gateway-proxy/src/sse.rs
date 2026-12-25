@@ -171,15 +171,30 @@ impl SseInspector {
         let large = self.large.get_or_insert_default();
         for bytes in [std::mem::take(&mut self.held).as_slice(), bytes] {
             large.read(bytes);
-            out.extend(self.filter.push(bytes));
+            if !large.has_error {
+                out.extend(self.filter.push(bytes));
+                continue;
+            }
+            // From here on, the event gets the same redaction as a small error event.
+            large.error_text.append(&mut self.filter.take_held());
+            large.error_text.extend_from_slice(bytes);
+            if large.error_text.len() > MAX_HELD_EVENT_BYTES {
+                let clean = self.secrets.redact_start(&mut large.error_text);
+                out.extend(clean.into_bytes());
+            }
         }
     }
 
     fn end_event(&mut self, out: &mut Vec<u8>) {
         let is_first = !std::mem::replace(&mut self.is_started, true);
         if let Some(large) = self.large.take() {
-            self.stats.error_events += u64::from(large.has_error);
-            out.extend(self.filter.finish());
+            if large.has_error {
+                self.stats.error_events += 1;
+                let rest = String::from_utf8_lossy(&large.error_text);
+                out.extend(self.secrets.redact_text(&rest).into_bytes());
+            } else {
+                out.extend(self.filter.finish());
+            }
             return;
         }
         let raw = std::mem::take(&mut self.held);
@@ -301,6 +316,8 @@ struct LargeEvent {
     name: Vec<u8>,
     data: ErrorScanner,
     has_error: bool,
+    /// The part of an error that did not go to the client yet.
+    error_text: Vec<u8>,
 }
 
 impl LargeEvent {
@@ -385,16 +402,19 @@ impl ErrorScanner {
     fn read_string(&mut self, byte: u8) -> bool {
         let is_end = byte == b'"' && !self.is_escaped;
         self.is_escaped = byte == b'\\' && !self.is_escaped;
+        let is_top = self.depth == 1;
         if is_end {
             self.in_string = false;
-        } else if self.depth == 1 && self.text.len() < Self::MAX_TEXT_BYTES {
+        } else if is_top && self.text.len() < Self::MAX_TEXT_BYTES {
             self.text.push(byte);
         }
-        is_end
-            && self.depth == 1
+        is_top
             && match self.key {
-                Some(ScannedKey::Type) => is_error_name(&String::from_utf8_lossy(&self.text)),
-                Some(ScannedKey::Error) => !self.text.is_empty(),
+                Some(ScannedKey::Type) => {
+                    is_end && is_error_name(&String::from_utf8_lossy(&self.text))
+                }
+                // The first byte tells it, so that the redaction covers the whole text.
+                Some(ScannedKey::Error) => !is_end,
                 Some(ScannedKey::Other) | None => false,
             }
     }
@@ -565,6 +585,26 @@ mod tests {
                 let (out, stats) = run(stream.as_bytes(), size);
                 assert_eq!(stats.error_events, 1, "{stream:?} {size}");
                 assert!(out.contains("data: {"), "{stream:?} {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn cleans_a_large_error_event_like_a_small_one() {
+        let long = "é".repeat(80_000);
+        let leak = format!("Bearer {KEY}, short-1 at http://10.1.2.3:8000/v1");
+        let clean = "Bearer [REDACTED], [REDACTED] at http://[REDACTED]/v1";
+        for stream in [
+            format!("event: error\ndata: {long} {leak} {long}\n\n"),
+            format!("data: {{\"error\":\"{long} {leak}\"}}\n\n"),
+            format!("data: {{\"type\":\"error\",\"t\":\"{long}\",\"m\":\"{leak}\"}}\r\r"),
+            format!("data: {{\"t\":\"{long}\",\"error\":{{\"m\":\"{leak}\"}}}}\r\n\r\n"),
+            format!("event: error\ndata: {long} {leak}"),
+        ] {
+            for size in [7, 1000, 65_536, stream.len()] {
+                let (out, stats) = run(stream.as_bytes(), size);
+                assert!(out == stream.replace(&leak, clean), "{stream:.30} {size}");
+                assert_eq!(stats.error_events, 1, "{stream:.30} {size}");
             }
         }
     }

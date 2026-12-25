@@ -70,7 +70,7 @@ pub(crate) fn relay(
     upstream: String,
     mut response: reqwest::Response,
     mut filter: Filter,
-    permit: ProxyPermit,
+    permit: Arc<ProxyPermit>,
     deadline: Instant,
 ) -> ByteStream {
     let (sender, receiver) = mpsc::channel(QUEUED_PARTS);
@@ -99,7 +99,7 @@ pub(crate) fn relay(
 }
 
 /// Sends a body that the gateway has in memory.
-pub(crate) fn send_all(body: Bytes, permit: ProxyPermit, deadline: Instant) -> ByteStream {
+pub(crate) fn send_all(body: Bytes, permit: Arc<ProxyPermit>, deadline: Instant) -> ByteStream {
     let (sender, receiver) = mpsc::channel(QUEUED_PARTS);
     tokio::spawn(async move {
         if sender.send(Message::Data(body)).await.is_ok() {
@@ -121,19 +121,17 @@ async fn copy(
             // Notices a client that goes away while the upstream is silent.
             () = sender.closed() => return Outcome::ClientGone,
         };
-        let (bytes, outcome) = match part {
-            Ok(Some(part)) => (filter.push(&part), None),
-            Ok(None) => (filter.release_rest(), Some(Outcome::Complete)),
-            Err(error) => (
-                filter.release_rest(),
-                Some(Outcome::Failed(transport_error(upstream, error))),
-            ),
+        let (bytes, is_end) = match part {
+            Ok(Some(part)) => (filter.push(&part), false),
+            Ok(None) => (filter.release_rest(), true),
+            // The bytes that the filter holds can be the first part of a secret. They do not go out.
+            Err(error) => return Outcome::Failed(transport_error(upstream, error)),
         };
         if !bytes.is_empty() && sender.send(Message::Data(bytes.into())).await.is_err() {
             return Outcome::ClientGone;
         }
-        if let Some(outcome) = outcome {
-            return outcome;
+        if is_end {
+            return Outcome::Complete;
         }
     }
 }
@@ -142,7 +140,7 @@ async fn copy(
 async fn finish(
     sender: &mpsc::Sender<Message>,
     last: Message,
-    permit: ProxyPermit,
+    permit: Arc<ProxyPermit>,
     deadline: Instant,
 ) {
     let _ = timeout_at(deadline, async {

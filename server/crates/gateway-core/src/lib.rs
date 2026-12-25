@@ -31,8 +31,9 @@ pub use error::{ConfigError, GuardError};
 pub use guard::{
     assert_direct_http_allowed, assert_oauth_track_allowed, contains_foreign_oauth_credential,
     contains_oauth_credential, is_oauth_host, is_oauth_token_value, is_retired_provider,
-    looks_like_oauth_credential, looks_like_paid_api_key, percent_decode_fully, redact_secrets,
-    OAuthGuardInput, OAUTH_TOKEN_PREFIXES, PAID_API_KEY_PREFIXES, RETIRED_PROVIDERS,
+    looks_like_oauth_credential, looks_like_paid_api_key, percent_decode_fully,
+    percent_decode_once, redact_secrets, OAuthGuardInput, OAUTH_TOKEN_PREFIXES,
+    PAID_API_KEY_PREFIXES, RETIRED_PROVIDERS,
 };
 pub use metrics::{
     normalize_http_method, MetricsRegistry, METRIC_DRAIN_PHASE, METRIC_GUARD_REJECTIONS_TOTAL,
