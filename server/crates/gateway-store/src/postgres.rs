@@ -268,10 +268,23 @@ impl PostgresStore {
     }
 
     /// Runs the idempotent initial schema migration.
+    ///
+    /// Replicas that start together wait for each other. `CREATE TABLE IF NOT EXISTS` alone fails
+    /// when two of them run it at the same time.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
-        let client = self.pool.get().await.map_err(map_pool_error)?;
-        client
-            .batch_execute(INITIAL_SCHEMA_SQL)
+        const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext('agent-gateway:migrations'))";
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.batch_execute(LOCK)
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.batch_execute(INITIAL_SCHEMA_SQL)
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.commit()
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
         Ok(())

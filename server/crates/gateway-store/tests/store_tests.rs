@@ -574,3 +574,176 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
     assert!(after_revoke.is_none());
     assert!(store.get_app_auth("unique-app").await.unwrap().is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replicas_can_migrate_together() {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+
+    fn find_pg_binaries() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("GATEWAY_TEST_PG_BIN") {
+            return Some(dir.into());
+        }
+        let packages = std::fs::read_dir("/usr/lib/postgresql")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|version| version.path().join("bin"));
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        packages
+            .chain(std::env::split_paths(&path))
+            .find(|dir| dir.join("initdb").is_file() && dir.join("pg_ctl").is_file())
+    }
+
+    struct TempPg {
+        bin: PathBuf,
+        dir: PathBuf,
+        port: u16,
+        password: String,
+    }
+
+    impl Drop for TempPg {
+        fn drop(&mut self) {
+            let _ = Command::new(self.bin.join("pg_ctl"))
+                .args(["stop", "--mode=immediate", "--silent", "--pgdata"])
+                .arg(self.dir.join("data"))
+                .status();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    let Some(bin) = find_pg_binaries() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "PostgreSQL is not installed, and CI must not skip its tests"
+        );
+        eprintln!("skipped: no PostgreSQL found, set GATEWAY_TEST_PG_BIN to its bin folder");
+        return;
+    };
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "store-pg-{}-{}",
+        std::process::id(),
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let mut pw_bytes = [0u8; 16];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").expect("/dev/urandom"),
+        &mut pw_bytes,
+    )
+    .expect("random password");
+    let password: String = pw_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::create_dir_all(&dir).expect("server folder");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private folder");
+    }
+    let password_file = dir.join("password");
+    std::fs::write(&password_file, &password).expect("password file");
+    let init = Command::new(bin.join("initdb"))
+        .args(["--username=gateway", "--auth=password", "--no-sync"])
+        .args(["--encoding=UTF8", "--locale=C"])
+        .arg("--pwfile")
+        .arg(&password_file)
+        .arg("--pgdata")
+        .arg(dir.join("data"))
+        .output()
+        .expect("initdb");
+    let _ = std::fs::remove_file(&password_file);
+    assert!(
+        init.status.success(),
+        "initdb failed: {}",
+        String::from_utf8_lossy(&init.stderr).replace(&password, "[REDACTED]")
+    );
+
+    let mut started_port = None;
+    for _ in 0..5 {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("free port")
+            .port();
+        let options = format!(
+            "-c listen_addresses=127.0.0.1 -c port={port} -c unix_socket_directories='' \
+             -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+             -c max_connections=200"
+        );
+        let status = Command::new(bin.join("pg_ctl"))
+            .args(["start", "--wait", "--silent", "--options", &options])
+            .arg("--log")
+            .arg(dir.join("log"))
+            .arg("--pgdata")
+            .arg(dir.join("data"))
+            .status()
+            .expect("pg_ctl");
+        if status.success() {
+            started_port = Some(port);
+            break;
+        }
+    }
+    let port = started_port.unwrap_or_else(|| {
+        let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        panic!(
+            "PostgreSQL did not start:\n{}",
+            log.replace(&password, "[REDACTED]")
+        );
+    });
+    let pg = TempPg {
+        bin,
+        dir,
+        port,
+        password,
+    };
+    let url = format!(
+        "postgres://gateway:{}@127.0.0.1:{}/postgres?sslmode=disable",
+        pg.password, pg.port
+    );
+
+    let barrier = Arc::new(Barrier::new(8));
+    let mut tasks = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let replica = PostgresStore::from_url(&url).expect("replica postgres store");
+        let barrier = barrier.clone();
+        tasks.push(tokio::spawn(async move {
+            barrier.wait().await;
+            replica.run_migrations().await
+        }));
+    }
+    for task in tasks {
+        task.await
+            .expect("task join")
+            .expect("concurrent migration");
+    }
+
+    let store = PostgresStore::from_url(&url).expect("postgres store");
+    // Re-running after tables exist must also remain idempotent.
+    store.run_migrations().await.expect("second migration");
+
+    // Confirm the migrated schema tables actually exist and are usable.
+    let pool = gateway_store::create_pool(&url, &gateway_store::PostgresOptions::default())
+        .expect("verification pool");
+    let client = pool.get().await.expect("verification client");
+    for table in [
+        "app_tokens",
+        "pools",
+        "provider_accounts",
+        "usage_ledger",
+        "runaway_state",
+    ] {
+        let row = client
+            .query_one(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM information_schema.tables \
+                     WHERE table_schema = 'public' AND table_name = $1 \
+                 )",
+                &[&table],
+            )
+            .await
+            .expect("information_schema query");
+        assert!(row.get::<_, bool>(0), "missing migrated table: {table}");
+    }
+    assert!(store.list_apps().await.expect("list_apps").is_empty());
+}

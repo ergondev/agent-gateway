@@ -32,8 +32,8 @@ const PAID_KEYS: &[&str] = &[
     "sk-proj-notreal",
     "sk-svcacct-notreal",
     "sk-notreal0000000000",
-    "AIzaNotReal0000",
-    "xai-notreal",
+    "AIzaNotReal0000000000000000000000000000",
+    "xai-NotReal0000000000000000000000000",
 ];
 
 fn token_of(login: &ValidatedLogin) -> String {

@@ -37,9 +37,6 @@ pub const PAID_API_KEY_PREFIXES: &[&str] = &[
     "sk_live_",
     "sk_test_",
     "sk_car_",
-    "akia",
-    "aiza",
-    "xai-",
 ];
 
 pub const RETIRED_PROVIDERS: &[&str] = &["kimi", "moonshot"];
@@ -697,7 +694,12 @@ pub fn looks_like_paid_api_key(raw_value: Option<&str>) -> bool {
     if lower.starts_with("sk-ant-oat") || lower.starts_with("sk-ant-ort") {
         return false;
     }
-    if is_unnamed_sk_key(token) || is_hex_api_key(token) {
+    if is_unnamed_sk_key(token)
+        || is_hex_api_key(token)
+        || is_google_api_key(token)
+        || is_aws_access_key_id(token)
+        || is_xai_api_key(token)
+    {
         return true;
     }
     PAID_API_KEY_PREFIXES
@@ -730,6 +732,61 @@ fn is_unnamed_sk_key(token: &str) -> bool {
 fn is_hex_api_key(token: &str) -> bool {
     token.strip_prefix("sk_").is_some_and(|rest| {
         rest.len() >= 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// True for Google API keys: starts with `AIza` followed by at least 35 base64url characters.
+///
+/// `aiza` alone matches ordinary names and e-mail addresses such as `aizawa@example.com`.
+/// Leading-prefix matching ensures trailing punctuation (`.`, `.json`, `-`, `_`) cannot hide a key.
+fn is_google_api_key(token: &str) -> bool {
+    token.strip_prefix("AIza").is_some_and(|rest| {
+        let len = rest
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        len >= 35
+    })
+}
+
+/// True for AWS access key IDs: starts with `AKIA` followed by 16 upper-case letters or digits,
+/// with no ASCII alphanumeric character immediately after those 16 characters.
+///
+/// `akia` alone matches ordinary names and e-mail addresses such as `akiane@example.com`.
+/// Leading-prefix matching ensures trailing punctuation (`.`, `.json`, `-`, `_`) cannot hide a key.
+fn is_aws_access_key_id(token: &str) -> bool {
+    token.strip_prefix("AKIA").is_some_and(|rest| {
+        let bytes = rest.as_bytes();
+        bytes.len() >= 16
+            && bytes[..16]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && !bytes.get(16).is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
+/// True for xAI API keys: starts with `xai-` (optionally skipping a single `token-` segment),
+/// followed by a leading `[A-Za-z0-9_]` run that is either:
+/// - at least 32 characters, OR
+/// - at least 20 characters containing at least one ASCII uppercase letter and at least one ASCII digit.
+///
+/// `xai-` alone matches ordinary identifiers and numbered e-mail addresses such as
+/// `xai-ops@example.com`, `xai-engineering2@example.com`, and `xai-prod2026team@example.com`.
+fn is_xai_api_key(token: &str) -> bool {
+    token.strip_prefix("xai-").is_some_and(|rest| {
+        let after_optional_token = rest.strip_prefix("token-").unwrap_or(rest);
+        let run_len = after_optional_token
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || b == b'_')
+            .count();
+        if run_len >= 32 {
+            return true;
+        }
+        if run_len >= 20 {
+            let run = &after_optional_token.as_bytes()[..run_len];
+            return run.iter().any(u8::is_ascii_uppercase) && run.iter().any(u8::is_ascii_digit);
+        }
+        false
     })
 }
 

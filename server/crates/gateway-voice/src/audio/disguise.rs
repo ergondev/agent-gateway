@@ -41,7 +41,8 @@ pub(super) fn in_frames(file: &[u8]) -> bool {
 
 /// Returns `true` when `file` contains an MPEG-TS stream that can deliver playable audio:
 /// 1. Density: at least 6 of 10 or 8 of 20 consecutive slots at a 188, 192, or 204 byte stride
-///    have `0x47` and `AFC != 0` (any adaptation length, TEI ignored, no variation requirement).
+///    have `0x47` and either `AFC != 0` or null packet `PID == 0x1FFF` (any adaptation length,
+///    TEI ignored, no variation requirement).
 /// 2. PES start: anywhere in the file, a TS packet with `PUSI == 1` and a payload (`AFC & 0x10`)
 ///    begins with the PES start-code prefix `00 00 01` (or a shorter payload that is a prefix of
 ///    `00 00 01`).
@@ -65,7 +66,8 @@ fn has_mpeg_ts_density(file: &[u8]) -> bool {
         let mut window = [0u32; 204];
         for i in 0..=last {
             let slot = i % stride;
-            let is_ts = file[i] == 0x47 && (file[i + 3] & 0x30) != 0;
+            let is_null_pid = (file[i + 1] & 0x1F) == 0x1F && file[i + 2] == 0xFF;
+            let is_ts = file[i] == 0x47 && ((file[i + 3] & 0x30) != 0 || is_null_pid);
             window[slot] = (window[slot] << 1) | u32::from(is_ts);
             if is_ts
                 && ((window[slot] & WIN10_MASK).count_ones() >= MIN_IN_10
@@ -377,6 +379,34 @@ mod tests {
         }
         afl184_ts.extend_from_slice(&pes_pkt);
         assert!(has_mpeg_ts(&afl184_ts));
+
+        // Null packets (PID 0x1FFF) with AFC=00 count toward density, matching FFmpeg's probe.
+        let mut null_afc0_ts = Vec::new();
+        for _ in 0..8 {
+            let mut pkt = vec![0xFFu8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = 0x1F;
+            pkt[2] = 0xFF;
+            pkt[3] = 0x00; // AFC=00 (reserved), PID=0x1FFF (null packet)
+            null_afc0_ts.extend_from_slice(&pkt);
+        }
+        assert!(has_mpeg_ts_density(&null_afc0_ts));
+        // Without a PES start, null packets alone must not be refused.
+        assert!(!has_mpeg_ts(&null_afc0_ts));
+        null_afc0_ts.extend_from_slice(&pes_pkt);
+        assert!(has_mpeg_ts(&null_afc0_ts));
+
+        // Non-null packets (PID != 0x1FFF) with AFC=00 must still not count toward density.
+        let mut non_null_afc0 = Vec::new();
+        for _ in 0..8 {
+            let mut pkt = vec![0x22u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = 0x01;
+            pkt[2] = 0x00;
+            pkt[3] = 0x00; // AFC=00, PID=0x0100
+            non_null_afc0.extend_from_slice(&pkt);
+        }
+        assert!(!has_mpeg_ts_density(&non_null_afc0));
 
         // Dense 0x47 + AFC!=0 WITHOUT any PES start (e.g. periodic tones) must NOT be refused.
         let mut no_pes = Vec::new();
