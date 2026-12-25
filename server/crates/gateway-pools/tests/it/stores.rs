@@ -1533,6 +1533,35 @@ async fn a_lost_replica_does_not_keep_an_account_locked() {
     call.abort();
 }
 
+/// A replica that starts runs the migrations again, while the others serve requests.
+#[tokio::test]
+async fn a_second_migration_waits_for_no_request() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    // A request has changed every table with an index, and has not ended yet.
+    let mut other = db.pool.get().await.expect("connection");
+    let tx = other.transaction().await.expect("transaction");
+    tx.batch_execute(
+        "UPDATE accounts SET weight = 2; \
+         INSERT INTO session_affinity VALUES ('s', 'a', now()); \
+         INSERT INTO refresh_token_uses VALUES ('t', 'x', 'r', now(), false, 'sending', false, now())",
+    )
+    .await
+    .expect("changes");
+    let limit = Duration::from_secs(10);
+    let migrated = tokio::time::timeout(limit, db.store().run_migrations()).await;
+    migrated.expect("the migration waits").expect("migration");
+    tx.commit().await.expect("commit");
+    let indexes = "SELECT count(*) FROM pg_indexes WHERE indexname IN ( \
+                   'idx_accounts_pool', 'idx_accounts_refresh_fingerprint', \
+                   'idx_accounts_credentials_expiry', 'idx_session_affinity_account', \
+                   'idx_session_affinity_expires')";
+    assert_eq!(db.value::<i64>(indexes).await, 5);
+}
+
 /// The server of these tests has `synchronous_commit = off`, as some production servers do.
 #[tokio::test]
 async fn credentials_are_written_to_stay() {

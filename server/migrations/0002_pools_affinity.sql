@@ -1,5 +1,8 @@
 -- Account pools, cooldowns, quota windows, session affinity, and OAuth refresh state.
 -- The `pools` table comes from 0001_initial_schema.sql. Needs PostgreSQL 13 or later.
+--
+-- It can run again at any time, also while the gateway serves requests. When everything exists, it
+-- takes no lock that a request waits for.
 
 -- Order of turns in round-robin pools. A sequence needs no clock that all replicas agree on.
 CREATE SEQUENCE IF NOT EXISTS account_turns;
@@ -119,15 +122,31 @@ CREATE TABLE IF NOT EXISTS refresh_token_uses (
     CONSTRAINT refresh_token_uses_reported CHECK (NOT (reported AND state = 'sending'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_accounts_pool ON accounts (pool_name);
+-- `CREATE INDEX IF NOT EXISTS` stops all writes to the table, and waits for all that run, also when
+-- the index exists. So this looks first.
+DO $$
+BEGIN
+    IF to_regclass('idx_accounts_pool') IS NULL THEN
+        CREATE INDEX idx_accounts_pool ON accounts (pool_name);
+    END IF;
 
--- Two accounts with the same refresh token would use it twice. That can end the login.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_refresh_fingerprint ON accounts (refresh_fingerprint)
-    WHERE refresh_fingerprint IS NOT NULL;
+    -- Two accounts with the same refresh token would use it twice. That can end the login.
+    IF to_regclass('idx_accounts_refresh_fingerprint') IS NULL THEN
+        CREATE UNIQUE INDEX idx_accounts_refresh_fingerprint ON accounts (refresh_fingerprint)
+            WHERE refresh_fingerprint IS NOT NULL;
+    END IF;
 
-CREATE INDEX IF NOT EXISTS idx_accounts_credentials_expiry ON accounts (credentials_expires_at)
-    WHERE refresh_fingerprint IS NOT NULL;
+    IF to_regclass('idx_accounts_credentials_expiry') IS NULL THEN
+        CREATE INDEX idx_accounts_credentials_expiry ON accounts (credentials_expires_at)
+            WHERE refresh_fingerprint IS NOT NULL;
+    END IF;
 
-CREATE INDEX IF NOT EXISTS idx_session_affinity_account ON session_affinity (account_id);
+    IF to_regclass('idx_session_affinity_account') IS NULL THEN
+        CREATE INDEX idx_session_affinity_account ON session_affinity (account_id);
+    END IF;
 
-CREATE INDEX IF NOT EXISTS idx_session_affinity_expires ON session_affinity (expires_at);
+    IF to_regclass('idx_session_affinity_expires') IS NULL THEN
+        CREATE INDEX idx_session_affinity_expires ON session_affinity (expires_at);
+    END IF;
+END
+$$;
