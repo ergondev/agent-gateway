@@ -65,9 +65,11 @@ impl AacValidator {
     ///
     /// Returns `true` only when:
     /// 1. The full sample does not start with an ADTS sync word (`0xFFF`).
-    /// 2. `AacDecoder::decode_ref` succeeds on the full sample.
-    /// 3. The decoded buffer has the expected 1024 frames (when non-empty).
-    /// 4. No valid complete AAC block ends strictly before the last 2 bytes of the sample
+    /// 2. No leading SBR fill element (`ID_FIL` with `extension_type` `0xD`/`0xE`) appears before
+    ///    the first audio channel element (`SCE`/`CPE`/etc.).
+    /// 3. `AacDecoder::decode_ref` succeeds on the full sample.
+    /// 4. The decoded buffer has the expected 1024 frames (when non-empty).
+    /// 5. No valid complete AAC block ends strictly before the last 2 bytes of the sample
     ///    (which catches `E0 + ADTS`, `FIL + E0 + ADTS`, `00002007 + ADTS`, `block + ADTS` with
     ///    forged length or layer bits, and packed multi-block AAC samples).
     pub(super) fn validate_sample(&mut self, sample: &[u8]) -> bool {
@@ -76,6 +78,10 @@ impl AacValidator {
         }
         // Reject raw samples beginning with an ADTS sync word (0xFFF), regardless of layer bits.
         if sample.len() >= 2 && sample[0] == 0xFF && (sample[1] & 0xF0) == 0xF0 {
+            return false;
+        }
+        // Reject leading SBR fill elements before the first audio channel element.
+        if has_leading_sbr_fil(sample) {
             return false;
         }
         let pkt = PacketRef::new(0, Timestamp::new(0), SymDuration::new(1_024), sample);
@@ -97,6 +103,115 @@ impl AacValidator {
             }
         }
         true
+    }
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bits(&mut self, count: usize) -> Option<u32> {
+        let mut val = 0u32;
+        for _ in 0..count {
+            let byte_idx = self.bit_pos / 8;
+            let bit_idx = 7 - (self.bit_pos % 8);
+            let byte = *self.data.get(byte_idx)?;
+            val = (val << 1) | u32::from((byte >> bit_idx) & 1);
+            self.bit_pos += 1;
+        }
+        Some(val)
+    }
+
+    fn align_byte(&mut self) {
+        let rem = self.bit_pos % 8;
+        if rem != 0 {
+            self.bit_pos = self.bit_pos.saturating_add(8 - rem);
+        }
+    }
+
+    fn skip_bits(&mut self, count: usize) -> bool {
+        let Some(next) = self.bit_pos.checked_add(count) else {
+            return false;
+        };
+        if next > self.data.len().saturating_mul(8) {
+            return false;
+        }
+        self.bit_pos = next;
+        true
+    }
+}
+
+/// Refuses AAC access units that carry a leading SBR fill element (`ID_FIL` with
+/// `extension_type` `0xD` or `0xE`) before the first audio channel element (`SCE`/`CPE`/etc.).
+///
+/// FFmpeg logs "SBR was found before the first channel element" and does not skip the fill
+/// payload, allowing an attacker to smuggle an `ID_END` and an 8 kHz ADTS frame inside it while
+/// `symphonia` skips the fill payload and decodes the trailing silent block.
+fn has_leading_sbr_fil(sample: &[u8]) -> bool {
+    const ID_DSE: u32 = 0b100;
+    const ID_FIL: u32 = 0b110;
+    const EXT_SBR_DATA: u32 = 0xD;
+    const EXT_SBR_DATA_CRC: u32 = 0xE;
+
+    let mut bits = BitReader::new(sample);
+    loop {
+        let Some(id) = bits.read_bits(3) else {
+            return false;
+        };
+        match id {
+            ID_DSE => {
+                let Some(_element_instance_tag) = bits.read_bits(4) else {
+                    return false;
+                };
+                let Some(data_byte_align_flag) = bits.read_bits(1) else {
+                    return false;
+                };
+                let Some(mut count) = bits.read_bits(8) else {
+                    return false;
+                };
+                if count == 255 {
+                    let Some(esc_count) = bits.read_bits(8) else {
+                        return false;
+                    };
+                    count += esc_count;
+                }
+                if data_byte_align_flag == 1 {
+                    bits.align_byte();
+                }
+                if !bits.skip_bits(count as usize * 8) {
+                    return false;
+                }
+            }
+            ID_FIL => {
+                let Some(mut count) = bits.read_bits(4) else {
+                    return false;
+                };
+                if count == 15 {
+                    let Some(esc_count) = bits.read_bits(8) else {
+                        return false;
+                    };
+                    count = 15 + esc_count - 1;
+                }
+                if count > 0 {
+                    let Some(ext_type) = bits.read_bits(4) else {
+                        return false;
+                    };
+                    if ext_type == EXT_SBR_DATA || ext_type == EXT_SBR_DATA_CRC {
+                        return true;
+                    }
+                    if !bits.skip_bits(count as usize * 8 - 4) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
     }
 }
 
@@ -190,5 +305,84 @@ mod tests {
         assert!(!v.validate_sample(&[&[0xE0][..], &adts_8k].concat()));
         assert!(!v.validate_sample(&[&[0xC1, 0xC0][..], &adts_8k].concat()));
         assert!(!v.validate_sample(&[&lead[..], &lead[..]].concat()));
+    }
+
+    #[test]
+    fn leading_sbr_fil_before_first_channel_element_is_refused() {
+        let asc_96k_mono = [0x10, 0x08];
+        let mut v = AacValidator::from_asc(&asc_96k_mono).expect("valid AAC-LC 96k mono");
+
+        // Build `ID_FIL` (count=2, ext_type=0xD or 0xE or 0x0) followed by a valid silent SCE+END.
+        let make_fil = |ext_type: u8, count: u8| -> Vec<u8> {
+            // 3 bits ID_FIL (110) + 4 bits count + 4 bits ext_type + remaining fill bits + END(111)
+            let total_bits = 3 + 4 + (count as usize) * 8;
+            let mut bits = Vec::with_capacity(total_bits + 40);
+            for b in [1, 1, 0] {
+                bits.push(b);
+            }
+            for i in (0..4).rev() {
+                bits.push((count >> i) & 1);
+            }
+            if count > 0 {
+                for i in (0..4).rev() {
+                    bits.push((ext_type >> i) & 1);
+                }
+                bits.extend(std::iter::repeat_n(0, count as usize * 8 - 4));
+            }
+            // Append silent block 0x00 0x00 0x20 0x07
+            for byte in [0x00u8, 0x00, 0x20, 0x07] {
+                for i in (0..8).rev() {
+                    bits.push((byte >> i) & 1);
+                }
+            }
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (idx, bit) in bits.into_iter().enumerate() {
+                out[idx / 8] |= bit << (7 - (idx % 8));
+            }
+            out
+        };
+
+        // Leading SBR fill (0xD and 0xE) must be refused directly.
+        assert!(has_leading_sbr_fil(&make_fil(0xD, 2)));
+        assert!(has_leading_sbr_fil(&make_fil(0xE, 2)));
+        assert!(!v.validate_sample(&make_fil(0xD, 2)));
+        assert!(!v.validate_sample(&make_fil(0xE, 2)));
+
+        // Leading DSE followed by SBR fill (0xD) must also be refused.
+        let mut dse_then_sbr = vec![0x81, 0x00]; // byte-aligned empty ID_DSE
+        dse_then_sbr.extend_from_slice(&make_fil(0xD, 2));
+        assert!(has_leading_sbr_fil(&dse_then_sbr));
+        assert!(!v.validate_sample(&dse_then_sbr));
+
+        // Leading non-SBR fill (0x0) followed by silent block is NOT flagged as leading SBR.
+        assert!(!has_leading_sbr_fil(&make_fil(0x0, 2)));
+
+        // Leading empty fill (count=0) followed by silent block is NOT flagged as leading SBR.
+        assert!(!has_leading_sbr_fil(&make_fil(0x0, 0)));
+
+        // Trailing SBR fill AFTER the first SCE element is allowed (not leading).
+        let sce_then_sbr = {
+            // 0000 0000 0000 0000 0010 0000 0000 0 (29-bit silent SCE) + ID_FIL(110) + count(2) + 0xD
+            let mut bits = Vec::new();
+            for byte in [0x00u8, 0x00, 0x20, 0x00] {
+                for i in (0..8).rev() {
+                    bits.push((byte >> i) & 1);
+                }
+            }
+            bits.truncate(29);
+            for b in [1, 1, 0, 0, 0, 1, 0, 1, 1, 0, 1] {
+                bits.push(b);
+            }
+            bits.extend(std::iter::repeat_n(0, 12));
+            for b in [1, 1, 1] {
+                bits.push(b);
+            }
+            let mut out = vec![0u8; bits.len().div_ceil(8)];
+            for (idx, bit) in bits.into_iter().enumerate() {
+                out[idx / 8] |= bit << (7 - (idx % 8));
+            }
+            out
+        };
+        assert!(!has_leading_sbr_fil(&sce_then_sbr));
     }
 }

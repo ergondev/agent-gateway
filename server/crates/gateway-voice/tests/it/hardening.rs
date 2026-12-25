@@ -888,3 +888,82 @@ async fn many_messages_at_once_go_on_slowly() {
     let took = start.elapsed();
     assert!(took >= Duration::from_millis(1_800), "{took:?}");
 }
+
+#[tokio::test]
+async fn over_budget_m4a_rejected_before_expensive_aac_decode() {
+    fn boxed(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    fn words(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    // 1,000,000 4-byte silent AAC-LC 96 kHz mono samples (~4 MB, ~2.96 hours declared duration).
+    let sample_count: u32 = 1_000_000;
+    let unit = [0x00u8, 0x00, 0x20, 0x07];
+    let ftyp = boxed("ftyp", b"M4A \0\0\0\0");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::with_capacity(sample_count as usize * unit.len());
+    for _ in 0..sample_count {
+        mdat_body.extend_from_slice(&unit);
+    }
+
+    let config = [0x10u8, 0x08]; // AAC-LC 96 kHz mono
+    let config_desc = [&[5, config.len() as u8][..], &config].concat();
+    let decoder = [
+        &[4, 13 + config_desc.len() as u8, 0x40][..],
+        &[0; 12],
+        &config_desc,
+    ]
+    .concat();
+    let stream = [&[3, 0x80, 3 + decoder.len() as u8, 0, 1, 0][..], &decoder].concat();
+    let esds = boxed("esds", &[&[0; 4][..], &stream].concat());
+    let entry = boxed("mp4a", &[&[0; 28][..], &esds].concat());
+    let table = [
+        boxed("stsd", &[words(&[0, 1]), entry].concat()),
+        boxed("stts", &words(&[0, 1, sample_count, 1_024])),
+        boxed("stsc", &words(&[0, 1, 1, sample_count, 1])),
+        boxed("stsz", &words(&[0, unit.len() as u32, sample_count])),
+        boxed("stco", &words(&[0, 1, mdat_offset])),
+    ];
+    let name = [&[0; 8][..], b"soun", &[0; 13]].concat();
+    let media = [
+        boxed("mdhd", &words(&[0, 0, 0, 96_000, 1, 0])),
+        boxed("hdlr", &name),
+        boxed("minf", &boxed("stbl", &table.concat())),
+    ];
+    let mut movie = boxed("mvhd", &words(&[0, 0, 0, 1_000, 1]));
+    movie.extend(boxed("trak", &boxed("mdia", &media.concat())));
+    let large_m4a = [ftyp, boxed("mdat", &mdat_body), boxed("moov", &movie)].concat();
+
+    let mock = Mock::http(|_| answer_with("application/json", r#"{"text":"ok"}"#)).await;
+    let budget = Budget::capped(|usage| usage.audio_input_ms > 60_000);
+    let limits = VoiceLimits {
+        max_upload_bytes: 8 * 1024 * 1024,
+        ..LIMITS
+    };
+    let gw = gateway_with(
+        &[mock.upstream(ProviderKind::OpenAi)],
+        &budget,
+        limits,
+        "whisper-1",
+    )
+    .await;
+
+    let start = std::time::Instant::now();
+    let response = transcribe(&gw, large_m4a, "json").await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        mock.seen().is_empty(),
+        "over-budget M4A must not reach upstream"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "over-budget 4 MB 1M-sample M4A should be rejected before symphonia decode, took {elapsed:?}"
+    );
+}

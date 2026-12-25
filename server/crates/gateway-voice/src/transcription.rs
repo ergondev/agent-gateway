@@ -14,7 +14,7 @@ use reqwest::multipart::{Form, Part};
 use reqwest::RequestBuilder;
 use serde_json::{json, Value};
 
-use crate::audio::{measure, AudioClock, FileFormat};
+use crate::audio::{measure_header, validate_deep, AudioClock, FileFormat};
 use crate::budget::VoiceUsage;
 use crate::error::VoiceError;
 use crate::gateway::{to_the_end, Caller, Operation, VoiceGateway};
@@ -115,12 +115,15 @@ impl Upload {
         }
     }
 
-    /// Measures the audio while holding `caller` (and its concurrency slot) until the blocking
-    /// scan actually finishes, even if the client disconnects.
-    async fn measure(&self, caller: Caller) -> Result<(Caller, FileFormat, Duration), VoiceError> {
+    /// Measures the audio header while holding `caller` (and its concurrency slot) until the
+    /// blocking scan finishes, even if the client disconnects.
+    async fn measure_header(
+        &self,
+        caller: Caller,
+    ) -> Result<(Caller, FileFormat, Duration), VoiceError> {
         let audio = self.audio.clone();
         let (caller, measured) = tokio::task::spawn_blocking(move || {
-            let result = measure(&audio);
+            let result = measure_header(&audio);
             (caller, result)
         })
         .await
@@ -132,6 +135,21 @@ impl Upload {
             )
         })?;
         Ok((caller, file_format, duration))
+    }
+
+    /// Runs deep per-sample AAC validation after budget reservation so over-budget uploads are
+    /// rejected with `429` before spending CPU on `symphonia-codec-aac`.
+    async fn validate_deep(
+        audio: Bytes,
+        caller: Caller,
+        file_format: FileFormat,
+    ) -> Result<(Caller, bool), VoiceError> {
+        tokio::task::spawn_blocking(move || {
+            let valid = validate_deep(&audio, file_format);
+            (caller, valid)
+        })
+        .await
+        .map_err(|_| VoiceError::Internal)
     }
 }
 
@@ -146,7 +164,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let upload = in_time(limit, Upload::read(request)).await?;
     let model = upload.model.clone();
     let upstream = gateway.route(Operation::Transcription, &model)?;
-    let (caller, file_format, duration) = upload.measure(caller).await?;
+    let (caller, file_format, duration) = upload.measure_header(caller).await?;
     let usage = VoiceUsage {
         audio_input_ms: millis(duration),
         input_bytes: upload.audio.len() as u64,
@@ -154,6 +172,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     };
     let format = upload.format();
     let deepgram_result = upstream.provider() == ProviderKind::Deepgram;
+    let audio_for_validation = upload.audio.clone();
     let upstream_request = if deepgram_result {
         deepgram(&upstream, upload, file_format, &caller.headers)?
     } else {
@@ -163,6 +182,22 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let account = gateway
         .open(&caller, &upstream, &model, modality, usage)
         .await?;
+    let (caller, valid) =
+        match Upload::validate_deep(audio_for_validation, caller, file_format).await {
+            Ok(result) => result,
+            Err(error) => {
+                account.settle(error.report()).await;
+                return Err(error);
+            }
+        };
+    if !valid {
+        let error = VoiceError::invalid(
+            "the gateway cannot measure this audio file. \
+             Use WAV, MP3, FLAC, or a complete file with AAC (MP4) or Opus (Ogg, WebM)",
+        );
+        account.settle(error.report()).await;
+        return Err(error);
+    }
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
     to_the_end(async move {
@@ -271,27 +306,57 @@ fn is_subtitle_cue_line(line: &str) -> bool {
     let Some((left, right)) = line.split_once("-->") else {
         return false;
     };
-    is_subtitle_timestamp(left.trim())
-        && is_subtitle_timestamp(right.split_whitespace().next().unwrap_or(""))
+    let Some((start_ms, start_sep)) = parse_subtitle_timestamp(left.trim()) else {
+        return false;
+    };
+    let end_token = right.split_whitespace().next().unwrap_or("");
+    let Some((end_ms, end_sep)) = parse_subtitle_timestamp(end_token) else {
+        return false;
+    };
+    start_sep == end_sep && start_ms <= end_ms
 }
 
-fn is_subtitle_timestamp(token: &str) -> bool {
-    let (time, frac) = match token.split_once([',', '.']) {
-        Some((t, f)) => (t, Some(f)),
-        None => (token, None),
+fn parse_subtitle_timestamp(token: &str) -> Option<(u64, char)> {
+    let (time, sep, frac) = if let Some((t, f)) = token.split_once(',') {
+        (t, ',', f)
+    } else if let Some((t, f)) = token.split_once('.') {
+        (t, '.', f)
+    } else {
+        return None;
     };
-    if let Some(f) = frac {
-        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
+    if frac.len() != 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
+    let ms: u64 = frac.parse().ok()?;
     let parts: Vec<&str> = time.split(':').collect();
-    if !(parts.len() == 2 || parts.len() == 3) {
-        return false;
+    let (hours, mins_str, secs_str) = match parts.as_slice() {
+        [h, m, s] => {
+            if h.len() < 2 || !h.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (h.parse::<u64>().ok()?, *m, *s)
+        }
+        [m, s] if sep == '.' => (0u64, *m, *s),
+        _ => return None,
+    };
+    if mins_str.len() != 2 || !mins_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    parts
-        .iter()
-        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    if secs_str.len() != 2 || !secs_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mins: u64 = mins_str.parse().ok()?;
+    let secs: u64 = secs_str.parse().ok()?;
+    if mins >= 60 || secs >= 60 {
+        return None;
+    }
+    let total_ms = hours
+        .checked_mul(3_600)?
+        .checked_add(mins.checked_mul(60)?)?
+        .checked_add(secs)?
+        .checked_mul(1_000)?
+        .checked_add(ms)?;
+    Some((total_ms, sep))
 }
 
 fn is_valid_json_transcript(value: &Value) -> bool {
@@ -648,5 +713,35 @@ mod tests {
             Format::Json,
         );
         assert_eq!(out, ok);
+    }
+
+    #[test]
+    fn subtitle_cue_validation_is_strict() {
+        for invalid in [
+            "00:01 --> 00:02\nhello",
+            "0:1.2 --> 3:4.5\nhello",
+            "00:60:00,000 --> 00:61:00,000\nhello",
+            "00:00:60.000 --> 00:01:00.000\nhello",
+            "00:00:05,000 --> 00:00:02,000\nreversed",
+            "00:01,000 --> 00:02,000\nsrt missing hours",
+            "00:00:01,000 --> 00:00:02.000\nmixed sep",
+            "00:00:01,00 --> 00:00:02,00\ntwo digit ms",
+            "0:00:01,000 --> 0:00:02,000\none digit hour",
+            "<html><!-- error 10.0.0.1 --></html>",
+        ] {
+            assert!(!is_valid_subtitles(invalid), "should reject: {invalid:?}");
+        }
+
+        for valid in [
+            "1\n00:00:01,000 --> 00:00:02,500\nHello",
+            "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello\r\n",
+            "\u{feff}1\n00:00:01,000 --> 00:00:02,500\nHello",
+            "100:00:01,000 --> 100:00:02,500\nLong recording",
+            "WEBVTT\n\n00:01.000 --> 01:02.500 align:start position:10%\nHello",
+            "00:01.000 --> 00:02.000 align:start\nHello",
+            "00:00:01.000 --> 00:00:02.000\nHello",
+        ] {
+            assert!(is_valid_subtitles(valid), "should accept: {valid:?}");
+        }
     }
 }

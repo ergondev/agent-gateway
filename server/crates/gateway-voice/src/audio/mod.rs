@@ -132,12 +132,22 @@ impl FileFormat {
     }
 }
 
-/// Measures a complete file.
+/// Measures a complete file including deep per-sample AAC validation.
 pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
+    let (format, duration) = measure_header(file)?;
+    validate_deep(file, format).then_some((format, duration))
+}
+
+/// Measures a complete file using cheap container/header checks only.
+///
+/// For MP4/M4A and raw ADTS `.aac`, per-sample `symphonia-codec-aac` decoding is deferred to
+/// [`validate_deep`] so callers can reject over-budget durations with `429` before spending CPU on
+/// decoding. For all other formats, this performs the full validation.
+pub(crate) fn measure_header(file: &[u8]) -> Option<(FileFormat, Duration)> {
     let format = FileFormat::detect(file)?;
     let duration = match format {
         FileFormat::Flac => flac::duration(file)?,
-        FileFormat::Mp4 => mp4::duration(file)?,
+        FileFormat::Mp4 => mp4::header_duration(file)?,
         _ => {
             let mut clock = format.clock()?;
             clock.push(file);
@@ -149,15 +159,19 @@ pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
         FileFormat::Mp3 | FileFormat::Aac if disguise::in_frames(file) => return None,
         // A decoder can choose the codec that the first frame does not have.
         FileFormat::Mp3 => with_frames(file, duration, Frames::adts())?,
-        FileFormat::Aac => {
-            if !aac_adts_valid(file) {
-                return None;
-            }
-            with_frames(file, duration, Frames::mp3())?
-        }
+        FileFormat::Aac => with_frames(file, duration, Frames::mp3())?,
         _ => duration,
     };
     Some((format, duration))
+}
+
+/// Runs deep per-sample AAC validation for formats deferred by [`measure_header`].
+pub(crate) fn validate_deep(file: &[u8], format: FileFormat) -> bool {
+    match format {
+        FileFormat::Mp4 => mp4::validate_samples(file),
+        FileFormat::Aac => aac_adts_valid(file),
+        _ => true,
+    }
 }
 
 /// Validates every ADTS frame payload in a raw `.aac` file with `symphonia-codec-aac`.
@@ -523,7 +537,9 @@ impl UnitClock {
             || match &self.container {
                 Container::Frames(frames) => {
                     let total = frames.elapsed().unwrap_or_default();
-                    frames.is_noise() || frames.changes_format() || frames.hides_frames(total)
+                    frames.is_noise()
+                        || frames.changes_format()
+                        || (!frames.is_adts() && frames.hides_frames(total))
                 }
                 Container::Ogg(_) => false,
                 Container::Webm(webm) => webm.hides_audio(self.at),

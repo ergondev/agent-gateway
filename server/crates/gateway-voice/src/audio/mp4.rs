@@ -16,7 +16,56 @@ const FRAME_SAMPLES: u64 = 1_024;
 ///
 /// Decoders look for boxes at different places. So a box that matters must be there once, at any
 /// depth. A fragmented file has more tables, and is not supported.
-pub(super) fn duration(file: &[u8]) -> Option<Duration> {
+/// Computes the duration and verifies all cheap container/table invariants (boxes, edit lists,
+/// `stts`/`stsz`/`stsc`/`stco`/`co64` layout, non-overlapping chunks) WITHOUT running per-sample
+/// AAC decoding.
+///
+/// Callers can check the budget guard against this duration first so an oversized file is rejected
+/// with `429` before spending CPU on `symphonia-codec-aac`.
+pub(super) fn header_duration(file: &[u8]) -> Option<Duration> {
+    let movie = find_movie(file)?;
+    let mut longest = None;
+    let mut tracks = 0;
+    for part in boxes(movie) {
+        if let (b"trak", body) = part? {
+            tracks += 1;
+            if !is_other_media(body) {
+                longest = longest.max(Some(track_header(file, body)?));
+            }
+        }
+    }
+    (find(movie, "trak").count() == tracks)
+        .then_some(longest)
+        .flatten()
+}
+
+/// Decodes and validates every AAC access unit in every audio track of `file`.
+///
+/// Must be called after [`header_duration`] succeeds and the budget guard admits the duration.
+pub(super) fn validate_samples(file: &[u8]) -> bool {
+    let Some(movie) = find_movie(file) else {
+        return false;
+    };
+    let mut tracks = 0;
+    let mut saw_audio = false;
+    for part in boxes(movie) {
+        let Some((name, body)) = part else {
+            return false;
+        };
+        if name == b"trak" {
+            tracks += 1;
+            if !is_other_media(body) {
+                saw_audio = true;
+                if !validate_track_samples(file, body) {
+                    return false;
+                }
+            }
+        }
+    }
+    find(movie, "trak").count() == tracks && saw_audio
+}
+
+fn find_movie(file: &[u8]) -> Option<&[u8]> {
     let mut movie = None;
     for part in boxes(file) {
         match part? {
@@ -34,19 +83,7 @@ pub(super) fn duration(file: &[u8]) -> Option<Duration> {
     if ["moof", "mvex", "cmov"].iter().any(|name| has(movie, name)) {
         return None;
     }
-    let mut longest = None;
-    let mut tracks = 0;
-    for part in boxes(movie) {
-        if let (b"trak", body) = part? {
-            tracks += 1;
-            if !is_other_media(body) {
-                longest = longest.max(Some(track(file, body)?));
-            }
-        }
-    }
-    (find(movie, "trak").count() == tracks)
-        .then_some(longest)
-        .flatten()
+    Some(movie)
 }
 
 type Box<'a> = (&'a [u8; 4], &'a [u8]);
@@ -114,12 +151,12 @@ fn number(bytes: &[u8], at: usize) -> Option<u64> {
     bytes.get(at..at.checked_add(4)?).map(big_endian)
 }
 
-fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
+fn track_header(file: &[u8], track: &[u8]) -> Option<Duration> {
     let description = only(track, "stsd")?;
     if number(description, 4)? != 1 || description.get(12..16)? != b"mp4a" {
         return None;
     }
-    let (rate, channels, asc) = aac_config(only(description, "esds")?)?;
+    let (rate, channels, _asc) = aac_config(only(description, "esds")?)?;
     let sizes = only(track, "stsz")?;
     let frames = number(sizes, 8)?;
     // A decoder plays all blocks in an entry, but an encoder writes one.
@@ -129,9 +166,8 @@ fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
     if has(track, "stz2") || !plays_once(track) {
         return None;
     }
-    if !samples_are_valid_aac(file, track, sizes, frames, asc)? {
-        return None;
-    }
+    // Cheap layout check: non-zero sizes, bounded chunks, non-overlapping byte ranges.
+    let _layout = parse_chunk_layout(file, track, sizes, frames)?;
 
     // The times must agree with the frames, because some decoders split the audio by them.
     let header = only(track, "mdhd")?;
@@ -155,6 +191,52 @@ fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
     (audio <= samples_to_duration(ticks, scale).saturating_add(last_frame)).then_some(audio)
 }
 
+fn validate_track_samples(file: &[u8], track: &[u8]) -> bool {
+    let Some(description) = only(track, "stsd") else {
+        return false;
+    };
+    let Some(esds) = only(description, "esds") else {
+        return false;
+    };
+    let Some((_rate, _channels, asc)) = aac_config(esds) else {
+        return false;
+    };
+    let Some(sizes) = only(track, "stsz") else {
+        return false;
+    };
+    let Some(frames) = number(sizes, 8) else {
+        return false;
+    };
+    let Some(layout) = parse_chunk_layout(file, track, sizes, frames) else {
+        return false;
+    };
+    if frames == 0 {
+        return true;
+    }
+    let Some(mut validator) = AacValidator::from_asc(asc) else {
+        return false;
+    };
+    for &(start, first_sample, count) in &layout.chunk_plans {
+        let mut offset = start;
+        for i in 0..count {
+            let Some(len) = layout.sample_size(first_sample + i) else {
+                return false;
+            };
+            let Some(end) = offset.checked_add(len) else {
+                return false;
+            };
+            let Some(sample) = file.get(offset..end) else {
+                return false;
+            };
+            if !validator.validate_sample(sample) {
+                return false;
+            }
+            offset = end;
+        }
+    }
+    true
+}
+
 /// The size of the largest entry in a sample size table.
 fn largest_frame(sizes: &[u8]) -> Option<u64> {
     let (size_of_all, count) = (number(sizes, 4)?, number(sizes, 8)?);
@@ -166,25 +248,39 @@ fn largest_frame(sizes: &[u8]) -> Option<u64> {
     Some(entries.chunks(4).map(big_endian).max().unwrap_or_default())
 }
 
-/// Validates every sample payload using `stsc`, `stco`/`co64`, and `stsz`, backed by
-/// `symphonia-codec-aac`.
-///
-/// First verifies that samples are non-zero in size, chunk byte ranges fit in `file`, and chunks
-/// do not overlap so total work is strictly bounded by `file.len()` (refusing algorithmic-cost
-/// bombs like `c1_16M`, `c2_268M`, `c3_4G` immediately).
-///
-/// Then decodes every access unit with [`AacValidator`] initialized from the track's `esds`
-/// `AudioSpecificConfig` and refuses any sample that fails decoding, starts with an ADTS sync
-/// word, or contains trailing bytes after `ID_END` (embedded ADTS headers or packed AAC blocks).
-fn samples_are_valid_aac(
+struct ChunkLayout<'a> {
+    sizes: &'a [u8],
+    fixed_size: Option<usize>,
+    /// `(file_offset, first_sample_index, sample_count)` for each chunk.
+    chunk_plans: Vec<(usize, usize, usize)>,
+}
+
+impl ChunkLayout<'_> {
+    fn sample_size(&self, index: usize) -> Option<usize> {
+        if let Some(size) = self.fixed_size {
+            Some(size)
+        } else {
+            let at = 12usize.checked_add(index.checked_mul(4)?)?;
+            let size = usize::try_from(number(self.sizes, at)?).ok()?;
+            (size > 0).then_some(size)
+        }
+    }
+}
+
+/// Validates sample sizes, `stsc`, `stco`/`co64`, and non-overlapping chunk bounds so total work
+/// is strictly bounded by `file.len()` (refusing algorithmic-cost bombs immediately).
+fn parse_chunk_layout<'a>(
     file: &[u8],
     track: &[u8],
-    sizes: &[u8],
+    sizes: &'a [u8],
     frames: u64,
-    asc: &[u8],
-) -> Option<bool> {
+) -> Option<ChunkLayout<'a>> {
     if frames == 0 {
-        return Some(true);
+        return Some(ChunkLayout {
+            sizes,
+            fixed_size: None,
+            chunk_plans: Vec::new(),
+        });
     }
     let frame_count = usize::try_from(frames).ok()?;
     // Every sample must be at least 1 byte and fit inside the file without overlap.
@@ -263,7 +359,7 @@ fn samples_are_valid_aac(
         prev_first = first_chunk;
     }
 
-    // First pass: compute every chunk's byte range, enforce total_sample_bytes <= file.len(),
+    // Compute every chunk's byte range, enforce total_sample_bytes <= file.len(),
     // and refuse any overlapping chunks so the sample scan is strictly O(file.len()).
     let mut chunk_ranges: Vec<(usize, usize)> = Vec::new();
     let mut chunk_plans: Vec<(usize, usize, usize)> = Vec::new(); // (offset, first_sample, count)
@@ -306,21 +402,11 @@ fn samples_are_valid_aac(
         return None;
     }
 
-    // Second pass: decode and verify every AAC access unit (total bytes visited <= file.len()).
-    let mut validator = AacValidator::from_asc(asc)?;
-    for (start, first_sample, count) in chunk_plans {
-        let mut offset = start;
-        for i in 0..count {
-            let len = sample_size(first_sample + i)?;
-            let end = offset.checked_add(len)?;
-            let sample = file.get(offset..end)?;
-            if !validator.validate_sample(sample) {
-                return Some(false);
-            }
-            offset = end;
-        }
-    }
-    Some(true)
+    Some(ChunkLayout {
+        sizes,
+        fixed_size,
+        chunk_plans,
+    })
 }
 
 /// An edit list can play the same audio again and again.

@@ -172,6 +172,11 @@ impl Frames {
         hidden.max().unwrap_or_default() > total / PERMITTED_PART + PERMITTED_MIN
     }
 
+    /// Whether this frame scanner parses raw ADTS AAC frames.
+    pub(super) fn is_adts(&self) -> bool {
+        self.codec == Codec::Adts
+    }
+
     pub(super) fn elapsed(&self) -> Option<Duration> {
         self.total
     }
