@@ -10,6 +10,7 @@ use crate::cooldown::{Cooldown, CooldownPolicy, Failure, FailureKind};
 use crate::envelope::SealedCredentials;
 use crate::model::{
     model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool, PoolState,
+    StoredAccount, StoredPool,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 use crate::refresh_lock::{
@@ -24,6 +25,12 @@ use crate::store::{
 /// Kind, model key, and source of a quota window.
 type WindowKey = (WindowKind, String, &'static str);
 
+struct PoolEntry {
+    pool: Pool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
 struct Entry {
     account: Account,
     /// What is known about the refresh token is not here, but in [`Inner::tokens`].
@@ -32,6 +39,8 @@ struct Entry {
     cooldowns: BTreeMap<(String, &'static str), Cooldown>,
     windows: BTreeMap<WindowKey, QuotaWindow>,
     last_turn: u64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
 }
 
 impl Entry {
@@ -44,7 +53,7 @@ impl Entry {
 
 #[derive(Default)]
 struct Inner {
-    pools: BTreeMap<String, Pool>,
+    pools: BTreeMap<String, PoolEntry>,
     accounts: BTreeMap<String, Entry>,
     bindings: HashMap<SessionKey, Binding>,
     /// Every refresh token that was ever sent, by its fingerprint. It outlives the accounts.
@@ -142,16 +151,64 @@ impl InMemoryPoolStore {
 
 #[async_trait]
 impl PoolStore for InMemoryPoolStore {
-    async fn put_pool(&self, pool: &Pool, _now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError> {
         pool.validate()?;
-        self.write().pools.insert(pool.name.clone(), pool.clone());
+        let mut inner = self.write();
+        match inner.pools.get_mut(&pool.name) {
+            Some(entry) => {
+                entry.pool = pool.clone();
+                entry.updated_at = now;
+            }
+            None => {
+                inner.pools.insert(
+                    pool.name.clone(),
+                    PoolEntry {
+                        pool: pool.clone(),
+                        created_at: now,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
         Ok(())
+    }
+
+    async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
+        let inner = self.read();
+        Ok(inner
+            .pools
+            .values()
+            .map(|entry| StoredPool {
+                pool: entry.pool.clone(),
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+            })
+            .collect())
+    }
+
+    async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError> {
+        let mut inner = self.write();
+        if !inner.pools.contains_key(pool) {
+            return Ok(false);
+        }
+        let members = inner
+            .accounts
+            .values()
+            .filter(|entry| entry.account.pool == pool)
+            .count();
+        if members > 0 {
+            return Err(StoreError::Conflict(format!(
+                "pool \"{pool}\" still holds accounts ({members}); move or delete them first"
+            )));
+        }
+        inner.pools.remove(pool);
+        Ok(true)
     }
 
     async fn put_account(
         &self,
         account: &Account,
-        _now: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<Account, StoreError> {
         account.validate()?;
         let mut inner = self.write();
@@ -167,6 +224,7 @@ impl PoolStore for InMemoryPoolStore {
                 account.check_same_identity(&entry.account)?;
                 new.uid.clone_from(&entry.account.uid);
                 entry.account = new.clone();
+                entry.updated_at = now;
             }
             None if account.uid.is_some() => return Err(deleted_account(&account.id)),
             None => {
@@ -178,6 +236,8 @@ impl PoolStore for InMemoryPoolStore {
                     cooldowns: BTreeMap::new(),
                     windows: BTreeMap::new(),
                     last_turn: 0,
+                    created_at: now,
+                    updated_at: now,
                 };
                 inner.accounts.insert(account.id.clone(), entry);
             }
@@ -190,10 +250,42 @@ impl PoolStore for InMemoryPoolStore {
         Ok(inner.accounts.get(account_id).map(|e| e.account.clone()))
     }
 
+    async fn list_accounts(&self, now: DateTime<Utc>) -> Result<Vec<StoredAccount>, StoreError> {
+        let inner = self.read();
+        Ok(inner
+            .accounts
+            .values()
+            .map(|entry| StoredAccount {
+                state: AccountState {
+                    account: entry.account.clone(),
+                    login: inner
+                        .login(entry)
+                        .map_or_else(LoginState::default, |login| login.login_state(now)),
+                    cooldowns: entry.cooldowns.values().cloned().collect(),
+                    windows: entry.windows.values().cloned().collect(),
+                },
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+            })
+            .collect())
+    }
+
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
         let mut inner = self.write();
         inner.bindings.retain(|_, b| b.account_id != account_id);
         Ok(inner.accounts.remove(account_id).is_some())
+    }
+
+    async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.write();
+        let entry = inner.entry(account_id)?;
+        let had_active = entry.cooldowns.values().any(|c| c.until > now);
+        entry.cooldowns.clear();
+        Ok(had_active)
     }
 
     async fn pool_state(
@@ -203,9 +295,10 @@ impl PoolStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError> {
         let inner = self.read();
-        let Some(pool) = inner.pools.get(pool) else {
+        let Some(pool_entry) = inner.pools.get(pool) else {
             return Ok(None);
         };
+        let pool = &pool_entry.pool;
         let accounts = inner
             .accounts
             .values()

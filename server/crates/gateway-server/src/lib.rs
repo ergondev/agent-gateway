@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_routes;
+pub mod pools;
 pub mod proxy_routes;
 pub mod serve;
 
@@ -21,6 +22,7 @@ use gateway_core::{
     normalize_http_method, AdminToken, DrainController, GatewayConfig, InflightGuard,
     MetricsRegistry, PROMETHEUS_CONTENT_TYPE,
 };
+use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
@@ -29,6 +31,11 @@ use serde::Serialize;
 pub use auth_routes::{
     admin_auth_middleware, admin_router, app_auth_middleware, AuthenticatedApp, ListAppsResponse,
     RevokeAppResponse, UpsertAppBody, UpsertAppResponse,
+};
+pub use pools::{
+    report_quota_headers, run_maintenance_cycle, spawn_pool_maintenance, DelegatedTokenRefresher,
+    HeaderQuotaReader, PoolMaintenanceHandle, PoolRuntime, QuotaReader,
+    DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_REFRESH_DRAIN_TIMEOUT,
 };
 
 #[derive(Clone)]
@@ -40,6 +47,7 @@ pub struct AppState {
     pub usage_store: Arc<dyn UsageLedgerStore>,
     pub admin_token: Option<AdminToken>,
     pub proxy: Arc<DirectHttpProxy>,
+    pub pool_runtime: PoolRuntime,
 }
 
 impl AppState {
@@ -53,6 +61,12 @@ impl AppState {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
         let config_arc = Arc::new(config);
+        let replica_id = resolve_replica_id_from_env(config_arc.replica_id.as_deref());
+        let pool_runtime = PoolRuntime::in_memory(
+            replica_id,
+            EnvelopeKeys::ephemeral().ok().map(Arc::new),
+            Arc::new(DelegatedTokenRefresher::new()),
+        );
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
@@ -65,6 +79,7 @@ impl AppState {
             usage_store: store,
             admin_token: None,
             proxy,
+            pool_runtime,
         }
     }
 
@@ -75,6 +90,12 @@ impl AppState {
     ) -> Self {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
+        let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+        let pool_runtime = PoolRuntime::in_memory(
+            replica_id,
+            EnvelopeKeys::ephemeral().ok().map(Arc::new),
+            Arc::new(DelegatedTokenRefresher::new()),
+        );
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
@@ -87,6 +108,7 @@ impl AppState {
             usage_store: store,
             admin_token: None,
             proxy,
+            pool_runtime,
         }
     }
 
@@ -109,25 +131,41 @@ impl AppState {
         self.proxy = proxy;
         self
     }
+
+    pub fn with_pool_runtime(mut self, pool_runtime: PoolRuntime) -> Self {
+        self.pool_runtime = pool_runtime;
+        self
+    }
 }
 
-fn resolve_replica_id(configured: Option<&str>, hostname: Option<&str>) -> String {
+pub fn resolve_replica_id(
+    configured: Option<&str>,
+    pod_name: Option<&str>,
+    hostname: Option<&str>,
+) -> String {
     configured
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| pod_name.map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| hostname.map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("replica-1")
         .to_string()
 }
 
-pub fn build_router(state: AppState) -> Router {
+pub fn resolve_replica_id_from_env(configured: Option<&str>) -> String {
+    let pod_name = std::env::var("POD_NAME").ok();
     let hostname = std::env::var("HOSTNAME").ok();
-    let replica_id = resolve_replica_id(state.config.replica_id.as_deref(), hostname.as_deref());
+    resolve_replica_id(configured, pod_name.as_deref(), hostname.as_deref())
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let replica_id = resolve_replica_id_from_env(state.config.replica_id.as_deref());
     let provider = gateway_admin::StoreAdminProvider::new(
         state.app_store.clone(),
         state.usage_store.clone(),
         gateway_admin::LocalReplica::new(replica_id, state.drain.clone()),
-    );
+    )
+    .with_pools(state.pool_runtime.directory());
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)
         .router();
@@ -292,7 +330,7 @@ mod tests {
     use gateway_core::GatewayConfig;
 
     #[test]
-    fn replica_id_prefers_env_then_hostname_then_default() {
+    fn replica_id_prefers_env_then_pod_name_then_hostname_then_default() {
         let mut config = GatewayConfig::default();
         config
             .apply_env_lookup(|key| match key {
@@ -302,7 +340,11 @@ mod tests {
             .unwrap();
         assert_eq!(config.replica_id.as_deref(), Some("pod-x"));
         assert_eq!(
-            resolve_replica_id(config.replica_id.as_deref(), Some("host-y")),
+            resolve_replica_id(
+                config.replica_id.as_deref(),
+                Some("pod-k8s"),
+                Some("host-y")
+            ),
             "pod-x"
         );
 
@@ -315,11 +357,22 @@ mod tests {
             .unwrap();
         assert_eq!(blank.replica_id, None);
         assert_eq!(
-            resolve_replica_id(blank.replica_id.as_deref(), Some("  host-y  ")),
+            resolve_replica_id(
+                blank.replica_id.as_deref(),
+                Some("  pod-k8s  "),
+                Some("  host-y  ")
+            ),
+            "pod-k8s"
+        );
+        assert_eq!(
+            resolve_replica_id(blank.replica_id.as_deref(), Some("   "), Some("  host-y  ")),
             "host-y"
         );
 
-        assert_eq!(resolve_replica_id(Some("  "), Some("  ")), "replica-1");
-        assert_eq!(resolve_replica_id(None, None), "replica-1");
+        assert_eq!(
+            resolve_replica_id(Some("  "), Some("  "), Some("  ")),
+            "replica-1"
+        );
+        assert_eq!(resolve_replica_id(None, None, None), "replica-1");
     }
 }

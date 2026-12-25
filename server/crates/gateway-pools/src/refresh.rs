@@ -259,7 +259,7 @@ pub struct OAuthRefreshManager {
 struct Inner {
     store: Arc<dyn CredentialStore>,
     refresher: Arc<dyn TokenRefresher>,
-    keys: EnvelopeKeys,
+    keys: Arc<EnvelopeKeys>,
     config: RefreshConfig,
     running: Mutex<Running>,
     /// True when the gateway stops. It changes only while `running` is locked.
@@ -316,6 +316,15 @@ impl OAuthRefreshManager {
         store: Arc<dyn CredentialStore>,
         refresher: Arc<dyn TokenRefresher>,
         keys: EnvelopeKeys,
+        config: RefreshConfig,
+    ) -> Self {
+        Self::with_shared_keys(store, refresher, Arc::new(keys), config)
+    }
+
+    pub fn with_shared_keys(
+        store: Arc<dyn CredentialStore>,
+        refresher: Arc<dyn TokenRefresher>,
+        keys: Arc<EnvelopeKeys>,
         config: RefreshConfig,
     ) -> Self {
         Self {

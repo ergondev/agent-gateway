@@ -21,6 +21,14 @@ use crate::model::{check_name, AccountRef};
 const FORMAT: u8 = 1;
 const KEY_LEN: usize = 32;
 
+/// Environment variable holding envelope keys as `id:base64[,id:base64...]`.
+/// The first entry is the sealing key; subsequent entries open older envelopes.
+pub const ENV_ENVELOPE_KEYS: &str = "GATEWAY_ENVELOPE_KEYS";
+
+/// Environment variable naming a file with envelope keys in the same `id:base64` format
+/// (newline or comma separated). Takes precedence over [`ENV_ENVELOPE_KEYS`].
+pub const ENV_ENVELOPE_KEYS_FILE: &str = "GATEWAY_ENVELOPE_KEYS_FILE";
+
 /// A token or key. It is wiped from memory on drop, and `Debug` never shows it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Zeroizing<String>);
@@ -241,6 +249,62 @@ impl EnvelopeKeys {
             older: Vec::new(),
             random: SystemRandom::new(),
         })
+    }
+
+    /// Generates an ephemeral random in-process key. For tests and ephemeral in-memory dev mode
+    /// only — never use with a persistent database.
+    pub fn ephemeral() -> Result<Self, EnvelopeError> {
+        let random = SystemRandom::new();
+        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
+        random.fill(&mut *raw).map_err(|_| EnvelopeError::Random)?;
+        let encoded = Secret::new(STANDARD.encode(*raw));
+        Self::new("ephemeral", &encoded)
+    }
+
+    /// Parses `id:base64[,id:base64...]` (or newline-separated entries). The first entry is the
+    /// active sealing key and any following entries are added via [`Self::also_open_with`].
+    pub fn parse(spec: &str) -> Result<Self, EnvelopeError> {
+        let entries: Vec<&str> = spec
+            .split([',', '\n', '\r'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            .collect();
+        let Some((first, rest)) = entries.split_first() else {
+            return Err(EnvelopeError::InvalidKey("no envelope keys configured"));
+        };
+        let (first_id, first_b64) = first
+            .split_once(':')
+            .ok_or(EnvelopeError::InvalidKey("expected id:base64 entry"))?;
+        let mut keys = Self::new(first_id.trim(), &Secret::new(first_b64.trim()))?;
+        for entry in rest {
+            let (id, b64) = entry
+                .split_once(':')
+                .ok_or(EnvelopeError::InvalidKey("expected id:base64 entry"))?;
+            keys = keys.also_open_with(id.trim(), &Secret::new(b64.trim()))?;
+        }
+        Ok(keys)
+    }
+
+    /// Loads envelope keys from [`ENV_ENVELOPE_KEYS_FILE`] or [`ENV_ENVELOPE_KEYS`].
+    /// Returns `Ok(None)` when neither variable is set or both are blank.
+    pub fn from_env() -> Result<Option<Self>, EnvelopeError> {
+        if let Ok(path) = std::env::var(ENV_ENVELOPE_KEYS_FILE) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let raw =
+                    Zeroizing::new(std::fs::read_to_string(trimmed).map_err(|_| {
+                        EnvelopeError::InvalidKey("cannot read envelope keys file")
+                    })?);
+                return Self::parse(&raw).map(Some);
+            }
+        }
+        if let Ok(raw) = std::env::var(ENV_ENVELOPE_KEYS) {
+            let raw = Zeroizing::new(raw);
+            if !raw.trim().is_empty() {
+                return Self::parse(&raw).map(Some);
+            }
+        }
+        Ok(None)
     }
 
     pub fn also_open_with(mut self, id: &str, key: &Secret) -> Result<Self, EnvelopeError> {

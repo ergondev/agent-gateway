@@ -39,6 +39,10 @@ impl Strategy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// A group of accounts of one provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pool {
@@ -47,6 +51,8 @@ pub struct Pool {
     pub strategy: Strategy,
     /// Percent of quota USED at which an account is held back. `None` means 100.
     pub reserve_threshold_pct: Option<u8>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl Pool {
@@ -56,6 +62,7 @@ impl Pool {
             provider,
             strategy,
             reserve_threshold_pct: None,
+            enabled: true,
         }
     }
 
@@ -221,6 +228,22 @@ pub struct PoolState {
     pub unreadable: Vec<String>,
 }
 
+/// A stored pool with its timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPool {
+    pub pool: Pool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A stored account with its live state and timestamps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredAccount {
+    pub state: AccountState,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// True when requests of `track` can use accounts of `auth_class`.
 ///
 /// An OAuth login never serves direct HTTP, and an API key never serves the official SDK or CLI
@@ -235,11 +258,12 @@ pub fn track_allows(track: Track, auth_class: CredentialKind) -> bool {
 }
 
 pub(crate) fn check_name(what: &str, value: &str) -> Result<(), StoreError> {
-    let allowed =
-        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/');
+    let allowed = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+    };
     if value.is_empty() || value.len() > MAX_NAME_LEN || !value.bytes().all(allowed) {
         return Err(StoreError::InvalidInput(format!(
-            "{what} must be 1 to {MAX_NAME_LEN} characters of [A-Za-z0-9._:/-]"
+            "{what} must be 1 to {MAX_NAME_LEN} characters of [A-Za-z0-9._:/@+-]"
         )));
     }
     Ok(())

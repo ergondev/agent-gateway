@@ -7,7 +7,7 @@ use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::SealedCredentials;
-use crate::model::{model_key, Account, AccountRef, Pool, PoolState};
+use crate::model::{model_key, Account, AccountRef, Pool, PoolState, StoredAccount, StoredPool};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
     BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
@@ -27,6 +27,14 @@ pub trait PoolStore: Send + Sync {
     /// Creates or changes a pool.
     async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
 
+    /// Lists all pools in ascending name order.
+    async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError>;
+
+    /// Deletes a pool. Returns `false` if it did not exist.
+    ///
+    /// Returns [`StoreError::Conflict`] while the pool still holds accounts.
+    async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError>;
+
     /// Creates or changes an account. Credentials, cooldowns, and quota windows stay. Returns the
     /// account as it is stored now, with its uid.
     ///
@@ -40,10 +48,23 @@ pub trait PoolStore: Send + Sync {
     /// The account that has this id now.
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError>;
 
+    /// Lists all accounts with their live login, cooldown, and quota state, ordered by id.
+    async fn list_accounts(&self, now: DateTime<Utc>) -> Result<Vec<StoredAccount>, StoreError>;
+
     /// Deletes an account and everything that belongs to it. Returns `false` if it did not exist.
     ///
     /// Only the memory of its refresh tokens stays, so that none of them is ever sent again.
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
+
+    /// Clears all cooldowns of an account. Returns `true` if at least one active cooldown was
+    /// cleared, and `false` if none was active.
+    ///
+    /// Returns [`StoreError::InvalidInput`] when the account does not exist.
+    async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
 
     /// The pool with its accounts, or `None` if there is no such pool.
     ///
