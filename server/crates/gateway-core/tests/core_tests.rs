@@ -4,9 +4,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use gateway_core::{
-    assert_direct_http_allowed, assert_oauth_track_allowed, redact_secrets, ConfigError,
-    DrainController, DrainPhase, GatewayConfig, GuardError, MetricsRegistry, OAuthGuardInput,
-    METRIC_NAMES,
+    assert_direct_http_allowed, assert_oauth_track_allowed, looks_like_paid_api_key,
+    redact_secrets, ConfigError, DrainController, DrainPhase, GatewayConfig, GuardError,
+    MetricsRegistry, OAuthGuardInput, METRIC_NAMES,
 };
 
 fn make_jwt(payload_json: &str) -> String {
@@ -410,6 +410,40 @@ fn h1_metrics_collapses_unknown_http_methods_to_other() {
     assert!(!rendered.contains("INVENTED_METHOD"));
     assert!(rendered.contains("method=\"OTHER\""));
     assert!(rendered.contains("method=\"GET\""));
+}
+
+#[test]
+fn an_opaque_oauth_token_can_start_like_an_underscore_key() {
+    let on_oauth_track = |key: &str| {
+        assert_oauth_track_allowed(&OAuthGuardInput {
+            provider: "anthropic".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        })
+    };
+    let hex = "0123456789abcdef".repeat(3);
+    for token in [
+        "sk_Q9opaque",
+        "sK_Q9opaque",
+        "SK_vT7-x2Lq_9aBcDeFgHiJkLmNoPqRsTuVwXyZ01234",
+        "sk_Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6cXV4Zm9vYmFy",
+        &format!("sk_{}", &hex[..31]),
+    ] {
+        assert!(!looks_like_paid_api_key(Some(token)), "{token}");
+        assert!(on_oauth_track(token).is_ok(), "{token}");
+    }
+    for key in [
+        "sk_live_1234567890abcdef",
+        "sk_test_1234567890abcdef",
+        "sk_car_1234567890abcdef",
+        &format!("sk_{hex}"),
+        &format!("Bearer sk_{hex}"),
+        &format!("sk%5F{hex}"),
+        "sk%5Flive%5F1234567890abcdef",
+    ] {
+        assert!(on_oauth_track(key).is_err(), "{key}");
+    }
 }
 
 #[test]

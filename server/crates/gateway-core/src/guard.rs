@@ -34,6 +34,9 @@ pub const PAID_API_KEY_PREFIXES: &[&str] = &[
     "sk-or-v1-",
     "sk-live-",
     "sk-test-",
+    "sk_live_",
+    "sk_test_",
+    "sk_car_",
     "akia",
     "aiza",
     "xai-",
@@ -529,12 +532,22 @@ pub fn looks_like_paid_api_key(raw_value: Option<&str>) -> bool {
     if lower.starts_with("sk-ant-oat") || lower.starts_with("sk-ant-ort") {
         return false;
     }
-    if lower.starts_with("sk-") || lower.starts_with("sk_") {
+    if lower.starts_with("sk-") || is_hex_api_key(token) {
         return true;
     }
     PAID_API_KEY_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+}
+
+/// True for `sk_` and at least 32 lower-case hex digits, which is the form of ElevenLabs keys.
+///
+/// `sk_` alone proves nothing. An opaque OAuth token is a random string, so it can start with these
+/// characters by chance, in any letter case. A guard that refuses it breaks a valid login.
+fn is_hex_api_key(token: &str) -> bool {
+    token.strip_prefix("sk_").is_some_and(|rest| {
+        rest.len() >= 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 fn scan_embedded_token_checked<F>(raw: &str, depth: usize, matcher: &F) -> Result<bool, ()>
