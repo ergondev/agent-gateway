@@ -975,15 +975,16 @@ mod tests {
         trailing[50..100].copy_from_slice(&adts_50);
         assert_refused(&file_with_mdat(&[Track::default()], &trailing));
 
-        // Raw audio with a coincidental 0xFF 0xF1 inside an ID_DSE filler payload passes because
-        // it is still a single valid AAC-LC block ending at sample.len().
-        let mut benign = super::super::aac::padded_silent_block(1, 100);
-        benign[20] = 0xFF;
-        benign[21] = 0xF1;
-        benign[22] = 0x50; // sfi = 4 (44.1 kHz)
-        benign[23] = 0x40;
-        benign[24] = 0x10; // length != 80
-        benign[25] = 0x1F;
+        // Non-zero bytes inside an ID_DSE filler payload are refused to close the ID_DSE carrier,
+        // while zero-padded ID_DSE blocks pass.
+        let mut non_zero_dse = super::super::aac::padded_silent_block(1, 100);
+        non_zero_dse[20] = 0xFF;
+        non_zero_dse[21] = 0xF1;
+        let mut mdat_non_zero = non_zero_dse.repeat(125);
+        mdat_non_zero.truncate(track.sample_bytes_len());
+        assert_refused(&file_with_mdat(&[Track::default()], &mdat_non_zero));
+
+        let benign = super::super::aac::padded_silent_block(1, 100);
         let mut mdat_benign = benign.repeat(125);
         mdat_benign.truncate(track.sample_bytes_len());
         assert_duration(

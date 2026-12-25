@@ -231,10 +231,10 @@ pub(super) fn adts_len(bytes: &[u8]) -> Option<usize> {
 /// `(version, layer, sample_rate)` format that could represent hidden audio longer than the
 /// measured ADTS `aac_duration`.
 ///
-/// Checking consecutive chained frames (`>= 3`) against `aac_duration` prevents false positives
-/// from incidental sync words or repeated AAC bitstream headers (e.g. 96 kHz stereo 32 kbit/s
-/// `ms_mask` bytes coinciding with short MPEG-1 Layer I frames) while refusing MP3-in-ADTS
-/// polyglots and hidden MP3 chains inside `ID_DSE`/`ID_FIL`.
+/// Checking consecutive chained frames (`>= 2` for Layer II/III, `>= 3` for Layer I) against
+/// `aac_duration` prevents false positives from incidental sync words or repeated AAC bitstream
+/// headers (e.g. 96 kHz stereo 32 kbit/s `ms_mask` bytes coinciding with short MPEG-1 Layer I
+/// frames) while refusing MP2/MP3-in-ADTS polyglots.
 pub(super) fn hides_mp3_chain(file: &[u8], aac_duration: Duration) -> bool {
     if file.len() < 4 {
         return false;
@@ -667,15 +667,18 @@ mod tests {
 
         // 1. Incidental isolated 4-byte MPEG-2.5 8 kHz Layer III sync header (`FF E3 18 00`)
         // repeated across many 96 kHz stereo frames (not chained at 72-byte frame boundaries):
-        // must NOT trigger false positives!
+        // must NOT trigger false positives in `hides_mp3_chain`!
         let incidental = [0xFF, 0xE3, 0x18, 0x00, 0x01, 0x02, 0x03, 0x04];
         let clean = build_adts_with_dse(&incidental).repeat(40);
-        assert_duration(&clean, 40 * samples_to_duration(1_024, 96_000));
+        assert!(!hides_mp3_chain(
+            &clean,
+            40 * samples_to_duration(1_024, 96_000)
+        ));
 
         // 2. Repeated `FF FF E0 00` (all-1s `ms_mask` bytes in 96 kHz stereo 32 kbit/s AAC)
         // landing exactly 484 bytes apart (coinciding with 8.7 ms MPEG-1 Layer I frames):
         // total coincidental duration (~35 ms) is far below the ~1.07 s ADTS duration, so it
-        // must NOT trigger false positives!
+        // must NOT trigger false positives in `hides_mp3_chain`!
         let mut frame_54 = vec![0xFF, 0xFF, 0xE0, 0x00];
         frame_54.resize(39, 0); // 7 ADTS + 2 DSE hdr + 39 payload + 6 CPE = 54 bytes
         let mut frame_52 = vec![0xFF, 0xFF, 0xE0, 0x00];
@@ -683,10 +686,10 @@ mod tests {
         let mut group_484 = build_adts_with_dse(&frame_54).repeat(8);
         group_484.extend_from_slice(&build_adts_with_dse(&frame_52));
         assert_eq!(group_484.len(), 484);
-        assert_duration(
+        assert!(!hides_mp3_chain(
             &group_484.repeat(10),
-            90 * samples_to_duration(1_024, 96_000),
-        );
+            90 * samples_to_duration(1_024, 96_000)
+        ));
 
         // 3. Three consecutive chained 72-byte MPEG-2.5 8 kHz Layer III frames hidden inside a
         // valid AAC ID_DSE: MUST be refused as an MP3 polyglot.

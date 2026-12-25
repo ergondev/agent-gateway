@@ -244,7 +244,12 @@ fn aac_adts_valid(file: &[u8]) -> bool {
             } else {
                 0
             };
-            pos = match pos.checked_add(10 + size + footer) {
+            // Refuse non-empty mid-stream ID3 tags in raw ADTS so containers cannot be hidden
+            // between AAC frames.
+            if size > 0 || footer > 0 {
+                return false;
+            }
+            pos = match pos.checked_add(10) {
                 Some(next) if next <= file.len() => next,
                 _ => return false,
             };

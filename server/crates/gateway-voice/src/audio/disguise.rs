@@ -32,8 +32,6 @@ pub(super) fn in_samples(file: &[u8]) -> bool {
         .take(16)
         .any(|at| has_row(file, at, &formats, FRAMES_AT_START))
         || anywhere(file, &formats)
-        || has_mpeg_ts(file)
-        || has_mpeg_ps(file)
 }
 
 /// Whether a file with MP3 or AAC frames has frames of a third format or embedded MPEG containers.
@@ -41,24 +39,47 @@ pub(super) fn in_frames(file: &[u8]) -> bool {
     anywhere(file, &OTHERS) || has_mpeg_ts(file) || has_mpeg_ps(file)
 }
 
-/// Returns `true` when `file` contains an MPEG-TS packet sync chain (`0x47` repeated at 188,
-/// 192, or 204 byte spacing anywhere in the file).
+/// Returns `true` when `file` contains an MPEG-TS packet stream (`0x47` with valid 4-byte TS
+/// headers at a consistent 188, 192, or 204 byte offset modulo stride, even with gaps).
+///
+/// Requires at least 10 valid TS headers at the same phase AND at least two distinct 4-byte
+/// headers so periodic signals (e.g. sine tones) never trigger false positives.
 fn has_mpeg_ts(file: &[u8]) -> bool {
-    const MIN_TS_PACKETS: u8 = 5;
+    const MIN_TS_PACKETS: u16 = 10;
+    if file.len() < 4 {
+        return false;
+    }
+    let last = file.len() - 4;
     for stride in [188usize, 192, 204] {
-        if file.len() < stride * usize::from(MIN_TS_PACKETS - 1) + 1 {
+        if file.len() < stride * usize::from(MIN_TS_PACKETS - 1) + 4 {
             continue;
         }
-        let mut runs = [0u8; 204];
-        for (i, &byte) in file.iter().enumerate() {
-            let slot = &mut runs[i % stride];
-            if byte == 0x47 {
-                *slot = slot.saturating_add(1);
-                if *slot >= MIN_TS_PACKETS {
-                    return true;
-                }
-            } else {
-                *slot = 0;
+        let mut counts = [0u16; 204];
+        let mut first_hdr = [[0u8; 4]; 204];
+        let mut varied = [false; 204];
+        for i in 0..=last {
+            if file[i] != 0x47 {
+                continue;
+            }
+            // Validate TS packet header: TEI == 0, AFC != 0, and valid adaptation field length.
+            let b1 = file[i + 1];
+            let b3 = file[i + 3];
+            if (b1 & 0x80) != 0 || (b3 & 0x30) == 0 {
+                continue;
+            }
+            if (b3 & 0x20) != 0 && file.get(i + 4).is_none_or(|&len| len > 183) {
+                continue;
+            }
+            let slot = i % stride;
+            let hdr = [file[i], b1, file[i + 2], b3];
+            if counts[slot] == 0 {
+                first_hdr[slot] = hdr;
+            } else if first_hdr[slot] != hdr {
+                varied[slot] = true;
+            }
+            counts[slot] = counts[slot].saturating_add(1);
+            if counts[slot] >= MIN_TS_PACKETS && varied[slot] {
+                return true;
             }
         }
     }
@@ -66,17 +87,24 @@ fn has_mpeg_ts(file: &[u8]) -> bool {
 }
 
 /// Returns `true` when `file` contains MPEG-PS pack headers (`0x00 0x00 0x01 0xBA` with valid
-/// MPEG-1 or MPEG-2 pack marker bits) anywhere in the file.
+/// MPEG-1 `(b4 & 0xF1) == 0x21` or MPEG-2 `(b4 & 0xC0) == 0x40` prefix) alongside PES/system
+/// start codes (`0x00 0x00 0x01 0xBB` or `0xC0..=0xDF`).
 fn has_mpeg_ps(file: &[u8]) -> bool {
     const MIN_PS_PACKS: usize = 3;
+    const MIN_PES_HEADERS: usize = 3;
     if file.len() < 5 {
         return false;
     }
     let mut packs = 0usize;
+    let mut pes = 0usize;
     for w in file.windows(5) {
-        if w[..4] == [0x00, 0x00, 0x01, 0xBA] && ((w[4] & 0xC4) == 0x44 || (w[4] & 0xF0) == 0x20) {
-            packs += 1;
-            if packs >= MIN_PS_PACKS {
+        if w[0] == 0x00 && w[1] == 0x00 && w[2] == 0x01 {
+            if w[3] == 0xBA && ((w[4] & 0xC0) == 0x40 || (w[4] & 0xF1) == 0x21) {
+                packs += 1;
+            } else if w[3] == 0xBB || (0xC0..=0xDF).contains(&w[3]) {
+                pes += 1;
+            }
+            if packs >= MIN_PS_PACKS && pes >= MIN_PES_HEADERS {
                 return true;
             }
         }
@@ -254,20 +282,34 @@ mod tests {
     #[test]
     fn mpeg_ts_and_ps_in_frames_are_refused() {
         let adts = frame(&[0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC], 100);
-        // MPEG-TS packets at 188, 192, and 204 byte strides.
+        // MPEG-TS packets at 188, 192, and 204 byte strides (with incrementing continuity counter).
         for stride in [188usize, 192, 204] {
-            let mut ts_pkt = vec![0x11u8; stride];
-            ts_pkt[0] = 0x47;
-            assert!(in_frames(&[adts.repeat(5), ts_pkt.repeat(5)].concat()));
+            let mut ts_stream = Vec::new();
+            for cc in 0u8..12 {
+                let mut ts_pkt = vec![0x11u8; stride];
+                ts_pkt[0] = 0x47;
+                ts_pkt[1] = 0x01; // TEI=0
+                ts_pkt[2] = 0x00;
+                ts_pkt[3] = 0x10 | (cc & 0x0F); // AFC=01 (payload), varying CC
+                ts_stream.extend_from_slice(&ts_pkt);
+            }
+            assert!(in_frames(&[adts.repeat(5), ts_stream].concat()));
         }
-        // MPEG-PS MPEG-2 pack headers (0x00 0x00 0x01 0xBA, marker 0x44).
-        let mut ps_pack = vec![0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00];
-        ps_pack.resize(64, 0x22);
-        assert!(in_frames(&[adts.repeat(5), ps_pack.repeat(3)].concat()));
-        // MPEG-PS MPEG-1 pack headers (0x00 0x00 0x01 0xBA, marker 0x21).
-        let mut ps1_pack = vec![0x00, 0x00, 0x01, 0xBA, 0x21, 0x00, 0x01, 0x00];
-        ps1_pack.resize(64, 0x22);
-        assert!(in_frames(&[adts.repeat(5), ps1_pack.repeat(3)].concat()));
+        // MPEG-PS MPEG-2 pack headers (including 0x40 prefix) with PES audio headers.
+        for prefix in [0x44u8, 0x40, 0x21] {
+            let mut ps_pack = vec![
+                0x00, 0x00, 0x01, 0xBA, prefix, 0x00, 0x04, 0x00, 0x00, 0x00, 0x01, 0xC0, 0x00,
+                0x10,
+            ];
+            ps_pack.resize(64, 0x22);
+            assert!(in_frames(&[adts.repeat(5), ps_pack.repeat(3)].concat()));
+        }
+        // Invalid MPEG-1 prefix 0x20 (marker bit unset) must not trigger MPEG-PS detection.
+        let mut bad_ps = vec![
+            0x00, 0x00, 0x01, 0xBA, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0xC0, 0x00, 0x10,
+        ];
+        bad_ps.resize(64, 0x22);
+        assert!(!in_frames(&[adts.repeat(5), bad_ps.repeat(3)].concat()));
     }
 
     #[test]
@@ -284,15 +326,39 @@ mod tests {
         ok_mp3.extend_from_slice(&mp3_frame.repeat(5));
         assert!(measure(&ok_mp3).is_some());
 
-        // Mid-stream ID3v2.3 with undefined footer flag 0x10 on ADTS must be refused.
+        // Mid-stream ID3v2.3 with undefined footer flag 0x10 or non-empty payload on ADTS must be refused.
         let mut bad_adts = adts_silent.to_vec();
-        bad_adts.extend_from_slice(b"ID3\x03\x00\x10\x00\x00\x00\x04test");
+        bad_adts.extend_from_slice(b"ID3\x03\x00\x10\x00\x00\x00\x00");
         bad_adts.extend_from_slice(&adts_silent);
         assert_refused(&bad_adts);
+        let mut non_empty_mid = adts_silent.to_vec();
+        non_empty_mid.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x04test");
+        non_empty_mid.extend_from_slice(&adts_silent);
+        assert_refused(&non_empty_mid);
         let mut ok_adts = adts_silent.to_vec();
-        ok_adts.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x04test");
+        ok_adts.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00");
         ok_adts.extend_from_slice(&adts_silent);
         assert!(measure(&ok_adts).is_some());
+    }
+
+    #[test]
+    fn periodic_pcm_sine_wav_is_not_refused_as_mpeg_ts() {
+        // 48 kHz mono 1 kHz sine wave (period = 48 samples = 96 bytes -> repeats every 192 bytes).
+        let samples: Vec<u8> = (0..48_000)
+            .flat_map(|i| {
+                let s = (12_000.0
+                    * (2.0 * std::f64::consts::PI * 1_000.0 * i as f64 / 48_000.0).sin())
+                .round() as i16;
+                s.to_le_bytes()
+            })
+            .collect();
+        let mut file =
+            b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\xbb\0\0\x00\x77\x01\0\x02\0\x10\0data"
+                .to_vec();
+        file.extend_from_slice(&(samples.len() as u32).to_le_bytes());
+        file.extend_from_slice(&samples);
+        let (format, _) = measure(&file).expect("periodic 48 kHz sine WAV must pass");
+        assert_eq!(format, FileFormat::Wav);
     }
 
     #[test]

@@ -319,8 +319,13 @@ fn walk_raw_data_block(sample: &[u8], sbinfo: SubbandInfo, max_channels: usize) 
                 if data_byte_align_flag == 1 && !bits.align_byte() {
                     return false;
                 }
-                if !bits.skip_bits(count as usize * 8) {
-                    return false;
+                // Refuse non-zero data inside ID_DSE to prevent hiding container or codec
+                // streams inside opaque AAC data-stream elements.
+                for _ in 0..count {
+                    match bits.read_bits(8) {
+                        Some(0) => {}
+                        _ => return false,
+                    }
                 }
             }
             ID_FIL => {
@@ -342,7 +347,27 @@ fn walk_raw_data_block(sample: &[u8], sbinfo: SubbandInfo, max_channels: usize) 
                     if ext_type != EXT_FILL && ext_type != EXT_FILL_DATA {
                         return false;
                     }
-                    if !bits.skip_bits(count as usize * 8 - 4) {
+                    let Some(nibble) = bits.read_bits(4) else {
+                        return false;
+                    };
+                    let mut all_zero = nibble == 0;
+                    let mut all_fill_data = nibble == 0;
+                    let mut printable_ascii = nibble == 0;
+                    for _ in 1..count {
+                        let Some(byte) = bits.read_bits(8) else {
+                            return false;
+                        };
+                        let b = byte as u8;
+                        all_zero &= b == 0;
+                        all_fill_data &= b == 0xA5 || b == 0;
+                        printable_ascii &= b == 0 || (0x20..=0x7E).contains(&b);
+                    }
+                    let allowed = match ext_type {
+                        EXT_FILL_DATA => all_fill_data,
+                        EXT_FILL => all_zero || (count <= 32 && printable_ascii),
+                        _ => false,
+                    };
+                    if !allowed {
                         return false;
                     }
                 }
@@ -906,16 +931,30 @@ mod tests {
         w2.put(1, 1); // non-zero pad bit
         assert!(!v.validate_sample(&w2.finish()));
 
-        // 7. Pure padding ID_FIL (count=0, EXT_FILL 0x0, EXT_FILL_DATA 0x1) before & after SCE -> accepted.
-        for ext in [EXT_FILL, EXT_FILL_DATA] {
+        // 7. Pure padding ID_FIL (count=0, EXT_FILL 0x0 with ASCII tag, EXT_FILL_DATA 0x1 with 0xA5)
+        // before & after SCE -> accepted; non-padding ID_FIL and non-zero ID_DSE -> refused.
+        for (ext, payload) in [
+            (EXT_FILL, &b"Lavc"[..]),
+            (EXT_FILL_DATA, &[0xA5, 0xA5, 0xA5, 0xA5][..]),
+        ] {
             let mut w = BitWriter::new();
-            write_fil(&mut w, ext, b"Lavc");
+            write_fil(&mut w, ext, payload);
             write_silent_sce(&mut w);
             w.put(ID_FIL, 3);
             w.put(0, 4);
             w.put(ID_END, 3);
             assert!(v.validate_sample(&w.finish()), "ext 0x{ext:X}");
         }
+        // Non-0xA5 payload in EXT_FILL_DATA is refused.
+        let mut bad_fill = BitWriter::new();
+        write_fil(&mut bad_fill, EXT_FILL_DATA, b"Lavc");
+        write_silent_sce(&mut bad_fill);
+        bad_fill.put(ID_END, 3);
+        assert!(!v.validate_sample(&bad_fill.finish()));
+        // Non-zero payload in ID_DSE is refused.
+        let mut bad_dse = padded_silent_block(1, 20);
+        bad_dse[5] = 0x47;
+        assert!(!v.validate_sample(&bad_dse));
     }
 
     #[test]
