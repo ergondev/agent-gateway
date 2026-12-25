@@ -1,9 +1,11 @@
 use chrono::{Duration, Utc};
 use gateway_core::hash_token;
 use gateway_store::{
-    validate_tls_policy, AppTokenStore, InMemoryStore, StoreError, UpsertAppTokenRequest,
-    UsageEvent, UsageLedgerStore, UsageQueryFilter, INITIAL_SCHEMA_SQL,
+    validate_tls_policy, AppTokenStore, InMemoryStore, PostgresStore, StoreError,
+    UpsertAppTokenRequest, UsageEvent, UsageLedgerStore, UsageQueryFilter, INITIAL_SCHEMA_SQL,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() {
@@ -234,6 +236,92 @@ fn postgres_tls_policy_enforcement() {
         !validate_tls_policy("postgres://user:pass@localhost/app?sslmode=disable", false).unwrap()
     );
     assert!(!validate_tls_policy("postgres://user:pass@[::1]/app?sslmode=disable", false).unwrap());
+}
+
+#[test]
+fn the_tls_policy_reads_a_connection_string_like_the_driver() {
+    let check = |url: &str| validate_tls_policy(url, false);
+    let refused = |url: &str| matches!(check(url), Err(StoreError::InvalidInput(_)));
+    // Plaintext to another host, in every form that the driver accepts.
+    for url in [
+        "host=db.example.com user=u password=p dbname=d sslmode=disable",
+        "host = db.example.com user=u dbname=d sslmode = 'disable'",
+        "postgresql://u:p@db.example.com/d?sslmode=disable",
+        "postgres://u:p@db.example.com/d?%73slmode=disable",
+        "postgres://u:p@localhost,db.example.com/d?sslmode=disable",
+        // The driver connects to `hostaddr`.
+        "host=localhost hostaddr=192.0.2.1 user=u dbname=d sslmode=disable",
+        "hostaddr=192.0.2.1 user=u dbname=d sslmode=disable",
+        "postgres://u:p@localhost/d?hostaddr=192.0.2.1&sslmode=disable",
+    ] {
+        assert!(refused(url), "{url}");
+        assert!(!validate_tls_policy(url, true).expect("it is allowed"));
+    }
+    // The driver takes the last one. Nobody can tell which one is meant, so not even the flag helps.
+    for url in [
+        "postgres://u:p@db.example.com/d?sslmode=require&sslmode=disable",
+        "postgres://u:p@db.example.com/d?sslmode=disable&sslmode=require",
+        "postgres://u:p@localhost/d?sslmode=require&%73slmode=disable",
+        "postgres://u:a?b@localhost/d?sslmode=require&sslmode=disable",
+        "host=db.example.com sslmode=require user=u sslmode=disable",
+        "host=localhost sslmode='require'sslmode=disable",
+    ] {
+        assert!(refused(url), "{url}");
+        assert!(validate_tls_policy(url, true).is_err(), "{url}");
+    }
+    for url in [
+        "host=db.example.com user=u dbname=d",
+        "host=db.example.com user=u dbname=d sslmode=prefer",
+        "postgres://u:p@db.example.com/d?sslmode=prefer",
+        "postgres://u:p@db.example.com/d?sslmode=require",
+        // A value can look like another parameter.
+        r"host=db.example.com password='it\'s sslmode=disable' sslmode=require",
+        r"host=db.example.com password=a\ sslmode=disable sslmode=require",
+        "postgres://u:x?sslmode=disable&y@db.example.com/d?sslmode=require",
+    ] {
+        assert!(check(url).expect("a valid string"), "{url}");
+    }
+    for url in [
+        "host=localhost user=u dbname=d sslmode=disable",
+        "host=localhost hostaddr=127.0.0.1 user=u dbname=d sslmode=disable",
+        "host=/run/postgresql user=u dbname=d sslmode=disable",
+    ] {
+        assert!(!check(url).expect("a valid string"), "{url}");
+    }
+}
+
+/// A server, or anybody between it and the gateway, says that there is no TLS.
+#[tokio::test]
+async fn no_password_goes_to_a_server_without_tls() {
+    const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("port");
+    let port = listener.local_addr().expect("address").port();
+    for url in [
+        format!("postgres://gateway:hunter2@127.0.0.1:{port}/d"),
+        format!("postgres://gateway:hunter2@127.0.0.1:{port}/d?sslmode=prefer"),
+        format!("postgres://gateway:hunter2@127.0.0.1:{port}/d?sslmode=require"),
+        format!("host=127.0.0.1 port={port} user=gateway password=hunter2 dbname=d"),
+    ] {
+        let server = async {
+            let (mut client, _) = listener.accept().await.expect("connection");
+            let mut request = [0; 8];
+            client.read_exact(&mut request).await.expect("request");
+            assert_eq!(request, SSL_REQUEST, "{url}");
+            client.write_all(b"N").await.expect("answer");
+            // A client that goes on in plaintext sends its user name now, and then waits. The
+            // password would be next.
+            let mut more = [0; 256];
+            let sent = client.read(&mut more).await.unwrap_or(0);
+            assert_eq!(sent, 0, "{url}: the client goes on without TLS");
+        };
+        let store = PostgresStore::from_url(&url).expect("store");
+        let limit = std::time::Duration::from_secs(20);
+        let call = async { tokio::join!(server, store.list_apps()).1 };
+        let answer = tokio::time::timeout(limit, call).await.expect("it hangs");
+        let error = answer.expect_err("there is no TLS");
+        assert!(matches!(error, StoreError::Unavailable(_)), "{error:?}");
+        assert!(!error.to_string().contains("hunter2"));
+    }
 }
 
 #[tokio::test]
