@@ -14,6 +14,7 @@ use crate::error::GuardError;
 pub const OAUTH_TOKEN_PREFIXES: &[&str] = &[
     "sk-ant-oat",
     "sk-ant-ort",
+    "sk-ant-sid",
     "ya29.",
     "oauth_",
     "oauth2_",
@@ -42,6 +43,56 @@ pub const PAID_API_KEY_PREFIXES: &[&str] = &[
 ];
 
 pub const RETIRED_PROVIDERS: &[&str] = &["kimi", "moonshot"];
+
+/// Sign-in services, and model APIs that take only a subscription login.
+/// Each entry also covers its subdomains. A direct HTTP upstream never points at them.
+const OAUTH_HOSTS: &[&str] = &[
+    // OpenAI and ChatGPT.
+    "auth.openai.com",
+    "auth0.openai.com",
+    "chat.openai.com",
+    "chatgpt.com",
+    // Anthropic.
+    "claude.ai",
+    "console.anthropic.com",
+    "platform.claude.com",
+    // Google, with the Code Assist API of the Gemini CLI login.
+    "accounts.google.com",
+    "cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "oauthaccountmanager.googleapis.com",
+    "sts.googleapis.com",
+    // Microsoft.
+    "b2clogin.com",
+    "ciamlogin.com",
+    "login.live.com",
+    "login.microsoft.com",
+    "login.microsoftonline.com",
+    "login.microsoftonline.us",
+    "login.windows.net",
+    "sts.windows.net",
+    // xAI.
+    "accounts.x.ai",
+    "auth.x.ai",
+    // GitHub Copilot.
+    "githubcopilot.com",
+    // Identity platforms.
+    "amazoncognito.com",
+    "appleid.apple.com",
+    "auth0.com",
+    "okta.com",
+    "oktapreview.com",
+    "onelogin.com",
+];
+
+/// Tokens with a vendor format that normal text does not contain.
+const DISTINCT_OAUTH_PREFIXES: &[&str] =
+    &["aisg_", "sk-ant-oat", "sk-ant-ort", "sk-ant-sid", "ya29."];
+/// Vendor formats with a short prefix. They need a minimum length, because `1//2` is also arithmetic.
+const SHORT_OAUTH_PREFIXES: &[&str] = &["gho_", "ghu_", "ghs_", "ghr_", "1//"];
+const MIN_SHORT_PREFIX_TOKEN_LEN: usize = 20;
+/// No real token is longer. Its claims would need much memory, so nothing parses them.
+const MAX_JWT_BYTES: usize = 64 * 1024;
 
 const ALLOWED_DIRECT_HTTP_AUTH_MODES: &[&str] = &["api_key", "local", "ai_cloud_sso", "none"];
 const ALLOWED_DIRECT_HTTP_CREDENTIAL_TYPES: &[&str] = &["api_key", "local", "ai_cloud_sso", "none"];
@@ -223,6 +274,15 @@ pub fn is_retired_provider(provider: &str) -> bool {
     })
 }
 
+/// Whether the host belongs to a sign-in service or to an API for subscription logins.
+pub fn is_oauth_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    OAUTH_HOSTS.iter().any(|known| {
+        host.strip_suffix(known)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    })
+}
+
 fn check_retired_target(
     provider: &str,
     model: Option<&str>,
@@ -243,14 +303,24 @@ fn check_retired_target(
         }
     }
     if let Some(raw_url) = base_url {
-        let retired_host = match Url::parse(raw_url) {
-            Ok(parsed) => parsed.host_str().map(is_retired_provider).unwrap_or(false),
-            Err(_) => is_retired_provider(raw_url),
+        let retired_url = match Url::parse(raw_url) {
+            Ok(parsed) => {
+                let host_retired = parsed.host_str().map(is_retired_provider).unwrap_or(false);
+                let decoded_path =
+                    percent_decode_checked(parsed.path()).unwrap_or_else(|_| parsed.path().into());
+                let path_retired = is_retired_provider(&decoded_path);
+                host_retired || path_retired
+            }
+            Err(_) => {
+                let decoded = percent_decode_checked(raw_url).unwrap_or_else(|_| raw_url.into());
+                is_retired_provider(&decoded)
+            }
         };
-        if retired_host {
+        if retired_url {
             return Err(GuardError::RetiredProvider {
                 provider: provider.to_string(),
-                message: "Kimi and Moonshot hosts are retired and rejected by policy.".to_string(),
+                message: "Kimi and Moonshot hosts or paths are retired and rejected by policy."
+                    .to_string(),
             });
         }
     }
@@ -290,7 +360,8 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode_once(input: &str) -> String {
+/// Decodes percent-encoding one time.
+pub fn percent_decode_once(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -327,6 +398,12 @@ fn percent_decode_checked(input: &str) -> Result<String, ()> {
     } else {
         Ok(current)
     }
+}
+
+/// Decodes percent-encoding until the text does not change. `None` means that the text is still
+/// encoded after the limit, so the caller must refuse it.
+pub fn percent_decode_fully(raw: &str) -> Option<String> {
+    percent_decode_checked(raw).ok()
 }
 
 fn strip_auth_wrappers(value: &str) -> &str {
@@ -451,7 +528,8 @@ fn decode_jwt_payload(token: &str) -> Option<serde_json::Map<String, Value>> {
 }
 
 fn is_jwt_or_jwe(token: &str) -> bool {
-    let parts: Vec<&str> = token.split('.').collect();
+    // One more than the longest form is enough to refuse the text.
+    let parts: Vec<&str> = token.splitn(6, '.').collect();
     match parts.len() {
         3 => {
             decode_base64url_json_object(parts[0]).is_some()
@@ -472,6 +550,11 @@ fn is_jwt_or_jwe(token: &str) -> bool {
     }
 }
 
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
 pub fn looks_like_oauth_credential(raw_value: Option<&str>) -> bool {
     let Some(raw) = raw_value else {
         return false;
@@ -480,43 +563,126 @@ pub fn looks_like_oauth_credential(raw_value: Option<&str>) -> bool {
     if token.is_empty() {
         return false;
     }
-    let lower = token.to_ascii_lowercase();
     if OAUTH_TOKEN_PREFIXES
         .iter()
-        .any(|prefix| lower.starts_with(prefix))
+        .any(|prefix| starts_with_ignore_case(token, prefix))
     {
         return true;
     }
 
-    if let Some(jwt_payload) = decode_jwt_payload(token) {
-        let has_oauth_claim = jwt_payload.contains_key("scope")
-            || jwt_payload.contains_key("scp")
-            || jwt_payload.contains_key("scopes")
-            || jwt_payload.contains_key("azp")
-            || jwt_payload.contains_key("client_id")
-            || jwt_payload.contains_key("tid")
-            || jwt_payload.contains_key("oid")
-            || jwt_payload.contains_key("https://api.openai.com/auth")
-            || (jwt_payload.contains_key("aud") && jwt_payload.contains_key("roles"));
-        let iss = jwt_payload
-            .get("iss")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_provider_oauth_issuer = iss.contains("accounts.google.com")
-            || iss.contains("auth.openai.com")
-            || iss.contains("auth.x.ai")
-            || iss.contains("anthropic.com")
-            || iss.contains("login.microsoftonline.com")
-            || iss.contains("sts.windows.net")
-            || iss.contains("oauth")
-            || iss.contains("oidc");
-        if has_oauth_claim || is_provider_oauth_issuer {
-            return true;
-        }
-    }
+    is_oauth_jwt(token)
+}
 
-    false
+fn is_oauth_jwt(token: &str) -> bool {
+    let Some(claims) = decode_jwt_payload(token) else {
+        return false;
+    };
+    let has_oauth_claim = claims.contains_key("scope")
+        || claims.contains_key("scp")
+        || claims.contains_key("scopes")
+        || claims.contains_key("azp")
+        || claims.contains_key("client_id")
+        || claims.contains_key("tid")
+        || claims.contains_key("oid")
+        || claims.contains_key("https://api.openai.com/auth")
+        || (claims.contains_key("aud") && claims.contains_key("roles"));
+    let iss = jwt_issuer(&claims);
+    has_oauth_claim
+        || iss.contains("accounts.google.com")
+        || FOREIGN_JWT_ISSUERS.iter().any(|known| iss.contains(known))
+        || iss.contains("oauth")
+        || iss.contains("oidc")
+}
+
+/// Issuers of provider logins outside Google.
+const FOREIGN_JWT_ISSUERS: &[&str] = &[
+    "auth.openai.com",
+    "auth.x.ai",
+    "anthropic.com",
+    "login.microsoftonline.com",
+    "sts.windows.net",
+];
+
+fn jwt_issuer(claims: &serde_json::Map<String, Value>) -> String {
+    claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+/// Whether the whole text is one OAuth or session token, with or without `Bearer`.
+///
+/// Text that only mentions a token does not match, so this check is safe for prompts.
+pub fn is_oauth_token_value(raw: &str) -> bool {
+    let token = strip_auth_wrappers(raw);
+    let has_token_prefix = DISTINCT_OAUTH_PREFIXES
+        .iter()
+        .any(|prefix| token.len() > prefix.len() && token.starts_with(prefix))
+        || (token.len() >= MIN_SHORT_PREFIX_TOKEN_LEN
+            && SHORT_OAUTH_PREFIXES
+                .iter()
+                .any(|prefix| token.starts_with(prefix)));
+    if has_token_prefix {
+        // Base64 data can also start with `1//`, but a Google token has only URL-safe characters.
+        let (rest, others) = match token.strip_prefix("1//") {
+            Some(rest) => (rest, "-_"),
+            None => (token, "-._~+/=%"),
+        };
+        return rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || others.contains(c));
+    }
+    // The rest looks for a JWT. Most text ends here, before the search through all of it.
+    if !token.starts_with("ey") {
+        return false;
+    }
+    let segments = token.split('.').count();
+    matches!(segments, 3 | 5)
+        && token.split('.').all(is_base64url_segment)
+        // Five segments are an encrypted token, and session tokens have that form.
+        && (token.len() > MAX_JWT_BYTES
+            || is_oauth_jwt(token)
+            || (segments == 5 && is_jwt_or_jwe(token)))
+}
+
+/// Whether an OAuth or session token is anywhere in the text, also when it is percent-encoded or
+/// base64-encoded. Every JWT counts. Use it for values that carry credentials or identifiers.
+///
+/// Text that is still encoded after the decode limit counts as a token.
+pub fn contains_oauth_credential(raw: &str) -> bool {
+    mentions_distinct_prefix(raw) || contains_embedded_oauth_token(Some(raw), false)
+}
+
+/// The same check for a credential of a Google service, which can be a Google access token or a JWT
+/// that Google accepts. A refresh token is never an access token, so it does not pass.
+pub fn contains_foreign_oauth_credential(raw: &str) -> bool {
+    let matcher = |candidate: Option<&str>| {
+        let Some(candidate) = candidate else {
+            return false;
+        };
+        let token = strip_auth_wrappers(candidate);
+        let lower = token.to_ascii_lowercase();
+        OAUTH_TOKEN_PREFIXES
+            .iter()
+            .any(|prefix| *prefix != "ya29." && lower.starts_with(prefix))
+            || decode_jwt_payload(token).is_some_and(|claims| {
+                let iss = jwt_issuer(&claims);
+                FOREIGN_JWT_ISSUERS.iter().any(|known| iss.contains(known))
+            })
+    };
+    let lower = raw.to_ascii_lowercase();
+    DISTINCT_OAUTH_PREFIXES
+        .iter()
+        .any(|prefix| *prefix != "ya29." && lower.contains(prefix))
+        || scan_embedded_token_checked(raw, 0, &matcher).unwrap_or(true)
+}
+
+fn mentions_distinct_prefix(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    DISTINCT_OAUTH_PREFIXES
+        .iter()
+        .any(|prefix| lower.contains(prefix))
 }
 
 pub fn looks_like_paid_api_key(raw_value: Option<&str>) -> bool {
@@ -596,13 +762,17 @@ where
     }
 
     let stripped = strip_format_and_control(raw);
-    if stripped != raw && matcher(Some(&stripped)) {
-        return Ok(true);
+    let mut targets = vec![raw];
+    if stripped != raw {
+        if matcher(Some(&stripped)) {
+            return Ok(true);
+        }
+        targets.push(&stripped);
     }
 
     // Split on any non-alphanumeric boundary except token-internal characters (`-`, `_`, `.`, `/`).
     // This catches `|`, `<`, `@`, `\`, backticks, zero-width spaces, control chars, etc.
-    for target in [raw, stripped.as_str()] {
+    for target in targets {
         for segment in target
             .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '_' | '.' | '/'))
         {
@@ -877,6 +1047,17 @@ fn inspect_url_for_paid_api_key(raw_url: Option<&str>) -> Option<String> {
     None
 }
 
+fn oauth_host_of(raw_url: Option<&str>) -> Option<String> {
+    let raw = raw_url?.trim();
+    // Without a scheme the text is not a URL yet, but a client could still add one.
+    let url = Url::parse(raw)
+        .ok()
+        .filter(Url::has_host)
+        .or_else(|| Url::parse(&format!("https://{raw}")).ok())?;
+    let host = url.host_str()?;
+    is_oauth_host(host).then(|| host.to_string())
+}
+
 fn return_sentinel() -> String {
     "\0".to_string()
 }
@@ -962,6 +1143,15 @@ pub fn assert_direct_http_allowed(input: &OAuthGuardInput) -> Result<(), GuardEr
         return Err(GuardError::OAuthOnDirectHttp {
             provider: input.provider.clone(),
             message: "detected an OAuth token in api_key on a direct HTTP route".to_string(),
+        });
+    }
+
+    if let Some(host) = oauth_host_of(input.base_url.as_deref()) {
+        return Err(GuardError::OAuthOnDirectHttp {
+            provider: input.provider.clone(),
+            message: format!(
+                "base_url points at \"{host}\", which serves OAuth logins; direct HTTP routes need an API host"
+            ),
         });
     }
 

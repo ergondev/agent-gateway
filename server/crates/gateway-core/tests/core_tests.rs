@@ -4,7 +4,8 @@ use std::time::Duration;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use gateway_core::{
-    assert_direct_http_allowed, assert_oauth_track_allowed, looks_like_paid_api_key,
+    assert_direct_http_allowed, assert_oauth_track_allowed, contains_foreign_oauth_credential,
+    contains_oauth_credential, is_oauth_host, is_oauth_token_value, looks_like_paid_api_key,
     redact_secrets, ConfigError, DrainController, DrainPhase, GatewayConfig, GuardError,
     MetricsRegistry, OAuthGuardInput, METRIC_NAMES,
 };
@@ -863,16 +864,6 @@ base_url = "http://api.openai.com/v1"
 "#;
     assert!(GatewayConfig::from_toml_str(remote_http).is_err());
 
-    let loopback_http = r#"
-[[upstreams]]
-name = "openai-loopback"
-provider = "openai"
-track = "direct_http"
-credential_kind = "api_key"
-base_url = "http://localhost:8081/v1"
-"#;
-    assert!(GatewayConfig::from_toml_str(loopback_http).is_ok());
-
     let local_provider_http = r#"
 [[upstreams]]
 name = "basalt-http"
@@ -882,4 +873,230 @@ credential_kind = "local"
 base_url = "http://10.0.0.5:8000/v1"
 "#;
     assert!(GatewayConfig::from_toml_str(local_provider_http).is_ok());
+}
+
+fn upstream_toml(provider: &str, extra: &str) -> String {
+    format!(
+        "[[upstreams]]\nname = \"u\"\nprovider = \"{provider}\"\ntrack = \"direct_http\"\ncredential_kind = \"api_key\"\n{extra}\n"
+    )
+}
+
+#[test]
+fn r2_direct_http_upstreams_cannot_use_oauth_hosts() {
+    for host in [
+        "auth.openai.com",
+        "chatgpt.com",
+        "claude.ai",
+        "console.anthropic.com",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "cloudcode-pa.googleapis.com",
+        "login.microsoftonline.com",
+        "tenant.eu.auth0.com",
+        "ACME.okta.com.",
+    ] {
+        assert!(is_oauth_host(host), "{host}");
+        for provider in ["openai", "anthropic", "gemini", "local_llm"] {
+            let cfg = upstream_toml(provider, &format!("base_url = \"https://{host}/v1\""));
+            let error = GatewayConfig::from_toml_str(&cfg).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    ConfigError::GuardViolation {
+                        source: GuardError::OAuthOnDirectHttp { .. },
+                        ..
+                    }
+                ),
+                "{provider} {host}: {error}"
+            );
+        }
+    }
+    for host in [
+        "api.openai.com",
+        "api.anthropic.com",
+        "generativelanguage.googleapis.com",
+        "api.x.ai",
+        "acme.openai.azure.com",
+        "notauth0.com",
+        "claude.ai.example.com",
+    ] {
+        assert!(!is_oauth_host(host), "{host}");
+        let cfg = upstream_toml("openai", &format!("base_url = \"https://{host}/v1\""));
+        assert!(GatewayConfig::from_toml_str(&cfg).is_ok(), "{host}");
+    }
+}
+
+#[test]
+fn r2_only_local_providers_can_use_internal_addresses() {
+    let loads = |provider: &str, url: &str| {
+        let cfg = upstream_toml(provider, &format!("base_url = \"{url}\""));
+        GatewayConfig::from_toml_str(&cfg).is_ok()
+    };
+    for host in [
+        "127.0.0.1:8000",
+        "localhost:8000",
+        "llm.localhost:8000",
+        "[::1]:8000",
+        "10.0.0.5",
+        "172.16.0.1",
+        "192.168.1.2",
+        "[fd00::1]",
+    ] {
+        for scheme in ["http", "https"] {
+            let url = format!("{scheme}://{host}/v1");
+            for provider in ["openai", "anthropic", "gemini", "bedrock", "opencode"] {
+                assert!(!loads(provider, &url), "{provider} {url}");
+            }
+            for provider in ["local_llm", "basalt"] {
+                assert!(loads(provider, &url), "{provider} {url}");
+            }
+        }
+    }
+    // Carrier-grade NAT, and never a metadata service.
+    assert!(!loads("openai", "https://100.64.0.1/v1"));
+    assert!(loads("local_llm", "https://100.64.0.1/v1"));
+    assert!(!loads("local_llm", "http://169.254.169.254/v1"));
+
+    // Only code can open the addresses for a test.
+    assert!(GatewayConfig::from_toml_str("allow_local_upstreams_for_tests = true").is_err());
+    let cfg = GatewayConfig {
+        allow_local_upstreams_for_tests: true,
+        ..GatewayConfig::default()
+    };
+    assert!(!serde_json::to_string(&cfg).unwrap().contains("for_tests"));
+}
+
+#[test]
+fn r2_headers_and_keys_that_http_cannot_carry_fail_at_load_time() {
+    let loads = |extra: &str| GatewayConfig::from_toml_str(&upstream_toml("openai", extra)).is_ok();
+    assert!(loads(r#"headers = { "X-Tenant" = "a", "x-other" = "b" }"#));
+    for extra in [
+        r#"headers = { "x tenant" = "a" }"#,
+        r#"headers = { "" = "a" }"#,
+        r#"headers = { "x-tenant" = "a\r\nx-evil: 1" }"#,
+        r#"headers = { "X-Tenant" = "a", "x-tenant" = "b" }"#,
+        r#"api_key = "sk-proj-a\nb""#,
+    ] {
+        assert!(!loads(extra), "{extra}");
+    }
+    let error = GatewayConfig::from_toml_str(&upstream_toml(
+        "openai",
+        r#"headers = { "x-tenant" = "hidden-value\n" }"#,
+    ))
+    .unwrap_err();
+    assert!(!error.to_string().contains("hidden-value"), "{error}");
+}
+
+#[test]
+fn r2_limits_have_defaults_and_are_checked() {
+    let limits = |body: &str| GatewayConfig::from_toml_str(&format!("[limits]\n{body}"));
+    let config = limits("max_concurrent_requests = 300").unwrap();
+    assert_eq!(config.limits.max_concurrent_requests, 300);
+    assert_eq!(config.limits.max_body_bytes, 16 * 1024 * 1024);
+    assert!(!config.allow_upstream_pinning);
+    // Without a queue, a request that finds no free slot fails at once.
+    assert!(limits("queue_timeout_secs = 0").is_ok());
+    for body in [
+        "max_body_bytes = 0",
+        "max_concurrent_requests = 0",
+        "max_concurrent_requests_per_app = 0",
+        "max_concurrent_requests = 10",
+        "header_read_timeout_secs = 0",
+        "body_read_timeout_secs = 0",
+        "response_write_timeout_secs = 0",
+        "upstream_connect_timeout_secs = 0",
+        "upstream_read_timeout_secs = 0",
+        "upstream_total_timeout_secs = 0",
+        "upstream_total_timeout_secs = 5000000000",
+        "unknown = 1",
+    ] {
+        assert!(limits(body).is_err(), "{body}");
+    }
+}
+
+#[test]
+fn r2_token_checks_find_hidden_tokens_and_leave_normal_text() {
+    let plain_jwt = make_jwt(r#"{"sub":"1"}"#);
+    let oauth_jwt = make_jwt(r#"{"scope":"openid"}"#);
+    let openai_jwt = make_jwt(r#"{"iss":"https://auth.openai.com"}"#);
+    let google_jwt = make_jwt(r#"{"iss":"https://accounts.google.com"}"#);
+    for value in [
+        "aisg_abc",
+        "my-agent/1.0 (key AISG_abc)",
+        "aisg%5Fabc",
+        "aisg%255Fabc",
+        "x:ya29.a0AfH6SM",
+        "sk-ant-sid01-abc",
+        &STANDARD.encode("aisg_secret_token"),
+        &plain_jwt,
+        &oauth_jwt,
+    ] {
+        assert!(contains_oauth_credential(value), "{value}");
+    }
+    for value in [
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "openai-python/1.99.0",
+        "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        "0190a3f2-7c1e-7d5a-9b1c-2f3e4d5c6b7a",
+        "application/json; charset=utf-8",
+        "prompt-caching-2024-07-31,files-api-2025-04-14",
+        "sk-proj-abcdef0123456789",
+    ] {
+        assert!(!contains_oauth_credential(value), "{value}");
+    }
+
+    // An encrypted session token with a direct key, so its second segment is empty.
+    let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"dir","enc":"A256GCM"}"#);
+    let session = format!("{header}..aXY.Y2lwaGVydGV4dA.dGFn");
+    let huge = make_jwt(&format!("[{}0]", "0,".repeat(100_000)));
+    for value in [
+        "aisg_abc",
+        "Bearer ya29.abc",
+        "\"sk-ant-oat01-a\"",
+        &oauth_jwt,
+        &session,
+        &huge,
+        "1//0gAbCdEf-GhIjKlMnOpQrStUvWx_Yz",
+    ] {
+        assert!(is_oauth_token_value(value), "{value}");
+    }
+    for value in [
+        "What is aisg_abc?",
+        "aisg_",
+        "AISG_TOKEN",
+        "1//2",
+        "ghs_short",
+        "oauth_login",
+        "eyebrow",
+        "eyes. nose. mouth",
+        "eyJ.a.b",
+        "1//8AAAAAAAAAAAAA/AAAAAAAA+AAAA==",
+        &plain_jwt,
+    ] {
+        assert!(!is_oauth_token_value(value), "{value}");
+    }
+
+    // Google services take Google tokens, and nothing from another vendor.
+    for value in ["ya29.a0AfH6SM", &google_jwt, &plain_jwt] {
+        assert!(!contains_foreign_oauth_credential(value), "{value}");
+    }
+    for value in [
+        "x sk-ant-oat01-abc",
+        "aisg_abc",
+        "1//0refresh-token",
+        &openai_jwt,
+    ] {
+        assert!(contains_foreign_oauth_credential(value), "{value}");
+    }
+}
+
+#[test]
+fn r2_metrics_name_the_provider_and_not_the_upstream() {
+    let registry = MetricsRegistry::new();
+    registry.record_stream_errors("openai", 2);
+    registry.record_stream_errors("openai", 1);
+    let drain = DrainController::new(Duration::ZERO, Duration::ZERO, 5);
+    let text = registry.render_prometheus(&drain);
+    assert!(text.contains("agent_gateway_stream_errors_total{provider=\"openai\"} 3"));
+    assert!(!text.contains("upstream="), "{text}");
 }
