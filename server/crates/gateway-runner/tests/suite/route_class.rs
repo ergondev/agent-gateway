@@ -48,6 +48,8 @@ fn requests_get_the_class_of_their_purpose() {
         ("OPTIONS", "/v1/messages", Side),
         ("POST", "/v1/messages/count_tokens", Side),
         ("POST", "/v1beta/models/gemini-x:countTokens", Side),
+        ("POST", "/model/claude-x/count-tokens", Side),
+        ("POST", "/model/claude-x/converse-stream", Model),
         ("GET", "/v1/something-new", Side),
         ("GET", "/v1/responses/resp_1", Side),
         ("POST", "/v1/responses/resp_1/cancel", Side),

@@ -66,6 +66,7 @@ const REALTIME_CALLS: &[&str] = &["bidigeneratecontent", "realtime", "responses"
 /// Calls that a client sends with a `POST`, although no model runs.
 const SIDE_CALLS: &[&str] = &[
     "cancel",
+    "count-tokens",
     "count_tokens",
     "counttokens",
     "input_tokens",

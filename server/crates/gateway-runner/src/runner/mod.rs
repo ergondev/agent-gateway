@@ -6,7 +6,8 @@
 //!
 //! Vendor settings under `/etc` still apply to a CLI. Keep them out of the runner image. A CLI runs
 //! as the gateway's own user and outlives a gateway that is killed. The next runner on the same
-//! scratch directory ends such a CLI, but one container for both ends it at once.
+//! scratch directory ends such a CLI, but one container for both ends it at once. In a container,
+//! start the gateway under an init process, which collects the dead helpers of a CLI.
 
 mod cli;
 mod event;

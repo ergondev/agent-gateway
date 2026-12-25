@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use gateway_core::{assert_direct_http_allowed, GuardError, OAuthGuardInput};
 use serde::Deserialize;
 
-use super::address::{is_forbidden, is_public};
+use super::address::{is_private, is_public};
 
 /// Domains with sign-in or subscription traffic.
 ///
@@ -136,7 +136,7 @@ impl Allowed {
         match self.kind {
             TargetKind::PaidApi => is_public(ip),
             // A public address here would skip the TLS name check.
-            TargetKind::LocalModel => !is_public(ip) && !is_forbidden(ip),
+            TargetKind::LocalModel => is_private(ip),
         }
     }
 }
@@ -168,7 +168,7 @@ impl ConnectPolicy {
             })?;
             match (target.kind, host.parse::<IpAddr>()) {
                 (TargetKind::PaidApi, Ok(_)) => return Err(PolicyError::PaidApiNeedsName(host)),
-                (TargetKind::LocalModel, Ok(ip)) if is_public(ip) || is_forbidden(ip) => {
+                (TargetKind::LocalModel, Ok(ip)) if !is_private(ip) => {
                     return Err(PolicyError::LocalModelNotPrivate(host));
                 }
                 _ => {}
@@ -367,7 +367,12 @@ mod tests {
         let local = |host| ConnectPolicy::new([target(host, 11434, TargetKind::LocalModel)]);
         assert!(local("10.0.0.5").is_ok());
         assert!(local("[::1]").is_ok());
-        for host in ["169.254.169.254", "[fd00:ec2::254]", "8.8.8.8"] {
+        for host in [
+            "169.254.169.254",
+            "[fd00:ec2::254]",
+            "[64:ff9b::a9fe:a9fe]",
+            "8.8.8.8",
+        ] {
             let error = local(host).err();
             assert!(
                 matches!(error, Some(PolicyError::LocalModelNotPrivate(_))),
@@ -390,7 +395,12 @@ mod tests {
         let local = allowed(TargetKind::LocalModel);
         assert!(paid.accepts(ip("1.1.1.1")) && !local.accepts(ip("1.1.1.1")));
         assert!(local.accepts(ip("10.0.0.5")) && !paid.accepts(ip("10.0.0.5")));
-        for metadata in ["169.254.169.254", "::ffff:169.254.169.254", "fd00:ec2::254"] {
+        for metadata in [
+            "169.254.169.254",
+            "::ffff:169.254.169.254",
+            "2002:a9fe:a9fe::1",
+            "fd00:ec2::254",
+        ] {
             assert!(!paid.accepts(ip(metadata)) && !local.accepts(ip(metadata)));
         }
     }
