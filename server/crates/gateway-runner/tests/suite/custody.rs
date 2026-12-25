@@ -31,7 +31,7 @@ const PAID_KEYS: &[&str] = &[
     "sk-ant-admin01-notreal",
     "sk-proj-notreal",
     "sk-svcacct-notreal",
-    "sk-notreal0000",
+    "sk-notreal0000000000",
     "AIzaNotReal0000",
     "xai-notreal",
 ];
