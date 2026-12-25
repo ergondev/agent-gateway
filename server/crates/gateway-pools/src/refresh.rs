@@ -313,8 +313,11 @@ impl OAuthRefreshManager {
         Ok(())
     }
 
-    /// Starts no more refreshes, and waits until the running ones are stored. Call it on shutdown.
-    /// A refresh that is cut off can cost the login.
+    /// Starts no more refreshes, and waits until the running ones are stored. A refresh that is cut
+    /// off can cost the login.
+    ///
+    /// Call it on shutdown, after the last request has ended. A request that still waits for the
+    /// refresh of another replica gets [`RefreshError::Stopped`].
     ///
     /// It has no time limit of its own. While the store is down, it waits for the store.
     pub async fn drain(&self) {
@@ -450,7 +453,13 @@ impl OAuthRefreshManager {
                 Ok(BeginRefresh::Newer(stored)) => {
                     return tell(self.open(&login.account.id, &stored));
                 }
-                Ok(BeginRefresh::Busy) => sleep(BUSY_POLL).await,
+                Ok(BeginRefresh::Busy) => {
+                    sleep(BUSY_POLL).await;
+                    // This replica has sent nothing, so its shutdown need not wait for the other.
+                    if self.running().closed {
+                        return tell(Err(RefreshError::Stopped));
+                    }
+                }
                 Ok(BeginRefresh::Wait { until }) => {
                     return tell(Err(RefreshError::Waits { until }))
                 }

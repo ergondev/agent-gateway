@@ -3,6 +3,7 @@
 //! The provider lets every refresh token be used once, as many real ones do.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -28,6 +29,7 @@ on_every_store!(
     a_token_that_is_about_to_end_is_replaced_first,
     a_short_life_does_not_cause_a_refresh_for_every_request,
     a_caller_that_leaves_does_not_stop_the_refresh,
+    a_shutdown_does_not_wait_for_another_replica,
     a_rejected_login_ends,
     a_lost_answer_ends_the_login,
     a_replica_that_dies_does_not_cause_a_second_use,
@@ -306,6 +308,38 @@ async fn a_caller_that_leaves_does_not_stop_the_refresh(store: TestStore) {
     assert!(matches!(stopped, Err(RefreshError::Stopped)), "{stopped:?}");
 }
 
+async fn a_shutdown_does_not_wait_for_another_replica(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let watched = Arc::new(Flaky::never(&store));
+    let cluster = Cluster::on(
+        watched.clone(),
+        Provider::default(),
+        RefreshConfig::default(),
+    );
+    cluster.sign_in("a", 1, 0).await;
+    let gate = cluster.hold();
+    let ask = |i: usize| {
+        let replica = cluster.replicas[i].clone();
+        tokio::spawn(async move { replica.access("a", at(3700)).await })
+    };
+    let first = ask(0);
+    gate.arrived.notified().await;
+    let second = ask(1);
+    // Now replica 1 has asked for the lock too, and waits for replica 0.
+    while watched.begun.load(Ordering::SeqCst) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let limit = Duration::from_secs(10);
+    let drained = tokio::time::timeout(limit, cluster.replicas[1].drain()).await;
+    drained.expect("the shutdown waits for another replica");
+    let stopped = second.await.expect("task");
+    assert!(matches!(stopped, Err(RefreshError::Stopped)), "{stopped:?}");
+
+    gate.open.notify_one();
+    check(first.await.expect("task"), 2);
+    assert_eq!(cluster.calls(), 1);
+}
+
 async fn a_rejected_login_ends(store: TestStore) {
     let cluster = Cluster::new(&store).await;
     cluster.next(Step::Fail(TokenFate::Rejected));
@@ -442,9 +476,21 @@ struct Flaky {
     read: Mutex<VecDeque<Fault>>,
     begin: Mutex<VecDeque<Fault>>,
     finish: Mutex<VecDeque<Fault>>,
+    /// Calls of `begin_refresh` that have ended.
+    begun: AtomicUsize,
 }
 
 impl Flaky {
+    fn never(store: &TestStore) -> Self {
+        Self {
+            store: store.clone(),
+            read: Mutex::default(),
+            begin: Mutex::default(),
+            finish: Mutex::default(),
+            begun: AtomicUsize::new(0),
+        }
+    }
+
     async fn call<T>(
         faults: &Mutex<VecDeque<Fault>>,
         call: impl std::future::Future<Output = Result<T, StoreError>>,
@@ -493,7 +539,9 @@ impl CredentialStore for Flaky {
         start: &RefreshStart,
         now: DateTime<Utc>,
     ) -> Result<BeginRefresh, StoreError> {
-        Self::call(&self.begin, self.store.begin_refresh(start, now)).await
+        let begun = Self::call(&self.begin, self.store.begin_refresh(start, now)).await;
+        self.begun.fetch_add(1, Ordering::SeqCst);
+        begun
     }
 
     async fn finish_refresh(
@@ -515,10 +563,10 @@ async fn flaky_cluster(
     oauth_pool(&**store, Strategy::Priority, &["a"]).await;
     let queue = |faults: &[Fault]| Mutex::new(faults.iter().copied().collect());
     let flaky = Arc::new(Flaky {
-        store: store.clone(),
         read: queue(read),
         begin: queue(begin),
         finish: queue(finish),
+        ..Flaky::never(store)
     });
     let config = RefreshConfig {
         store_timeout: Duration::from_secs(2),

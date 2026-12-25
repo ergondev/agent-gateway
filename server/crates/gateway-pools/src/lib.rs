@@ -27,7 +27,7 @@
 //! ```
 //!
 //! A server also calls [`OAuthRefreshManager::refresh_due`] and [`AffinityStore::purge`] about once
-//! a minute, and [`OAuthRefreshManager::drain`] before it stops.
+//! a minute. When it stops, it calls [`OAuthRefreshManager::drain`] after the last request.
 
 #![forbid(unsafe_code)]
 
