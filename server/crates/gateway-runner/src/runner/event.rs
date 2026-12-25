@@ -236,6 +236,11 @@ mod tests {
             assert_eq!(mapping["code"], error.code.as_str(), "{mapping}");
             assert_eq!(mapping["retryable"], error.retryable, "{mapping}");
         }
+        // The table leaves these out, and every SDK then reports an upstream error.
+        for status in [402, 418, 501] {
+            let error = TurnError::upstream("text".to_string(), Some(status));
+            assert_eq!(error.code, TurnErrorCode::UpstreamError, "{status}");
+        }
         let defaults = &spec["retryableDefaults"];
         for code in [
             TurnErrorCode::Cancelled,
@@ -257,5 +262,10 @@ mod tests {
         let crash = TurnError::upstream("crash".to_string(), None);
         assert_eq!(crash.code, TurnErrorCode::UpstreamError);
         assert_eq!(crash.signal(), None);
+        // A CLI can print any number, but only an error status is one.
+        for status in [0, 200, 399, 600] {
+            let odd = TurnError::upstream("odd".to_string(), Some(status));
+            assert_eq!((odd.status_code, odd.signal()), (None, None), "{status}");
+        }
     }
 }

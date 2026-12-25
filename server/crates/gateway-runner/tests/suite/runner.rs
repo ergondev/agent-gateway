@@ -7,7 +7,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gateway_core::RequestAttribution;
@@ -583,6 +583,28 @@ struct Outage {
 }
 
 impl Outage {
+    /// Starts a runner over a store that works, with one Claude login in it.
+    async fn new(scratch: &Scratch, default_ttl: Duration) -> (Arc<Self>, Custody, Runner) {
+        let store = Arc::new(Self {
+            store: Arc::new(InMemoryClassBStore::new()),
+            health: Mutex::new(Health::Up),
+        });
+        let config = CustodyConfig {
+            default_ttl,
+            store_timeout: Duration::from_millis(200),
+            ..CustodyConfig::default()
+        };
+        let custody = Custody::new(store.clone(), keyring(&["k1"]), config).expect("valid");
+        let old = login(Engine::Claude, TOKEN);
+        custody.enrol(ACCOUNT, &old, false).await.expect("stored");
+        let config = RunnerConfig {
+            stop_grace: PATIENCE.min(default_ttl / 4),
+            ..scratch.config()
+        };
+        let runner = Runner::new(custody.clone(), config).expect("valid");
+        (store, custody, runner)
+    }
+
     fn set(&self, health: Health) {
         *self.health.lock().expect("health lock") = health;
     }
@@ -675,18 +697,8 @@ impl ClassBStore for Outage {
 async fn a_refreshed_login_survives_a_store_outage() {
     for outage in [Health::Down, Health::Hangs] {
         let scratch = Scratch::new(&format!("outage-{outage:?}"));
-        let store = Arc::new(Outage {
-            store: Arc::new(InMemoryClassBStore::new()),
-            health: Mutex::new(Health::Up),
-        });
-        let config = CustodyConfig {
-            store_timeout: Duration::from_millis(200),
-            ..CustodyConfig::default()
-        };
-        let custody = Custody::new(store.clone(), keyring(&["k1"]), config).expect("valid");
-        let old = login(Engine::Claude, TOKEN);
-        custody.enrol(ACCOUNT, &old, false).await.expect("stored");
-        let runner = Runner::new(custody.clone(), scratch.config()).expect("valid");
+        let ttl = CustodyConfig::default().default_ttl;
+        let (store, custody, runner) = Outage::new(&scratch, ttl).await;
 
         let started = runner.start(turn(Engine::Claude, "refresh-and-hang"));
         let mut handle = started.expect("the turn starts");
@@ -708,6 +720,25 @@ async fn a_refreshed_login_survives_a_store_outage() {
         let returned = issued.expect("the lease ended").login;
         assert_eq!(returned.expose(), login(Engine::Claude, NEW_TOKEN).expose());
     }
+}
+
+#[tokio::test]
+async fn a_cli_is_gone_before_a_lease_ends_that_nobody_can_renew() {
+    let scratch = Scratch::new("no-renewal");
+    // The renewal starts after 2 seconds, and the runner gives up after 3.
+    let ttl = Duration::from_secs(6);
+    let (store, _custody, runner) = Outage::new(&scratch, ttl).await;
+    let leased = Instant::now();
+    let started = runner.start(turn(Engine::Claude, "hang"));
+    let mut handle = started.expect("the turn starts");
+    scratch.report("child").await;
+    store.set(Health::Hangs);
+    scratch.wait_until_child_is_dead().await;
+    // From now on the store may give the login to another holder.
+    assert!(leased.elapsed() < ttl, "{:?}", leased.elapsed());
+    store.set(Health::Up);
+    let error = error_of(rest(&mut handle).await);
+    assert_eq!(error.code, TurnErrorCode::ProviderUnavailable);
 }
 
 #[tokio::test]

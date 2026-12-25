@@ -29,6 +29,8 @@ fn requests_get_the_class_of_their_purpose() {
         ),
         ("POST", "/client/v4/accounts/id/ai/v1/messages", Model),
         ("GET", "/v1/realtime", Model),
+        // HTTP/2 opens a WebSocket with an extended `CONNECT`.
+        ("CONNECT", "/v1/realtime", Model),
         // Codex opens this path as a WebSocket.
         ("GET", "/backend-api/codex/responses", Model),
         ("POST", "/v1internal:streamGenerateContent?alt=sse", Model),

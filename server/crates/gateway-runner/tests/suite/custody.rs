@@ -1,12 +1,16 @@
 //! Encryption at rest, the paid-key guard on logins, and the lease rules.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::GuardError;
 use gateway_runner::{
-    ClassBError, ClassBStore, CryptoError, EndedBy, Engine, LeaseState, MasterKey, MasterKeyring,
-    Revoker, SealedLogin, ValidatedLogin, CLASS_B_SCHEMA_SQL, ENV_CLASS_B_MASTER_KEYS,
+    ClassBError, ClassBStore, CryptoError, Custody, CustodyConfig, EndedBy, Engine,
+    InMemoryClassBStore, LeaseState, MasterKey, MasterKeyring, Revoker, SealedLogin,
+    ValidatedLogin, CLASS_B_SCHEMA_SQL, ENV_CLASS_B_MASTER_KEYS,
 };
 use serde_json::{json, Value};
 
@@ -153,24 +157,55 @@ fn weak_or_ambiguous_master_keys_are_refused() {
 fn the_master_keys_come_from_the_environment() {
     const CHILD: &str = "MASTER_KEY_TEST_CHILD";
     let active = MasterKeyring::from_env().map(|keys| keys.active_key_id().to_string());
-    if std::env::var_os(CHILD).is_some() {
-        assert_eq!(active, Ok("new".to_string()));
+    if let Ok(expected) = std::env::var(CHILD) {
+        assert_eq!(format!("{active:?}"), expected);
         return;
     }
     assert_eq!(active, Err(CryptoError::NoKey));
-    // A second process, so no other test sees the variable.
     let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-    let output = Command::new(std::env::current_exe().expect("a path"))
-        .args([
-            "--exact",
-            "custody::the_master_keys_come_from_the_environment",
-        ])
-        .env(CHILD, "1")
-        .env(ENV_CLASS_B_MASTER_KEYS, format!("new:{key},old:{key}"))
-        .output()
-        .expect("the test binary runs");
-    let text = String::from_utf8_lossy(&output.stdout);
-    assert!(text.contains("1 passed"), "{text}");
+    for (value, expected) in [
+        (format!("new:{key},old:{key}").into(), "Ok(\"new\")"),
+        (OsString::from_vec(vec![0xff]), "Err(InvalidKey)"),
+    ] {
+        // A second process, so no other test sees the variable.
+        let output = Command::new(std::env::current_exe().expect("a path"))
+            .args([
+                "--exact",
+                "custody::the_master_keys_come_from_the_environment",
+            ])
+            .env(CHILD, expected)
+            .env(ENV_CLASS_B_MASTER_KEYS, value)
+            .output()
+            .expect("the test binary runs");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("1 passed"), "{text}");
+    }
+}
+
+#[test]
+fn a_custody_without_usable_time_limits_is_refused() {
+    let good = CustodyConfig::default();
+    for bad in [
+        CustodyConfig {
+            default_ttl: Duration::ZERO,
+            ..good
+        },
+        CustodyConfig {
+            default_ttl: good.max_ttl * 2,
+            ..good
+        },
+        CustodyConfig {
+            store_timeout: Duration::ZERO,
+            ..good
+        },
+    ] {
+        let store = Arc::new(InMemoryClassBStore::new());
+        let error = Custody::new(store, keyring(&["k1"]), bad).err();
+        assert!(
+            matches!(error, Some(ClassBError::InvalidRequest(_))),
+            "{bad:?}"
+        );
+    }
 }
 
 #[tokio::test]

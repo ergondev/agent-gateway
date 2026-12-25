@@ -87,7 +87,7 @@ start_daemon() {
 
 begin
 case $scenario in
-ok) say Hello && finish ;;
+ok) say Hello && spend && finish ;;
 refresh)
     # The refresh comes after the result, as the last thing the CLI does.
     say Hello && finish && sleep 0.1
