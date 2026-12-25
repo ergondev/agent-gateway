@@ -7,9 +7,10 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use gateway_core::RequestAttribution;
 use gateway_runner::{
     ClassBError, ClassBStore, CooldownOrder, Custody, CustodyConfig, Engine, FinishReason,
@@ -580,6 +581,8 @@ enum Health {
 struct Outage {
     store: Arc<InMemoryClassBStore>,
     health: Mutex<Health>,
+    /// When the last lease that a caller got will end.
+    leased_until: Mutex<DateTime<Utc>>,
 }
 
 impl Outage {
@@ -588,6 +591,7 @@ impl Outage {
         let store = Arc::new(Self {
             store: Arc::new(InMemoryClassBStore::new()),
             health: Mutex::new(Health::Up),
+            leased_until: Mutex::default(),
         });
         let config = CustodyConfig {
             default_ttl,
@@ -607,6 +611,10 @@ impl Outage {
 
     fn set(&self, health: Health) {
         *self.health.lock().expect("health lock") = health;
+    }
+
+    fn note(&self, lease: &Lease) {
+        *self.leased_until.lock().expect("lease lock") = lease.expires_at;
     }
 
     async fn up(&self) -> Result<&InMemoryClassBStore, ClassBError> {
@@ -629,7 +637,9 @@ impl ClassBStore for Outage {
         &self,
         request: IssueRequest,
     ) -> Result<(Lease, SealedLogin), ClassBError> {
-        self.up().await?.issue_lease(request).await
+        let (lease, login) = self.up().await?.issue_lease(request).await?;
+        self.note(&lease);
+        Ok((lease, login))
     }
 
     async fn find_lease(&self, engine: Engine, id: &str) -> Result<Option<Lease>, ClassBError> {
@@ -644,10 +654,10 @@ impl ClassBStore for Outage {
         ttl: chrono::Duration,
         updated: Option<SealedLogin>,
     ) -> Result<Lease, ClassBError> {
-        self.up()
-            .await?
-            .renew_lease(engine, id, holder, ttl, updated)
-            .await
+        let store = self.up().await?;
+        let lease = store.renew_lease(engine, id, holder, ttl, updated).await?;
+        self.note(&lease);
+        Ok(lease)
     }
 
     async fn revoke_lease(
@@ -725,17 +735,17 @@ async fn a_refreshed_login_survives_a_store_outage() {
 #[tokio::test]
 async fn a_cli_is_gone_before_a_lease_ends_that_nobody_can_renew() {
     let scratch = Scratch::new("no-renewal");
-    // The renewal starts after 2 seconds, and the runner gives up after 3.
+    // The runner starts to renew 4 seconds before the lease ends, and gives up 3 seconds before.
     let ttl = Duration::from_secs(6);
     let (store, _custody, runner) = Outage::new(&scratch, ttl).await;
-    let leased = Instant::now();
     let started = runner.start(turn(Engine::Claude, "hang"));
     let mut handle = started.expect("the turn starts");
     scratch.report("child").await;
     store.set(Health::Hangs);
     scratch.wait_until_child_is_dead().await;
-    // From now on the store may give the login to another holder.
-    assert!(leased.elapsed() < ttl, "{:?}", leased.elapsed());
+    // After that, the store may give the login to another holder.
+    let left = *store.leased_until.lock().expect("lease lock") - Utc::now();
+    assert!(left > chrono::Duration::zero(), "{left}");
     store.set(Health::Up);
     let error = error_of(rest(&mut handle).await);
     assert_eq!(error.code, TurnErrorCode::ProviderUnavailable);

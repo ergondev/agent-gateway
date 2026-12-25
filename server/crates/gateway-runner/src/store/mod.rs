@@ -42,7 +42,8 @@ pub struct IssueRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokedLease {
     pub lease: Lease,
-    /// True when the login sent with this call replaced the stored one.
+    /// True when the login sent with this call replaced the stored one. A repeat of a call that
+    /// already stored it returns false.
     pub login_stored: bool,
 }
 

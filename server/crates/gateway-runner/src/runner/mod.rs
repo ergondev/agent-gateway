@@ -39,7 +39,7 @@ use crate::crypto::{random_id, CryptoError};
 use crate::custody::Custody;
 use crate::engine::Engine;
 use crate::error::ClassBError;
-use crate::lease::Revoker;
+use crate::lease::{EndedBy, Revoker};
 use crate::login::ValidatedLogin;
 use crate::route_class::{CooldownPolicy, RouteClass};
 use crate::secret::SecretScrubber;
@@ -659,7 +659,9 @@ impl Inner {
             .await;
         match result {
             Ok(ended) => {
-                if refreshed.is_some() && !ended.login_stored {
+                // A repeat finds that an earlier try of this turn already stored the login.
+                let ended_here = ended.lease.ended_by == Some(EndedBy::Holder);
+                if refreshed.is_some() && !ended_here {
                     tracing::warn!(lease_id = %lease.id, account_id = %lease.account_id, "a refreshed login came too late");
                 }
                 true
