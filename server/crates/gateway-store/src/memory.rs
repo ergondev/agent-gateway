@@ -173,6 +173,88 @@ impl AppTokenStore for InMemoryStore {
         }
     }
 
+    async fn create_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<UpsertAppTokenResult, StoreError> {
+        let mut inner = self.inner.write().await;
+        if inner.apps.contains_key(&req.app_name) {
+            return Err(StoreError::Conflict(format!(
+                "app \"{}\" already exists",
+                req.app_name
+            )));
+        }
+        let record = AppTokenAuthRecord {
+            app_name: req.app_name.clone(),
+            current_token_hash: req.new_token_hash,
+            previous_token_hash: None,
+            previous_expires_at: None,
+            allowed_models: req.allowed_models.unwrap_or_default(),
+            daily_token_cap: req.daily_token_cap.flatten(),
+            daily_usd_micros_cap: req.daily_usd_micros_cap.flatten(),
+            enabled: req.enabled.unwrap_or(true),
+            created_at: req.now,
+            updated_at: req.now,
+        };
+        let metadata = record.to_metadata();
+        inner.apps.insert(req.app_name, record);
+        Ok(UpsertAppTokenResult {
+            created: true,
+            rotated: false,
+            metadata,
+        })
+    }
+
+    async fn update_or_rotate_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<Option<UpsertAppTokenResult>, StoreError> {
+        let computed_expiry = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        let mut inner = self.inner.write().await;
+        let Some(existing) = inner.apps.get_mut(&req.app_name) else {
+            return Ok(None);
+        };
+        if req.rotate {
+            let has_active_overlap = existing.previous_token_hash.is_some()
+                && existing
+                    .previous_expires_at
+                    .is_some_and(|exp| exp > req.now);
+            if has_active_overlap && !req.force {
+                return Err(StoreError::Conflict(
+                    "previous token overlap window is still active; pass force=true to rotate anyway"
+                        .to_string(),
+                ));
+            }
+            let previous_hash = existing.current_token_hash.clone();
+            existing.current_token_hash = req.new_token_hash;
+            if let Some(expires_at) = computed_expiry {
+                existing.previous_token_hash = Some(previous_hash);
+                existing.previous_expires_at = Some(expires_at);
+            } else {
+                existing.previous_token_hash = None;
+                existing.previous_expires_at = None;
+            }
+        }
+        if let Some(models) = req.allowed_models {
+            existing.allowed_models = models;
+        }
+        if let Some(cap) = req.daily_token_cap {
+            existing.daily_token_cap = cap;
+        }
+        if let Some(cap) = req.daily_usd_micros_cap {
+            existing.daily_usd_micros_cap = cap;
+        }
+        if let Some(enabled) = req.enabled {
+            existing.enabled = enabled;
+        }
+        existing.updated_at = req.now;
+        Ok(Some(UpsertAppTokenResult {
+            created: false,
+            rotated: req.rotate,
+            metadata: existing.to_metadata(),
+        }))
+    }
+
     async fn list_apps(&self) -> Result<Vec<AppTokenMetadata>, StoreError> {
         let inner = self.inner.read().await;
         Ok(inner.apps.values().map(|r| r.to_metadata()).collect())

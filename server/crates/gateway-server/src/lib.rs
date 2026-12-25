@@ -112,7 +112,14 @@ impl AppState {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let admin = admin_router(state.clone());
+    let provider = gateway_admin::StoreAdminProvider::new(
+        state.app_store.clone(),
+        state.usage_store.clone(),
+        gateway_admin::LocalReplica::new("replica-1", state.drain.clone()),
+    );
+    let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
+        .with_ui(state.config.admin_ui_enabled)
+        .router();
     let proxy = proxy_routes::proxy_router().route_layer(middleware::from_fn_with_state(
         state.clone(),
         app_auth_middleware,
