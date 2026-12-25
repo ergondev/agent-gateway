@@ -419,6 +419,7 @@ pub async fn gateway_with(
             limits,
             routes: upstreams.iter().map(route).collect(),
             public_headers: Vec::new(),
+            allow_local_upstreams_for_tests: true,
         },
         upstreams,
         Arc::new(Guard(Arc::clone(budget))),

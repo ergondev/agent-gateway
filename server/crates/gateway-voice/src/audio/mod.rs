@@ -157,7 +157,7 @@ pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
 /// The longer one of a duration and the frames of another codec, at any place in the file. `None` when
 /// more of those are inside others.
 fn with_frames(file: &[u8], duration: Duration, other: Frames) -> Option<Duration> {
-    let mut units = UnitClock::new(Container::Frames(other.anywhere()));
+    let mut units = UnitClock::new(Container::Frames(Box::new(other.anywhere())));
     units.push(file);
     let Container::Frames(other) = &units.container else {
         return None;
@@ -176,7 +176,7 @@ pub(crate) struct AudioClock {
 enum ClockKind {
     Raw { format: RawAudio, bytes: u64 },
     Wav(Wav),
-    Units(UnitClock),
+    Units(Box<UnitClock>),
     Unknown,
 }
 
@@ -194,12 +194,12 @@ impl AudioClock {
     }
 
     pub(crate) fn mp3() -> Self {
-        Self::units(Container::Frames(Frames::mp3()))
+        Self::units(Container::Frames(Box::new(Frames::mp3())))
     }
 
     /// AAC in ADTS frames.
     pub(crate) fn aac() -> Self {
-        Self::units(Container::Frames(Frames::adts()))
+        Self::units(Container::Frames(Box::new(Frames::adts())))
     }
 
     /// Opus in Ogg pages.
@@ -219,7 +219,7 @@ impl AudioClock {
 
     fn units(container: Container) -> Self {
         Self {
-            kind: ClockKind::Units(UnitClock::new(container)),
+            kind: ClockKind::Units(Box::new(UnitClock::new(container))),
         }
     }
 
@@ -299,7 +299,7 @@ enum Parsed {
 
 #[derive(Debug, Clone)]
 enum Container {
-    Frames(Frames),
+    Frames(Box<Frames>),
     Ogg(Ogg),
     Webm(Webm),
 }

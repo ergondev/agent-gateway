@@ -16,6 +16,10 @@ pub struct VoiceConfig {
     /// other configured headers from what the upstream sends.
     #[serde(default)]
     pub public_headers: Vec<String>,
+    /// Lets every provider use a loopback or private address, so tests can run mock upstreams.
+    /// Only code can set it. A configuration file with this field is not valid.
+    #[serde(skip)]
+    pub allow_local_upstreams_for_tests: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,6 +141,35 @@ pub(crate) fn invalid(field: impl Into<String>, message: impl Into<String>) -> C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configuration_file_cannot_allow_local_upstreams() {
+        let limits = [
+            "max_request_bytes",
+            "max_upload_bytes",
+            "max_response_bytes",
+            "max_frame_bytes",
+            "max_message_bytes",
+            "max_concurrent",
+            "max_concurrent_per_app",
+            "connect_timeout_secs",
+            "response_timeout_secs",
+            "idle_timeout_secs",
+            "request_timeout_secs",
+            "max_session_secs",
+            "max_messages_per_second",
+            "budget_step_secs",
+        ];
+        let limits: serde_json::Map<_, _> = limits
+            .map(|name| (name.to_string(), 1.into()))
+            .into_iter()
+            .collect();
+        let mut file = serde_json::json!({ "limits": limits, "routes": [] });
+        let config: VoiceConfig = serde_json::from_value(file.clone()).unwrap();
+        assert!(!config.allow_local_upstreams_for_tests);
+        file["allow_local_upstreams_for_tests"] = true.into();
+        assert!(serde_json::from_value::<VoiceConfig>(file).is_err());
+    }
 
     #[test]
     fn a_star_matches_any_ending() {

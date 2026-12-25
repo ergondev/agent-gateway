@@ -3,6 +3,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::path::Path;
 
+use http::{HeaderName, HeaderValue};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{ConfigError, GuardError};
@@ -10,6 +11,7 @@ use crate::guard::{
     assert_direct_http_allowed, assert_oauth_track_allowed, is_retired_provider, redact_secrets,
     OAuthGuardInput,
 };
+use crate::net::{check_upstream_url, UpstreamUrlError};
 
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_ADMIN_UI_ENABLED: bool = false;
@@ -172,6 +174,16 @@ impl fmt::Debug for UpstreamConfig {
 
 impl UpstreamConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_with(false)
+    }
+
+    /// Whether the provider runs on this host or on a private network. Only such an upstream can use
+    /// a loopback or private address, and plain `http://`.
+    pub fn is_local(&self) -> bool {
+        matches!(self.provider, ProviderKind::LocalLlm | ProviderKind::Basalt)
+    }
+
+    fn validate_with(&self, allow_local_upstreams: bool) -> Result<(), ConfigError> {
         if self.name.trim().is_empty() {
             return Err(ConfigError::InvalidValue {
                 field: "upstreams.name".to_string(),
@@ -180,7 +192,7 @@ impl UpstreamConfig {
         }
 
         if let Some(base_url) = self.base_url.as_deref() {
-            validate_base_url(self.provider, base_url)?;
+            self.validate_base_url(base_url, allow_local_upstreams || self.is_local())?;
         }
 
         let guard_input = OAuthGuardInput {
@@ -232,6 +244,157 @@ impl UpstreamConfig {
             }
         }
 
+        self.validate_headers()
+    }
+
+    fn validate_base_url(&self, base_url: &str, allow_local: bool) -> Result<(), ConfigError> {
+        match check_upstream_url(base_url, allow_local) {
+            Ok(_) => Ok(()),
+            Err(error @ UpstreamUrlError::Retired { .. }) => Err(ConfigError::GuardViolation {
+                upstream: self.name.clone(),
+                source: GuardError::RetiredProvider {
+                    provider: self.provider.as_str().to_string(),
+                    message: error.to_string(),
+                },
+            }),
+            Err(error) => Err(ConfigError::InvalidValue {
+                field: "upstreams.base_url".to_string(),
+                message: format!("upstream \"{}\": {error}", self.name),
+            }),
+        }
+    }
+
+    /// Finds a header or key that HTTP cannot carry now, and not when a request needs the upstream.
+    fn validate_headers(&self) -> Result<(), ConfigError> {
+        let invalid = |field: &str, message: String| ConfigError::InvalidValue {
+            field: field.to_string(),
+            message: format!("upstream \"{}\": {message}", self.name),
+        };
+        let mut names = BTreeSet::new();
+        for (name, value) in &self.headers {
+            let header = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|_| {
+                invalid(
+                    "upstreams.headers",
+                    format!("{name:?} is not a valid HTTP header name"),
+                )
+            })?;
+            if HeaderValue::from_str(value).is_err() {
+                return Err(invalid(
+                    "upstreams.headers",
+                    format!(
+                        "the value of header \"{header}\" has characters that HTTP does not allow"
+                    ),
+                ));
+            }
+            if !names.insert(header.as_str().to_string()) {
+                return Err(invalid(
+                    "upstreams.headers",
+                    format!("header \"{header}\" is set twice"),
+                ));
+            }
+        }
+        if self
+            .api_key
+            .as_deref()
+            .is_some_and(|key| HeaderValue::from_str(key).is_err())
+        {
+            return Err(invalid(
+                "upstreams.api_key",
+                "the key has characters that an HTTP header does not allow".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Limits against slow, large and greedy requests. Times are in seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LimitsConfig {
+    /// Largest request body. Translated requests and responses have the same limit.
+    pub max_body_bytes: usize,
+    /// Requests that run at the same time. A request counts until its response stream ends.
+    pub max_concurrent_requests: usize,
+    /// How many of them one app can hold.
+    pub max_concurrent_requests_per_app: usize,
+    /// How long a request waits for a free slot before the client gets a 503.
+    pub queue_timeout_secs: u32,
+    /// Time to receive a request head. An idle keep-alive connection closes after the same time, so
+    /// keep it above the idle timeout of the proxy in front of the gateway.
+    pub header_read_timeout_secs: u32,
+    /// Time to receive a request body.
+    pub body_read_timeout_secs: u32,
+    /// Longest time that a client can accept nothing of its response. Then the connection closes.
+    pub response_write_timeout_secs: u32,
+    pub upstream_connect_timeout_secs: u32,
+    /// Longest silence of an upstream, before the response head and between two parts of the body.
+    pub upstream_read_timeout_secs: u32,
+    /// Time for the whole upstream request with its response stream.
+    pub upstream_total_timeout_secs: u32,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 16 * 1024 * 1024,
+            max_concurrent_requests: 256,
+            max_concurrent_requests_per_app: 128,
+            queue_timeout_secs: 5,
+            header_read_timeout_secs: 120,
+            body_read_timeout_secs: 60,
+            response_write_timeout_secs: 60,
+            upstream_connect_timeout_secs: 10,
+            upstream_read_timeout_secs: 60,
+            upstream_total_timeout_secs: 3600,
+        }
+    }
+}
+
+impl LimitsConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |field: &str, message: &str| ConfigError::InvalidValue {
+            field: format!("limits.{field}"),
+            message: message.to_string(),
+        };
+        for (field, is_zero) in [
+            ("max_body_bytes", self.max_body_bytes == 0),
+            ("max_concurrent_requests", self.max_concurrent_requests == 0),
+            (
+                "max_concurrent_requests_per_app",
+                self.max_concurrent_requests_per_app == 0,
+            ),
+            (
+                "header_read_timeout_secs",
+                self.header_read_timeout_secs == 0,
+            ),
+            ("body_read_timeout_secs", self.body_read_timeout_secs == 0),
+            (
+                "response_write_timeout_secs",
+                self.response_write_timeout_secs == 0,
+            ),
+            (
+                "upstream_connect_timeout_secs",
+                self.upstream_connect_timeout_secs == 0,
+            ),
+            (
+                "upstream_read_timeout_secs",
+                self.upstream_read_timeout_secs == 0,
+            ),
+            (
+                "upstream_total_timeout_secs",
+                self.upstream_total_timeout_secs == 0,
+            ),
+        ] {
+            if is_zero {
+                return Err(invalid(field, "must be more than 0"));
+            }
+        }
+        if self.max_concurrent_requests_per_app > self.max_concurrent_requests {
+            return Err(invalid(
+                "max_concurrent_requests_per_app",
+                "must not be more than max_concurrent_requests",
+            ));
+        }
         Ok(())
     }
 }
@@ -276,6 +439,15 @@ pub struct GatewayConfig {
     #[serde(default = "default_retry_after_secs")]
     pub retry_after_secs: u64,
     #[serde(default)]
+    pub limits: LimitsConfig,
+    /// Lets each app select an upstream by name with the `x-gateway-upstream` header.
+    #[serde(default)]
+    pub allow_upstream_pinning: bool,
+    /// Lets every provider use a loopback or private address, so tests can run mock upstreams.
+    /// Only code can set it. A configuration file with this field is not valid.
+    #[serde(skip)]
+    pub allow_local_upstreams_for_tests: bool,
+    #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
 }
 
@@ -288,6 +460,9 @@ impl Default for GatewayConfig {
             drain_delay_secs: default_drain_delay_secs(),
             drain_inflight_secs: default_drain_inflight_secs(),
             retry_after_secs: default_retry_after_secs(),
+            limits: LimitsConfig::default(),
+            allow_upstream_pinning: false,
+            allow_local_upstreams_for_tests: false,
             upstreams: Vec::new(),
         }
     }
@@ -380,9 +555,14 @@ impl GatewayConfig {
             }
         }
 
+        self.limits.validate()?;
+        self.validate_upstreams()
+    }
+
+    pub fn validate_upstreams(&self) -> Result<(), ConfigError> {
         let mut names = BTreeSet::new();
         for upstream in &self.upstreams {
-            upstream.validate()?;
+            upstream.validate_with(self.allow_local_upstreams_for_tests)?;
             if !names.insert(upstream.name.clone()) {
                 return Err(ConfigError::InvalidValue {
                     field: "upstreams.name".to_string(),
@@ -428,52 +608,6 @@ fn format_json_parse_error(err: &serde_json::Error) -> String {
         format!("{location}: retired provider is disabled by policy")
     } else {
         location
-    }
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    let unbracketed = lower
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(&lower);
-    unbracketed == "localhost" || unbracketed == "127.0.0.1" || unbracketed == "::1"
-}
-
-fn validate_base_url(provider: ProviderKind, raw_url: &str) -> Result<(), ConfigError> {
-    let parsed = url::Url::parse(raw_url).map_err(|_| ConfigError::InvalidValue {
-        field: "upstreams.base_url".to_string(),
-        message: "invalid URL".to_string(),
-    })?;
-    let host = parsed.host_str().unwrap_or("");
-    if is_retired_provider(host) {
-        return Err(ConfigError::GuardViolation {
-            upstream: provider.as_str().to_string(),
-            source: GuardError::RetiredProvider {
-                provider: provider.as_str().to_string(),
-                message: "Kimi and Moonshot hosts are retired and rejected by policy.".to_string(),
-            },
-        });
-    }
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            if matches!(provider, ProviderKind::LocalLlm | ProviderKind::Basalt)
-                || is_loopback_host(host)
-            {
-                Ok(())
-            } else {
-                Err(ConfigError::InvalidValue {
-                    field: "upstreams.base_url".to_string(),
-                    message: "remote base_url must use https://".to_string(),
-                })
-            }
-        }
-        _ => Err(ConfigError::InvalidValue {
-            field: "upstreams.base_url".to_string(),
-            message: "base_url scheme must be https (or http for local/loopback upstreams)"
-                .to_string(),
-        }),
     }
 }
 

@@ -14,6 +14,7 @@ pub const METRIC_INFLIGHT_REQUESTS: &str = "agent_gateway_inflight_requests";
 pub const METRIC_READY: &str = "agent_gateway_ready";
 pub const METRIC_DRAIN_PHASE: &str = "agent_gateway_drain_phase";
 pub const METRIC_GUARD_REJECTIONS_TOTAL: &str = "agent_gateway_guard_rejections_total";
+pub const METRIC_STREAM_ERRORS_TOTAL: &str = "agent_gateway_stream_errors_total";
 pub const METRIC_UPSTREAMS_CONFIGURED: &str = "agent_gateway_upstreams_configured";
 
 /// Single source of truth for every exported Prometheus metric family name.
@@ -24,6 +25,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_READY,
     METRIC_DRAIN_PHASE,
     METRIC_GUARD_REJECTIONS_TOTAL,
+    METRIC_STREAM_ERRORS_TOTAL,
     METRIC_UPSTREAMS_CONFIGURED,
 ];
 
@@ -97,6 +99,7 @@ struct MetricsInner {
     requests_total: BTreeMap<RequestKey, u64>,
     request_duration: BTreeMap<RouteKey, HistogramState>,
     guard_rejections: BTreeMap<GuardRejectionKey, u64>,
+    stream_errors: BTreeMap<String, u64>,
 }
 
 pub struct MetricsRegistry {
@@ -157,6 +160,16 @@ impl MetricsRegistry {
             reason: reason.to_string(),
         };
         *inner.guard_rejections.entry(key).or_insert(0) += 1;
+    }
+
+    /// Counts errors inside a response stream. `/metrics` has no login, so the label is the provider
+    /// and never the upstream name that the operator chose.
+    pub fn record_stream_errors(&self, provider: &str, count: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *inner.stream_errors.entry(provider.to_string()).or_insert(0) += count;
     }
 
     pub fn render_prometheus(&self, drain: &DrainController) -> String {
@@ -252,6 +265,19 @@ impl MetricsRegistry {
                 "{METRIC_GUARD_REJECTIONS_TOTAL}{{track=\"{}\",reason=\"{}\"}} {count}",
                 escape_label(&key.track),
                 escape_label(&key.reason),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_STREAM_ERRORS_TOTAL} Total mid-stream error events observed inside HTTP 200 SSE responses."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_STREAM_ERRORS_TOTAL} counter");
+        for (provider, count) in &inner.stream_errors {
+            let _ = writeln!(
+                out,
+                "{METRIC_STREAM_ERRORS_TOTAL}{{provider=\"{}\"}} {count}",
+                escape_label(provider),
             );
         }
 

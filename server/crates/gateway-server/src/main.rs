@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::{AdminToken, GatewayConfig};
+use gateway_server::serve::serve;
 use gateway_server::{build_router, AppState};
 use gateway_store::{InMemoryStore, PostgresStore};
 use tokio::net::TcpListener;
@@ -32,17 +32,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin_ui_enabled = config.admin_ui_enabled;
     let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+    let limits = config.limits.clone();
 
     let admin_token = AdminToken::from_env();
     if admin_token.is_none() {
         warn!("GATEWAY_ADMIN_TOKEN is not set; /v1/admin/* routes will fail closed with 503");
     }
 
-    let mut state = AppState::new(config).with_admin_token(admin_token);
     let database_url = std::env::var("DATABASE_URL")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let has_track_a_upstreams = config
+        .upstreams
+        .iter()
+        .any(|u| u.enabled && u.track == gateway_core::Track::DirectHttp);
+    if has_track_a_upstreams && database_url.is_none() && admin_token.is_none() {
+        return Err(
+            "refusing to start: Track A direct_http upstreams are configured without app auth (set DATABASE_URL or GATEWAY_ADMIN_TOKEN)"
+                .into(),
+        );
+    }
+
+    let mut state = AppState::new(config).with_admin_token(admin_token);
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
@@ -72,23 +84,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
-    let mut serve = std::pin::pin!(axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(drain, shutdown_started_tx))
-        .into_future());
+    let mut serve = std::pin::pin!(serve(
+        listener,
+        app,
+        &limits,
+        shutdown_signal(drain, shutdown_started_tx),
+    ));
 
     tokio::select! {
-        res = &mut serve => {
-            res?;
-        }
+        () = &mut serve => {}
         _ = shutdown_started_rx => {
-            match tokio::time::timeout(shutdown_grace, &mut serve).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    warn!(
-                        shutdown_grace_secs = shutdown_grace.as_secs(),
-                        "shutdown grace period exceeded with open connections; forcing exit"
-                    );
-                }
+            if tokio::time::timeout(shutdown_grace, &mut serve).await.is_err() {
+                warn!(
+                    shutdown_grace_secs = shutdown_grace.as_secs(),
+                    "shutdown grace period exceeded with open connections; forcing exit"
+                );
             }
         }
     }

@@ -200,7 +200,7 @@ fn flac_crc(bytes: &[u8], bits: u32, polynomial: u32) -> u32 {
     bytes.iter().fold(0, |crc, &byte| {
         (0..8).fold(crc ^ u32::from(byte) << (bits - 8), |crc, _| {
             let carry = crc >> (bits - 1) & 1;
-            (crc << 1 ^ carry * polynomial) & ((1 << bits) - 1)
+            ((crc << 1) ^ (carry * polynomial)) & ((1 << bits) - 1)
         })
     })
 }
@@ -283,22 +283,19 @@ fn m4a_with_2_samples() -> Vec<u8> {
     file
 }
 
-/// Puts the AAC blocks of the M4A file into a few ADTS frames.
+/// Puts all AAC blocks of the M4A file into one ADTS frame. A decoder needs some frames to know the
+/// format, so the file has the audio five times.
 fn adts_with_many_blocks() -> Vec<u8> {
     let file = include_bytes!("../fixtures/tone.m4a");
     let blocks = find(file, b"mdat");
-    let len = u32::from_be_bytes(file[blocks - 4..blocks].try_into().unwrap()) as usize;
-    file[blocks + 4..blocks - 4 + len]
-        .chunks(6_000)
-        .flat_map(|blocks| {
-            let len = blocks.len() + 7;
-            // LC at 16 kHz, mono.
-            let mut frame = vec![0xFF, 0xF1, 0x60, 0x40 | (len >> 11) as u8, (len >> 3) as u8];
-            frame.extend_from_slice(&[(len as u8) << 5 | 0x1F, 0xFC]);
-            frame.extend_from_slice(blocks);
-            frame
-        })
-        .collect()
+    let len = u32::from_be_bytes(file[blocks - 4..blocks].try_into().unwrap()) as usize - 8;
+    let blocks = &file[blocks + 4..][..len];
+    let len = len + 7;
+    // LC at 16 kHz, mono.
+    let mut frame = vec![0xFF, 0xF1, 0x60, 0x40 | (len >> 11) as u8, (len >> 3) as u8];
+    frame.extend_from_slice(&[(len as u8) << 5 | 0x1F, 0xFC]);
+    frame.extend_from_slice(blocks);
+    frame.repeat(5)
 }
 
 /// Writes the headers of large layer I frames between those of the real layer III frames.

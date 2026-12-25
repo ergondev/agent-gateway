@@ -17,8 +17,8 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use gateway_core::{
-    assert_direct_http_allowed, ConfigError, CredentialKind, GuardError, OAuthGuardInput,
-    ProviderKind, UpstreamConfig,
+    assert_direct_http_allowed, ConfigError, CredentialKind, GatewayConfig, GuardError,
+    OAuthGuardInput, ProviderKind, UpstreamConfig,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 use tokio_tungstenite::WebSocketStream;
 use url::{Host, Url};
 
-use crate::config::{invalid, VoiceLimits};
+use crate::config::{invalid, VoiceConfig};
 use crate::error::VoiceError;
 use crate::scrub::{header_secrets, Secrets, MIN_HEADER_SECRET_LEN};
 
@@ -233,13 +233,16 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
-    /// The values of all configured headers are secret, unless their names are in `public_headers`.
-    pub(crate) fn new(
-        config: &UpstreamConfig,
-        limits: &VoiceLimits,
-        public_headers: &[String],
-    ) -> Result<Self, ConfigError> {
-        config.validate()?;
+    /// The values of all configured headers are secret, unless their names are in
+    /// `public_headers`.
+    pub(crate) fn new(config: &UpstreamConfig, voice: &VoiceConfig) -> Result<Self, ConfigError> {
+        GatewayConfig {
+            allow_local_upstreams_for_tests: voice.allow_local_upstreams_for_tests,
+            upstreams: vec![config.clone()],
+            ..GatewayConfig::default()
+        }
+        .validate_upstreams()?;
+        let limits = &voice.limits;
         let field = |name: &str| format!("upstreams.{}.{name}", config.name);
 
         let base_url = config
@@ -269,7 +272,8 @@ impl Upstream {
             let parsed = HeaderName::try_from(name).ok().zip(sensitive(text));
             let (name, value) =
                 parsed.ok_or_else(|| invalid(field("headers"), "has an invalid header"))?;
-            let is_public = public_headers
+            let is_public = voice
+                .public_headers
                 .iter()
                 .any(|public| public.eq_ignore_ascii_case(name.as_str()));
             if !is_public {
@@ -857,7 +861,7 @@ mod tests {
             enabled: true,
         };
         edit(&mut config);
-        let limits = VoiceLimits {
+        let limits = crate::config::VoiceLimits {
             max_request_bytes: 1,
             max_upload_bytes: 1,
             max_response_bytes: 1,
@@ -873,7 +877,13 @@ mod tests {
             max_messages_per_second: 1,
             budget_step_secs: 1,
         };
-        Upstream::new(&config, &limits, &["X-Region".to_string()])
+        let voice = VoiceConfig {
+            limits,
+            routes: Vec::new(),
+            public_headers: vec!["X-Region".to_string()],
+            allow_local_upstreams_for_tests: false,
+        };
+        Upstream::new(&config, &voice)
     }
 
     #[test]

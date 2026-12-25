@@ -110,7 +110,7 @@ impl VoiceGateway {
     ) -> Result<Self, ConfigError> {
         config.limits.validate()?;
         let mut routes = Vec::new();
-        for route in config.routes {
+        for route in &config.routes {
             let field = "voice.routes.upstream";
             let name = &route.upstream;
             let upstream = upstreams
@@ -131,8 +131,8 @@ impl VoiceGateway {
                 ));
             }
             if upstream.enabled {
-                let upstream = Upstream::new(upstream, &config.limits, &config.public_headers)?;
-                routes.push((route, Arc::new(upstream)));
+                let upstream = Upstream::new(upstream, &config)?;
+                routes.push((route.clone(), Arc::new(upstream)));
             }
         }
         Ok(Self {
