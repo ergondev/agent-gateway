@@ -1,0 +1,42 @@
+[package]
+name = "gateway-admin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Versioned REST and gRPC Admin API for agent-gateway"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+# `http2` lets one `axum::serve` listener carry both the REST and the gRPC Admin API.
+axum = { workspace = true, features = ["http2"] }
+chrono.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-store = { path = "../gateway-store" }
+prost.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-stream.workspace = true
+tonic = { workspace = true, features = ["codegen", "server"] }
+tonic-prost.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+utoipa-axum.workspace = true
+
+[build-dependencies]
+protox.workspace = true
+tonic-prost-build.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
+tonic = { workspace = true, features = ["channel"] }
+tower = { version = "0.5", features = ["util"] }
+tracing-subscriber.workspace = true
