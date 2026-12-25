@@ -1,15 +1,16 @@
 //! Rules that every store must follow.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::{CredentialKind, ProviderKind};
 use gateway_pools::{
     Account, AccountRef, AccountState, BeginRefresh, Binding, BlockReason, Cooldown,
-    CooldownPolicy, Failure, FailureKind, FinishRefresh, Pool, PostgresLimits, PostgresPoolStore,
-    QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, RefreshResult, RefreshStart, RefreshTicket,
-    SealedCredentials, SessionKey, StoredCredentials, Strategy, WindowKind,
+    CooldownPolicy, Failure, FailureKind, FinishRefresh, InMemoryPoolStore, Pool, PostgresLimits,
+    PostgresPoolStore, QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, RefreshResult,
+    RefreshStart, RefreshTicket, SealedCredentials, SessionKey, StoredCredentials, Strategy,
+    WindowKind,
 };
 use gateway_store::{PostgresOptions, StoreError};
 
@@ -45,6 +46,7 @@ on_every_store!(
     a_token_outlives_its_account,
     an_import_never_overtakes_a_refresh,
     an_old_refresh_cannot_report_again,
+    no_history_sends_a_token_twice,
     a_new_account_with_an_old_id_is_another_account,
     a_new_envelope_changes_nothing_else,
     a_refresh_token_belongs_to_one_account,
@@ -1208,6 +1210,151 @@ async fn an_old_refresh_cannot_report_again(store: TestStore) {
     let finished = a.finish(&first, &renewed("t1"), 7).await;
     assert_eq!(finished, FinishRefresh::Superseded);
     assert_eq!(a.read().await.version, 3);
+}
+
+/// Logins, imports, refreshes, late reports, and deleted accounts in a random order.
+async fn no_history_sends_a_token_twice(store: TestStore) {
+    let histories = together(4, |seed| history(store.clone(), seed)).await;
+    for (seed, (answers, sent)) in histories.into_iter().enumerate() {
+        assert!(sent >= 25, "history {seed} sent only {sent} tokens");
+        let refused = answers.iter().filter(|a| a.contains("refused")).count();
+        assert!(refused >= 10, "history {seed} had only {refused} refusals");
+        // Every store gives the same answers.
+        let other: TestStore = Arc::new(InMemoryPoolStore::new());
+        let (expected, _) = history(other, seed).await;
+        for (step, (answer, expected)) in answers.iter().zip(&expected).enumerate() {
+            assert_eq!(answer, expected, "history {seed}, step {step}");
+        }
+    }
+}
+
+/// What the test itself knows about a token that was sent.
+struct Sent {
+    attempt: String,
+    reported: bool,
+    /// The provider did not use the token, or it keeps its tokens.
+    free: bool,
+}
+
+/// Runs one random history. Returns every answer of the store, and how often a token was sent.
+async fn history(store: TestStore, seed: usize) -> (Vec<String>, usize) {
+    // SplitMix64: every run has the same histories.
+    let mut state = seed as u64;
+    let mut below = move |n: usize| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    };
+    let ids = [format!("{seed}-a"), format!("{seed}-b")];
+    oauth_pool(&*store, Strategy::Priority, &[&ids[0], &ids[1]]).await;
+    let mut logins = [
+        Login::of(&store, &ids[0]).await,
+        Login::of(&store, &ids[1]).await,
+    ];
+    let mut tokens = vec![format!("{seed}-t0")];
+    let mut sent: HashMap<String, Sent> = HashMap::new();
+    let mut tickets: Vec<(Login, RefreshTicket)> = Vec::new();
+    let (mut answers, mut now) = (Vec::new(), 0);
+    for step in 0..250 {
+        now += below(15) as i64;
+        let which = below(2);
+        let login = logins[which].clone();
+        let stored = store.credentials(&login.owner).await.expect("read");
+        let new = format!("{seed}-t{step}");
+        answers.push(match below(12) {
+            0 => {
+                let deleted = store.delete_account(&ids[which]).await;
+                assert!(deleted.expect("delete"));
+                oauth_pool(&*store, Strategy::Priority, &[&ids[which]]).await;
+                logins[which] = Login::of(&store, &ids[which]).await;
+                "deleted".to_string()
+            }
+            1..=3 => {
+                let known = tokens[below(tokens.len())].clone();
+                let token = if below(2) == 0 { new } else { known };
+                tokens.push(token.clone());
+                match login.put(&token, now).await {
+                    Ok(version) => {
+                        let held = stored.as_ref().is_some_and(|stored| {
+                            stored.sealed.refresh_fingerprint.as_ref() == Some(&token)
+                        });
+                        let usable = sent
+                            .get(&token)
+                            .is_none_or(|sent| sent.free || (held && !sent.reported));
+                        assert!(usable, "step {step}: {token} is used up");
+                        format!("login {version}")
+                    }
+                    Err(StoreError::Conflict(_)) => {
+                        let after = store.credentials(&login.owner).await.expect("read");
+                        assert_eq!(after, stored, "step {step}: a refusal changes nothing");
+                        "refused".to_string()
+                    }
+                    Err(other) => panic!("step {step}: {other:?}"),
+                }
+            }
+            4..=7 => {
+                let Some(stored) = stored else { continue };
+                let token = stored.sealed.refresh_fingerprint.expect("a token");
+                let attempt = format!("{seed}-x{step}");
+                match login.begin(&attempt, stored.version, &token, now).await {
+                    BeginRefresh::Go(ticket) => {
+                        let free = sent.get(&token).is_none_or(|sent| sent.free);
+                        assert!(free, "step {step}: {token} is sent twice");
+                        let failures = ticket.failures;
+                        tickets.push((login, ticket));
+                        let (reported, free) = (false, false);
+                        sent.insert(
+                            token,
+                            Sent {
+                                attempt,
+                                reported,
+                                free,
+                            },
+                        );
+                        format!("sent after {failures} failures")
+                    }
+                    other => format!("refused: {other:?}"),
+                }
+            }
+            _ => {
+                if tickets.is_empty() {
+                    continue;
+                }
+                // Most reports are about one of the latest refreshes.
+                let any = below(4) == 0;
+                let back = below(if any { tickets.len() } else { 2 }).min(tickets.len() - 1);
+                let (login, ticket) = tickets[tickets.len() - 1 - back].clone();
+                let result = match below(5) {
+                    0 | 1 => {
+                        tokens.push(new.clone());
+                        renewed(&new)
+                    }
+                    2 => renewed(&ticket.fingerprint),
+                    3 => not_used(now + below(30) as i64),
+                    _ => lost(BlockReason::UnknownOutcome),
+                };
+                let last = sent.get_mut(&ticket.fingerprint).expect("it was sent");
+                if last.attempt == ticket.attempt_id && !last.reported {
+                    last.reported = true;
+                    last.free = match &result {
+                        RefreshResult::Renewed(sealed) => {
+                            sealed.refresh_fingerprint.as_ref() == Some(&ticket.fingerprint)
+                        }
+                        RefreshResult::NotUsed { .. } => true,
+                        RefreshResult::Lost { .. } => false,
+                    };
+                }
+                format!("{:?}", login.finish(&ticket, &result, now).await)
+            }
+        });
+        for login in &logins {
+            let stored = store.credentials(&login.owner).await.expect("read");
+            answers.push(format!("{stored:?}"));
+        }
+    }
+    (answers, tickets.len())
 }
 
 async fn a_new_account_with_an_old_id_is_another_account(store: TestStore) {
