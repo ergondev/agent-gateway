@@ -38,6 +38,9 @@ pub struct PostgresPoolStore {
 }
 
 impl PostgresPoolStore {
+    /// Set `tcp_user_timeout` for the connections of `pool`, for example with
+    /// `?tcp_user_timeout=10000` in the database URL. Otherwise a connection to a host that is gone
+    /// stays in the pool until the system gives up, which takes many minutes.
     pub fn from_pool(pool: ConnectionPool) -> Self {
         Self { pool }
     }

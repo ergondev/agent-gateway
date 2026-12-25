@@ -89,7 +89,7 @@ pub struct Account {
     pub priority: i32,
     /// Share of new sessions between accounts of equal priority.
     pub weight: u16,
-    /// Percent of quota that must REMAIN. Below this, the account gets no more requests.
+    /// Percent of quota that must REMAIN. When only this is left, the account gets no more requests.
     /// `None` leaves the decision to [`Pool::reserve_threshold_pct`].
     pub min_remaining_pct: Option<u8>,
     pub enabled: bool,

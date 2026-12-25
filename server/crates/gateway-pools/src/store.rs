@@ -1,3 +1,6 @@
+use std::future::Future;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
@@ -124,6 +127,16 @@ pub trait CredentialStore: Send + Sync {
         result: &RefreshResult,
         now: DateTime<Utc>,
     ) -> Result<FinishRefresh, StoreError>;
+}
+
+/// Ends a store call that takes too long. A call can hang while the database fails over.
+pub(crate) async fn in_time<T>(
+    limit: Duration,
+    call: impl Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    tokio::time::timeout(limit, call)
+        .await
+        .unwrap_or_else(|_| Err(StoreError::Unavailable("no answer in time".to_string())))
 }
 
 pub(crate) fn unknown_account(id: &str) -> StoreError {

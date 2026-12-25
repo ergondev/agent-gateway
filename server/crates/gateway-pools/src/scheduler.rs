@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use crate::cooldown::{add, Cooldown, CooldownPolicy, Failure};
 use crate::model::{Account, Strategy};
 use crate::quota::QuotaReading;
 use crate::select::{candidates, pick, Candidate, Rules, SelectRequest, Skipped};
-use crate::store::PoolStore;
+use crate::store::{in_time, PoolStore};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerConfig {
@@ -21,6 +22,8 @@ pub struct SchedulerConfig {
     pub affinity_ttl: Duration,
     /// Longest time that a request waits for the affinity store, for each of its calls.
     pub affinity_timeout: Duration,
+    /// Longest time for one call of the pool store.
+    pub store_timeout: Duration,
 }
 
 impl Default for SchedulerConfig {
@@ -30,6 +33,7 @@ impl Default for SchedulerConfig {
             max_reading_age: Duration::from_secs(15 * 60),
             affinity_ttl: Duration::from_secs(6 * 60 * 60),
             affinity_timeout: Duration::from_millis(50),
+            store_timeout: Duration::from_secs(10),
         }
     }
 }
@@ -101,7 +105,7 @@ impl PoolScheduler {
             .as_deref()
             .map(|session| SessionKey::new(&request.pool, &request.app, session));
         let (state, known) = tokio::join!(
-            self.pools.pool_state(&request.pool, now),
+            self.in_time(self.pools.pool_state(&request.pool, now)),
             self.binding(key.as_ref(), now)
         );
         let state = state?.ok_or_else(|| SelectError::UnknownPool(request.pool.clone()))?;
@@ -156,9 +160,12 @@ impl PoolScheduler {
         if let Some(other) = other.and_then(find) {
             return Ok(selection(other, true));
         }
-        if let Some(from) = from {
-            let to = chosen.state.account.id.as_str();
-            tracing::info!(pool = %request.pool, from, to, "a session moves to another account");
+        if let (Some(from), Some(to)) = (from, held) {
+            // It does not move when the other replica chose an account that this request must avoid.
+            if to.account_id == chosen.state.account.id {
+                let (pool, to) = (&request.pool, &to.account_id);
+                tracing::info!(%pool, %from, %to, "a session moves to another account");
+            }
         }
         Ok(selection(chosen, false))
     }
@@ -169,10 +176,9 @@ impl PoolScheduler {
         failure: &Failure,
         now: DateTime<Utc>,
     ) -> Result<Option<Cooldown>, StoreError> {
-        let cooldown = self
-            .pools
-            .record_failure(failure, &self.config.cooldowns, now)
-            .await?;
+        let policy = &self.config.cooldowns;
+        let recorded = self.pools.record_failure(failure, policy, now);
+        let cooldown = self.in_time(recorded).await?;
         if let Some(c) = &cooldown {
             tracing::warn!(
                 account = %failure.account_id,
@@ -193,7 +199,8 @@ impl PoolScheduler {
         model: Option<&str>,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        self.pools.record_success(account_id, model, sent_at).await
+        let recorded = self.pools.record_success(account_id, model, sent_at);
+        self.in_time(recorded).await
     }
 
     /// Records what a request used, whether it succeeded or not: `tokens` for the limits of the
@@ -207,14 +214,12 @@ impl PoolScheduler {
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         if tokens != 0 {
-            self.pools
-                .add_tokens(account_id, model, tokens, now)
-                .await?;
+            let counted = self.pools.add_tokens(account_id, model, tokens, now);
+            self.in_time(counted).await?;
         }
         if !readings.is_empty() {
-            self.pools
-                .record_readings(account_id, readings, now)
-                .await?;
+            let recorded = self.pools.record_readings(account_id, readings, now);
+            self.in_time(recorded).await?;
         }
         Ok(())
     }
@@ -225,7 +230,7 @@ impl PoolScheduler {
         key: Option<&SessionKey>,
         now: DateTime<Utc>,
     ) -> Option<Option<Binding>> {
-        self.in_time(self.affinity.binding(key?, now)).await
+        self.if_in_time(self.affinity.binding(key?, now)).await
     }
 
     async fn bind(
@@ -239,24 +244,23 @@ impl PoolScheduler {
             account_id: to.state.account.id.clone(),
             expires_at: add(now, self.config.affinity_ttl),
         };
-        self.in_time(self.affinity.bind(key, from, &to, now)).await
+        self.if_in_time(self.affinity.bind(key, from, &to, now))
+            .await
+    }
+
+    /// The answer of the affinity store, or `None` if there is a problem with it.
+    async fn if_in_time<T>(&self, call: impl Future<Output = Result<T, StoreError>>) -> Option<T> {
+        in_time(self.config.affinity_timeout, call)
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "the affinity store failed"))
+            .ok()
     }
 
     async fn in_time<T>(
         &self,
-        call: impl std::future::Future<Output = Result<T, StoreError>>,
-    ) -> Option<T> {
-        match tokio::time::timeout(self.config.affinity_timeout, call).await {
-            Ok(Ok(value)) => Some(value),
-            Ok(Err(error)) => {
-                tracing::warn!(%error, "the affinity store failed");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("the affinity store did not answer in time");
-                None
-            }
-        }
+        call: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        in_time(self.config.store_timeout, call).await
     }
 
     async fn choose<'c, 'a>(
@@ -267,7 +271,8 @@ impl PoolScheduler {
     ) -> Option<&'c Candidate<'a>> {
         if strategy == Strategy::RoundRobin {
             let ids: Vec<&str> = open.iter().map(|c| c.state.account.id.as_str()).collect();
-            let turn = self.pools.take_turn(&ids).await.unwrap_or_else(|error| {
+            let turn = self.in_time(self.pools.take_turn(&ids)).await;
+            let turn = turn.unwrap_or_else(|error| {
                 tracing::warn!(%error, "no turn for a round-robin pool");
                 None
             });

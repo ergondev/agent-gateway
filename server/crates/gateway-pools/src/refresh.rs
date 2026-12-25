@@ -18,7 +18,7 @@ use crate::refresh_lock::{
     BeginRefresh, BlockReason, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket,
     StoredCredentials,
 };
-use crate::store::CredentialStore;
+use crate::store::{in_time, CredentialStore};
 
 /// How often a replica looks again while another replica refreshes.
 const BUSY_POLL: Duration = Duration::from_millis(250);
@@ -614,9 +614,7 @@ impl OAuthRefreshManager {
         &self,
         call: impl std::future::Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
-        timeout(self.inner.config.store_timeout, call)
-            .await
-            .unwrap_or_else(|_| Err(StoreError::Unavailable("no answer in time".to_string())))
+        in_time(self.inner.config.store_timeout, call).await
     }
 
     fn running(&self) -> MutexGuard<'_, Running> {

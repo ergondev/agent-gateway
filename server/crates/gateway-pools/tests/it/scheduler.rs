@@ -15,7 +15,7 @@ use gateway_pools::{
 };
 use gateway_store::StoreError;
 
-use crate::common::{at, capture_logs, logs, oauth_pool, together, Store};
+use crate::common::{at, capture_logs, logs, oauth_pool, together, Database, Store};
 
 on_every_store!(
     a_session_stays_on_its_account,
@@ -37,6 +37,7 @@ fn scheduler(store: &TestStore) -> PoolScheduler {
     let config = SchedulerConfig {
         // A slow test machine must not change the result.
         affinity_timeout: Duration::from_secs(20),
+        store_timeout: Duration::from_secs(20),
         ..SchedulerConfig::default()
     };
     PoolScheduler::new(store.clone(), store.clone(), config)
@@ -295,6 +296,46 @@ async fn a_login_that_has_ended_is_skipped(store: TestStore) {
         panic!("an OAuth login must not serve direct HTTP");
     };
     assert!(skipped.iter().all(|s| s.reason == SkipReason::WrongTrack));
+}
+
+/// While a database fails over, a connection can stay open and never answer.
+#[tokio::test]
+async fn a_database_that_hangs_ends_with_an_error() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let (lose, lost) = tokio::sync::watch::channel(false);
+    let replica: TestStore = Arc::new(db.store_until(lost).await);
+    local_pool(&replica, Strategy::Priority, &["a"]).await;
+    choose(&scheduler(&replica), "s", 0).await;
+    lose.send_replace(true);
+
+    let config = SchedulerConfig {
+        store_timeout: Duration::from_millis(200),
+        ..SchedulerConfig::default()
+    };
+    let scheduler = PoolScheduler::new(replica.clone(), replica, config);
+    let calls = async {
+        let chosen = match scheduler.select(&request(Some("s")), at(1)).await {
+            Err(SelectError::Store(error)) => Err(error),
+            other => panic!("expected an error of the store, got {other:?}"),
+        };
+        let failure = limited("a", 1, 9);
+        [
+            chosen,
+            scheduler.report_failure(&failure, at(2)).await.map(|_| ()),
+            scheduler.report_success("a", None, at(2)).await,
+            scheduler.report_usage("a", None, 5, &[], at(2)).await,
+            scheduler
+                .report_usage("a", None, 0, &[weekly(1.0)], at(2))
+                .await,
+        ]
+    };
+    let results = tokio::time::timeout(Duration::from_secs(20), calls).await;
+    for result in results.expect("a call hangs") {
+        let unavailable = matches!(result, Err(StoreError::Unavailable(_)));
+        assert!(unavailable, "{result:?}");
+    }
 }
 
 /// An affinity store with a problem.
