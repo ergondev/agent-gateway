@@ -8,24 +8,29 @@ use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
+use axum::http;
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::serve::Listener;
 use axum::Router;
 use gateway_core::LimitsConfig;
 use http_body::{Frame, SizeHint};
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
+use tokio::task::AbortHandle;
 use tokio::time::Sleep;
 use tracing::debug;
 
 use crate::AppState;
 
-/// Accepts HTTP/1 connections until `shutdown` is ready, and then waits until the open requests end.
+/// Accepts HTTP/1.1 and HTTP/2 (prior-knowledge h2c) connections until `shutdown` is ready, and
+/// then waits until the open requests end.
 ///
+/// Supporting both protocols on the same listener allows REST and gRPC traffic to share one port.
 /// `axum::serve` has no time limits. Protocol upgrades are off, because no route needs them.
 pub async fn serve<L: Listener>(
     mut listener: L,
@@ -34,10 +39,18 @@ pub async fn serve<L: Listener>(
     shutdown: impl Future<Output = ()>,
 ) {
     let write_timeout = Duration::from_secs(limits.response_write_timeout_secs.into());
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(limits.header_read_timeout_secs.into()));
-    let service = TowerToHyperService::new(app);
+    let header_read_timeout = Duration::from_secs(limits.header_read_timeout_secs.into());
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    http.http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(u32::try_from(limits.max_concurrent_requests).ok())
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .max_header_list_size(16 * 1024);
+    let base_service = TowerToHyperService::new(app);
     let connections = GracefulShutdown::new();
     let mut shutdown = pin!(shutdown);
     loop {
@@ -50,15 +63,156 @@ pub async fn serve<L: Listener>(
             timeout: write_timeout,
             stalled: None,
         });
-        let connection = connections.watch(http.serve_connection(stream, service.clone()));
+        let (abort_tx, mut abort_rx) = watch::channel(false);
+        let service = GuardResponseService {
+            inner: base_service.clone(),
+            timeout: write_timeout,
+            abort: abort_tx,
+        };
+        let http = http.clone();
+        let watcher = connections.watcher();
         tokio::spawn(async move {
-            if let Err(error) = connection.await {
-                debug!(%error, "connection ended with an error");
+            let connection = http.serve_connection(stream, service);
+            let aborted = async move {
+                while !*abort_rx.borrow_and_update() {
+                    if abort_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            };
+            tokio::select! {
+                result = watcher.watch(connection) => {
+                    if let Err(error) = result {
+                        debug!(%error, "connection ended with an error");
+                    }
+                }
+                () = aborted => {
+                    debug!(?write_timeout, "aborted connection after response write timeout");
+                }
             }
         });
     }
     drop(listener);
     connections.shutdown().await;
+}
+
+/// Wraps each response body on a connection with [`WriteStallGuardBody`] so HTTP/2 flow-control
+/// stalls (such as `SETTINGS_INITIAL_WINDOW_SIZE = 0`) trigger a connection abort after `timeout`,
+/// even when no TCP `poll_write` ever blocks.
+struct GuardResponseService<S> {
+    inner: S,
+    timeout: Duration,
+    abort: watch::Sender<bool>,
+}
+
+impl<S: Clone> Clone for GuardResponseService<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            timeout: self.timeout,
+            abort: self.abort.clone(),
+        }
+    }
+}
+
+impl<S, B> hyper::service::Service<http::Request<hyper::body::Incoming>> for GuardResponseService<S>
+where
+    S: hyper::service::Service<http::Request<hyper::body::Incoming>, Response = Response<B>>,
+    S::Future: Send + 'static,
+    S::Error: 'static,
+    B: HttpBody + Unpin + Send + 'static,
+{
+    type Response = Response<WriteStallGuardBody<B>>;
+    type Error = S::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn call(&self, req: http::Request<hyper::body::Incoming>) -> Self::Future {
+        let future = self.inner.call(req);
+        let timeout = self.timeout;
+        let abort = self.abort.clone();
+        Box::pin(async move {
+            let response = future.await?;
+            Ok(response.map(|body| WriteStallGuardBody::new(body, timeout, abort)))
+        })
+    }
+}
+
+/// Tracks whether hyper has stalled after receiving a data frame from the response body.
+///
+/// While the inner body returns `Poll::Pending` (for example, an idle `WatchPoolEvents` gRPC
+/// stream or a proxy waiting for upstream data), the timer stays disarmed so idle streams never
+/// time out. When a data frame is yielded, the timer starts for `timeout`. It is cancelled as soon
+/// as hyper calls `poll_frame` again or drops the body.
+struct WriteStallGuardBody<B> {
+    inner: B,
+    timeout: Duration,
+    abort: watch::Sender<bool>,
+    stall_timer: Option<AbortHandle>,
+}
+
+impl<B> WriteStallGuardBody<B> {
+    fn new(inner: B, timeout: Duration, abort: watch::Sender<bool>) -> Self {
+        Self {
+            inner,
+            timeout,
+            abort,
+            stall_timer: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        if let Some(handle) = self.stall_timer.take() {
+            handle.abort();
+        }
+    }
+
+    fn arm(&mut self) {
+        self.disarm();
+        let timeout = self.timeout;
+        let abort = self.abort.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            let _ = abort.send(true);
+        })
+        .abort_handle();
+        self.stall_timer = Some(handle);
+    }
+}
+
+impl<B> Drop for WriteStallGuardBody<B> {
+    fn drop(&mut self) {
+        self.disarm();
+    }
+}
+
+impl<B: HttpBody + Unpin> HttpBody for WriteStallGuardBody<B> {
+    type Data = B::Data;
+    type Error = B::Error;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        // Hyper came back for the next frame, so the previous frame is no longer stalled.
+        this.disarm();
+        let poll = Pin::new(&mut this.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll {
+            if frame.is_data() {
+                this.arm();
+            }
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// A connection that fails when the client accepts no data for too long. The failure drops the

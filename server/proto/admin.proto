@@ -1,0 +1,478 @@
+// Admin API of agent-gateway over gRPC.
+//
+// Every call needs the metadata entry `authorization: Bearer <admin token>`. The REST Admin API
+// under `/v1/admin` serves the same data and follows the same rules.
+syntax = "proto3";
+
+package agentgateway.admin.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service AdminService {
+  // Gateway health, drain state, and headline totals.
+  rpc GetOverview(GetOverviewRequest) returns (GetOverviewResponse);
+
+  // Explains how the gateway would route a request. It calls no provider and changes no state.
+  rpc InspectDryRunRoute(InspectDryRunRouteRequest) returns (InspectDryRunRouteResponse);
+
+  // Account pools with their live health.
+  rpc ListPools(ListPoolsRequest) returns (ListPoolsResponse);
+
+  // Provider accounts with status, cooldown, and quota use. Never returns credentials.
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+
+  // Issues a new token for an existing app. The old token stays valid for the overlap window.
+  rpc RotateAppToken(RotateAppTokenRequest) returns (RotateAppTokenResponse);
+
+  // Usage totals, one optional breakdown, and optional ledger rows.
+  rpc QueryUsage(QueryUsageRequest) returns (QueryUsageResponse);
+
+  // Streams pool, cooldown, and runaway events as this replica sees them.
+  //
+  // The stream ends with UNAVAILABLE when the replica drains. Reconnect to reach another replica.
+  rpc WatchPoolEvents(WatchPoolEventsRequest) returns (stream PoolEvent);
+}
+
+// ---------------------------------------------------------------- Shared types
+
+enum Track {
+  TRACK_UNSPECIFIED = 0;
+  // Direct HTTP with paid API keys, AI-scoped cloud logins, or local endpoints.
+  TRACK_DIRECT_HTTP = 1;
+  // OAuth accounts, used only through official SDKs and CLIs.
+  TRACK_OAUTH_OFFICIAL_SDK_CLI = 2;
+}
+
+enum CredentialKind {
+  CREDENTIAL_KIND_UNSPECIFIED = 0;
+  CREDENTIAL_KIND_API_KEY = 1;
+  CREDENTIAL_KIND_LOCAL = 2;
+  CREDENTIAL_KIND_AI_CLOUD_SSO = 3;
+  CREDENTIAL_KIND_OAUTH = 4;
+  CREDENTIAL_KIND_NONE = 5;
+}
+
+enum AuthClass {
+  AUTH_CLASS_UNSPECIFIED = 0;
+  // The gateway holds a paid API key.
+  AUTH_CLASS_A = 1;
+  // The gateway holds a vendor login and leases it to official SDKs and CLIs.
+  AUTH_CLASS_B = 2;
+  // An AI-scoped cloud login, such as Bedrock or Vertex AI.
+  AUTH_CLASS_CLOUD_SSO = 3;
+  // A local or self-hosted endpoint.
+  AUTH_CLASS_LOCAL = 4;
+}
+
+enum AccountStatus {
+  ACCOUNT_STATUS_UNSPECIFIED = 0;
+  ACCOUNT_STATUS_AVAILABLE = 1;
+  ACCOUNT_STATUS_COOLING_DOWN = 2;
+  // Quota use has reached the reserve threshold of the pool.
+  ACCOUNT_STATUS_RESERVED = 3;
+  ACCOUNT_STATUS_MISSING_CREDENTIALS = 4;
+  ACCOUNT_STATUS_DISABLED = 5;
+}
+
+enum PoolStatus {
+  POOL_STATUS_UNSPECIFIED = 0;
+  POOL_STATUS_HEALTHY = 1;
+  POOL_STATUS_DEGRADED = 2;
+  POOL_STATUS_EXHAUSTED = 3;
+  POOL_STATUS_EMPTY = 4;
+  POOL_STATUS_DISABLED = 5;
+}
+
+message QuotaWindow {
+  string name = 1;
+  double used_pct = 2;
+  google.protobuf.Timestamp resets_at = 3;
+}
+
+message Account {
+  string id = 1;
+  string provider = 2;
+  Track track = 3;
+  CredentialKind credential_kind = 4;
+  AuthClass auth_class = 5;
+  string pool_name = 6;
+  int32 priority = 7;
+  bool enabled = 8;
+  AccountStatus status = 9;
+  bool has_credentials = 10;
+  google.protobuf.Timestamp cooldown_until = 11;
+  optional string cooldown_reason = 12;
+  repeated QuotaWindow quota_windows = 13;
+  google.protobuf.Timestamp last_used_at = 14;
+  google.protobuf.Timestamp created_at = 15;
+  google.protobuf.Timestamp updated_at = 16;
+}
+
+message AccountCounts {
+  uint32 total = 1;
+  uint32 available = 2;
+  uint32 cooling_down = 3;
+  uint32 reserved = 4;
+  uint32 missing_credentials = 5;
+  uint32 disabled = 6;
+}
+
+message Pool {
+  string name = 1;
+  string provider = 2;
+  string strategy = 3;
+  // Quota use, in percent, at which an account is held in reserve. Absent means 100.
+  optional int32 reserve_threshold_pct = 4;
+  bool enabled = 5;
+  PoolStatus status = 6;
+  AccountCounts accounts = 7;
+  // When an exhausted pool next gets an account back, if that is known.
+  google.protobuf.Timestamp next_available_at = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message RunawayBreaker {
+  string scope_key = 1;
+  optional string app_name = 2;
+  bool tripped = 3;
+  google.protobuf.Timestamp tripped_until = 4;
+  optional string reason = 5;
+  google.protobuf.Timestamp window_start = 6;
+  int64 request_count = 7;
+  int64 token_count = 8;
+  int64 error_streak = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message UsageTotals {
+  int64 requests = 1;
+  int64 input_tokens = 2;
+  int64 output_tokens = 3;
+  int64 cached_tokens = 4;
+  // Input plus output tokens.
+  int64 total_tokens = 5;
+  int64 cost_usd_micros = 6;
+}
+
+// ---------------------------------------------------------------- GetOverview
+
+message GetOverviewRequest {}
+
+enum GatewayStatus {
+  GATEWAY_STATUS_UNSPECIFIED = 0;
+  GATEWAY_STATUS_OK = 1;
+  GATEWAY_STATUS_DEGRADED = 2;
+  GATEWAY_STATUS_DRAINING = 3;
+  GATEWAY_STATUS_STOPPED = 4;
+}
+
+enum ReplicaScope {
+  REPLICA_SCOPE_UNSPECIFIED = 0;
+  // Only the replica that answered.
+  REPLICA_SCOPE_LOCAL = 1;
+  // Every replica in the cluster.
+  REPLICA_SCOPE_CLUSTER = 2;
+}
+
+message Replica {
+  string id = 1;
+  // One of `serving`, `draining_readiness`, `draining_inflight`, and `stopped`.
+  string phase = 2;
+  bool ready = 3;
+  uint64 inflight_requests = 4;
+  string version = 5;
+  google.protobuf.Timestamp started_at = 6;
+}
+
+message ReplicaSummary {
+  ReplicaScope scope = 1;
+  uint32 total = 2;
+  uint32 serving = 3;
+  uint32 draining = 4;
+  repeated Replica items = 5;
+}
+
+message PoolTotals {
+  uint32 total = 1;
+  uint32 healthy = 2;
+  uint32 degraded = 3;
+  uint32 exhausted = 4;
+  uint32 empty = 5;
+  uint32 disabled = 6;
+}
+
+message AppTotals {
+  uint32 total = 1;
+  uint32 enabled = 2;
+  // Apps whose previous token is still valid.
+  uint32 rotating = 3;
+}
+
+message DailyUsage {
+  // Calendar date in ICT (UTC+07:00), for example `2026-01-31`.
+  string ict_date = 1;
+  google.protobuf.Timestamp window_start = 2;
+  google.protobuf.Timestamp window_end = 3;
+  UsageTotals totals = 4;
+}
+
+message RunawayTotals {
+  uint32 tracked = 1;
+  uint32 tripped = 2;
+}
+
+message GetOverviewResponse {
+  GatewayStatus status = 1;
+  repeated string status_reasons = 2;
+  string version = 3;
+  google.protobuf.Timestamp generated_at = 4;
+  // Each section below is absent when its backend is not configured or did not answer.
+  ReplicaSummary replicas = 5;
+  AccountCounts accounts = 6;
+  PoolTotals pools = 7;
+  AppTotals apps = 8;
+  DailyUsage today = 9;
+  RunawayTotals runaway = 10;
+}
+
+// ---------------------------------------------------------------- InspectDryRunRoute
+
+message InspectDryRunRouteRequest {
+  // Needs a model, and a provider or a pool.
+  optional string app_name = 1;
+  optional string provider = 2;
+  string model = 3;
+  optional string pool_name = 4;
+  Track track = 5;
+  optional string session_id = 6;
+}
+
+enum RouteOutcome {
+  ROUTE_OUTCOME_UNSPECIFIED = 0;
+  ROUTE_OUTCOME_ROUTABLE = 1;
+  // A policy check refuses the request.
+  ROUTE_OUTCOME_REJECTED = 2;
+  // Policy allows the request, but no account can take it now.
+  ROUTE_OUTCOME_NO_CAPACITY = 3;
+}
+
+enum CheckStatus {
+  CHECK_STATUS_UNSPECIFIED = 0;
+  CHECK_STATUS_PASS = 1;
+  CHECK_STATUS_FAIL = 2;
+  CHECK_STATUS_SKIPPED = 3;
+}
+
+enum SkipReason {
+  SKIP_REASON_UNSPECIFIED = 0;
+  SKIP_REASON_POOL_DISABLED = 1;
+  SKIP_REASON_ACCOUNT_DISABLED = 2;
+  SKIP_REASON_COOLING_DOWN = 3;
+  SKIP_REASON_QUOTA_RESERVED = 4;
+  SKIP_REASON_MISSING_CREDENTIALS = 5;
+  SKIP_REASON_TRACK_MISMATCH = 6;
+}
+
+message RouteCheck {
+  string name = 1;
+  CheckStatus status = 2;
+  string detail = 3;
+}
+
+message RouteCandidate {
+  string account_id = 1;
+  string pool_name = 2;
+  string provider = 3;
+  Track track = 4;
+  int32 priority = 5;
+  bool eligible = 6;
+  bool selected = 7;
+  repeated SkipReason skip_reasons = 8;
+  google.protobuf.Timestamp cooldown_until = 9;
+}
+
+message SelectedRoute {
+  string account_id = 1;
+  string pool_name = 2;
+  string provider = 3;
+  Track track = 4;
+  string reason = 5;
+}
+
+message InspectDryRunRouteResponse {
+  RouteOutcome outcome = 1;
+  string summary = 2;
+  SelectedRoute selected = 3;
+  repeated RouteCheck checks = 4;
+  repeated RouteCandidate candidates = 5;
+  google.protobuf.Timestamp evaluated_at = 6;
+}
+
+// ---------------------------------------------------------------- ListPools, ListAccounts
+
+message ListPoolsRequest {
+  optional string provider = 1;
+}
+
+message ListPoolsResponse {
+  repeated Pool pools = 1;
+}
+
+message ListAccountsRequest {
+  optional string provider = 1;
+  optional string pool_name = 2;
+  // Unspecified returns every status.
+  AccountStatus status = 3;
+}
+
+message ListAccountsResponse {
+  repeated Account accounts = 1;
+}
+
+// ---------------------------------------------------------------- RotateAppToken
+
+message RotateAppTokenRequest {
+  string app_name = 1;
+  // How long the old token stays valid. Absent uses the gateway default. Zero ends it at once.
+  optional uint64 overlap_secs = 2;
+  // Rotates even when an earlier overlap window is still open.
+  bool force = 3;
+}
+
+message RotateAppTokenResponse {
+  string app_name = 1;
+  // The new plaintext token. The gateway keeps only its hash and never returns it again.
+  string token = 2;
+  uint64 overlap_secs = 3;
+  google.protobuf.Timestamp previous_expires_at = 4;
+}
+
+// ---------------------------------------------------------------- QueryUsage
+
+enum UsageDimension {
+  USAGE_DIMENSION_UNSPECIFIED = 0;
+  USAGE_DIMENSION_APP = 1;
+  USAGE_DIMENSION_PROJECT = 2;
+  USAGE_DIMENSION_ISSUE = 3;
+  USAGE_DIMENSION_AGENT = 4;
+  USAGE_DIMENSION_PROVIDER = 5;
+  USAGE_DIMENSION_MODEL = 6;
+  USAGE_DIMENSION_ACCOUNT = 7;
+  USAGE_DIMENSION_MODALITY = 8;
+  // Calendar day in ICT (UTC+07:00).
+  USAGE_DIMENSION_DAY = 9;
+}
+
+message UsageFilter {
+  optional string app = 1;
+  optional string project = 2;
+  optional string issue = 3;
+  optional string agent = 4;
+  optional string provider = 5;
+  optional string model = 6;
+  optional string account = 7;
+  optional string modality = 8;
+  // Inclusive start.
+  google.protobuf.Timestamp since = 9;
+  // Exclusive end.
+  google.protobuf.Timestamp until = 10;
+}
+
+message QueryUsageRequest {
+  UsageFilter filter = 1;
+  // Unspecified returns totals only.
+  UsageDimension group_by = 2;
+  // Number of ledger rows to return, newest first. Zero returns none.
+  uint32 ledger_page_size = 3;
+  // `next_ledger_page_token` of the previous response.
+  string ledger_page_token = 4;
+}
+
+message UsageGroup {
+  // Absent for usage without a value for this dimension.
+  optional string key = 1;
+  UsageTotals totals = 2;
+}
+
+message LedgerRow {
+  int64 id = 1;
+  google.protobuf.Timestamp occurred_at = 2;
+  string app_name = 3;
+  optional string project_id = 4;
+  optional string issue_id = 5;
+  optional string agent_id = 6;
+  optional string session_id = 7;
+  string provider = 8;
+  string model = 9;
+  optional string account_id = 10;
+  string track = 11;
+  string modality = 12;
+  int64 input_tokens = 13;
+  int64 output_tokens = 14;
+  int64 cached_tokens = 15;
+  int64 cost_usd_micros = 16;
+  int32 status_code = 17;
+  int64 latency_ms = 18;
+}
+
+message QueryUsageResponse {
+  UsageTotals totals = 1;
+  repeated UsageGroup groups = 2;
+  repeated LedgerRow ledger = 3;
+  // Empty on the last page.
+  string next_ledger_page_token = 4;
+}
+
+// ---------------------------------------------------------------- WatchPoolEvents
+
+enum PoolEventKind {
+  POOL_EVENT_KIND_UNSPECIFIED = 0;
+  // Current state, sent once for each pool, account, and tripped breaker when a watch starts.
+  POOL_EVENT_KIND_SNAPSHOT = 1;
+  POOL_EVENT_KIND_POOL_CREATED = 2;
+  POOL_EVENT_KIND_POOL_UPDATED = 3;
+  POOL_EVENT_KIND_POOL_DELETED = 4;
+  POOL_EVENT_KIND_ACCOUNT_CREATED = 5;
+  // An account that moves to another pool also sends one for the pool that it leaves.
+  POOL_EVENT_KIND_ACCOUNT_UPDATED = 6;
+  POOL_EVENT_KIND_ACCOUNT_DELETED = 7;
+  POOL_EVENT_KIND_ACCOUNT_ENABLED = 8;
+  POOL_EVENT_KIND_ACCOUNT_DISABLED = 9;
+  POOL_EVENT_KIND_COOLDOWN_STARTED = 10;
+  POOL_EVENT_KIND_COOLDOWN_CLEARED = 11;
+  POOL_EVENT_KIND_RUNAWAY_TRIPPED = 12;
+  POOL_EVENT_KIND_RUNAWAY_RESET = 13;
+  // The watcher fell behind and missed events. Start a new watch to get current state.
+  POOL_EVENT_KIND_EVENTS_DROPPED = 14;
+  // Sent on a quiet stream, so that proxies keep it open and watchers can see that it is alive.
+  POOL_EVENT_KIND_HEARTBEAT = 15;
+}
+
+message WatchPoolEventsRequest {
+  // Only events for these pools. Empty means every pool. Runaway events have no pool, so a pool
+  // filter hides them.
+  repeated string pool_names = 1;
+  // Starts the stream with SNAPSHOT events for current state.
+  bool include_snapshot = 2;
+}
+
+message PoolEvent {
+  // Rises by one for each live event of this replica. Zero on SNAPSHOT, EVENTS_DROPPED,
+  // and HEARTBEAT.
+  uint64 sequence = 1;
+  google.protobuf.Timestamp occurred_at = 2;
+  PoolEventKind kind = 3;
+  optional string pool_name = 4;
+  optional string account_id = 5;
+  optional string scope_key = 6;
+  string detail = 7;
+  // Set on COOLDOWN_STARTED and RUNAWAY_TRIPPED.
+  google.protobuf.Timestamp until = 8;
+  // Set on SNAPSHOT only.
+  oneof state {
+    Pool pool = 9;
+    Account account = 10;
+    RunawayBreaker breaker = 11;
+  }
+}

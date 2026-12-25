@@ -111,8 +111,26 @@ impl AppState {
     }
 }
 
+fn resolve_replica_id(configured: Option<&str>, hostname: Option<&str>) -> String {
+    configured
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| hostname.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("replica-1")
+        .to_string()
+}
+
 pub fn build_router(state: AppState) -> Router {
-    let admin = admin_router(state.clone());
+    let hostname = std::env::var("HOSTNAME").ok();
+    let replica_id = resolve_replica_id(state.config.replica_id.as_deref(), hostname.as_deref());
+    let provider = gateway_admin::StoreAdminProvider::new(
+        state.app_store.clone(),
+        state.usage_store.clone(),
+        gateway_admin::LocalReplica::new(replica_id, state.drain.clone()),
+    );
+    let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
+        .with_ui(state.config.admin_ui_enabled)
+        .router();
     let proxy = proxy_routes::proxy_router().route_layer(middleware::from_fn_with_state(
         state.clone(),
         app_auth_middleware,
@@ -266,4 +284,42 @@ async fn meta(State(state): State<AppState>) -> Json<MetaResponse> {
         admin_ui_enabled: state.config.admin_ui_enabled,
         upstreams_configured: state.config.enabled_upstream_count(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_replica_id;
+    use gateway_core::GatewayConfig;
+
+    #[test]
+    fn replica_id_prefers_env_then_hostname_then_default() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_env_lookup(|key| match key {
+                "GATEWAY_REPLICA_ID" => Some("  pod-x  ".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(config.replica_id.as_deref(), Some("pod-x"));
+        assert_eq!(
+            resolve_replica_id(config.replica_id.as_deref(), Some("host-y")),
+            "pod-x"
+        );
+
+        let mut blank = GatewayConfig::default();
+        blank
+            .apply_env_lookup(|key| match key {
+                "GATEWAY_REPLICA_ID" => Some("   ".to_string()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(blank.replica_id, None);
+        assert_eq!(
+            resolve_replica_id(blank.replica_id.as_deref(), Some("  host-y  ")),
+            "host-y"
+        );
+
+        assert_eq!(resolve_replica_id(Some("  "), Some("  ")), "replica-1");
+        assert_eq!(resolve_replica_id(None, None), "replica-1");
+    }
 }

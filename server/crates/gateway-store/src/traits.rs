@@ -150,6 +150,20 @@ pub trait AppTokenStore: Send + Sync {
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError>;
 
+    /// Creates a new app atomically. Returns [`StoreError::Conflict`] if the app already exists.
+    async fn create_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<UpsertAppTokenResult, StoreError>;
+
+    /// Updates or rotates an existing app atomically without creating it.
+    ///
+    /// Returns `Ok(None)` when the app does not exist.
+    async fn update_or_rotate_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<Option<UpsertAppTokenResult>, StoreError>;
+
     /// Lists all registered apps (metadata only; never returns hashes or plaintext tokens).
     async fn list_apps(&self) -> Result<Vec<AppTokenMetadata>, StoreError>;
 
