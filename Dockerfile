@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-FROM rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d834f49684058f96cf72079c3626bfe0 AS builder
+# Pinned to the linux/amd64 manifest digest (Docker Hub returns 404 when pulling the index digest directly for rust:1.88-bookworm).
+FROM rust:1.88-bookworm@sha256:4727898c104ecd2e22d780925832502faee9fe4e70581b8572af081370b315a0 AS builder
 
 WORKDIR /app/server
 COPY server/ .
