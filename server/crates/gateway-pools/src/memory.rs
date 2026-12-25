@@ -28,7 +28,8 @@ struct Entry {
     account: Account,
     /// What is known about the refresh token is not here, but in [`Inner::tokens`].
     credentials: Option<StoredCredentials>,
-    cooldowns: BTreeMap<String, Cooldown>,
+    /// By model key and reason.
+    cooldowns: BTreeMap<(String, &'static str), Cooldown>,
     windows: BTreeMap<WindowKey, QuotaWindow>,
     last_turn: u64,
 }
@@ -239,11 +240,12 @@ impl PoolStore for InMemoryPoolStore {
         if failure.is_about_old_credentials(entry.credentials.as_ref().map(|c| c.stored_at)) {
             return Ok(None);
         }
+        let key = (key, failure.kind.as_str());
         let current = entry.cooldowns.remove(&key);
         // Without this, every model name that ever failed would stay.
         entry.cooldowns.retain(|_, c| !c.is_forgiven(now, policy));
         let mut cooldown = policy.after_failure(current.as_ref(), failure, now);
-        cooldown.model = model_from_key(key.clone());
+        cooldown.model = model_from_key(key.0.clone());
         entry.cooldowns.insert(key, cooldown.clone());
         Ok(Some(cooldown))
     }
@@ -256,9 +258,9 @@ impl PoolStore for InMemoryPoolStore {
     ) -> Result<(), StoreError> {
         let key = model_key(model)?;
         if let Some(entry) = self.write().accounts.get_mut(account_id) {
-            entry
-                .cooldowns
-                .retain(|own, c| !(own.is_empty() || *own == key) || c.last_failure_at >= sent_at);
+            entry.cooldowns.retain(|(own, _), c| {
+                !(own.is_empty() || *own == key) || c.last_failure_at >= sent_at
+            });
         }
         Ok(())
     }

@@ -51,7 +51,10 @@ impl Failure {
     }
 }
 
-/// Rest of an account, or of one model of an account.
+/// Rest of an account, or of one model of an account, for one reason.
+///
+/// Every reason has a rest of its own. So a server error never ends or weakens a rest that the
+/// provider asked for, and new credentials end only the rest of the old ones.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Cooldown {
     pub model: Option<String>,
@@ -147,7 +150,8 @@ impl CooldownPolicy {
         }
     }
 
-    /// The cooldown after `failure`, given the one that is stored now for the same account and model.
+    /// The cooldown after `failure`. `current` is the one that is stored now for the same account,
+    /// model, and reason.
     ///
     /// - The time that the provider gave counts exactly for the first failure. For repeated
     ///   failures, the backoff also applies.
@@ -171,14 +175,10 @@ impl CooldownPolicy {
             Some(at) => at.min(latest).max(add(now, backoff.delay(failures - 1))),
             None => add(now, backoff.delay(failures)),
         };
-        let (reason, until) = match current {
-            Some(c) if c.until > until => (c.reason, c.until),
-            _ => (failure.kind, until),
-        };
         Cooldown {
             model: failure.model.clone(),
-            reason,
-            until,
+            reason: failure.kind,
+            until: current.map_or(until, |c| c.until.max(until)),
             failures,
             last_failure_at: current.map_or(now, |c| c.last_failure_at.max(now)),
         }
@@ -238,11 +238,10 @@ mod tests {
         // The provider asks for longer than the backoff.
         let third = policy.after_failure(
             Some(&second),
-            &failure(FailureKind::QuotaExhausted, 21, Some(9_000)),
+            &failure(FailureKind::RateLimited, 21, Some(9_000)),
             at(22),
         );
         assert_eq!((third.until, third.failures), (at(9_000), 3));
-        assert_eq!(third.reason, FailureKind::QuotaExhausted);
     }
 
     #[test]
@@ -287,21 +286,10 @@ mod tests {
     #[test]
     fn a_short_failure_does_not_cut_a_long_rest() {
         let policy = CooldownPolicy::default();
-        let long = policy.after_failure(
-            None,
-            &failure(FailureKind::QuotaExhausted, 0, Some(9_000)),
-            at(1),
-        );
-        let after = policy.after_failure(
-            Some(&long),
-            &failure(FailureKind::RateLimited, 0, Some(5)),
-            at(2),
-        );
-        assert_eq!(
-            (after.until, after.reason),
-            (at(9_000), FailureKind::QuotaExhausted)
-        );
-        assert_eq!(after.last_failure_at, at(2));
+        let limited = |retry| failure(FailureKind::RateLimited, 0, Some(retry));
+        let long = policy.after_failure(None, &limited(9_000), at(1));
+        let after = policy.after_failure(Some(&long), &limited(5), at(2));
+        assert_eq!((after.until, after.last_failure_at), (at(9_000), at(2)));
     }
 
     #[test]

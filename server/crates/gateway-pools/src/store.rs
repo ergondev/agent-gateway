@@ -55,7 +55,7 @@ pub trait PoolStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError>;
 
-    /// Rests the account, or one model of it. Returns the cooldown that holds now.
+    /// Rests the account, or one model of it. Returns the cooldown for this kind of failure.
     ///
     /// Returns `None` when nothing was recorded, because the provider refused credentials that have
     /// been replaced since.

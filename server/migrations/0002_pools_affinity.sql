@@ -57,7 +57,9 @@ CREATE TABLE IF NOT EXISTS account_cooldowns (
     cooldown_until TIMESTAMPTZ NOT NULL,
     failures INTEGER NOT NULL CHECK (failures >= 1),
     last_failure_at TIMESTAMPTZ NOT NULL,
-    PRIMARY KEY (account_id, model)
+    -- Every reason has a rest of its own, so a server error never ends a rest that the provider
+    -- asked for.
+    PRIMARY KEY (account_id, model, reason)
 );
 
 CREATE TABLE IF NOT EXISTS account_quota_windows (

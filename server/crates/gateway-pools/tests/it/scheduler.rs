@@ -26,6 +26,7 @@ on_every_store!(
     a_quiet_session_is_forgotten,
     round_robin_takes_turns,
     a_pool_without_open_accounts_says_when,
+    a_server_error_does_not_end_the_limit_of_the_provider,
     tokens_count_for_the_limit_of_the_operator,
     a_login_that_has_ended_is_skipped,
 );
@@ -235,6 +236,28 @@ async fn a_pool_without_open_accounts_says_when(store: TestStore) {
         .await
         .expect("an account");
     assert_eq!(chosen.account.id, "a");
+}
+
+async fn a_server_error_does_not_end_the_limit_of_the_provider(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a"]).await;
+    let scheduler = scheduler(&store);
+    let limit = scheduler.report_failure(&limited("a", 0, 15), at(0)).await;
+    limit.expect("failure");
+    // This request was sent before the limit, and it fails for another reason.
+    let error = Failure {
+        kind: FailureKind::ServerError,
+        retry_at: None,
+        ..limited("a", 0, 0)
+    };
+    let rest = scheduler.report_failure(&error, at(14)).await;
+    let rest = rest.expect("failure").expect("a rest");
+    assert_eq!(rest.reason, FailureKind::ServerError);
+    let held = scheduler.select(&request(None), at(14)).await;
+    let held = held.expect_err("the provider has asked for a rest");
+    assert_eq!(held.retry_at(), Some(at(15)));
+    // Only the rest after the server error is left. It never closes the pool.
+    let chosen = scheduler.select(&request(None), at(15)).await;
+    assert_eq!(chosen.expect("an account").account.id, "a");
 }
 
 async fn tokens_count_for_the_limit_of_the_operator(store: TestStore) {

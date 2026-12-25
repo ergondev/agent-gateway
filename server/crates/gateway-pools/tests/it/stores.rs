@@ -22,6 +22,7 @@ on_every_store!(
     wrong_input_changes_nothing,
     every_name_can_be_stored,
     failures_rest_an_account_or_one_model,
+    every_reason_has_a_rest_of_its_own,
     a_state_has_only_what_counts_for_the_model,
     parallel_failures_are_one_incident,
     cooldowns_without_effect_are_deleted,
@@ -385,11 +386,9 @@ async fn every_name_can_be_stored(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
     use FailureKind::{QuotaExhausted, RateLimited, ServerError, Unauthorized};
     for kind in [RateLimited, QuotaExhausted, ServerError, Unauthorized] {
-        let model = Some(kind.as_str());
-        fail(&store, "a", model, kind, 1).await;
-        let cooldowns = account_for(&store, "a", model).await.cooldowns;
-        assert_eq!(cooldowns[0].reason, kind);
+        fail(&store, "a", None, kind, 1).await;
     }
+    assert_eq!(account(&store, "a").await.cooldowns.len(), 4);
 
     use WindowKind::{Daily, FiveHour, Monthly, Weekly};
     for kind in [FiveHour, Daily, Weekly, Monthly] {
@@ -454,6 +453,32 @@ async fn failures_rest_an_account_or_one_model(store: TestStore) {
     assert!(state.cooldowns.contains(&twice));
     assert_eq!(resting(&store, "a").await, ["*", "opus"]);
     assert!(resting(&store, "b").await.is_empty());
+}
+
+/// A server error says nothing about a rest that the provider asked for.
+async fn every_reason_has_a_rest_of_its_own(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let policy = CooldownPolicy::default();
+    let mut limited = failure("a", None, FailureKind::RateLimited, 0);
+    limited.retry_at = Some(at(15));
+    let recorded = store.record_failure(&limited, &policy, at(0)).await;
+    assert_eq!(recorded.expect("failure").expect("a rest").until, at(15));
+
+    let error = failure("a", None, FailureKind::ServerError, 13);
+    let recorded = store.record_failure(&error, &policy, at(14)).await;
+    let recorded = recorded.expect("failure").expect("a rest");
+    assert_eq!(
+        (recorded.reason, recorded.until, recorded.failures),
+        (FailureKind::ServerError, at(14 + 2), 1)
+    );
+    let mut rests: Vec<_> = account(&store, "a")
+        .await
+        .cooldowns
+        .into_iter()
+        .map(|c| (c.reason.as_str(), c.until))
+        .collect();
+    rests.sort();
+    assert_eq!(rests, [("rate_limited", at(15)), ("server_error", at(16))]);
 }
 
 async fn a_state_has_only_what_counts_for_the_model(store: TestStore) {

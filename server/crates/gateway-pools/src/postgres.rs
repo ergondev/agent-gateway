@@ -364,6 +364,7 @@ impl PoolStore for PostgresPoolStore {
         let what = "record_failure";
         let key = model_key(failure.model.as_deref())?;
         let id = &failure.account_id;
+        let reason = failure.kind.as_str();
         let tx = self.transaction(Purpose::Write).await?;
         let accounts = tx
             .query(
@@ -382,29 +383,31 @@ impl PoolStore for PostgresPoolStore {
         let rows = tx
             .query(
                 "SELECT * FROM account_cooldowns WHERE account_id = $1 \
-                 ORDER BY model = $2 DESC, cooldown_until LIMIT $3",
-                &[id, &key, &(FORGIVEN_BATCH + 1)],
+                 ORDER BY model = $2 AND reason = $3 DESC, cooldown_until LIMIT $4",
+                &[id, &key, &reason, &(FORGIVEN_BATCH + 1)],
             )
             .await
             .map_err(|e| e.during(what))?;
         let mut current = None;
-        let mut forgiven = Vec::<String>::new();
+        let (mut models, mut reasons) = (Vec::<String>::new(), Vec::<&str>::new());
         for row in &rows {
             // A newer version of the gateway can know more reasons. They are not for this one.
             let Ok(cooldown) = cooldown_from(row) else {
                 continue;
             };
             let model: String = get(row, "model")?;
-            if model == key {
+            if model == key && cooldown.reason == failure.kind {
                 current = Some(cooldown);
             } else if cooldown.is_forgiven(now, policy) {
-                forgiven.push(model);
+                models.push(model);
+                reasons.push(cooldown.reason.as_str());
             }
         }
-        if !forgiven.is_empty() {
+        if !models.is_empty() {
             tx.query(
-                "DELETE FROM account_cooldowns WHERE account_id = $1 AND model = ANY($2)",
-                &[id, &forgiven],
+                "DELETE FROM account_cooldowns c USING unnest($2::text[], $3::text[]) f (model, reason) \
+                 WHERE c.account_id = $1 AND c.model = f.model AND c.reason = f.reason",
+                &[id, &models, &reasons],
             )
             .await
             .map_err(|e| e.during(what))?;
@@ -415,13 +418,13 @@ impl PoolStore for PostgresPoolStore {
             "INSERT INTO account_cooldowns \
                  (account_id, model, reason, cooldown_until, failures, last_failure_at) \
              VALUES ($1, $2, $3, $4, $5, $6) \
-             ON CONFLICT (account_id, model) DO UPDATE SET reason = EXCLUDED.reason, \
+             ON CONFLICT (account_id, model, reason) DO UPDATE SET \
                  cooldown_until = EXCLUDED.cooldown_until, failures = EXCLUDED.failures, \
                  last_failure_at = EXCLUDED.last_failure_at",
             &[
                 id,
                 &key,
-                &cooldown.reason.as_str(),
+                &reason,
                 &cooldown.until,
                 &count(cooldown.failures),
                 &cooldown.last_failure_at,
@@ -446,8 +449,8 @@ impl PoolStore for PostgresPoolStore {
         self.one(
             Purpose::Write,
             "record_success",
-            "DELETE FROM account_cooldowns WHERE account_id = $1 AND model IN ( \
-                 SELECT model FROM account_cooldowns \
+            "DELETE FROM account_cooldowns WHERE (account_id, model, reason) IN ( \
+                 SELECT account_id, model, reason FROM account_cooldowns \
                  WHERE account_id = $1 AND model IN ('', $2) AND last_failure_at < $3 \
                  FOR UPDATE SKIP LOCKED)",
             &[&account_id, &key, &sent_at],
