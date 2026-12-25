@@ -80,3 +80,76 @@ tests:
             exp_annotations:
               summary: "No agent-gateway scrape targets present"
               description: "No up metric series matching job=~'.*agent-gateway.*' has been present for more than 2 minutes."
+
+  # Slow proxy requests (p95 > 30s) must fire AgentGatewayHighLatencyP95.
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.005"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.01"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.025"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.05"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.1"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.25"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="0.5"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="1"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="2.5"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="5"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="10"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="30"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="60"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="120"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="300"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="POST",route="/v1/chat/completions",le="+Inf"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: AgentGatewayHighLatencyP95
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: agent-gateway
+              route: /v1/chat/completions
+            exp_annotations:
+              summary: "High p95 request latency on route /v1/chat/completions"
+              description: "p95 latency for non-probe route /v1/chat/completions has exceeded 30 seconds for 10 minutes (threshold avoids false pages on healthy 5-10s buffered LLM responses; current: 58.5s)."
+
+  # Slow probe and metrics routes (/healthz, /readyz, /metrics) must NOT fire AgentGatewayHighLatencyP95.
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/healthz",le="30"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/healthz",le="60"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/healthz",le="+Inf"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/readyz",le="30"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/readyz",le="60"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/readyz",le="+Inf"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/metrics",le="30"}'
+        values: '0+0x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/metrics",le="60"}'
+        values: '0+10x20'
+      - series: 'agent_gateway_request_duration_seconds_bucket{method="GET",route="/metrics",le="+Inf"}'
+        values: '0+10x20'
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: AgentGatewayHighLatencyP95
+        exp_alerts: []

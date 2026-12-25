@@ -1100,3 +1100,52 @@ fn r2_metrics_name_the_provider_and_not_the_upstream() {
     assert!(text.contains("agent_gateway_stream_errors_total{provider=\"openai\"} 3"));
     assert!(!text.contains("upstream="), "{text}");
 }
+
+#[test]
+fn request_duration_histogram_emits_extended_buckets_and_inf() {
+    let registry = MetricsRegistry::new();
+    registry.record_request("POST", "/v1/chat/completions", 200, Duration::from_secs(5));
+    registry.record_request("POST", "/v1/chat/completions", 200, Duration::from_secs(45));
+    registry.record_request(
+        "POST",
+        "/v1/chat/completions",
+        200,
+        Duration::from_secs(360),
+    );
+    let drain = DrainController::new(Duration::ZERO, Duration::ZERO, 5);
+    let rendered = registry.render_prometheus(&drain);
+
+    let prefix =
+        "agent_gateway_request_duration_seconds_bucket{method=\"POST\",route=\"/v1/chat/completions\"";
+    for (le, expected) in [
+        ("0.005", 0),
+        ("0.01", 0),
+        ("0.025", 0),
+        ("0.05", 0),
+        ("0.1", 0),
+        ("0.25", 0),
+        ("0.5", 0),
+        ("1", 0),
+        ("2.5", 0),
+        ("5", 1),
+        ("10", 1),
+        ("30", 1),
+        ("60", 2),
+        ("120", 2),
+        ("300", 2),
+        ("+Inf", 3),
+    ] {
+        let line = format!("{prefix},le=\"{le}\"}} {expected}");
+        assert!(
+            rendered.lines().any(|l| l == line),
+            "missing expected bucket line: {line}\nrendered:\n{rendered}"
+        );
+    }
+
+    assert!(rendered.lines().any(|l| {
+        l == "agent_gateway_request_duration_seconds_sum{method=\"POST\",route=\"/v1/chat/completions\"} 410"
+    }));
+    assert!(rendered.lines().any(|l| {
+        l == "agent_gateway_request_duration_seconds_count{method=\"POST\",route=\"/v1/chat/completions\"} 3"
+    }));
+}

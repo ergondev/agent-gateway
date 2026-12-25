@@ -172,13 +172,13 @@ jobs:
       - name: Validate and unit-test alert rules with promtool
         env:
           PROM_VERSION: "2.53.4"
+          PROM_SHA256: "b8b497c4610d1b93208252b60c8f20f6b2e78596ae8df43397a2e805aa53d475"
         run: |
           set -euo pipefail
           archive="prometheus-${PROM_VERSION}.linux-amd64.tar.gz"
           curl -sSLf "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/${archive}" -o "${archive}"
-          curl -sSLf "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/sha256sums.txt" -o sha256sums.txt
-          grep " ${archive}$" sha256sums.txt | sha256sum -c -
+          echo "${PROM_SHA256}  ${archive}" | sha256sum -c -
           tar -xzf "${archive}" --strip-components=1 "prometheus-${PROM_VERSION}.linux-amd64/promtool"
           ./promtool check rules deploy/alerts/agent-gateway.yaml
           ./promtool test rules deploy/alerts/agent-gateway_test.yaml
-          rm -f "${archive}" sha256sums.txt promtool
+          rm -f "${archive}" promtool
