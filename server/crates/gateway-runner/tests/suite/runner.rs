@@ -899,7 +899,11 @@ async fn an_invalid_turn_is_refused() {
             "{model:?}"
         );
     }
-    for paid in ["sk-ant-api03-notreal", "sk-proj-notreal", "AIzaNotReal0000"] {
+    for paid in [
+        "sk-ant-api03-notreal",
+        "sk-proj-notreal",
+        "AIzaNotReal0000000000000000000000000000",
+    ] {
         let error = test.runner.start(turn(Engine::Claude, paid)).err();
         assert!(matches!(error, Some(StartError::Guard(_))), "{paid}");
         assert!(!error.expect("an error").to_string().contains("otreal"));
