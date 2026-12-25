@@ -1,0 +1,370 @@
+//! The scheduler of several replicas on one store.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use gateway_core::{CredentialKind, ProviderKind, Track};
+use gateway_pools::{
+    Account, AffinityStore, Binding, Failure, FailureKind, InMemoryPoolStore, Pool, PoolScheduler,
+    QuotaLimit, QuotaReading, SchedulerConfig, SealedCredentials, SelectError, SelectRequest,
+    Selection, SessionKey, SkipReason, Strategy, WindowKind,
+};
+use gateway_store::StoreError;
+
+use crate::common::{at, capture_logs, logs, oauth_pool, together, Store};
+
+on_every_store!(
+    a_session_stays_on_its_account,
+    a_session_moves_when_its_account_rests,
+    a_session_moves_at_the_reserve,
+    a_session_moves_when_its_account_failed_for_the_request,
+    replicas_agree_on_a_new_session,
+    a_quiet_session_is_forgotten,
+    round_robin_takes_turns,
+    a_pool_without_open_accounts_says_when,
+    tokens_count_for_the_limit_of_the_operator,
+    a_login_that_has_ended_is_skipped,
+);
+
+type TestStore = Arc<dyn Store>;
+
+fn scheduler(store: &TestStore) -> PoolScheduler {
+    capture_logs();
+    let config = SchedulerConfig {
+        // A slow test machine must not change the result.
+        affinity_timeout: Duration::from_secs(20),
+        ..SchedulerConfig::default()
+    };
+    PoolScheduler::new(store.clone(), store.clone(), config)
+}
+
+/// Pool `p` with accounts that need no login.
+async fn local_pool(store: &TestStore, strategy: Strategy, ids: &[&str]) {
+    let pool = Pool::new("p", ProviderKind::LocalLlm, strategy);
+    store.put_pool(&pool, at(0)).await.expect("pool");
+    for id in ids {
+        let account = Account::new(*id, "p", ProviderKind::LocalLlm, CredentialKind::Local);
+        store.put_account(&account, at(0)).await.expect("account");
+    }
+}
+
+fn request(session: Option<&str>) -> SelectRequest {
+    SelectRequest {
+        session: session.map(str::to_string),
+        ..SelectRequest::new("p", "app", Track::DirectHttp, "request")
+    }
+}
+
+async fn choose(scheduler: &PoolScheduler, session: &str, now: i64) -> Selection {
+    let chosen = scheduler.select(&request(Some(session)), at(now)).await;
+    chosen.expect("an account")
+}
+
+fn limited(id: &str, sent: i64, retry: i64) -> Failure {
+    Failure {
+        account_id: id.to_string(),
+        model: None,
+        kind: FailureKind::RateLimited,
+        retry_at: Some(at(retry)),
+        sent_at: at(sent),
+    }
+}
+
+fn weekly(used_pct: f64) -> QuotaReading {
+    QuotaReading {
+        kind: WindowKind::Weekly,
+        model: None,
+        used_pct,
+        resets_at: Some(at(86_400)),
+    }
+}
+
+async fn a_session_stays_on_its_account(store: TestStore) {
+    local_pool(&store, Strategy::LeastUsed, &["a", "b", "c"]).await;
+    let first = choose(&scheduler(&store), "session-SECRET", 0).await;
+    assert!(!first.sticky);
+    let id = &first.account.id;
+
+    // Now every other account has more quota left. That is no reason to move.
+    let report = scheduler(&store);
+    let reported = report
+        .report_usage(id, None, 0, &[weekly(80.0)], at(1))
+        .await;
+    reported.expect("usage");
+    for _ in 0..3 {
+        let again = choose(&scheduler(&store), "session-SECRET", 2).await;
+        assert_eq!((&again.account.id, again.sticky), (id, true));
+    }
+    let new = choose(&scheduler(&store), "other", 2).await;
+    assert_ne!(&new.account.id, id);
+    assert!(!logs().contains("SECRET"));
+}
+
+async fn a_session_moves_when_its_account_rests(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a", "b", "c"]).await;
+    let scheduler = scheduler(&store);
+    let first = choose(&scheduler, "s", 0).await.account.id;
+    let rest = scheduler
+        .report_failure(&limited(&first, 0, 30), at(1))
+        .await;
+    assert_eq!(rest.expect("failure").expect("a rest").until, at(30));
+
+    let second = choose(&scheduler, "s", 2).await;
+    assert_ne!(second.account.id, first);
+    assert!(!second.sticky);
+    // The first account is back, but the session stays where it is now.
+    let third = choose(&scheduler, "s", 31).await;
+    assert_eq!((third.account.id, third.sticky), (second.account.id, true));
+}
+
+async fn a_session_moves_at_the_reserve(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a", "b"]).await;
+    let mut pool = Pool::new("p", ProviderKind::LocalLlm, Strategy::Priority);
+    pool.reserve_threshold_pct = Some(90);
+    store.put_pool(&pool, at(0)).await.expect("pool");
+    let scheduler = scheduler(&store);
+    let first = choose(&scheduler, "s", 0).await.account.id;
+
+    for (used_pct, stays) in [(89.9, true), (90.0, false)] {
+        let readings = [weekly(used_pct)];
+        let reported = scheduler
+            .report_usage(&first, None, 0, &readings, at(1))
+            .await;
+        reported.expect("usage");
+        let next = choose(&scheduler, "s", 2).await.account.id;
+        assert_eq!(next == first, stays, "{used_pct} percent used");
+    }
+}
+
+async fn a_session_moves_when_its_account_failed_for_the_request(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a", "b", "c"]).await;
+    let scheduler = scheduler(&store);
+    let mut retry = request(Some("s"));
+    for _ in 0..3 {
+        let chosen = scheduler.select(&retry, at(0)).await.expect("an account");
+        assert!(retry.exclude.insert(chosen.account.id), "tried twice");
+    }
+    let Err(SelectError::NoAccount { skipped, .. }) = scheduler.select(&retry, at(0)).await else {
+        panic!("every account was tried");
+    };
+    assert!(skipped.iter().all(|s| s.reason == SkipReason::Excluded));
+    assert!(choose(&scheduler, "s", 1).await.sticky);
+}
+
+async fn replicas_agree_on_a_new_session(store: TestStore) {
+    // Round robin gives every replica another account, so only the shared binding can decide.
+    local_pool(&store, Strategy::RoundRobin, &["a", "b", "c", "d"]).await;
+    let ids = together(24, |_| {
+        let scheduler = scheduler(&store);
+        async move { choose(&scheduler, "s", 0).await.account.id }
+    })
+    .await;
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+async fn a_quiet_session_is_forgotten(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a", "b"]).await;
+    let scheduler = scheduler(&store);
+    let key = SessionKey::new("p", "app", "s");
+    let ends = |now: i64| {
+        let (store, key) = (store.clone(), key.clone());
+        async move {
+            store
+                .binding(&key, at(now))
+                .await
+                .expect("binding")
+                .expect("bound")
+        }
+    };
+    let ttl = 6 * 3600;
+    choose(&scheduler, "s", 0).await;
+    assert!(choose(&scheduler, "s", ttl / 4).await.sticky);
+    assert_eq!(
+        ends(ttl / 4).await.expires_at,
+        at(ttl),
+        "no write is needed yet"
+    );
+    assert!(choose(&scheduler, "s", ttl - 1).await.sticky);
+    assert_eq!(ends(ttl - 1).await.expires_at, at(2 * ttl - 1));
+    assert!(!choose(&scheduler, "s", 2 * ttl - 1).await.sticky);
+}
+
+async fn round_robin_takes_turns(store: TestStore) {
+    local_pool(&store, Strategy::RoundRobin, &["a", "b", "c"]).await;
+    let mut turns = String::new();
+    for _ in 0..7 {
+        let chosen = scheduler(&store).select(&request(None), at(0)).await;
+        turns += &chosen.expect("an account").account.id;
+    }
+    assert_eq!(turns, "abcabca");
+}
+
+async fn a_pool_without_open_accounts_says_when(store: TestStore) {
+    let scheduler = scheduler(&store);
+    let unknown = scheduler.select(&request(None), at(0)).await;
+    assert!(matches!(unknown, Err(SelectError::UnknownPool(p)) if p == "p"));
+
+    local_pool(&store, Strategy::Priority, &["a", "b"]).await;
+    for (id, retry) in [("a", 50), ("b", 30)] {
+        let rest = scheduler
+            .report_failure(&limited(id, 0, retry), at(1))
+            .await;
+        rest.expect("failure");
+    }
+    let full = scheduler.select(&request(Some("s")), at(2)).await;
+    let full = full.expect_err("every account rests");
+    assert_eq!(full.retry_at(), Some(at(30)));
+    let SelectError::NoAccount { pool, skipped } = full else {
+        panic!("{full:?}");
+    };
+    assert_eq!((pool.as_str(), skipped.len()), ("p", 2));
+    assert_eq!(choose(&scheduler, "s", 30).await.account.id, "b");
+
+    // A request that worked ends the rest early.
+    let done = scheduler.report_success("a", None, at(31)).await;
+    done.expect("success");
+    let mut elsewhere = request(None);
+    elsewhere.exclude.insert("b".to_string());
+    let chosen = scheduler
+        .select(&elsewhere, at(32))
+        .await
+        .expect("an account");
+    assert_eq!(chosen.account.id, "a");
+}
+
+async fn tokens_count_for_the_limit_of_the_operator(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a"]).await;
+    let limit = QuotaLimit {
+        kind: WindowKind::Daily,
+        model: None,
+        limit_tokens: Some(100),
+    };
+    store.set_limit("a", &limit).await.expect("limit");
+    let scheduler = scheduler(&store);
+    for (tokens, open) in [(99, true), (1, false)] {
+        let used = scheduler
+            .report_usage("a", Some("m"), tokens, &[], at(1))
+            .await;
+        used.expect("usage");
+        let chosen = scheduler.select(&request(None), at(2)).await;
+        assert_eq!(chosen.is_ok(), open);
+        if let Err(error) = chosen {
+            // Midnight in Bangkok, nine hours after the start.
+            assert_eq!(error.retry_at(), Some(at(9 * 3600)));
+        }
+    }
+}
+
+async fn a_login_that_has_ended_is_skipped(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    for (id, ends) in [("a", 100), ("b", 200)] {
+        let sealed = SealedCredentials {
+            kind: CredentialKind::OAuth,
+            envelope: vec![1],
+            expires_at: Some(at(ends)),
+            refresh_fingerprint: None,
+        };
+        store
+            .put_credentials(id, &sealed, at(0))
+            .await
+            .expect("login");
+    }
+    let scheduler = scheduler(&store);
+    let mut request = request(Some("s"));
+    request.track = Track::OAuthOfficialSdkCli;
+    let mut seen = BTreeMap::new();
+    for now in [0, 99, 100, 199] {
+        let chosen = scheduler
+            .select(&request, at(now))
+            .await
+            .expect("an account");
+        seen.insert(now, chosen.account.id);
+    }
+    assert_eq!((seen[&100].as_str(), seen[&199].as_str()), ("b", "b"));
+    let ended = scheduler.select(&request, at(200)).await;
+    let ended = ended.expect_err("both logins have ended");
+    assert_eq!(ended.retry_at(), None, "waiting does not help");
+
+    request.track = Track::DirectHttp;
+    let direct = scheduler.select(&request, at(0)).await;
+    let Err(SelectError::NoAccount { skipped, .. }) = direct else {
+        panic!("an OAuth login must not serve direct HTTP");
+    };
+    assert!(skipped.iter().all(|s| s.reason == SkipReason::WrongTrack));
+}
+
+/// An affinity store with a problem.
+struct Broken {
+    hangs: bool,
+    binds: AtomicU32,
+}
+
+#[async_trait]
+impl AffinityStore for Broken {
+    async fn binding(
+        &self,
+        _key: &SessionKey,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<Binding>, StoreError> {
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
+        Err(StoreError::Unavailable("down".to_string()))
+    }
+
+    async fn bind(
+        &self,
+        _key: &SessionKey,
+        _from: Option<&str>,
+        to: &Binding,
+        _now: DateTime<Utc>,
+    ) -> Result<Binding, StoreError> {
+        self.binds.fetch_add(1, Ordering::Relaxed);
+        Ok(to.clone())
+    }
+
+    async fn purge(&self, _now: DateTime<Utc>) -> Result<u64, StoreError> {
+        Ok(0)
+    }
+}
+
+#[tokio::test]
+async fn sessions_stay_without_the_affinity_store() {
+    let ids = ["a", "b", "c", "d"];
+    for hangs in [false, true] {
+        for strategy in [
+            Strategy::Priority,
+            Strategy::LeastUsed,
+            Strategy::RoundRobin,
+        ] {
+            let store: TestStore = Arc::new(InMemoryPoolStore::new());
+            local_pool(&store, strategy, &ids).await;
+            let broken = Arc::new(Broken {
+                hangs,
+                binds: AtomicU32::new(0),
+            });
+            let config = SchedulerConfig {
+                affinity_timeout: Duration::from_millis(5),
+                ..SchedulerConfig::default()
+            };
+            let scheduler = PoolScheduler::new(store.clone(), broken.clone(), config);
+            for session in ["s1", "s2", "s3", "s4", "s5"] {
+                let first = choose(&scheduler, session, 0).await.account.id;
+                // Now this account is no longer the one with the most quota left.
+                let readings = [weekly(1.0)];
+                let used = scheduler
+                    .report_usage(&first, None, 0, &readings, at(0))
+                    .await;
+                used.expect("usage");
+                let again = choose(&scheduler, session, 1).await.account.id;
+                assert_eq!(first, again, "{strategy:?}");
+            }
+            let binds = broken.binds.load(Ordering::Relaxed);
+            assert_eq!(binds, 0, "a guess must not replace the real binding");
+        }
+    }
+}
