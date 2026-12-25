@@ -1,0 +1,156 @@
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use gateway_store::StoreError;
+
+use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
+use crate::envelope::SealedCredentials;
+use crate::model::{Account, Pool, PoolState};
+use crate::quota::{QuotaLimit, QuotaReading};
+use crate::refresh_lock::{
+    BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
+};
+
+/// SQL migration of this crate. It needs the tables of `gateway_store::INITIAL_SCHEMA_SQL`.
+pub const POOLS_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_pools_affinity.sql");
+
+/// Shared state of pools and accounts.
+///
+/// The `record_*` calls and `add_tokens` do nothing for an account that no longer exists. It may
+/// have been deleted while the request ran. All other calls return [`StoreError::InvalidInput`] for
+/// an unknown pool or account.
+#[async_trait]
+pub trait PoolStore: Send + Sync {
+    /// Creates or changes a pool.
+    async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
+
+    /// Creates or changes an account. Credentials, cooldowns, and quota windows stay.
+    async fn put_account(&self, account: &Account, now: DateTime<Utc>) -> Result<(), StoreError>;
+
+    /// Deletes an account and everything that belongs to it. Returns `false` if it did not exist.
+    async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
+
+    /// The pool with all its accounts, or `None` if there is no such pool.
+    async fn pool_state(
+        &self,
+        pool: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Option<PoolState>, StoreError>;
+
+    /// Rests the account, or one model of it. Returns the cooldown that holds now.
+    ///
+    /// Returns `None` when nothing was recorded, because the provider refused credentials that have
+    /// been replaced since.
+    async fn record_failure(
+        &self,
+        failure: &Failure,
+        policy: &CooldownPolicy,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Cooldown>, StoreError>;
+
+    /// Forgets failures from before `sent_at`, when the request that succeeded was sent.
+    ///
+    /// Later failures stay. A long request that ends well says nothing about them.
+    async fn record_success(
+        &self,
+        account_id: &str,
+        model: Option<&str>,
+        sent_at: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Stores quota use that the provider reported at `read_at`. An older reading never replaces a
+    /// newer one.
+    async fn record_readings(
+        &self,
+        account_id: &str,
+        readings: &[QuotaReading],
+        read_at: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Sets or removes a token limit. Tokens that are already counted stay.
+    async fn set_limit(&self, account_id: &str, limit: &QuotaLimit) -> Result<(), StoreError>;
+
+    /// Counts tokens in every window of the account that has a limit for `model`.
+    async fn add_tokens(
+        &self,
+        account_id: &str,
+        model: Option<&str>,
+        tokens: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError>;
+
+    /// Gives the turn to the account that has waited longest. Returns `None` when other replicas
+    /// give out turns for all of them right now.
+    async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
+}
+
+/// Shared storage of sealed credentials, and the cluster-wide refresh lock.
+///
+/// Nothing here can read a token.
+#[async_trait]
+pub trait CredentialStore: Send + Sync {
+    /// Stores a new login or key. Returns its version.
+    ///
+    /// Returns [`StoreError::Conflict`] when another account has the same refresh token.
+    async fn put_credentials(
+        &self,
+        account_id: &str,
+        sealed: &SealedCredentials,
+        now: DateTime<Utc>,
+    ) -> Result<i64, StoreError>;
+
+    /// The account with its credentials. `None` if there is no such account, or it has none.
+    async fn credentials(
+        &self,
+        account_id: &str,
+    ) -> Result<Option<(Account, StoredCredentials)>, StoreError>;
+
+    /// Logins of enabled accounts that have a refresh token and end before `before`.
+    async fn expiring(
+        &self,
+        before: DateTime<Utc>,
+    ) -> Result<Vec<(Account, StoredCredentials)>, StoreError>;
+
+    /// Takes the right to refresh an account, in one atomic step.
+    async fn begin_refresh(
+        &self,
+        start: &RefreshStart,
+        now: DateTime<Utc>,
+    ) -> Result<BeginRefresh, StoreError>;
+
+    /// Stores the result of a refresh. It can be called again when the answer was lost.
+    async fn finish_refresh(
+        &self,
+        ticket: &RefreshTicket,
+        result: &RefreshResult,
+        now: DateTime<Utc>,
+    ) -> Result<FinishRefresh, StoreError>;
+}
+
+pub(crate) fn unknown_account(id: &str) -> StoreError {
+    StoreError::InvalidInput(format!("account {id:?} does not exist"))
+}
+
+pub(crate) fn shared_login() -> StoreError {
+    StoreError::Conflict("another account has the same refresh token".to_string())
+}
+
+pub(crate) fn check_tokens(tokens: i64) -> Result<(), StoreError> {
+    if tokens < 0 {
+        return Err(StoreError::InvalidInput(
+            "tokens must be 0 or more".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_kind(account: &Account, sealed: &SealedCredentials) -> Result<(), StoreError> {
+    if account.auth_class != sealed.kind {
+        return Err(StoreError::InvalidInput(format!(
+            "account {:?} signs in with {}, not with {}",
+            account.id,
+            account.auth_class.as_str(),
+            sealed.kind.as_str()
+        )));
+    }
+    Ok(())
+}
