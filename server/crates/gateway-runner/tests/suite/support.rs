@@ -3,6 +3,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use gateway_core::AppToken;
 use gateway_runner::{
@@ -13,6 +15,8 @@ use gateway_store::{AppTokenStore, InMemoryStore, UpsertAppTokenRequest};
 use serde_json::{json, Value};
 
 pub const ACCOUNT: &str = "work@example.com";
+/// A holder name of the internal runner. No app can have it.
+pub const RUNNER: &str = "runner:app";
 
 /// A clock that a test moves by hand.
 #[derive(Clone)]
@@ -50,6 +54,31 @@ pub fn login_json(engine: Engine, token: &str) -> Value {
         }
         Engine::Grok => json!({"https://auth.x.ai::client": {"key": token}}),
     }
+}
+
+/// An unsigned JWT with `claims`.
+pub fn jwt(claims: &Value) -> String {
+    let part = |value: &Value| URL_SAFE_NO_PAD.encode(value.to_string());
+    format!(
+        "{}.{}.c2lnbmF0dXJl",
+        part(&json!({"alg": "RS256"})),
+        part(claims)
+    )
+}
+
+/// A login file that names the vendor account `owner`, in the way of its engine.
+pub fn login_of(engine: Engine, token: &str, owner: &str) -> ValidatedLogin {
+    let mut file = login_json(engine, token);
+    match engine {
+        Engine::Agy => file["id_token"] = json!(jwt(&json!({"sub": owner}))),
+        Engine::Claude => file["organizationUuid"] = json!(owner),
+        Engine::Codex => {
+            let claims = json!({"https://api.openai.com/auth": {"chatgpt_account_id": owner}});
+            file["tokens"]["id_token"] = json!(jwt(&claims));
+        }
+        Engine::Grok => file["https://auth.x.ai::client"]["user_id"] = json!(owner),
+    }
+    ValidatedLogin::from_value(engine, &file).expect("valid test login")
 }
 
 pub fn login(engine: Engine, token: &str) -> ValidatedLogin {

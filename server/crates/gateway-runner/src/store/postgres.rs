@@ -1,7 +1,7 @@
 use std::str::FromStr;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use deadpool_postgres::{Client, Pool, PoolError, Transaction};
 use gateway_store::StoreError;
 use tokio::sync::oneshot;
@@ -9,8 +9,8 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::Row;
 
 use super::{
-    ClassBStore, IssueRequest, NewSession, RevokedLease, SessionEnd, SessionUsage, StoredLogin,
-    CLASS_B_SCHEMA_SQL,
+    ClassBStore, IssueRequest, NewSession, RenewRequest, RevokedLease, SessionEnd, SessionUsage,
+    StoredLogin, CLASS_B_SCHEMA_SQL,
 };
 use crate::crypto::SealedLogin;
 use crate::engine::Engine;
@@ -421,20 +421,40 @@ impl ClassBStore for PostgresClassBStore {
         row.as_ref().map(lease_from_row).transpose()
     }
 
-    async fn renew_lease(
+    async fn find_login(
         &self,
         engine: Engine,
-        lease_id: &str,
-        holder: &str,
-        ttl: Duration,
-        updated: Option<SealedLogin>,
-    ) -> Result<Lease, ClassBError> {
+        account_id: &str,
+    ) -> Result<Option<SealedLogin>, ClassBError> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                &format!(
+                    "SELECT {SEAL_COLUMNS} FROM encrypted_credentials \
+                     WHERE engine = $1 AND account_id = $2"
+                ),
+                &[&engine.as_str(), &account_id],
+            )
+            .await
+            .map_err(pg_error)?;
+        Ok(row.as_ref().map(sealed_from_row))
+    }
+
+    async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(pg_error)?;
-        let (mut lease, mut slot, now) = lock_lease(&tx, engine, lease_id).await?;
-        lease::renew(&mut lease, &mut slot, holder, ttl, now)?;
+        let (mut lease, mut slot, now) = lock_lease(&tx, request.engine, &request.lease_id).await?;
+        lease::renew(
+            &mut lease,
+            &mut slot,
+            &request.holder,
+            request.ttl,
+            request.max_lifetime,
+            now,
+        )?;
         save_lease(&tx, &lease).await?;
-        save_login(&tx, &lease, &slot, updated.as_ref()).await?;
+        save_login(&tx, &lease, &slot, request.updated.as_ref()).await?;
         tx.commit().await.map_err(pg_error)?;
         Ok(lease)
     }

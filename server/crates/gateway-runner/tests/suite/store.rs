@@ -17,7 +17,7 @@ use gateway_runner::{
 use tokio::time::{sleep, timeout};
 use tokio_postgres::NoTls;
 
-use crate::support::{keyring, login};
+use crate::support::{keyring, login, login_of, RUNNER};
 
 const ENGINE: Engine = Engine::Claude;
 const OLD: &str = "vendor-access-token-0001";
@@ -193,6 +193,8 @@ async fn check_contract(store: Arc<dyn ClassBStore>) -> u128 {
     tokio::join!(
         only_one_holder_wins(&vault, format!("race-{run}")),
         a_login_moves_with_its_lease(&vault, format!("move-{run}")),
+        nobody_swaps_the_login_of_an_account(&vault, format!("swap-{run}")),
+        a_lease_has_a_longest_lifetime(&store, format!("life-{run}")),
         an_expired_lease_gives_way(&vault, format!("late-{run}")),
         an_operator_revoke_reserves_the_login(&vault, format!("stop-{run}")),
         a_cooldown_ends(&vault, format!("rest-{run}")),
@@ -214,12 +216,14 @@ async fn issue(
     account: &str,
     ttl: Option<Duration>,
 ) -> Result<(String, Vec<u8>), ClassBError> {
-    let issued = vault.issue_lease(ENGINE, Some(account), "app", ttl).await?;
+    let issued = vault
+        .issue_lease(ENGINE, Some(account), RUNNER, ttl)
+        .await?;
     Ok((issued.lease.lease_id, issued.login.expose().to_vec()))
 }
 
 fn holder() -> Revoker {
-    Revoker::Holder("app".to_string())
+    Revoker::Holder(RUNNER.to_string())
 }
 
 fn token(token: &str) -> Vec<u8> {
@@ -253,7 +257,7 @@ async fn a_login_moves_with_its_lease(vault: &Custody, account: String) {
     assert!(lease.is_live(lease.issued_at));
 
     let longer = Some(Duration::from_secs(1800));
-    let renewed = vault.renew_lease(ENGINE, &id, "app", longer, None).await;
+    let renewed = vault.renew_lease(ENGINE, &id, RUNNER, longer, None).await;
     assert!(renewed.expect("live").expires_at > lease.expires_at);
     let stranger = vault.renew_lease(ENGINE, &id, "other", None, None).await;
     assert!(matches!(stranger, Err(ClassBError::LeaseNotFound)));
@@ -272,11 +276,71 @@ async fn a_login_moves_with_its_lease(vault: &Custody, account: String) {
     assert_eq!(second, token(NEW));
 }
 
+/// `work@example.com` keeps its own login, whatever comes back from an app or from a CLI.
+async fn nobody_swaps_the_login_of_an_account(vault: &Custody, run: String) {
+    let account = format!("work@example.com/{run}");
+    let owned = login_of(ENGINE, OLD, "work");
+    let stored = vault.enrol(&account, &owned, false).await;
+    stored.expect("the login is stored");
+    for (name, returned) in [
+        ("app", login_of(ENGINE, NEW, "thief")),
+        ("app", login_of(ENGINE, NEW, "work")),
+        ("app", login(ENGINE, NEW)),
+        (RUNNER, login_of(ENGINE, NEW, "thief")),
+        (RUNNER, login(ENGINE, NEW)),
+    ] {
+        let refused = |result: Result<(), ClassBError>| match result {
+            Err(ClassBError::LoginNotAccepted) => name == "app",
+            Err(ClassBError::AnotherAccount) => name == RUNNER,
+            _ => false,
+        };
+        let issued = vault.issue_lease(ENGINE, Some(&account), name, None).await;
+        let issued = issued.expect("free");
+        assert_eq!(issued.login.expose(), owned.expose(), "{name}");
+        let id = &issued.lease.lease_id;
+        let renewed = vault.renew_lease(ENGINE, id, name, None, Some(&returned));
+        assert!(refused(renewed.await.map(drop)), "{name}");
+        let by = Revoker::Holder(name.to_string());
+        let revoked = vault.revoke_lease(ENGINE, id, &by, Some(&returned)).await;
+        assert!(refused(revoked.map(drop)), "{name}");
+        let ended = vault.revoke_lease(ENGINE, id, &by, None).await;
+        ended.expect("the lease is still open");
+    }
+
+    let (id, _) = issue(vault, &account, None).await.expect("free");
+    let refreshed = login_of(ENGINE, NEW, "work");
+    let ended = vault
+        .revoke_lease(ENGINE, &id, &holder(), Some(&refreshed))
+        .await;
+    assert!(ended.expect("the same account").login_stored);
+    let (_, stored) = issue(vault, &account, None).await.expect("free");
+    assert_eq!(stored, refreshed.expose());
+}
+
+async fn a_lease_has_a_longest_lifetime(store: &Arc<dyn ClassBStore>, account: String) {
+    let lifetime = Duration::from_secs(1000);
+    let config = CustodyConfig {
+        default_ttl: SHORT,
+        max_ttl: lifetime,
+        max_lease_lifetime: Some(lifetime),
+        ..CustodyConfig::default()
+    };
+    let vault = Custody::new(store.clone(), keyring(&["k1"]), config).expect("valid");
+    enrol(&vault, &account, OLD).await;
+    let ttl = Some(Duration::from_secs(60));
+    let issued = vault.issue_lease(ENGINE, Some(&account), "app", ttl).await;
+    let lease = issued.expect("free").lease;
+    sleep(Duration::from_millis(20)).await;
+    let renewed = vault.renew_lease(ENGINE, &lease.lease_id, "app", Some(lifetime), None);
+    let renewed = renewed.await.expect("live");
+    assert_eq!(renewed.expires_at, lease.issued_at + lifetime);
+}
+
 async fn an_expired_lease_gives_way(vault: &Custody, account: String) {
     enrol(vault, &account, OLD).await;
     let (first, _) = issue(vault, &account, Some(SHORT)).await.expect("free");
     sleep(SHORT).await;
-    let renewed = vault.renew_lease(ENGINE, &first, "app", None, None).await;
+    let renewed = vault.renew_lease(ENGINE, &first, RUNNER, None, None).await;
     assert!(matches!(renewed, Err(ClassBError::LeaseExpired)));
 
     let (_, second) = issue(vault, &account, None).await.expect("free again");

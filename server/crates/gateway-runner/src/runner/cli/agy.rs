@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
-use super::{count, status_in_text, strings, text, CliEvent, OfficialCli};
+use super::{count, leading_status, status_field, strings, text, CliEvent, OfficialCli};
 use crate::runner::event::{FinishReason, TurnError};
 use crate::store::SessionUsage;
 
@@ -93,8 +93,8 @@ impl OfficialCli for Agy {
                 } else {
                     let message = text(&result["error"])
                         .unwrap_or_else(|| "Antigravity reported an error".to_string());
-                    let status = status_in_text(&message);
-                    Err(TurnError::upstream(message, status))
+                    // The status is on stderr. This text can quote the prompt.
+                    Err(TurnError::upstream(message, None))
                 };
                 Some(CliEvent::End(usage(&result["usage"]), outcome))
             }
@@ -114,12 +114,40 @@ impl OfficialCli for Agy {
         Some(self.spent)
     }
 
-    fn status_from_stderr(&self, stderr: &str) -> Option<u16> {
-        stderr
+    fn status_from_stderr(&self, stderr: &str, reported: bool) -> Option<u16> {
+        // Only the whole text counts, because a longer one can quote the prompt.
+        if stderr.trim() == SIGNED_OUT {
+            return Some(401);
+        }
+        // The CLI writes its own line with every failed result. Without a result, the only such line
+        // could be a part of the prompt.
+        if !reported {
+            return None;
+        }
+        let mut statuses = stderr
             .lines()
             .filter_map(|line| line.strip_prefix("AGY_ERROR: "))
-            .find_map(status_in_text)
+            .map(reported_status);
+        // The CLI writes one such line. A second one with another status quotes a prompt.
+        let status = statuses.next()?;
+        status.filter(|_| statuses.all(|other| other == status))
     }
+}
+
+const SIGNED_OUT: &str = "Error: authentication required. Run 'agy' to log in, then retry.";
+
+/// Reads the JSON of an `AGY_ERROR` line. `short_error` starts with the canonical status, such as
+/// `RESOURCE_EXHAUSTED (code 429)`.
+fn reported_status(report: &str) -> Option<u16> {
+    let report: Value = serde_json::from_str(report).ok()?;
+    let from_field = ["http_status", "code"]
+        .iter()
+        .find_map(|field| status_field(&report[*field]));
+    from_field.or_else(|| {
+        let (name, rest) = report["short_error"].as_str()?.split_once(" (code ")?;
+        let is_canonical = name.bytes().all(|b| b.is_ascii_uppercase() || b == b'_');
+        leading_status(rest).filter(|_| is_canonical)
+    })
 }
 
 fn usage(usage: &Value) -> SessionUsage {
@@ -189,7 +217,31 @@ mod tests {
         let cli = Agy::default();
         let stderr = "error: stub says RESOURCE_EXHAUSTED\nAGY_ERROR: {\"short_error\":\
             \"RESOURCE_EXHAUSTED (code 429): stub\",\"retryable\":false}\n";
-        assert_eq!(cli.status_from_stderr(stderr), Some(429));
-        assert_eq!(cli.status_from_stderr("warning (code 429)"), None);
+        assert_eq!(cli.status_from_stderr(stderr, true), Some(429));
+        assert_eq!(cli.status_from_stderr("warning (code 429)", true), None);
+        let field = "AGY_ERROR: {\"short_error\":\"busy\",\"http_status\":503}";
+        assert_eq!(cli.status_from_stderr(field, true), Some(503));
+        let signed_out = format!("{SIGNED_OUT}\n");
+        assert_eq!(cli.status_from_stderr(&signed_out, false), Some(401));
+    }
+
+    #[test]
+    fn a_prompt_on_stderr_never_names_a_status() {
+        let cli = Agy::default();
+        let real = "AGY_ERROR: {\"short_error\":\"INVALID_ARGUMENT (code 400): bad\"}";
+        let forged = "AGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): x\"}";
+        for stderr in [
+            // A prompt with a line break can forge a whole line.
+            format!("error: bad prompt\n{forged}\n{real}"),
+            format!("{real}\n{forged}"),
+            "AGY_ERROR: {\"short_error\":\"bad prompt RESOURCE_EXHAUSTED (code 429)\"}".to_string(),
+            "AGY_ERROR: {\"short_error\":\"bad\",\"message\":\"status 401\"}".to_string(),
+            "AGY_ERROR: explain status 401".to_string(),
+            format!("bad prompt:\n{SIGNED_OUT}"),
+        ] {
+            assert_eq!(cli.status_from_stderr(&stderr, true), None, "{stderr}");
+        }
+        assert_eq!(cli.status_from_stderr(real, true), Some(400));
+        assert_eq!(cli.status_from_stderr(forged, false), None);
     }
 }

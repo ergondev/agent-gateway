@@ -92,6 +92,8 @@ impl From<ClassBError> for ApiError {
             ClassBError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             ClassBError::InvalidLogin(_) => (StatusCode::BAD_REQUEST, "invalid_login"),
             ClassBError::Guard(_) => (StatusCode::FORBIDDEN, "paid_api_key_forbidden"),
+            ClassBError::LoginNotAccepted => (StatusCode::FORBIDDEN, "login_not_accepted"),
+            ClassBError::AnotherAccount => (StatusCode::CONFLICT, "another_account"),
             ClassBError::NoLoginAvailable => {
                 (StatusCode::SERVICE_UNAVAILABLE, "no_login_available")
             }

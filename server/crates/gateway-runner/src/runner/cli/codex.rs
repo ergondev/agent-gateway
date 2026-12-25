@@ -4,7 +4,7 @@ use std::time::Duration;
 use chrono::{NaiveDateTime, Utc};
 use serde_json::Value;
 
-use super::{count, home_dir, status_in_text, strings, text, CliEvent, OfficialCli};
+use super::{count, home_dir, leading_status, strings, text, CliEvent, OfficialCli};
 use crate::runner::event::{FinishReason, TurnError};
 use crate::store::SessionUsage;
 
@@ -87,9 +87,10 @@ impl OfficialCli for Codex {
             "turn.failed" => {
                 let message = text(&line["error"]["message"])
                     .unwrap_or_else(|| "Codex reported an error".to_string());
+                let status = status_at_start(&message);
                 let error = TurnError {
-                    retry_after: retry_after(&message),
-                    ..TurnError::upstream(message.clone(), status_in_text(&message))
+                    retry_after: status.and_then(|_| retry_after(&message)),
+                    ..TurnError::upstream(message, status)
                 };
                 Some(CliEvent::End(SessionUsage::default(), Err(error)))
             }
@@ -118,6 +119,24 @@ fn check_item(item: &Value) -> Option<CliEvent> {
     let kind = item["type"].as_str()?;
     let harmless = matches!(kind, "agent_message" | "error" | "reasoning" | "todo_list");
     (!harmless).then(|| CliEvent::Breach(format!("the model started a {kind} item")))
+}
+
+/// Codex puts the status only into the message. These starts are fixed texts of the CLI. A message of
+/// the vendor, which can quote the prompt, follows later or stands alone.
+fn status_at_start(message: &str) -> Option<u16> {
+    const NUMBERED: &[&str] = &["exceeded retry limit, last status: ", "unexpected status "];
+    const FIXED: &[(&str, u16)] = &[
+        ("You\u{2019}ve hit your usage limit", 429),
+        ("You've hit your usage limit", 429),
+        ("Your access token could not be refreshed", 401),
+    ];
+    let numbered = NUMBERED
+        .iter()
+        .find_map(|start| message.strip_prefix(start));
+    numbered.and_then(leading_status).or_else(|| {
+        let fixed = FIXED.iter().find(|(start, _)| message.starts_with(start));
+        fixed.map(|(_, status)| *status)
+    })
 }
 
 fn retry_after(message: &str) -> Option<Duration> {
@@ -195,6 +214,37 @@ mod tests {
             let line = json!({"type": "item.started", "item": {"type": kind}});
             let event = Codex::default().read(&line);
             assert!(matches!(event, Some(CliEvent::Breach(_))), "{kind}");
+        }
+    }
+
+    #[test]
+    fn reads_the_status_at_the_start_of_a_message() {
+        for (message, status) in [
+            (
+                "exceeded retry limit, last status: 429 Too Many Requests",
+                Some(429),
+            ),
+            (
+                "unexpected status 401 Unauthorized: explain status 429",
+                Some(401),
+            ),
+            (
+                "unexpected status 400 Bad Request: explain status 401",
+                Some(400),
+            ),
+            (
+                "You\u{2019}ve hit your usage limit. Upgrade to Pro",
+                Some(429),
+            ),
+            (
+                "Your access token could not be refreshed because you have since logged out or \
+                 signed in to another account. Please sign in again.",
+                Some(401),
+            ),
+            ("{\"detail\": \"unexpected status 401\"}", None),
+            ("unexpected status of the job: 401", None),
+        ] {
+            assert_eq!(status_at_start(message), status, "{message}");
         }
     }
 

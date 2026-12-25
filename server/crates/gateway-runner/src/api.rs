@@ -7,6 +7,9 @@
 //! | `POST /v1/class-b/{engine}/leases` | app | issues a lease with its login |
 //! | `POST /v1/class-b/{engine}/leases/{id}/renew` | holder | extends the lease |
 //! | `POST /v1/class-b/{engine}/leases/{id}/revoke` | holder | ends the lease |
+//!
+//! A `login` in the body of a renew or a revoke gets the error `login_not_accepted`, and the lease does
+//! not change. An app whose CLI refreshed the login gives it to the operator, who enrols it.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

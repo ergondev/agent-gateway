@@ -138,7 +138,15 @@ async fn a_lease_lives_from_enrolment_to_revoke() {
         let busy = api.post(&leases, &app, json!({})).await;
         assert_eq!(busy.error(), (503, "no_login_available".to_string()));
 
-        let renew = json!({"ttl_secs": 1200, "login": new});
+        // No app can replace the login, and a refused call leaves the lease as it was.
+        for call in ["renew", "revoke"] {
+            let path = format!("{leases}/{id}/{call}");
+            let answer = api.post(&path, &app, json!({"login": new})).await;
+            assert_eq!(answer.error(), (403, "login_not_accepted".to_string()));
+            assert!(!answer.text.contains("vendor-access"));
+        }
+
+        let renew = json!({"ttl_secs": 1200});
         let renewed = api.post(&format!("{leases}/{id}/renew"), &app, renew).await;
         assert_eq!(renewed.status, StatusCode::OK, "{}", renewed.text);
         assert!(!renewed.text.contains("vendor-access"));
@@ -150,7 +158,7 @@ async fn a_lease_lives_from_enrolment_to_revoke() {
         assert_eq!(revoked["lease"]["state"], "revoked");
         assert_eq!(revoked["login_stored"], false);
         let again = api.post(&leases, &app, json!({"account_id": ACCOUNT}));
-        assert_eq!(again.await.json()["login"], new);
+        assert_eq!(again.await.json()["login"], old);
     }
 }
 

@@ -4,10 +4,26 @@
 //! writes it to a private home, starts the vendor's own CLI there and streams the answer. The four
 //! CLIs are fixed in code, so no caller can add a runner that talks HTTP to a vendor.
 //!
-//! Vendor settings under `/etc` still apply to a CLI. Keep them out of the runner image. A CLI runs
-//! as the gateway's own user and outlives a gateway that is killed. The next runner on the same
-//! scratch directory ends such a CLI, but one container for both ends it at once. In a container,
-//! start the gateway under an init process, which collects the dead helpers of a CLI.
+//! Vendor settings under `/etc` still apply to a CLI. Keep them out of the runner image. A CLI
+//! outlives a gateway that is killed. The next runner on the same scratch directory ends such a CLI,
+//! but one container for both ends it at once. In a container, start the gateway under an init process,
+//! which collects the dead helpers of a CLI.
+//!
+//! # The boundary between a CLI and the gateway
+//!
+//! A CLI runs as the user of the gateway. This module gives it no tools, no inherited variable and a
+//! home of its own, and [`Runner::new`] stops other processes from reading the memory and the
+//! environment of the gateway. These measures hold as long as the CLI itself is honest. They are no
+//! sandbox. A CLI with hostile code could still read each file of that user:
+//!
+//! - the login files of the other turns that run at the same time, because mode `0700` separates users
+//!   and not processes
+//! - the master key file and every other secret file that the user of the gateway can read
+//!
+//! An operator who must also stop that needs a boundary of the operating system. Run one gateway for
+//! each trust domain, in its own container or as its own user, with its own scratch directory and only
+//! the accounts of that domain. Let the key file be readable only at the start, or take the keys from a
+//! KMS. This crate cannot start each CLI as another user, because that needs root rights in the gateway.
 
 mod cli;
 mod event;
@@ -17,6 +33,7 @@ mod process;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,32 +41,30 @@ use std::time::Duration;
 use gateway_core::{
     assert_oauth_track_allowed, redact_secrets, GuardError, OAuthGuardInput, RequestAttribution,
 };
-use tokio::fs::File;
+use tokio::fs::{self, File};
 use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
-use tokio::time::{sleep, sleep_until, timeout_at, Instant};
+use tokio::time::{sleep, sleep_until, timeout, timeout_at, Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 pub use self::event::{FinishReason, TurnError, TurnErrorCode, TurnEvent, TurnEventKind};
 
-use self::cli::{official_cli, status_in_text, CliEvent, OfficialCli};
+use self::cli::{official_cli, CliEvent, OfficialCli};
 use self::home::{PrivateHome, ScratchRoot, SESSION_PREFIX};
-use self::process::CliProcess;
+use self::process::{CliProcess, Lines, PIPE_WAIT};
 use crate::crypto::{random_id, CryptoError};
-use crate::custody::Custody;
+use crate::custody::{Custody, RUNNER_HOLDER_PREFIX};
 use crate::engine::Engine;
 use crate::error::ClassBError;
+use crate::harden::harden_process;
 use crate::lease::{EndedBy, Revoker};
-use crate::login::ValidatedLogin;
+use crate::login::{secret_strings, ValidatedLogin};
 use crate::route_class::{CooldownPolicy, RouteClass};
-use crate::secret::SecretScrubber;
+use crate::secret::{Channel, SecretScrubber};
 use crate::store::{NewSession, SessionEnd, SessionUsage};
-
-/// Start of the lease holder name of a turn. An app name cannot hold a colon, so no app can renew
-/// or end a runner lease through the lease API.
-const HOLDER_PREFIX: &str = "runner:";
 
 /// Events that wait for a slow reader before the CLI has to wait too.
 const EVENT_BUFFER: usize = 64;
@@ -101,6 +116,8 @@ pub enum RunnerError {
     GraceTooLong,
     #[error("cloud_code_endpoint {0}")]
     CloudCodeEndpoint(&'static str),
+    #[error("the gateway process cannot be protected: {0}")]
+    Harden(io::Error),
     #[error("the scratch directory cannot be used: {0}")]
     Scratch(#[from] io::Error),
 }
@@ -148,8 +165,7 @@ impl fmt::Debug for Turn {
 
 impl Turn {
     fn check(&self) -> Result<(), StartError> {
-        // A vendor error can quote the model name. Without a space, no name can pass for a status or
-        // a reset time there and rest an account.
+        // The name becomes an argument of the CLI, so it must not look like an option.
         let valid_model = (1..=MAX_MODEL_LEN).contains(&self.model.len())
             && !self.model.starts_with('-')
             && self
@@ -224,7 +240,7 @@ struct Inner {
 
 impl Runner {
     /// Takes the scratch directory for itself, and ends the CLIs and removes the logins that a crash
-    /// left there.
+    /// left there. It also calls [`harden_process`], before any CLI can start.
     pub fn new(custody: Custody, mut config: RunnerConfig) -> Result<Self, RunnerError> {
         if let Some((engine, _)) = config.binaries.iter().find(|(_, path)| path.is_relative()) {
             return Err(RunnerError::RelativeBinary(*engine));
@@ -235,6 +251,7 @@ impl Runner {
         if let Some(endpoint) = &mut config.cloud_code_endpoint {
             *endpoint = checked_endpoint(endpoint)?;
         }
+        harden_process().map_err(RunnerError::Harden)?;
         let scratch = ScratchRoot::open(&config.scratch_dir)?;
         Ok(Self(Arc::new(Inner {
             custody,
@@ -347,8 +364,8 @@ struct HeldLease {
     account_id: String,
     holder: String,
     login: ValidatedLogin,
-    /// The lease is certainly valid until then, by the local clock.
-    valid_until: Instant,
+    /// Just before the gateway asked for the lease, by the local clock.
+    asked: Instant,
 }
 
 impl Inner {
@@ -361,7 +378,7 @@ impl Inner {
         if abort.is_some_and(CancellationToken::is_cancelled) {
             return runaway().into();
         }
-        let holder = format!("{HOLDER_PREFIX}{}", turn.attribution.app_name);
+        let holder = format!("{RUNNER_HOLDER_PREFIX}{}", turn.attribution.app_name);
         let asked = Instant::now();
         let issued = self
             .custody
@@ -377,7 +394,7 @@ impl Inner {
             account_id: issued.lease.account_id,
             holder,
             login: issued.login,
-            valid_until: asked + self.custody.config().default_ttl,
+            asked,
         };
 
         let (mut outcome, refreshed) = self.run_leased(active, &lease).await;
@@ -450,8 +467,8 @@ impl Inner {
         };
         let login_path = home.path().join(cli.login_file());
         let outcome = match self.spawn(&active.turn, cli.as_ref(), &home) {
-            Ok(process) => {
-                self.supervise(active, lease, process, cli.as_mut(), &login_path)
+            Ok((process, lines)) => {
+                self.supervise(active, lease, process, lines, cli.as_mut(), &login_path)
                     .await
             }
             Err(err) => {
@@ -486,7 +503,7 @@ impl Inner {
         turn: &Turn,
         cli: &dyn OfficialCli,
         home: &PrivateHome,
-    ) -> io::Result<CliProcess> {
+    ) -> io::Result<(CliProcess, Lines)> {
         let binary = self
             .config
             .binaries
@@ -512,7 +529,8 @@ impl Inner {
         &self,
         active: &ActiveTurn,
         lease: &HeldLease,
-        mut process: CliProcess,
+        process: CliProcess,
+        mut lines: Lines,
         cli: &mut dyn OfficialCli,
         login_path: &Path,
     ) -> Outcome {
@@ -524,15 +542,38 @@ impl Inner {
         let mut output = Output {
             turn: active,
             scrubber: SecretScrubber::new(lease.login.secret_strings()),
-            thinking: false,
+            login: LoginWatch {
+                path: login_path,
+                seen: None,
+            },
             usage: SessionUsage::default(),
+            reported: SessionUsage::default(),
         };
+        let max_line_bytes = self.config.max_line_bytes;
         let ending = tokio::select! {
             error = self.stop_reason(active, lease, login_path) => Ending::Stopped(error),
-            ending = read_turn(&mut process, cli, &mut output, self.config.max_line_bytes) => ending,
+            ending = read_turn(&mut lines, cli, &mut output, max_line_bytes) => ending,
         };
         let reported = matches!(ending, Ending::Reported(_));
-        let stderr = process.stop(reported, self.config.stop_grace).await;
+        // The CLI may have counted tokens that nobody has read yet, and it can write more until it is
+        // gone. The end of its output comes only after that.
+        let stop = process.stop(reported, self.config.stop_grace);
+        let stderr = if reported {
+            stop.await
+        } else {
+            let rest = read_usage(&mut lines, cli, &mut output, max_line_bytes);
+            tokio::pin!(stop, rest);
+            tokio::select! {
+                stderr = &mut stop => {
+                    let _ = timeout(PIPE_WAIT, rest).await;
+                    stderr
+                }
+                () = &mut rest => stop.await,
+            }
+        };
+        output.offer_usage();
+        // The CLI may have refreshed its login after its last line, or while it stopped.
+        output.learn_new_secrets().await;
         let usage = output.usage;
         let mut error = match ending {
             Ending::Reported(Ok(finish_reason)) => {
@@ -543,9 +584,11 @@ impl Inner {
             }
             Ending::Reported(Err(error)) if error.status_code.is_some() => error,
             Ending::Reported(Err(error)) => {
-                TurnError::upstream(error.message, cli.status_from_stderr(&stderr))
+                TurnError::upstream(error.message, cli.status_from_stderr(&stderr, true))
             }
-            Ending::Silent(message) => TurnError::upstream(message, status_in_text(&stderr)),
+            Ending::Silent(message) => {
+                TurnError::upstream(message, cli.status_from_stderr(&stderr, false))
+            }
             Ending::Stopped(error) => error,
         };
         let clean = |text: &str| redact_secrets(&output.scrubber.scrub(text), &[]);
@@ -591,22 +634,30 @@ impl Inner {
 
     /// Returns when the lease cannot be kept.
     async fn lose_lease(&self, lease: &HeldLease, login_path: &Path) {
-        let ttl = self.custody.config().default_ttl;
-        let mut valid_until = lease.valid_until;
+        let config = self.custody.config();
+        let ttl = config.default_ttl;
+        let last = config.max_lease_lifetime.map(|max| lease.asked + max);
+        // The lease is certainly valid until then, by the local clock.
+        let valid_until = |asked: Instant| last.map_or(asked + ttl, |last| last.min(asked + ttl));
+        let mut end = valid_until(lease.asked);
         loop {
-            sleep_until(valid_until - ttl * 2 / 3).await;
             // The CLI gets its grace at most twice, and it must be gone before another holder can
             // get the login.
-            let latest = valid_until - self.config.stop_grace * 2;
+            let latest = end - self.config.stop_grace * 2;
+            if last == Some(end) {
+                sleep_until(latest).await;
+                return;
+            }
+            sleep_until(end - ttl * 2 / 3).await;
             match timeout_at(latest, self.renew(lease, login_path)).await {
-                Ok(Some(renewed)) => valid_until = renewed,
+                Ok(Some(asked)) => end = valid_until(asked),
                 Ok(None) | Err(_) => return,
             }
         }
     }
 
-    /// Renews the lease, and tries again while the store is down. Returns the new local deadline, or
-    /// `None` when the lease is gone.
+    /// Renews the lease, and tries again while the store is down. Returns when it asked, or `None`
+    /// when the lease is gone.
     ///
     /// Each renewal also saves a refreshed login, so a gateway crash cannot lose it.
     async fn renew(&self, lease: &HeldLease, login_path: &Path) -> Option<Instant> {
@@ -624,7 +675,7 @@ impl Inner {
                 )
                 .await;
             match renewal {
-                Ok(_) => return Some(asked + self.custody.config().default_ttl),
+                Ok(_) => return Some(asked),
                 Err(err) if err.is_lease_lost() => return None,
                 Err(err) => {
                     tracing::warn!(lease_id = %lease.id, error = %err, "cannot renew a lease");
@@ -678,7 +729,7 @@ impl Inner {
     /// Reads the login file and returns it when the CLI changed it.
     async fn refreshed_login(&self, lease: &HeldLease, path: &Path) -> Option<ValidatedLogin> {
         let login = self
-            .read_login(lease.engine, path)
+            .read_login(lease, path)
             .await
             .inspect_err(|err| {
                 tracing::warn!(lease_id = %lease.id, account_id = %lease.account_id, error = %err, "the CLI left no usable login file");
@@ -689,7 +740,7 @@ impl Inner {
 
     /// Accepts only a login that custody will accept too. Another one would block the renewal and
     /// the return of the lease.
-    async fn read_login(&self, engine: Engine, path: &Path) -> io::Result<ValidatedLogin> {
+    async fn read_login(&self, lease: &HeldLease, path: &Path) -> io::Result<ValidatedLogin> {
         let max_bytes = self.custody.config().max_login_bytes;
         let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         let mut raw = Vec::new();
@@ -697,10 +748,13 @@ impl Inner {
         let mut file = File::open(path).await?.take(limit.saturating_add(1));
         file.read_to_end(&mut raw).await?;
         self.custody.check_size(&raw).map_err(io::Error::other)?;
-        let login = ValidatedLogin::parse(engine, &raw).map_err(io::Error::other)?;
+        let login = ValidatedLogin::parse(lease.engine, &raw).map_err(io::Error::other)?;
         self.custody
             .check_size(login.expose())
             .map_err(io::Error::other)?;
+        if !lease.login.is_same_account(&login) {
+            return Err(io::Error::other(ClassBError::AnotherAccount));
+        }
         Ok(login)
     }
 }
@@ -715,13 +769,13 @@ enum Ending {
 }
 
 async fn read_turn(
-    process: &mut CliProcess,
+    lines: &mut Lines,
     cli: &mut dyn OfficialCli,
     output: &mut Output<'_>,
     max_line_bytes: usize,
 ) -> Ending {
     loop {
-        let line = match process.next_line(max_line_bytes).await {
+        let line = match lines.next(max_line_bytes).await {
             Ok(Some(line)) => line,
             Ok(None) => {
                 return Ending::Silent("the official CLI ended without a result".to_string())
@@ -732,10 +786,13 @@ async fn read_turn(
         let Ok(line) = serde_json::from_slice(&line) else {
             continue;
         };
+        // Before the first pause, so that a stop cannot lose the count.
+        output.count(cli.usage_so_far(&line));
+        output.learn_new_secrets().await;
         match cli.read(&line) {
             None => {}
-            Some(CliEvent::Thinking(text)) => output.send(true, &text).await,
-            Some(CliEvent::Text(text)) => output.send(false, &text).await,
+            Some(CliEvent::Thinking(text)) => output.send(Channel::Thinking, &text).await,
+            Some(CliEvent::Text(text)) => output.send(Channel::Text, &text).await,
             Some(CliEvent::Breach(reason)) => {
                 return Ending::Stopped(TurnError {
                     retryable: false,
@@ -743,17 +800,55 @@ async fn read_turn(
                 });
             }
             Some(CliEvent::End(usage, result)) => {
-                output.flush().await;
                 // A failed turn can end without counts, although it spent tokens before.
-                if usage != SessionUsage::default() {
-                    output.count(usage).await;
-                }
+                output.count(Some(usage).filter(|usage| *usage != SessionUsage::default()));
+                output.flush().await;
+                output.send_usage().await;
                 return Ending::Reported(result);
             }
         }
-        if let Some(usage) = cli.usage_so_far(&line) {
-            output.count(usage).await;
+        output.send_usage().await;
+    }
+}
+
+/// Reads the output of a turn that already ended, only for its token counts.
+async fn read_usage(
+    lines: &mut Lines,
+    cli: &mut dyn OfficialCli,
+    output: &mut Output<'_>,
+    max_line_bytes: usize,
+) {
+    while let Ok(Some(line)) = lines.next(max_line_bytes).await {
+        let Ok(line) = serde_json::from_slice(&line) else {
+            continue;
+        };
+        output.count(cli.usage_so_far(&line));
+        if let Some(CliEvent::End(usage, _)) = cli.read(&line) {
+            output.count(Some(usage).filter(|usage| *usage != SessionUsage::default()));
         }
+    }
+}
+
+/// The login file of a running CLI, which can refresh it at any time.
+struct LoginWatch<'a> {
+    path: &'a Path,
+    /// Inode, size and change time of the last version that was read whole.
+    seen: Option<(u64, u64, i64, i64)>,
+}
+
+impl LoginWatch<'_> {
+    /// Returns the tokens of the login file when it changed since the last call.
+    async fn changed(&mut self) -> Option<Vec<Zeroizing<String>>> {
+        let file = fs::metadata(self.path).await.ok()?;
+        let version = (file.ino(), file.size(), file.ctime(), file.ctime_nsec());
+        if self.seen == Some(version) {
+            return None;
+        }
+        let raw = Zeroizing::new(fs::read(self.path).await.ok()?);
+        // A file that the CLI still writes is read again at the next line.
+        let secrets = secret_strings(&raw)?;
+        self.seen = Some(version);
+        Some(secrets)
     }
 }
 
@@ -761,25 +856,45 @@ async fn read_turn(
 struct Output<'a> {
     turn: &'a ActiveTurn,
     scrubber: SecretScrubber,
-    thinking: bool,
+    login: LoginWatch<'a>,
     /// The last known tokens of the turn. They also count when the turn fails or is stopped.
     usage: SessionUsage,
+    /// The tokens of the last usage event.
+    reported: SessionUsage,
 }
 
 impl Output<'_> {
-    async fn count(&mut self, usage: SessionUsage) {
-        if usage != self.usage {
-            self.usage = usage;
+    fn count(&mut self, usage: Option<SessionUsage>) {
+        self.usage = usage.unwrap_or(self.usage);
+    }
+
+    async fn send_usage(&mut self) {
+        if self.usage != self.reported {
+            self.reported = self.usage;
+            let usage = self.usage;
             self.turn.send(TurnEventKind::Usage { usage }).await;
         }
     }
 
-    async fn send(&mut self, thinking: bool, text: &str) {
-        if thinking != self.thinking {
-            self.flush().await;
-            self.thinking = thinking;
+    /// Sends the last counts of a stopped turn, unless a slow reader left no room. The turn must end
+    /// even when nobody reads its events.
+    fn offer_usage(&mut self) {
+        if self.usage != self.reported {
+            self.reported = self.usage;
+            let usage = self.usage;
+            let event = self.turn.event(TurnEventKind::Usage { usage });
+            let _ = self.turn.events.try_send(event);
         }
-        let ready = self.scrubber.push(text);
+    }
+
+    async fn learn_new_secrets(&mut self) {
+        if let Some(secrets) = self.login.changed().await {
+            self.scrubber.add(secrets);
+        }
+    }
+
+    async fn send(&mut self, channel: Channel, text: &str) {
+        let ready = self.scrubber.push(channel, text);
         self.emit(ready).await;
     }
 
@@ -788,16 +903,14 @@ impl Output<'_> {
         self.emit(tail).await;
     }
 
-    async fn emit(&self, delta: String) {
-        if delta.is_empty() {
-            return;
+    async fn emit(&self, texts: Vec<(Channel, String)>) {
+        for (channel, delta) in texts {
+            let kind = match channel {
+                Channel::Thinking => TurnEventKind::ThinkingDelta { delta },
+                Channel::Text => TurnEventKind::TextDelta { delta },
+            };
+            self.turn.send(kind).await;
         }
-        let kind = if self.thinking {
-            TurnEventKind::ThinkingDelta { delta }
-        } else {
-            TurnEventKind::TextDelta { delta }
-        };
-        self.turn.send(kind).await;
     }
 }
 

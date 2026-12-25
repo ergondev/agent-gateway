@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 
 use super::{
-    ClassBStore, IssueRequest, NewSession, RevokedLease, SessionEnd, SessionUsage, StoredLogin,
+    ClassBStore, IssueRequest, NewSession, RenewRequest, RevokedLease, SessionEnd, SessionUsage,
+    StoredLogin,
 };
 use crate::crypto::SealedLogin;
 use crate::engine::Engine;
@@ -186,19 +187,27 @@ impl ClassBStore for InMemoryClassBStore {
         Ok(lease.filter(|lease| lease.engine == engine).cloned())
     }
 
-    async fn renew_lease(
+    async fn find_login(
         &self,
         engine: Engine,
-        lease_id: &str,
-        holder: &str,
-        ttl: Duration,
-        updated: Option<SealedLogin>,
-    ) -> Result<Lease, ClassBError> {
+        account_id: &str,
+    ) -> Result<Option<SealedLogin>, ClassBError> {
+        Ok(self.sealed_login(engine, account_id))
+    }
+
+    async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError> {
         let now = self.now();
         let mut inner = self.lock();
-        let (lease, row) = lease_and_login(&mut inner, engine, lease_id)?;
-        lease::renew(lease, &mut row.slot, holder, ttl, now)?;
-        if let Some(sealed) = updated {
+        let (lease, row) = lease_and_login(&mut inner, request.engine, &request.lease_id)?;
+        lease::renew(
+            lease,
+            &mut row.slot,
+            &request.holder,
+            request.ttl,
+            request.max_lifetime,
+            now,
+        )?;
+        if let Some(sealed) = request.updated {
             row.sealed = sealed;
         }
         Ok(lease.clone())

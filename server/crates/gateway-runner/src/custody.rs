@@ -1,4 +1,9 @@
 //! Encrypted custody of OAuth logins and the leases that hand them out.
+//!
+//! Only two callers can change a stored login: the operator, who enrols it, and the internal runner,
+//! which saw the official CLI refresh it. An app that leases a login can never replace it. No login
+//! format can prove which account its refresh token belongs to, so an app could put the login of
+//! another account into the pool. The operator enrols a login that an app had to refresh.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -14,16 +19,24 @@ use crate::lease::{Lease, Revoker};
 use crate::login::{guard_json, ValidatedLogin};
 use crate::route_class::CooldownOrder;
 use crate::store::{
-    ClassBStore, IssueRequest, NewSession, RevokedLease, SessionEnd, SessionUsage, StoredLogin,
+    ClassBStore, IssueRequest, NewSession, RenewRequest, RevokedLease, SessionEnd, SessionUsage,
+    StoredLogin,
 };
 
 const MAX_ACCOUNT_ID_LEN: usize = 128;
+
+/// Start of the lease holder name of a runner turn. An app name cannot hold a colon, so no app can
+/// renew or end a runner lease, or return a login as the runner, through the lease API.
+pub(crate) const RUNNER_HOLDER_PREFIX: &str = "runner:";
 
 /// Lease lengths, the login size limit and the patience with the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CustodyConfig {
     pub default_ttl: Duration,
     pub max_ttl: Duration,
+    /// The longest time that renewals can keep one lease alive, counted from its issue. `None` means
+    /// that the operator set no limit. A runner turn that needs more time is stopped.
+    pub max_lease_lifetime: Option<Duration>,
     pub max_login_bytes: usize,
     /// A store call that takes longer counts as an outage. A database that hangs therefore cannot
     /// hold a request, or a CLI past the end of its lease.
@@ -35,6 +48,7 @@ impl Default for CustodyConfig {
         Self {
             default_ttl: Duration::from_secs(15 * 60),
             max_ttl: Duration::from_secs(60 * 60),
+            max_lease_lifetime: None,
             max_login_bytes: 256 * 1024,
             store_timeout: Duration::from_secs(10),
         }
@@ -66,6 +80,13 @@ impl Custody {
             return Err(ClassBError::InvalidRequest(
                 "default_ttl must be positive and at most max_ttl".to_string(),
             ));
+        }
+        if let Some(lifetime) = config.max_lease_lifetime {
+            if lifetime < config.max_ttl || chrono::Duration::from_std(lifetime).is_err() {
+                return Err(ClassBError::InvalidRequest(
+                    "max_lease_lifetime must be at least max_ttl".to_string(),
+                ));
+            }
         }
         if config.store_timeout.is_zero() {
             return Err(ClassBError::InvalidRequest(
@@ -146,7 +167,8 @@ impl Custody {
         }
     }
 
-    /// Extends a live lease of `holder` and stores its refreshed login, if any.
+    /// Extends a live lease of `holder` and stores its refreshed login, if any. Only the internal
+    /// runner may send a login.
     pub async fn renew_lease(
         &self,
         engine: Engine,
@@ -156,14 +178,21 @@ impl Custody {
         updated: Option<&ValidatedLogin>,
     ) -> Result<Lease, ClassBError> {
         let ttl = self.ttl(ttl)?;
-        let sealed = self.seal_update(engine, lease_id, updated).await?;
-        let renewal = self
-            .store
-            .renew_lease(engine, lease_id, holder, ttl, sealed);
+        let updated = self.seal_update(engine, lease_id, holder, updated).await?;
+        let lifetime = self.config.max_lease_lifetime;
+        let renewal = self.store.renew_lease(RenewRequest {
+            engine,
+            lease_id: lease_id.to_string(),
+            holder: holder.to_string(),
+            ttl,
+            max_lifetime: lifetime.and_then(|limit| chrono::Duration::from_std(limit).ok()),
+            updated,
+        });
         self.bounded(renewal).await
     }
 
-    /// Ends a lease. Its holder may hand a refreshed login back with this call.
+    /// Ends a lease. The internal runner may hand a refreshed login back with this call. A login from
+    /// an app is an error, and the lease then stays open. A login from an operator is ignored.
     pub async fn revoke_lease(
         &self,
         engine: Engine,
@@ -171,7 +200,10 @@ impl Custody {
         revoker: &Revoker,
         updated: Option<&ValidatedLogin>,
     ) -> Result<RevokedLease, ClassBError> {
-        let sealed = self.seal_update(engine, lease_id, updated).await?;
+        let sealed = match revoker {
+            Revoker::Holder(holder) => self.seal_update(engine, lease_id, holder, updated).await?,
+            Revoker::Operator => None,
+        };
         let revocation = self.store.revoke_lease(engine, lease_id, revoker, sealed);
         let revoked = self.bounded(revocation).await?;
         tracing::info!(%engine, account_id = %revoked.lease.account_id, lease_id, login_stored = revoked.login_stored, "Class B lease ended");
@@ -256,11 +288,13 @@ impl Custody {
         ValidatedLogin::parse(lease.engine, plaintext.expose())
     }
 
-    /// The seal binds the account, which only the lease row knows.
+    /// Checks the source and the vendor account of a returned login, and seals it. The seal binds the
+    /// account, which only the lease row knows.
     async fn seal_update(
         &self,
         engine: Engine,
         lease_id: &str,
+        holder: &str,
         updated: Option<&ValidatedLogin>,
     ) -> Result<Option<SealedLogin>, ClassBError> {
         let Some(login) = updated else {
@@ -272,7 +306,20 @@ impl Custody {
         let lease = self
             .bounded(self.store.find_lease(engine, lease_id))
             .await?
+            .filter(|lease| lease.holder == holder)
             .ok_or(ClassBError::LeaseNotFound)?;
+        if !holder.starts_with(RUNNER_HOLDER_PREFIX) {
+            tracing::warn!(%engine, account_id = %lease.account_id, lease_id, holder, "an app tried to replace a Class B login");
+            return Err(ClassBError::LoginNotAccepted);
+        }
+        let stored = self
+            .bounded(self.store.find_login(engine, &lease.account_id))
+            .await?
+            .ok_or(ClassBError::LeaseNotFound)?;
+        if !self.open(&lease, &stored)?.is_same_account(login) {
+            tracing::error!(%engine, account_id = %lease.account_id, lease_id, "a returned Class B login names another vendor account");
+            return Err(ClassBError::AnotherAccount);
+        }
         self.seal(&lease.account_id, login).map(Some)
     }
 }

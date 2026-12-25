@@ -21,8 +21,8 @@ use super::home::PrivateHome;
 /// How much of the end of stderr is kept for an error message.
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 
-/// How long stderr may stay open after every process of the CLI is dead.
-const STDERR_WAIT: Duration = Duration::from_millis(500);
+/// How long a pipe may stay open after every process of the CLI is dead.
+pub(super) const PIPE_WAIT: Duration = Duration::from_millis(500);
 
 /// A killed process needs a moment to disappear.
 const SWEEP_ROUNDS: u32 = 100;
@@ -32,8 +32,32 @@ pub(super) struct CliProcess {
     child: Child,
     group: Pid,
     home: PathBuf,
-    stdout: BufReader<ChildStdout>,
     stderr: JoinHandle<Vec<u8>>,
+}
+
+/// The output of a CLI, line by line.
+pub(super) struct Lines {
+    stdout: BufReader<ChildStdout>,
+    /// The start of a line that has not ended yet.
+    line: Vec<u8>,
+}
+
+impl Lines {
+    /// Reads one line of output, or `None` at the end. A caller can drop this future at any time, and
+    /// the next call goes on with the same line.
+    pub async fn next(&mut self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
+        let left = max_bytes.saturating_sub(self.line.len());
+        let limit = u64::try_from(left).unwrap_or(u64::MAX);
+        (&mut self.stdout)
+            .take(limit)
+            .read_until(b'\n', &mut self.line)
+            .await?;
+        if self.line.len() >= max_bytes && !self.line.ends_with(b"\n") {
+            return Err(io::Error::other("the CLI sent a line that is too long"));
+        }
+        let line = std::mem::take(&mut self.line);
+        Ok((!line.is_empty()).then_some(line))
+    }
 }
 
 impl CliProcess {
@@ -44,7 +68,7 @@ impl CliProcess {
         env: Vec<(&'static str, OsString)>,
         home: &PrivateHome,
         input: Vec<u8>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, Lines)> {
         let mut child = Command::new(binary)
             .args(args)
             .env_clear()
@@ -67,27 +91,17 @@ impl CliProcess {
         tokio::spawn(async move {
             let _ = stdin.write_all(&input).await;
         });
-        Ok(Self {
+        let process = Self {
             child,
             group,
             home: home.path().to_path_buf(),
-            stdout: BufReader::new(stdout),
             stderr: tokio::spawn(read_tail(stderr)),
-        })
-    }
-
-    /// Reads one line of output, or `None` at the end.
-    pub async fn next_line(&mut self, max_bytes: usize) -> io::Result<Option<Vec<u8>>> {
-        let mut line = Vec::new();
-        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-        let len = (&mut self.stdout)
-            .take(limit)
-            .read_until(b'\n', &mut line)
-            .await?;
-        if len == max_bytes && !line.ends_with(b"\n") {
-            return Err(io::Error::other("the CLI sent a line that is too long"));
-        }
-        Ok((len > 0).then_some(line))
+        };
+        let lines = Lines {
+            stdout: BufReader::new(stdout),
+            line: Vec::new(),
+        };
+        Ok((process, lines))
     }
 
     /// Ends every process of the CLI and returns the last lines of stderr.
@@ -105,7 +119,7 @@ impl CliProcess {
         let _ = self.child.wait().await;
         let home = self.home.clone();
         let _ = spawn_blocking(move || kill_by_home(&home)).await;
-        let tail = match timeout(STDERR_WAIT, &mut self.stderr).await {
+        let tail = match timeout(PIPE_WAIT, &mut self.stderr).await {
             Ok(Ok(tail)) => tail,
             _ => Vec::new(),
         };

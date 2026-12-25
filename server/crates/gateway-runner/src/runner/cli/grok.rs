@@ -2,9 +2,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use super::{
-    check_no_tools, count, home_dir, status_in_text, strings, text, CliEvent, OfficialCli,
-};
+use super::{check_no_tools, count, home_dir, status_field, strings, text, CliEvent, OfficialCli};
 use crate::runner::event::{FinishReason, TurnError};
 use crate::store::SessionUsage;
 
@@ -80,7 +78,8 @@ impl OfficialCli for Grok {
             "error" => {
                 let message =
                     text(&line["message"]).unwrap_or_else(|| "Grok reported an error".to_string());
-                let status = status_in_text(&message);
+                let status =
+                    status_field(&line["http_status"]).or_else(|| status_in_payload(&message));
                 let error = TurnError::upstream(message, status);
                 Some(CliEvent::End(usage(&line["usage"]), Err(error)))
             }
@@ -98,6 +97,14 @@ impl OfficialCli for Grok {
             .combine(usage(&line["usage"]), u64::saturating_add);
         Some(self.spent)
     }
+}
+
+/// Grok appends the error of its backend as one JSON object. A prompt inside that object is only a
+/// string of it, and a prompt anywhere else breaks this form.
+fn status_in_payload(message: &str) -> Option<u16> {
+    let payload = message.strip_prefix("Internal error: ").unwrap_or(message);
+    let payload: Value = serde_json::from_str(payload).ok()?;
+    status_field(&payload["http_status"])
 }
 
 /// Grok documents that an unknown stop reason is not a success.
@@ -193,10 +200,16 @@ mod tests {
             let line = json!({"type": "end", "stopReason": reason});
             assert!(matches!(cli.read(&line), Some(CliEvent::End(_, Err(_)))));
         }
-        let line = json!({"type": "error", "message": "{\n  \"http_status\": 401\n}"});
-        let Some(CliEvent::End(_, Err(error))) = cli.read(&line) else {
-            panic!("the turn failed");
-        };
-        assert_eq!(error.code, TurnErrorCode::AuthFailed);
+        for line in [
+            json!({"type": "error", "message": "{\n  \"http_status\": 401\n}"}),
+            json!({"type": "error", "message":
+                "Internal error: {\n  \"message\": \"Unauthorized\",\n  \"http_status\": 401\n}"}),
+            json!({"type": "error", "message": "explain status 429", "http_status": 401}),
+        ] {
+            let Some(CliEvent::End(_, Err(error))) = cli.read(&line) else {
+                panic!("the turn failed");
+            };
+            assert_eq!(error.code, TurnErrorCode::AuthFailed, "{line}");
+        }
     }
 }

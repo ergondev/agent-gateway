@@ -20,7 +20,7 @@ gateway-core = { path = "../gateway-core" }
 gateway-store = { path = "../gateway-store" }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-nix = { workspace = true, features = ["fs", "user"] }
+nix = { workspace = true, features = ["fs", "process", "user"] }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true

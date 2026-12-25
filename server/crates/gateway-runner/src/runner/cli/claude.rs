@@ -4,9 +4,7 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::Value;
 
-use super::{
-    check_no_tools, count, home_dir, status_in_text, strings, text, CliEvent, OfficialCli,
-};
+use super::{check_no_tools, count, home_dir, status_field, strings, text, CliEvent, OfficialCli};
 use crate::runner::event::{FinishReason, TurnError};
 use crate::store::SessionUsage;
 
@@ -15,6 +13,8 @@ use crate::store::SessionUsage;
 pub(super) struct Claude {
     tools_checked: bool,
     limit_resets_at: Option<i64>,
+    /// The status that the error kind of an answer stands for.
+    failed_with: Option<u16>,
     /// Tokens of the responses before the current one.
     earlier: SessionUsage,
     response: SessionUsage,
@@ -71,6 +71,14 @@ impl OfficialCli for Claude {
                 if info["status"] == "rejected" {
                     self.limit_resets_at = info["resetsAt"].as_i64();
                 }
+                None
+            }
+            "assistant" => {
+                self.failed_with = match line["error"].as_str() {
+                    Some("authentication_failed") => Some(401),
+                    Some("rate_limit") => Some(429),
+                    _ => None,
+                };
                 None
             }
             "stream_event" => self.read_delta(&line["event"]),
@@ -143,10 +151,7 @@ impl Claude {
         let message = text(&result["result"])
             .or_else(|| text(&result["subtype"]))
             .unwrap_or_else(|| "Claude Code reported an error".to_string());
-        let status = result["api_error_status"]
-            .as_u64()
-            .and_then(|status| u16::try_from(status).ok())
-            .or_else(|| status_in_text(&message));
+        let status = status_field(&result["api_error_status"]).or(self.failed_with);
         let retry_after = self
             .limit_resets_at
             .and_then(|at| u64::try_from(at - Utc::now().timestamp()).ok())
@@ -269,6 +274,31 @@ mod tests {
             "result": "/cost isn't available in this environment."});
         let event = Claude::default().read(&intercepted);
         assert!(matches!(event, Some(CliEvent::End(_, Err(_)))));
+    }
+
+    #[test]
+    fn reads_the_status_of_a_failure_from_its_fields() {
+        let result = json!({"type": "result", "is_error": true, "result": "status 429"});
+        for (kind, status) in [
+            (json!("authentication_failed"), Some(401)),
+            (json!("rate_limit"), Some(429)),
+            (json!("invalid_request"), None),
+            (Value::Null, None),
+        ] {
+            let mut cli = Claude::default();
+            cli.read(&json!({"type": "assistant", "error": kind}));
+            let Some(CliEvent::End(_, Err(error))) = cli.read(&result) else {
+                panic!("the turn failed");
+            };
+            assert_eq!(error.status_code, status, "{kind}");
+            // The field of the result counts more.
+            let mut exact = result.clone();
+            exact["api_error_status"] = json!(400);
+            let Some(CliEvent::End(_, Err(error))) = cli.read(&exact) else {
+                panic!("the turn failed");
+            };
+            assert_eq!(error.status_code, Some(400), "{kind}");
+        }
     }
 
     #[test]

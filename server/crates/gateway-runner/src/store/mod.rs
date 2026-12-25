@@ -38,6 +38,19 @@ pub struct IssueRequest {
     pub ttl: Duration,
 }
 
+/// Request to extend one lease.
+#[derive(Debug, Clone)]
+pub struct RenewRequest {
+    pub engine: Engine,
+    pub lease_id: String,
+    pub holder: String,
+    pub ttl: Duration,
+    /// The longest time from the issue of the lease to its last expiry.
+    pub max_lifetime: Option<Duration>,
+    /// Replaces the stored login. Custody has already checked its source and its account.
+    pub updated: Option<SealedLogin>,
+}
+
 /// Outcome of ending a lease.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevokedLease {
@@ -131,15 +144,15 @@ pub trait ClassBStore: Send + Sync {
         lease_id: &str,
     ) -> Result<Option<Lease>, ClassBError>;
 
-    /// Extends a live lease and saves the holder's updated login, if any.
-    async fn renew_lease(
+    /// Reads the login of one account, still encrypted.
+    async fn find_login(
         &self,
         engine: Engine,
-        lease_id: &str,
-        holder: &str,
-        ttl: Duration,
-        updated: Option<SealedLogin>,
-    ) -> Result<Lease, ClassBError>;
+        account_id: &str,
+    ) -> Result<Option<SealedLogin>, ClassBError>;
+
+    /// Extends a live lease and saves the holder's updated login, if any.
+    async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError>;
 
     /// Ends a lease and saves the holder's updated login when the rules allow it.
     async fn revoke_lease(

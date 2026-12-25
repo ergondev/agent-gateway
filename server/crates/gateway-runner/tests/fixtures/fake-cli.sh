@@ -23,6 +23,8 @@ printf '%s\n' "$@" >"$reports/args"
 cat >"$reports/stdin"
 cp "$login" "$reports/login"
 stat -c %a "$login" "$HOME" >"$reports/modes"
+# The parent is the gateway. Its environment can hold the master keys.
+if cat "/proc/$PPID/environ" >/dev/null 2>&1; then echo open; else echo closed; fi >"$reports/parent"
 
 begin() {
     case $engine in
@@ -46,6 +48,29 @@ say() {
     codex) echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"$1\"}}" ;;
     grok) echo "{\"type\":\"text\",\"data\":\"$1\"}" ;;
     esac
+}
+
+think() {
+    case $engine in
+    claude) echo "{\"type\":\"stream_event\",\"event\":{\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"$1\"}}}" ;;
+    codex) echo "{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"$1\"}}" ;;
+    grok) echo "{\"type\":\"thought\",\"data\":\"$1\"}" ;;
+    esac
+}
+
+# Fails with an error text that quotes the prompt, and with no status of its own.
+refuse() {
+    case $engine in
+    agy)
+        echo "error: $1" >&2
+        echo "AGY_ERROR: {\"short_error\":\"$1\"}" >&2
+        echo "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"error\":\"$1\"}}"
+        ;;
+    claude) echo "{\"type\":\"result\",\"is_error\":true,\"api_error_status\":400,\"result\":\"$1\"}" ;;
+    codex) echo "{\"type\":\"turn.failed\",\"error\":{\"message\":\"$1\"}}" ;;
+    grok) echo "{\"type\":\"error\",\"message\":\"$1\"}" ;;
+    esac
+    exit 1
 }
 
 usage='{"input_tokens":3,"output_tokens":2}'
@@ -106,6 +131,27 @@ leak)
     say "-${token##*-}."
     finish
     ;;
+leak-refreshed)
+    say Hello
+    replace_token vendor-access-token-0002
+    say "It is vendor-access-token-0002, not $token."
+    finish
+    ;;
+crash-refreshed)
+    replace_token vendor-access-token-0002
+    echo "{\"type\":\"result\",\"is_error\":true,\"result\":\"bad vendor-access-token-0002\"}"
+    ;;
+leak-over-channels)
+    think "It is ${token%-*}"
+    say "-${token##*-}."
+    finish
+    ;;
+swap-account)
+    sed -i 's/"work"/"thief"/' "$login"
+    replace_token vendor-access-token-0002
+    say Hello && finish
+    ;;
+quote-prompt) refuse 'invalid prompt: explain status 401 and status: 429 (code 429)' ;;
 limit)
     spend
     if [ "$engine" = agy ]; then
@@ -139,6 +185,14 @@ long-line)
 hang) start_child && wait ;;
 ignore-stop)
     trap '' TERM
+    start_child && wait
+    ;;
+spend-when-stopped)
+    # The counts come only after the stop signal, and one line has no end yet when it arrives.
+    trap 'printf "%s\n" "$rest"; exit 0' TERM
+    line=$(spend)
+    rest=${line#?????}
+    printf '%s' "${line%"$rest"}"
     start_child && wait
     ;;
 spend-and-hang) spend && start_child && wait ;;

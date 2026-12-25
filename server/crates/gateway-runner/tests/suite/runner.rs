@@ -7,23 +7,23 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_core::RequestAttribution;
 use gateway_runner::{
     ClassBError, ClassBStore, CooldownOrder, Custody, CustodyConfig, Engine, FinishReason,
-    InMemoryClassBStore, IssueRequest, Lease, NewSession, RevokedLease, Revoker, Runner,
-    RunnerConfig, RunnerError, SealedLogin, SessionEnd, SessionUsage, StartError, StoredLogin,
-    Turn, TurnError, TurnErrorCode, TurnEventKind, TurnHandle,
+    InMemoryClassBStore, IssueRequest, Lease, NewSession, RenewRequest, RevokedLease, Revoker,
+    Runner, RunnerConfig, RunnerError, SealedLogin, SessionEnd, SessionUsage, StartError,
+    StoredLogin, Turn, TurnError, TurnErrorCode, TurnEventKind, TurnHandle,
 };
 use gateway_store::StoreError;
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 
 use crate::spec::assert_stream_event;
-use crate::support::{keyring, login, Vault, ACCOUNT};
+use crate::support::{keyring, login, login_of, Vault, ACCOUNT};
 
 const TOKEN: &str = "vendor-access-token-0001";
 /// The token that the stand-in writes when it refreshes its login.
@@ -216,7 +216,13 @@ async fn every_official_cli_runs_a_turn_in_a_private_home() {
 
         let report = |name: &str| fs::read_to_string(test.scratch.0.join(name)).expect("a report");
         assert_eq!(report("login").as_bytes(), login(engine, TOKEN).expose());
-        assert_eq!(report("modes"), "600\n700\n");
+        // A directory below a set-group-ID directory has that bit too. Only the access bits count.
+        let modes = report("modes");
+        let access = modes.lines().map(|mode| {
+            let mode = u32::from_str_radix(mode, 8).expect("an octal mode");
+            mode & 0o777
+        });
+        assert_eq!(access.collect::<Vec<_>>(), [0o600, 0o700], "{modes}");
         assert!(report("stdin").contains("answer"));
         // Every user of the host can read the arguments of a process.
         let args = report("args");
@@ -359,6 +365,76 @@ async fn the_login_never_shows_in_the_output_or_an_error() {
 }
 
 #[tokio::test]
+async fn a_login_that_was_refreshed_in_the_turn_never_shows_either() {
+    let test = Fixture::new("leak-refreshed").await;
+    for engine in Engine::ALL {
+        test.vault.enrol(engine, ACCOUNT, TOKEN).await;
+        let events = test.run(engine, "leak-refreshed").await;
+        let text = text_of(&events).replace("\n\n", "");
+        let expected = "HelloIt is [REDACTED], not [REDACTED].";
+        assert_eq!(text, expected, "{engine}");
+    }
+    test.vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
+    let error = error_of(test.run(Engine::Claude, "crash-refreshed").await);
+    assert_eq!(error.message, "bad [REDACTED]");
+}
+
+#[tokio::test]
+async fn a_login_split_over_thinking_and_text_never_shows() {
+    let test = Fixture::new("leak-channels").await;
+    for engine in [Engine::Claude, Engine::Codex, Engine::Grok] {
+        let events = test.run(engine, "leak-over-channels").await;
+        let shown: String = events
+            .iter()
+            .filter_map(|event| match event {
+                TurnEventKind::ThinkingDelta { delta } | TurnEventKind::TextDelta { delta } => {
+                    Some(delta.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, "Hm.It is [REDACTED].", "{engine}");
+        assert_eq!(text_of(&events), ".", "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn a_cli_cannot_put_another_vendor_account_into_custody() {
+    let test = Fixture::new("swap-account").await;
+    let owned = login_of(Engine::Claude, TOKEN, "work");
+    let enrolled = test.vault.custody.enrol(ACCOUNT, &owned, false).await;
+    enrolled.expect("the login is stored");
+    let events = test.run(Engine::Claude, "swap-account").await;
+    assert_eq!(text_of(&events), "Hello");
+    // The lease ended, and the account still has its own login.
+    let next = test.vault.issue(Engine::Claude, "probe").await;
+    assert_eq!(next.login.expose(), owned.expose());
+}
+
+#[tokio::test]
+async fn a_prompt_that_an_error_quotes_never_rests_an_account() {
+    let test = Fixture::new("quote-prompt").await;
+    for engine in Engine::ALL {
+        let error = error_of(test.run(engine, "quote-prompt").await);
+        assert!(error.message.contains("status 401"), "{engine}: {error:?}");
+        let status = (engine == Engine::Claude).then_some(400);
+        assert_eq!(error.status_code, status, "{engine}");
+        assert!(test.vault.can_lease(engine, ACCOUNT).await, "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn a_cli_cannot_read_the_environment_of_the_gateway() {
+    let test = Fixture::new("peek").await;
+    test.run(Engine::Claude, "ok").await;
+    assert_eq!(nix::sys::prctl::get_dumpable(), Ok(false));
+    // The kernel lets root read every process.
+    if !nix::unistd::geteuid().is_root() {
+        assert_eq!(test.scratch.report("parent").await, "closed\n");
+    }
+}
+
+#[tokio::test]
 async fn a_rate_limit_rests_the_account_until_its_reset() {
     for (engine, rest_secs) in [(Engine::Claude, 3600), (Engine::Agy, 30)] {
         let test = Fixture::new(&format!("limit-{engine}")).await;
@@ -446,6 +522,22 @@ async fn a_stopped_turn_still_reports_the_tokens_that_it_spent() {
     for engine in [Engine::Agy, Engine::Claude, Engine::Grok] {
         let test = Fixture::new(&format!("spent-{engine}")).await;
         let mut handle = test.start(engine, "spend-and-hang");
+        let session = handle.session_id().to_string();
+        test.scratch.report("child").await;
+        handle.cancel_token().cancel();
+        let events = rest(&mut handle).await;
+        let usage = TurnEventKind::Usage { usage: SPENT };
+        assert!(events.contains(&usage), "{engine}: {events:?}");
+        let recorded = test.vault.store.finished_session(&session);
+        assert_eq!(recorded, Some((SessionEnd::Cancelled, SPENT)), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn a_stopped_turn_counts_the_tokens_that_nobody_had_read_yet() {
+    for engine in [Engine::Agy, Engine::Claude, Engine::Grok] {
+        let test = Fixture::new(&format!("late-{engine}")).await;
+        let mut handle = test.start(engine, "spend-when-stopped");
         let session = handle.session_id().to_string();
         test.scratch.report("child").await;
         handle.cancel_token().cancel();
@@ -547,6 +639,26 @@ async fn a_lost_lease_stops_the_cli() {
     test.scratch.wait_until_child_is_dead().await;
     // The late return of the old login did not overwrite the new one.
     assert!(test.stored_token_is(Engine::Claude, NEW_TOKEN).await);
+}
+
+#[tokio::test]
+async fn a_turn_stops_before_the_longest_lifetime_of_its_lease() {
+    let lifetime = Duration::from_secs(4);
+    let config = CustodyConfig {
+        default_ttl: Duration::from_secs(3),
+        max_ttl: Duration::from_secs(3),
+        max_lease_lifetime: Some(lifetime),
+        ..CustodyConfig::default()
+    };
+    let test = Fixture::with("lifetime", config, PATIENCE).await;
+    let started = Instant::now();
+    let mut handle = test.start(Engine::Claude, "hang");
+    test.scratch.wait_until_child_is_dead().await;
+    // Renewed once, so it outlived the first expiry, but not the last one.
+    let took = started.elapsed();
+    assert!(took > config.default_ttl && took < lifetime, "{took:?}");
+    let error = error_of(rest(&mut handle).await);
+    assert_eq!(error.code, TurnErrorCode::ProviderUnavailable);
 }
 
 #[tokio::test]
@@ -654,16 +766,16 @@ impl ClassBStore for Outage {
         self.up().await?.find_lease(engine, id).await
     }
 
-    async fn renew_lease(
+    async fn find_login(
         &self,
         engine: Engine,
-        id: &str,
-        holder: &str,
-        ttl: chrono::Duration,
-        updated: Option<SealedLogin>,
-    ) -> Result<Lease, ClassBError> {
-        let store = self.up().await?;
-        let lease = store.renew_lease(engine, id, holder, ttl, updated).await?;
+        account_id: &str,
+    ) -> Result<Option<SealedLogin>, ClassBError> {
+        self.up().await?.find_login(engine, account_id).await
+    }
+
+    async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError> {
+        let lease = self.up().await?.renew_lease(request).await?;
         self.note(&lease);
         Ok(lease)
     }

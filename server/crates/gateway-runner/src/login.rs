@@ -2,7 +2,16 @@
 //!
 //! Every string in a file passes the shared OAuth-track guard, so a paid API key can never enter an
 //! OAuth pool or a CLI auth file. The stored bytes are the bytes that were checked.
+//!
+//! A login file also names its account, in plain fields and in the claims of its JWTs. That catches a
+//! file of another account, but it proves nothing about a file from an untrusted caller. Nobody
+//! signed the plain fields, and the refresh token beside them is opaque. A caller could keep the names
+//! and replace the token. Custody therefore takes a changed login only from the internal runner.
 
+use std::collections::{BTreeMap, BTreeSet};
+
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
 use gateway_core::{assert_oauth_track_allowed, GuardError, OAuthGuardInput};
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
@@ -13,6 +22,24 @@ use crate::secret::SecretBytes;
 
 /// Shorter values, such as "Bearer" or a plan name, are not secrets worth scrubbing from output.
 const MIN_SECRET_LEN: usize = 16;
+
+/// Fields that name the vendor account, in the spelling of [`plain_name`].
+const IDENTITY_FIELDS: &[&str] = &[
+    "accountid",
+    "accountuuid",
+    "chatgptaccountid",
+    "chatgptuserid",
+    "email",
+    "organizationid",
+    "organizationuuid",
+    "principalid",
+    "sub",
+    "teamid",
+    "userid",
+];
+
+/// Every name of the vendor account that a login file holds, by field.
+type Identity = BTreeMap<String, BTreeSet<String>>;
 
 /// A login file that passed the guard and has the shape its official CLI writes.
 #[derive(Clone)]
@@ -67,16 +94,80 @@ impl ValidatedLogin {
 
     /// Token strings to remove from CLI output.
     pub(crate) fn secret_strings(&self) -> Vec<Zeroizing<String>> {
-        let mut out = Vec::new();
+        secret_strings(self.expose()).unwrap_or_default()
+    }
+
+    /// True when `returned` can be a refreshed form of this login.
+    ///
+    /// Every field that both files hold must name the same account. A file that lost all the names
+    /// is refused. A login that never had a name matches every file.
+    pub(crate) fn is_same_account(&self, returned: &Self) -> bool {
+        let (known, returned) = (self.identity(), returned.identity());
+        let mut shared = known
+            .iter()
+            .filter_map(|(field, names)| Some((names, returned.get(field)?)))
+            .peekable();
+        (known.is_empty() || shared.peek().is_some()) && shared.all(|(a, b)| a == b)
+    }
+
+    fn identity(&self) -> Identity {
+        let mut identity = Identity::new();
         if let Ok(value) = self.to_value() {
+            collect_identity(&value, &mut identity);
             collect_strings(&value, &mut |text| {
-                if text.len() >= MIN_SECRET_LEN && text.bytes().all(is_token_byte) {
-                    out.push(Zeroizing::new(text.to_string()));
+                if let Some(claims) = jwt_claims(text) {
+                    collect_identity(&claims, &mut identity);
                 }
             });
         }
-        out
+        identity
     }
+}
+
+/// Token strings of a raw login file, or `None` while the file is not whole JSON. The file needs no
+/// other check, because even a login that custody refuses must not show in the output.
+pub(crate) fn secret_strings(file: &[u8]) -> Option<Vec<Zeroizing<String>>> {
+    let value: Value = serde_json::from_slice(file).ok()?;
+    let mut out = Vec::new();
+    collect_strings(&value, &mut |text| {
+        if text.len() >= MIN_SECRET_LEN && text.bytes().all(is_token_byte) {
+            out.push(Zeroizing::new(text.to_string()));
+        }
+    });
+    Some(out)
+}
+
+fn collect_identity(value: &Value, identity: &mut Identity) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map {
+                let field = plain_name(key);
+                match item.as_str() {
+                    Some(name) if IDENTITY_FIELDS.contains(&field.as_str()) && !name.is_empty() => {
+                        identity.entry(field).or_default().insert(name.to_string());
+                    }
+                    _ => collect_identity(item, identity),
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| collect_identity(item, identity)),
+        _ => {}
+    }
+}
+
+/// Reads the claims of a JWT. The signature is not checked, see the module documentation.
+fn jwt_claims(token: &str) -> Option<Value> {
+    let mut parts = token.split('.');
+    let (_, claims, _) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    let claims = Zeroizing::new(URL_SAFE_NO_PAD.decode(claims).ok()?);
+    serde_json::from_slice(&claims)
+        .ok()
+        .filter(Value::is_object)
 }
 
 /// The characters of a bearer token (RFC 6750). Dates and URLs hold others.
@@ -114,12 +205,15 @@ fn guard_text(engine: Engine, text: &str) -> Result<(), GuardError> {
 
 /// Catches keys the guard cannot recognise by prefix, such as `"apiKey": "<hex>"`.
 fn names_api_key(key: &str) -> bool {
-    let plain: String = key
-        .chars()
+    plain_name(key).ends_with("apikey")
+}
+
+/// Drops the case and the punctuation of a field name, which differ between the vendors.
+fn plain_name(key: &str) -> String {
+    key.chars()
         .filter(char::is_ascii_alphanumeric)
         .collect::<String>()
-        .to_ascii_lowercase();
-    plain.ends_with("apikey")
+        .to_ascii_lowercase()
 }
 
 fn is_blank(value: &Value) -> bool {

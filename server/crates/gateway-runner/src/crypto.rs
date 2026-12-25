@@ -3,10 +3,17 @@
 //! Each seal makes a fresh data key. The data key encrypts the login once, and a named master key
 //! wraps the data key. Both layers authenticate the engine and account, so a row copied to another
 //! account fails to open. A key rotation re-wraps the data key without reading the login.
+//!
+//! The kernel keeps the first environment of a process in `/proc/<pid>/environ`, and no later change
+//! of a variable reaches that copy. Give the keys to the gateway in a file, and see
+//! [`harden_process`](crate::harden_process).
 
 use std::collections::BTreeMap;
 use std::env::VarError;
 use std::fmt;
+use std::fs;
+use std::io;
+use std::path::Path;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -19,6 +26,10 @@ use crate::secret::SecretBytes;
 
 /// Environment variable with the master keys: `id:base64[,id:base64...]`. The first key is active.
 pub const ENV_CLASS_B_MASTER_KEYS: &str = "GATEWAY_CLASS_B_MASTER_KEYS";
+
+/// Environment variable with the path of a file that holds the master keys. The file has the same
+/// form as [`ENV_CLASS_B_MASTER_KEYS`], and a line break can stand for the comma.
+pub const ENV_CLASS_B_MASTER_KEYS_FILE: &str = "GATEWAY_CLASS_B_MASTER_KEYS_FILE";
 
 const KEY_LEN: usize = 32;
 const WRAP_LABEL: &[u8] = b"agent-gateway/class-b/data-key/v1";
@@ -35,6 +46,10 @@ pub enum CryptoError {
     DuplicateKeyId(String),
     #[error("no master key is configured")]
     NoKey,
+    #[error("the master key file cannot be read: {0}")]
+    KeyFile(io::ErrorKind),
+    #[error("set the master keys or the path of their file, not both")]
+    TwoKeySources,
     #[error("master key \"{0}\" is not loaded")]
     UnknownKey(String),
     #[error("stored login failed authentication")]
@@ -133,20 +148,45 @@ impl MasterKeyring {
         })
     }
 
-    /// Reads [`ENV_CLASS_B_MASTER_KEYS`]. With a KMS, use [`MasterKey::from_bytes`] and
+    /// Reads the file that [`ENV_CLASS_B_MASTER_KEYS_FILE`] names, or else
+    /// [`ENV_CLASS_B_MASTER_KEYS`]. With a KMS, use [`MasterKey::from_bytes`] and
     /// [`MasterKeyring::new`] instead.
+    ///
+    /// Prefer the file. Keys in the environment are removed from it here, so no later child process
+    /// inherits them, but `/proc/<pid>/environ` still shows them to the user of the gateway until
+    /// [`harden_process`](crate::harden_process) runs. Call this function once, before the gateway
+    /// starts other threads, because native code may read the environment at the same time.
     pub fn from_env() -> Result<Self, CryptoError> {
-        match std::env::var(ENV_CLASS_B_MASTER_KEYS) {
-            Ok(spec) => Self::parse(&Zeroizing::new(spec)),
-            Err(VarError::NotPresent) => Err(CryptoError::NoKey),
-            Err(VarError::NotUnicode(_)) => Err(CryptoError::InvalidKey),
+        let inline = std::env::var(ENV_CLASS_B_MASTER_KEYS).map(Zeroizing::new);
+        if !matches!(inline, Err(VarError::NotPresent)) {
+            std::env::remove_var(ENV_CLASS_B_MASTER_KEYS);
+        }
+        match (std::env::var_os(ENV_CLASS_B_MASTER_KEYS_FILE), inline) {
+            (None, Ok(spec)) => {
+                tracing::warn!(
+                    "the Class B master keys come from the environment, a key file is safer"
+                );
+                Self::parse(&spec)
+            }
+            (None, Err(VarError::NotPresent)) => Err(CryptoError::NoKey),
+            (None, Err(VarError::NotUnicode(_))) => Err(CryptoError::InvalidKey),
+            (Some(path), Err(VarError::NotPresent)) => Self::from_file(path),
+            (Some(_), _) => Err(CryptoError::TwoKeySources),
         }
     }
 
-    /// Parses the `id:base64[,id:base64...]` form of [`ENV_CLASS_B_MASTER_KEYS`].
+    /// Reads the master keys from a file. Only the gateway should be able to read it.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CryptoError> {
+        let raw = fs::read(path).map_err(|err| CryptoError::KeyFile(err.kind()))?;
+        let raw = Zeroizing::new(raw);
+        Self::parse(std::str::from_utf8(&raw).map_err(|_| CryptoError::InvalidKey)?)
+    }
+
+    /// Parses the `id:base64[,id:base64...]` form of [`ENV_CLASS_B_MASTER_KEYS`]. A line break can
+    /// stand for the comma.
     pub fn parse(spec: &str) -> Result<Self, CryptoError> {
         let mut keys = spec
-            .split(',')
+            .split([',', '\n'])
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
             .map(|entry| {

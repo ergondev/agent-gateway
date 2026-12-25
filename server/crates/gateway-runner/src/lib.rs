@@ -8,14 +8,18 @@
 //! ```no_run
 //! # use std::sync::Arc;
 //! # use gateway_runner::*;
-//! # fn wire(
+//! # async fn wire(
 //! #     pool: deadpool_postgres::Pool,
 //! #     app_tokens: Arc<dyn gateway_store::AppTokenStore>,
 //! #     drain: gateway_core::DrainController,
 //! #     connect_proxy: ConnectProxyConfig,
 //! #     host: axum::Router,
 //! # ) -> Result<axum::Router, Box<dyn std::error::Error>> {
+//! // First, so that no process of the same user can read the memory or the environment.
+//! harden_process()?;
 //! let store = Arc::new(PostgresClassBStore::from_pool(pool));
+//! // Creates the Class B tables. It is safe to run it at every start.
+//! store.run_migrations().await?;
 //! let keys = Arc::new(MasterKeyring::from_env()?);
 //! let state = ClassBState {
 //!     custody: Custody::new(store, keys, CustodyConfig::default())?,
@@ -42,6 +46,7 @@ mod crypto;
 mod custody;
 mod engine;
 mod error;
+mod harden;
 mod lease;
 mod login;
 mod route_class;
@@ -54,10 +59,14 @@ pub use connect::{
     ConnectProxy, ConnectProxyConfig, ConnectTarget, PolicyError, TargetKind, TunnelMeter,
     TunnelTotals, CONNECT_SCOPE,
 };
-pub use crypto::{CryptoError, MasterKey, MasterKeyring, SealedLogin, ENV_CLASS_B_MASTER_KEYS};
+pub use crypto::{
+    CryptoError, MasterKey, MasterKeyring, SealedLogin, ENV_CLASS_B_MASTER_KEYS,
+    ENV_CLASS_B_MASTER_KEYS_FILE,
+};
 pub use custody::{Custody, CustodyConfig, IssuedLease};
 pub use engine::{Engine, UnknownEngine, CLASS_B_SCOPE_PREFIX};
 pub use error::ClassBError;
+pub use harden::harden_process;
 pub use lease::{EndedBy, Lease, LeaseSlot, LeaseState, Revoker};
 pub use login::ValidatedLogin;
 pub use route_class::{
@@ -67,8 +76,8 @@ pub use runner::{
     FinishReason, Runner, RunnerConfig, RunnerError, StartError, Turn, TurnError, TurnErrorCode,
     TurnEvent, TurnEventKind, TurnHandle,
 };
-pub use secret::{SecretBytes, SecretScrubber};
+pub use secret::{Channel, SecretBytes, SecretScrubber};
 pub use store::{
-    ClassBStore, InMemoryClassBStore, IssueRequest, NewSession, PostgresClassBStore, RevokedLease,
-    SessionEnd, SessionUsage, StoredLogin, CLASS_B_SCHEMA_SQL,
+    ClassBStore, InMemoryClassBStore, IssueRequest, NewSession, PostgresClassBStore, RenewRequest,
+    RevokedLease, SessionEnd, SessionUsage, StoredLogin, CLASS_B_SCHEMA_SQL,
 };

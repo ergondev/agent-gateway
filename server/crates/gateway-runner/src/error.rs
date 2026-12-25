@@ -12,6 +12,11 @@ pub enum ClassBError {
     InvalidLogin(&'static str),
     #[error(transparent)]
     Guard(#[from] GuardError),
+    /// Nothing changed. The lease stays as it was, and the operator can enrol the login.
+    #[error("only an operator can replace the stored login of an account")]
+    LoginNotAccepted,
+    #[error("the login belongs to another vendor account")]
+    AnotherAccount,
     #[error("no login is available for this engine")]
     NoLoginAvailable,
     #[error("this login has an active lease")]

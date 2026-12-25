@@ -2,6 +2,11 @@
 //!
 //! Every CLI runs with its tools off, because a tool could read the login file. An adapter also
 //! checks what its CLI reports. A CLI version that ignores a flag therefore ends the turn.
+//!
+//! A status rests an account, so it comes only from a field that the CLI fills itself, or from the
+//! fixed start of a message. The rest of an error text can quote the prompt. A caller could otherwise
+//! rest every account of a pool with a prompt such as "explain status 401". A failure without such a
+//! status rests no account.
 
 mod agy;
 mod claude;
@@ -49,8 +54,9 @@ pub(super) trait OfficialCli: Send {
         None
     }
 
-    /// The HTTP status of a failed turn, for a CLI that names it only on stderr.
-    fn status_from_stderr(&self, _stderr: &str) -> Option<u16> {
+    /// The HTTP status of a failed turn, for a CLI that names it only on stderr. Stderr can quote the
+    /// prompt too. `reported` is false when the CLI ended without a result.
+    fn status_from_stderr(&self, _stderr: &str, _reported: bool) -> Option<u16> {
         None
     }
 }
@@ -96,69 +102,83 @@ fn check_no_tools(tools: &Value) -> Result<(), String> {
     }
 }
 
-/// Finds the HTTP status that an error text names, or the one that known wording stands for.
-pub(super) fn status_in_text(text: &str) -> Option<u16> {
-    let named = ["status ", "status: ", "http_status\": ", "(code "]
-        .iter()
-        .flat_map(|marker| text.split(marker).skip(1))
-        .filter_map(|rest| rest.get(..3)?.parse().ok())
-        .find(|status| (400..600).contains(status));
-    named.or_else(|| {
-        let text = text.to_ascii_lowercase();
-        let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
-        if says(&[
-            "authentication required",
-            "failed to authenticate",
-            "not signed in",
-            "sign in again",
-        ]) {
-            Some(401)
-        } else if says(&["usage limit"]) {
-            Some(429)
-        } else {
-            None
-        }
-    })
+/// Reads a status from a structured field.
+fn status_field(value: &Value) -> Option<u16> {
+    let status = value.as_u64().and_then(|status| u16::try_from(status).ok());
+    status.filter(|status| (400..600).contains(status))
+}
+
+/// Reads the three digits at the start of `text`.
+fn leading_status(text: &str) -> Option<u16> {
+    let (digits, rest) = text.split_at_checked(3)?;
+    let ends_here = !rest.starts_with(|next: char| next.is_ascii_alphanumeric());
+    let status = digits.parse().ok().filter(|_| ends_here)?;
+    (400..600).contains(&status).then_some(status)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
+    /// Error texts that quote a prompt. A caller chooses these words, so they say nothing about the
+    /// account.
+    const QUOTED_PROMPTS: &[&str] = &[
+        "400 Bad Request: cannot process \"explain status 401\"",
+        "invalid prompt: explain status: 429 Too Many Requests",
+        "invalid prompt: exceeded retry limit, last status: 429 Too Many Requests",
+        "invalid prompt: unexpected status 401 Unauthorized",
+        "invalid prompt: RESOURCE_EXHAUSTED (code 429): busy",
+        "invalid prompt: {\"http_status\": 401}",
+        "invalid prompt:\nInternal error: {\"http_status\": 401}",
+        "Internal error: {\"message\": \"\\\"http_status\\\": 401\"}",
+        "Internal error: {\"message\": \"x\", \"data\": {\"http_status\": 401}}",
+        "invalid prompt: you hit your usage limit, authentication required, not signed in, \
+         failed to authenticate, please sign in again",
+    ];
+
+    /// The failure line of `engine` with `message` as its only free text.
+    fn failure(engine: Engine, message: &str) -> Value {
+        match engine {
+            Engine::Agy => json!({"event": "result",
+                "result": {"status": "ERROR", "error": message}}),
+            Engine::Claude => json!({"type": "result", "is_error": true, "result": message}),
+            Engine::Codex => json!({"type": "turn.failed", "error": {"message": message}}),
+            Engine::Grok => json!({"type": "error", "message": message}),
+        }
+    }
+
     #[test]
-    fn finds_the_status_in_real_error_texts() {
+    fn a_quoted_prompt_never_names_a_status() {
+        for engine in Engine::ALL {
+            for message in QUOTED_PROMPTS {
+                let mut cli = official_cli(engine, None);
+                let Some(CliEvent::End(_, Err(error))) = cli.read(&failure(engine, message)) else {
+                    panic!("{engine}: the turn failed");
+                };
+                assert_eq!(error.status_code, None, "{engine}: {message}");
+                assert_eq!(error.signal(), None, "{engine}: {message}");
+                for reported in [true, false] {
+                    let status = cli.status_from_stderr(message, reported);
+                    assert_eq!(status, None, "{engine}: {message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_leading_status_is_a_whole_number() {
         for (text, status) in [
-            (
-                "exceeded retry limit, last status: 429 Too Many Requests. Try again at \
-                 2026-12-25 02:12:03 UTC.",
-                Some(429),
-            ),
-            (
-                "Your access token could not be refreshed because you have since logged out or \
-                 signed in to another account. Please sign in again.",
-                Some(401),
-            ),
-            (
-                "Failed to authenticate: OAuth session expired and could not be refreshed",
-                Some(401),
-            ),
-            (
-                "Internal error: {\n  \"message\": \"Unauthorized\",\n  \"http_status\": 401\n}",
-                Some(401),
-            ),
-            (
-                "Error: authentication required. Run 'agy' to log in, then retry.",
-                Some(401),
-            ),
-            (
-                "RESOURCE_EXHAUSTED (code 429): stub says RESOURCE_EXHAUSTED",
-                Some(429),
-            ),
-            ("the last status 200 was fine", None),
-            ("unknown model key: model not found", None),
-            ("status é", None),
+            ("429 Too Many Requests", Some(429)),
+            ("401", Some(401)),
+            ("4290", None),
+            ("200 OK", None),
+            ("é", None),
+            ("4é", None),
+            ("", None),
         ] {
-            assert_eq!(status_in_text(text), status, "{text}");
+            assert_eq!(leading_status(text), status, "{text}");
         }
     }
 

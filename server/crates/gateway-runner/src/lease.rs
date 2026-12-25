@@ -139,11 +139,15 @@ pub fn issue(
 }
 
 /// Extends a live lease. An expired lease never comes back, because its login may have moved on.
+///
+/// With `max_lifetime`, no renewal moves the expiry past that time after the issue. The caller sees the
+/// shorter expiry, and the lease then ends for good.
 pub fn renew(
     lease: &mut Lease,
     slot: &mut LeaseSlot,
     holder: &str,
     ttl: Duration,
+    max_lifetime: Option<Duration>,
     now: DateTime<Utc>,
 ) -> Result<(), ClassBError> {
     if lease.holder != holder {
@@ -156,7 +160,11 @@ pub fn renew(
         return Err(ClassBError::LeaseExpired);
     }
     // A late, shorter renewal must not cut a longer one that already succeeded.
-    lease.expires_at = lease.expires_at.max(expiry(now, ttl)?);
+    let mut expires_at = expiry(now, ttl)?;
+    if let Some(end) = max_lifetime.and_then(|limit| lease.issued_at.checked_add_signed(limit)) {
+        expires_at = expires_at.min(end);
+    }
+    lease.expires_at = lease.expires_at.max(expires_at);
     slot.leased_until = Some(lease.expires_at);
     Ok(())
 }

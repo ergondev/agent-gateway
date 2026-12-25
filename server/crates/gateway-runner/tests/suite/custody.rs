@@ -1,7 +1,9 @@
 //! Encryption at rest, the paid-key guard on logins, and the lease rules.
 
 use std::ffi::OsString;
+use std::fs;
 use std::os::unix::ffi::OsStringExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,14 +12,18 @@ use gateway_core::GuardError;
 use gateway_runner::{
     ClassBError, ClassBStore, CryptoError, Custody, CustodyConfig, EndedBy, Engine,
     InMemoryClassBStore, LeaseState, MasterKey, MasterKeyring, Revoker, SealedLogin,
-    ValidatedLogin, CLASS_B_SCHEMA_SQL, ENV_CLASS_B_MASTER_KEYS,
+    ValidatedLogin, CLASS_B_SCHEMA_SQL, ENV_CLASS_B_MASTER_KEYS, ENV_CLASS_B_MASTER_KEYS_FILE,
 };
 use serde_json::{json, Value};
 
-use crate::support::{keyring, login, login_json, master_key, Vault, ACCOUNT};
+use crate::support::{
+    jwt, keyring, login, login_json, login_of, master_key, Vault, ACCOUNT, RUNNER,
+};
 
 const TOKEN: &str = "vendor-access-token-0001";
 const NEW_TOKEN: &str = "vendor-access-token-0002";
+/// 32 bytes, for a master key.
+const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 /// Short stand-ins with the prefixes of real paid keys.
 const PAID_KEYS: &[&str] = &[
@@ -129,7 +135,7 @@ fn two_seals_of_one_login_share_no_value() {
 
 #[test]
 fn weak_or_ambiguous_master_keys_are_refused() {
-    const GOOD: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+    const GOOD: &str = KEY;
     let parse = |spec: &str| MasterKeyring::parse(spec).err();
     assert_eq!(parse(&format!("new:{GOOD}, old:{GOOD}")), None);
     assert_eq!(parse(""), Some(CryptoError::NoKey));
@@ -159,13 +165,34 @@ fn the_master_keys_come_from_the_environment() {
     let active = MasterKeyring::from_env().map(|keys| keys.active_key_id().to_string());
     if let Ok(expected) = std::env::var(CHILD) {
         assert_eq!(format!("{active:?}"), expected);
+        // A later child process of the gateway does not inherit the keys.
+        assert_eq!(std::env::var_os(ENV_CLASS_B_MASTER_KEYS), None);
+        let env = Command::new("env").output().expect("env runs").stdout;
+        let env = String::from_utf8_lossy(&env);
+        assert!(env.contains(CHILD) && !env.contains(KEY), "{env}");
         return;
     }
     assert_eq!(active, Err(CryptoError::NoKey));
-    let key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
-    for (value, expected) in [
-        (format!("new:{key},old:{key}").into(), "Ok(\"new\")"),
-        (OsString::from_vec(vec![0xff]), "Err(InvalidKey)"),
+    let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("keys-{}", std::process::id()));
+    fs::write(&file, format!("file:{KEY}\nold:{KEY}\n")).expect("written");
+    let (inline, path) = (ENV_CLASS_B_MASTER_KEYS, ENV_CLASS_B_MASTER_KEYS_FILE);
+    let keys = OsString::from(format!("new:{KEY},old:{KEY}"));
+    for (variables, expected) in [
+        (vec![(inline, keys.clone())], "Ok(\"new\")"),
+        (
+            vec![(inline, OsString::from_vec(vec![0xff]))],
+            "Err(InvalidKey)",
+        ),
+        (vec![(path, file.clone().into())], "Ok(\"file\")"),
+        (
+            vec![(path, "/nonexistent".into())],
+            "Err(KeyFile(NotFound))",
+        ),
+        // Nobody can tell which of the two the operator means.
+        (
+            vec![(inline, keys), (path, file.clone().into())],
+            "Err(TwoKeySources)",
+        ),
     ] {
         // A second process, so no other test sees the variable.
         let output = Command::new(std::env::current_exe().expect("a path"))
@@ -174,12 +201,13 @@ fn the_master_keys_come_from_the_environment() {
                 "custody::the_master_keys_come_from_the_environment",
             ])
             .env(CHILD, expected)
-            .env(ENV_CLASS_B_MASTER_KEYS, value)
+            .envs(variables)
             .output()
             .expect("the test binary runs");
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(text.contains("1 passed"), "{text}");
     }
+    fs::remove_file(file).expect("our file");
 }
 
 #[test]
@@ -196,6 +224,14 @@ fn a_custody_without_usable_time_limits_is_refused() {
         },
         CustodyConfig {
             store_timeout: Duration::ZERO,
+            ..good
+        },
+        CustodyConfig {
+            max_lease_lifetime: Some(good.max_ttl / 2),
+            ..good
+        },
+        CustodyConfig {
+            max_lease_lifetime: Some(Duration::MAX),
             ..good
         },
     ] {
@@ -383,17 +419,149 @@ async fn a_lease_length_outside_the_limits_is_refused() {
 }
 
 #[tokio::test]
-async fn a_holder_can_return_a_refreshed_login() {
+async fn no_renewal_goes_past_the_longest_lifetime() {
+    let config = CustodyConfig {
+        max_lease_lifetime: Some(Duration::from_secs(3600)),
+        ..CustodyConfig::default()
+    };
+    let vault = Vault::with_config(keyring(&["k1"]), config);
+    vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
+    let lease = vault.issue(Engine::Claude, "app").await.lease;
+    let end = lease.issued_at + Duration::from_secs(3600);
+    let renew = || {
+        vault
+            .custody
+            .renew_lease(Engine::Claude, &lease.lease_id, "app", None, None)
+    };
+    for minutes in [10, 20, 30, 40, 50] {
+        vault.clock.advance(Duration::from_secs(600));
+        let renewed = renew().await.expect("live");
+        let expected = lease.issued_at + Duration::from_secs(60 * minutes + 900);
+        assert_eq!(renewed.expires_at, expected.min(end), "{minutes}");
+    }
+    vault.clock.advance(Duration::from_secs(600));
+    assert!(matches!(renew().await, Err(ClassBError::LeaseExpired)));
+    assert!(vault.can_lease(Engine::Claude, ACCOUNT).await);
+}
+
+#[tokio::test]
+async fn an_app_can_never_replace_the_login_of_an_account() {
+    for engine in Engine::ALL {
+        let vault = Vault::new();
+        let owned = login_of(engine, TOKEN, "work");
+        let stored = vault.custody.enrol(ACCOUNT, &owned, false).await;
+        stored.expect("the login is stored");
+        let lease = vault.issue(engine, "app").await.lease;
+        for returned in [
+            login_of(engine, NEW_TOKEN, "thief"),
+            login(engine, NEW_TOKEN),
+            // The names are right, but no name proves whose token it is.
+            login_of(engine, NEW_TOKEN, "work"),
+        ] {
+            let renewed = vault
+                .custody
+                .renew_lease(engine, &lease.lease_id, "app", None, Some(&returned))
+                .await;
+            assert!(matches!(renewed, Err(ClassBError::LoginNotAccepted)));
+            let revoked = vault
+                .custody
+                .revoke_lease(engine, &lease.lease_id, &holder("app"), Some(&returned))
+                .await;
+            assert!(matches!(revoked, Err(ClassBError::LoginNotAccepted)));
+        }
+        // The lease is still open, and it ends without a login.
+        let ended = vault
+            .custody
+            .revoke_lease(engine, &lease.lease_id, &holder("app"), None)
+            .await;
+        assert_eq!(ended.expect("live").lease.state, LeaseState::Revoked);
+        let next = vault.issue(engine, "app").await;
+        assert_eq!(next.login.expose(), owned.expose(), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn the_runner_returns_only_a_login_of_the_same_vendor_account() {
+    for engine in Engine::ALL {
+        let vault = Vault::new();
+        let owned = login_of(engine, TOKEN, "work");
+        let stored = vault.custody.enrol(ACCOUNT, &owned, false).await;
+        stored.expect("the login is stored");
+        let lease = vault.issue(engine, RUNNER).await.lease;
+        let renew = |returned: ValidatedLogin| {
+            let (custody, id) = (vault.custody.clone(), lease.lease_id.clone());
+            async move {
+                custody
+                    .renew_lease(engine, &id, RUNNER, None, Some(&returned))
+                    .await
+            }
+        };
+        for other in [
+            login_of(engine, NEW_TOKEN, "thief"),
+            // A file that lost its names could be anybody's.
+            login(engine, NEW_TOKEN),
+        ] {
+            let result = renew(other).await;
+            assert!(matches!(result, Err(ClassBError::AnotherAccount)));
+        }
+        let refreshed = login_of(engine, NEW_TOKEN, "work");
+        renew(refreshed.clone()).await.expect("the same account");
+        let id = &lease.lease_id;
+        let thief = login_of(engine, TOKEN, "thief");
+        let ended = vault
+            .custody
+            .revoke_lease(engine, id, &holder(RUNNER), Some(&thief))
+            .await;
+        assert!(matches!(ended, Err(ClassBError::AnotherAccount)));
+        let ended = vault
+            .custody
+            .revoke_lease(engine, id, &holder(RUNNER), None)
+            .await;
+        ended.expect("live");
+        let next = vault.issue(engine, RUNNER).await;
+        assert_eq!(next.login.expose(), refreshed.expose(), "{engine}");
+    }
+}
+
+#[tokio::test]
+async fn one_foreign_name_among_the_right_ones_is_enough_to_refuse_a_login() {
+    let file = |email: &str, id: &str, access: &str| {
+        let claims = |account: &str| json!({"email": email, "sub": account});
+        let tokens = json!({"access_token": jwt(&claims(access)), "id_token": jwt(&claims(id))});
+        let file = json!({"auth_mode": "chatgpt", "tokens": tokens});
+        ValidatedLogin::from_value(Engine::Codex, &file).expect("valid test login")
+    };
+    let vault = Vault::new();
+    let owned = file(ACCOUNT, "work", "work");
+    let stored = vault.custody.enrol(ACCOUNT, &owned, false).await;
+    stored.expect("the login is stored");
+    let id = vault.issue(Engine::Codex, RUNNER).await.lease.lease_id;
+    for (returned, accepted) in [
+        (file(ACCOUNT, "work", "thief"), false),
+        (file(ACCOUNT, "thief", "work"), false),
+        (file("thief@example.com", "work", "work"), false),
+        (file(ACCOUNT, "work", "work"), true),
+    ] {
+        let renewed = vault
+            .custody
+            .renew_lease(Engine::Codex, &id, RUNNER, None, Some(&returned))
+            .await;
+        assert_eq!(renewed.is_ok(), accepted, "{renewed:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_runner_can_return_a_refreshed_login() {
     let vault = Vault::new();
     vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
     let refreshed = login(Engine::Claude, NEW_TOKEN);
-    let first = vault.issue(Engine::Claude, "app").await.lease;
+    let first = vault.issue(Engine::Claude, RUNNER).await.lease;
     let ended = vault
         .custody
         .revoke_lease(
             Engine::Claude,
             &first.lease_id,
-            &holder("app"),
+            &holder(RUNNER),
             Some(&refreshed),
         )
         .await
@@ -401,7 +569,7 @@ async fn a_holder_can_return_a_refreshed_login() {
     assert!(ended.login_stored);
     assert_eq!(ended.lease.state, LeaseState::Revoked);
     assert_eq!(ended.lease.ended_by, Some(EndedBy::Holder));
-    let next = vault.issue(Engine::Claude, "app").await;
+    let next = vault.issue(Engine::Claude, RUNNER).await;
     assert_eq!(token_of(&next.login), NEW_TOKEN);
 
     let wrong = login(Engine::Codex, TOKEN);
@@ -410,7 +578,7 @@ async fn a_holder_can_return_a_refreshed_login() {
         .renew_lease(
             Engine::Claude,
             &next.lease.lease_id,
-            "app",
+            RUNNER,
             None,
             Some(&wrong),
         )
@@ -424,19 +592,19 @@ async fn a_late_login_counts_only_while_nobody_else_has_the_account() {
     for taken in [false, true] {
         let vault = Vault::new();
         vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
-        let first = vault.issue(Engine::Claude, "slow").await.lease;
+        let first = vault.issue(Engine::Claude, RUNNER).await.lease;
         vault.clock.advance(Duration::from_secs(901));
         if taken {
             vault.issue(Engine::Claude, "next").await;
         }
         let ended = vault
             .custody
-            .revoke_lease(Engine::Claude, &first.lease_id, &holder("slow"), Some(&old))
+            .revoke_lease(Engine::Claude, &first.lease_id, &holder(RUNNER), Some(&old))
             .await
             .expect("a late return is not an error");
         assert_eq!(ended.login_stored, !taken);
         vault.clock.advance(Duration::from_secs(901));
-        let stored = vault.issue(Engine::Claude, "app").await;
+        let stored = vault.issue(Engine::Claude, RUNNER).await;
         let expected = if taken { TOKEN } else { NEW_TOKEN };
         assert_eq!(token_of(&stored.login), expected, "taken: {taken}");
     }
@@ -446,7 +614,7 @@ async fn a_late_login_counts_only_while_nobody_else_has_the_account() {
 async fn an_operator_revoke_is_final_and_keeps_the_login_reserved() {
     let vault = Vault::new();
     vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
-    let lease = vault.issue(Engine::Claude, "app").await.lease;
+    let lease = vault.issue(Engine::Claude, RUNNER).await.lease;
     let revoke = |by: Revoker| {
         let (custody, id) = (vault.custody.clone(), lease.lease_id.clone());
         let late = login(Engine::Claude, NEW_TOKEN);
@@ -460,10 +628,10 @@ async fn an_operator_revoke_is_final_and_keeps_the_login_reserved() {
     let ended = revoke(Revoker::Operator).await;
     assert!(!ended.login_stored);
     assert_eq!(ended.lease.ended_by, Some(EndedBy::Operator));
-    assert!(!revoke(holder("app")).await.login_stored);
+    assert!(!revoke(holder(RUNNER)).await.login_stored);
     let renewed = vault
         .custody
-        .renew_lease(Engine::Claude, &lease.lease_id, "app", None, None)
+        .renew_lease(Engine::Claude, &lease.lease_id, RUNNER, None, None)
         .await
         .err();
     assert!(matches!(renewed, Some(ClassBError::LeaseRevoked)));
