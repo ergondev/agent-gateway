@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use deadpool_postgres::{Config, Pool, PoolConfig, PoolError, Runtime, Timeouts};
+use deadpool_postgres::{Config, Manager, Pool, PoolConfig, PoolError, Runtime, Timeouts};
 use gateway_core::TokenHash;
 use rustls::{ClientConfig, RootCertStore};
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use url::Url;
+use url::form_urlencoded;
 
 use crate::memory::{compute_overlap_expiry, validate_usage_event};
 use crate::traits::{
@@ -30,6 +31,9 @@ pub const DEFAULT_POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for recycling an idle pooled connection.
 pub const DEFAULT_POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default limit for data that the server host does not acknowledge.
+pub const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Configuration options for `PostgresStore` TLS enforcement and timeouts.
 #[derive(Debug, Clone)]
 pub struct PostgresOptions {
@@ -40,6 +44,10 @@ pub struct PostgresOptions {
     pub pool_wait_timeout: Duration,
     pub pool_create_timeout: Duration,
     pub pool_recycle_timeout: Duration,
+    /// Closes a connection when the server host does not acknowledge sent data for this long. Without
+    /// it, a connection to a host that is gone looks healthy for many minutes. A `tcp_user_timeout`
+    /// in the URL wins. It has an effect only on Linux.
+    pub tcp_user_timeout: Duration,
 }
 
 impl Default for PostgresOptions {
@@ -50,6 +58,7 @@ impl Default for PostgresOptions {
             pool_wait_timeout: DEFAULT_POOL_WAIT_TIMEOUT,
             pool_create_timeout: DEFAULT_POOL_CREATE_TIMEOUT,
             pool_recycle_timeout: DEFAULT_POOL_RECYCLE_TIMEOUT,
+            tcp_user_timeout: DEFAULT_TCP_USER_TIMEOUT,
         }
     }
 }
@@ -62,11 +71,16 @@ fn is_loopback_host(host: &str) -> bool {
     IpAddr::from_str(trimmed).is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Validates the TLS policy for a Postgres connection URL.
+/// Validates the TLS policy for a Postgres connection string, in the URL form or in the
+/// `key=value` form.
 ///
-/// Returns `Ok(true)` when TLS (`rustls` with WebPKI roots) should be used, and `Ok(false)` when
+/// Returns `Ok(true)` when TLS (`rustls` with WebPKI roots) must be used, and `Ok(false)` when
 /// plaintext (`NoTls`) is explicitly requested via `sslmode=disable` and permitted by policy.
-/// Plaintext to a `host` or `hostaddr` that is not a loopback one is rejected unless `allow_insecure_plaintext_db` is `true`.
+/// Every other `sslmode` means TLS, also `prefer`. PostgreSQL has no TLS on a Unix socket, so a
+/// connection string for one needs `sslmode=disable`.
+/// Plaintext to a `host` or `hostaddr` that is not a loopback one is rejected unless
+/// `allow_insecure_plaintext_db` is `true`.
+/// A string with more than one `sslmode` is rejected.
 pub fn validate_tls_policy(
     database_url: &str,
     allow_insecure_plaintext_db: bool,
@@ -74,36 +88,73 @@ pub fn validate_tls_policy(
     let pg_cfg = tokio_postgres::Config::from_str(database_url)
         .map_err(|e| StoreError::InvalidInput(format!("invalid postgres URL: {e}")))?;
 
-    let sslmode = Url::parse(database_url).ok().and_then(|u| {
-        u.query_pairs()
-            .find(|(k, _)| k.eq_ignore_ascii_case("sslmode"))
-            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    if count_sslmode(database_url) > 1 {
+        return Err(StoreError::InvalidInput(
+            "the postgres connection string has more than one sslmode".to_string(),
+        ));
+    }
+    // The driver decides what the string means. A second parser could read something else.
+    if pg_cfg.get_ssl_mode() != SslMode::Disable {
+        return Ok(true);
+    }
+    let remote_host = pg_cfg.get_hosts().iter().any(|host| match host {
+        Host::Tcp(host) => !is_loopback_host(host),
+        #[cfg(unix)]
+        Host::Unix(_) => false,
     });
+    // The driver connects to `hostaddr` when there is one, whatever `host` says.
+    let remote_addr = pg_cfg.get_hostaddrs().iter().any(|ip| !ip.is_loopback());
+    if (remote_host || remote_addr) && !allow_insecure_plaintext_db {
+        return Err(StoreError::InvalidInput(
+            "plaintext Postgres (sslmode=disable) to non-loopback host is forbidden unless allow_insecure_plaintext_db is enabled"
+                .to_string(),
+        ));
+    }
+    Ok(false)
+}
 
-    match sslmode.as_deref() {
-        Some("disable") => {
-            // The client connects to `hostaddr` when it is there, whatever `host` says.
-            let mut non_loopback = pg_cfg.get_hostaddrs().iter().any(|ip| !ip.is_loopback());
-            for host in pg_cfg.get_hosts() {
-                match host {
-                    tokio_postgres::config::Host::Tcp(h) => {
-                        if !is_loopback_host(h) {
-                            non_loopback = true;
-                        }
-                    }
-                    #[cfg(unix)]
-                    tokio_postgres::config::Host::Unix(_) => {}
-                }
-            }
-            if non_loopback && !allow_insecure_plaintext_db {
-                return Err(StoreError::InvalidInput(
-                    "plaintext Postgres (sslmode=disable) to non-loopback host is forbidden unless allow_insecure_plaintext_db is enabled"
-                        .to_string(),
-                ));
-            }
-            Ok(false)
+/// How often a connection string sets `sslmode`. The driver has already accepted the string, and it
+/// uses the last one without a warning.
+fn count_sslmode(database_url: &str) -> usize {
+    let url = ["postgres://", "postgresql://"]
+        .iter()
+        .find_map(|scheme| database_url.strip_prefix(scheme));
+    let Some(url) = url else {
+        return count_sslmode_keywords(database_url);
+    };
+    // A password can contain a question mark.
+    let after_login = url.split_once('@').map_or(url, |(_, rest)| rest);
+    let query = after_login.split_once('?').map_or("", |(_, query)| query);
+    form_urlencoded::parse(query.as_bytes())
+        .filter(|(key, _)| key == "sslmode")
+        .count()
+}
+
+/// The same for the `key=value` form. A value can be in quotes, and `\` takes the next character as
+/// it is. So a password that contains `sslmode=` does not count.
+fn count_sslmode_keywords(params: &str) -> usize {
+    let mut count = 0;
+    let mut chars = params.chars().peekable();
+    loop {
+        let key: String = chars.by_ref().take_while(|c| *c != '=').collect();
+        if key.trim() == "sslmode" {
+            count += 1;
         }
-        _ => Ok(true),
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.peek().is_none() {
+            return count;
+        }
+        let quoted = chars.next_if_eq(&'\'').is_some();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    chars.next();
+                }
+                '\'' if quoted => break,
+                c if !quoted && c.is_whitespace() => break,
+                _ => {}
+            }
+        }
     }
 }
 
@@ -118,6 +169,49 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect, StoreError> {
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Ok(MakeRustlsConnect::new(tls_config))
+}
+
+/// Creates a connection pool after a check of the TLS policy (see [`validate_tls_policy`]), with a
+/// time limit for every step that opens, checks, or waits for a connection.
+///
+/// All stores of the gateway create their pools here, so they follow one policy.
+pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool, StoreError> {
+    let use_tls = validate_tls_policy(database_url, options.allow_insecure_plaintext_db)?;
+
+    let mut cfg = Config::new();
+    cfg.url = Some(database_url.to_string());
+    cfg.connect_timeout = Some(options.connect_timeout);
+    let mut pg_cfg = cfg
+        .get_pg_config()
+        .map_err(|e| StoreError::InvalidInput(format!("invalid postgres URL: {e}")))?;
+    if pg_cfg.get_tcp_user_timeout().is_none() {
+        pg_cfg.tcp_user_timeout(options.tcp_user_timeout);
+    }
+    // The default of the driver is `prefer`. It goes on in plaintext, with the password, when the
+    // server or anybody on the way says that there is no TLS.
+    pg_cfg.ssl_mode(if use_tls {
+        SslMode::Require
+    } else {
+        SslMode::Disable
+    });
+
+    let manager = if use_tls {
+        Manager::new(pg_cfg, build_rustls_connector()?)
+    } else {
+        Manager::new(pg_cfg, NoTls)
+    };
+    Pool::builder(manager)
+        .config(PoolConfig {
+            timeouts: Timeouts {
+                wait: Some(options.pool_wait_timeout),
+                create: Some(options.pool_create_timeout),
+                recycle: Some(options.pool_recycle_timeout),
+            },
+            ..PoolConfig::default()
+        })
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|e| StoreError::Backend(format!("failed to create postgres pool: {e}")))
 }
 
 fn map_pool_error(err: PoolError) -> StoreError {
@@ -168,29 +262,9 @@ impl PostgresStore {
         database_url: &str,
         options: PostgresOptions,
     ) -> Result<Self, StoreError> {
-        let use_tls = validate_tls_policy(database_url, options.allow_insecure_plaintext_db)?;
-
-        let mut cfg = Config::new();
-        cfg.url = Some(database_url.to_string());
-        cfg.connect_timeout = Some(options.connect_timeout);
-        cfg.pool = Some(PoolConfig {
-            timeouts: Timeouts {
-                wait: Some(options.pool_wait_timeout),
-                create: Some(options.pool_create_timeout),
-                recycle: Some(options.pool_recycle_timeout),
-            },
-            ..PoolConfig::default()
-        });
-
-        let pool = if use_tls {
-            let tls = build_rustls_connector()?;
-            cfg.create_pool(Some(Runtime::Tokio1), tls)
-        } else {
-            cfg.create_pool(Some(Runtime::Tokio1), NoTls)
-        }
-        .map_err(|e| StoreError::Backend(format!("failed to create postgres pool: {e}")))?;
-
-        Ok(Self { pool })
+        Ok(Self {
+            pool: create_pool(database_url, &options)?,
+        })
     }
 
     /// Runs the idempotent initial schema migration.

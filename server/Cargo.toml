@@ -6,6 +6,7 @@ members = [
     "crates/gateway-store",
     "crates/gateway-proxy",
     "crates/gateway-server",
+    "crates/gateway-pools",
     "crates/gateway-runner",
 ]
 
