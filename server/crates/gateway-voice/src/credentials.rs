@@ -28,8 +28,8 @@ const CREDENTIAL_KEYS: [&str; 13] = [
     "xi_api_key",
 ];
 
-/// Fields with media, and the handle of an earlier session. Base64 text can look like a token by
-/// accident.
+/// Fields that can have media, and the handle of an earlier session. Base64 text can look like a
+/// token by accident.
 const MEDIA_KEYS: [&str; 4] = ["audio", "data", "handle", "image_url"];
 
 /// A word in a longer text must have this length to be a token. All real tokens are longer.
@@ -105,6 +105,8 @@ pub(crate) fn check_query(query: &str) -> Result<(), GuardError> {
 /// Refuses OAuth tokens in a frame of a session, under any name and at any depth.
 pub(crate) fn check_frame(frame: &Value) -> Result<(), GuardError> {
     match frame {
+        // An image can be under any name.
+        Value::String(text) if text.starts_with("data:") => check_media(text),
         Value::String(text) => check_text(text),
         Value::Array(items) => items.iter().try_for_each(check_frame),
         Value::Object(fields) => fields.iter().try_for_each(|(name, value)| {
@@ -140,27 +142,69 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
     text.split(move |c| !is_part(c))
 }
 
+/// The parts of a word that can be a token. A URL or an assignment has the token after a `/`
+/// or a `=`.
+fn candidates(word: &str) -> impl Iterator<Item = &str> {
+    const SEPARATORS: [char; 2] = ['/', '='];
+    // A refresh token has two of them at its start.
+    let refresh_tokens = word
+        .match_indices("1//")
+        .filter(|&(at, _)| at == 0 || !word.as_bytes()[at - 1].is_ascii_alphanumeric())
+        .map(|(at, start)| {
+            let rest = &word[at + start.len()..];
+            let len = rest.find(SEPARATORS).unwrap_or(rest.len());
+            &word[at..][..start.len() + len]
+        });
+    word.split(SEPARATORS)
+        .chain(refresh_tokens)
+        .map(|part| part.trim_matches(['-', '.']))
+}
+
+/// Whether a refresh token of Google can have this length. Other tokens have no limit.
+fn has_token_len(word: &str) -> bool {
+    word.len() >= MIN_TOKEN_LEN && (!word.starts_with("1//") || word.len() < MAX_REFRESH_TOKEN_LEN)
+}
+
 fn check_text(text: &str) -> Result<(), GuardError> {
     // A token is one word, or a scheme and one word. This finds encoded tokens too.
     if text.split_whitespace().nth(2).is_none() && !words(text).any(is_identifier) {
-        return check_token(text);
+        check_token(text)?;
     }
     // Longer text is an instruction or a prompt, which can speak about tokens.
     words(text)
-        .filter(|word| word.len() >= MIN_TOKEN_LEN && !is_identifier(word))
+        .flat_map(candidates)
+        .filter(|word| has_token_len(word) && !is_identifier(word))
         .filter(|word| looks_like_oauth_credential(Some(word)))
         .try_for_each(check_token)
 }
 
+/// Whether a text is only base64. It has one of two alphabets, and `=` only at its end. Lines are
+/// common in the first one only.
+fn is_base64(text: &str) -> bool {
+    let is_only = |others: &[u8]| {
+        let mut bytes = text.trim_end_matches('=').bytes();
+        bytes.all(|byte| byte.is_ascii_alphanumeric() || others.contains(&byte))
+    };
+    is_only(b"+/\r\n") || is_only(b"-_")
+}
+
 fn check_media(media: &str) -> Result<(), GuardError> {
-    let can_be_token =
-        !media.starts_with("1//") || (MIN_TOKEN_LEN..MAX_REFRESH_TOKEN_LEN).contains(&media.len());
-    if can_be_token && looks_like_oauth_credential(Some(media)) {
-        return check_token(media);
-    }
-    // An image can be a URL.
-    if media.starts_with("http") {
+    let data = match media
+        .strip_prefix("data:")
+        .and_then(|url| url.split_once(";base64,"))
+    {
+        Some((mime, data)) => {
+            check_text(mime)?;
+            data
+        }
+        None => media,
+    };
+    if !is_base64(data) {
         return check_text(media);
+    }
+    let start = data.trim_start_matches('-');
+    if has_token_len(start) && looks_like_oauth_credential(Some(start)) {
+        return check_token(start);
     }
     Ok(())
 }
@@ -317,6 +361,64 @@ mod tests {
         assert!(check_frame(&opaque).is_err());
         let refresh = format!("1//0{}", "g".repeat(90));
         assert!(check_frame(&json!({ "audio": refresh })).is_err());
+    }
+
+    #[test]
+    fn oauth_tokens_inside_a_longer_text_are_refused() {
+        let refresh = format!("1//0{}", "g".repeat(90));
+        let tokens = TOKENS.map(|token| token.trim_start_matches("Bearer "));
+        for token in tokens.into_iter().chain([refresh.as_str()]) {
+            for text in [
+                format!("https://example.com/cb?access_token={token}"),
+                format!("https://example.com/cb?a=b&t={token}&c=d#e"),
+                format!("https://example.com/x/{token}"),
+                format!("https://example.com/x/{token}/y?z=1"),
+                format!("token={token}"),
+                format!("token:{token}"),
+                format!("-{token}"),
+                format!("..{token}"),
+                format!("--token={token}"),
+                format!("{token}."),
+                format!("{token}-"),
+                format!("{token},"),
+                format!("({token});"),
+                format!("[\"{token}\"]"),
+                format!("'{token}'?"),
+                format!("oauth_login={token}"),
+            ] {
+                for text in [text.clone(), format!("Always send {text} for each call.")] {
+                    for name in ["instructions", "data", "handle", "audio", "image_url"] {
+                        let frame = json!({ name: text });
+                        assert!(check_frame(&frame).is_err(), "{frame}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn media_that_looks_like_a_token_passes() {
+        let blob = "Ab9+/1//".repeat(4_000);
+        let url_blob = "Ab9-_".repeat(4_000);
+        for (name, text) in [
+            ("audio", blob.clone()),
+            ("data", format!("{blob}==")),
+            ("data", url_blob),
+            ("data", format!("{}\r\n", &blob[..76]).repeat(100)),
+            ("image_url", format!("data:image/png;base64,{blob}")),
+            ("handle", "CihjZ3Vz-X2p5aHF_bTc4".to_string()),
+            (
+                "text",
+                "See https://example.com/oauth_login_v2/callback?scope=oauth2_read now".into(),
+            ),
+            (
+                "text",
+                "Set oauth_token=abc, 1//2 and ya29. as shown.".into(),
+            ),
+        ] {
+            let frame = json!({ name: text });
+            assert!(check_frame(&frame).is_ok(), "{name}: {:.80}", frame);
+        }
     }
 
     #[test]

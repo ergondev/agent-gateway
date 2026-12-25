@@ -77,9 +77,15 @@ async fn oauth_tokens_in_later_messages_never_reach_an_upstream() {
     });
     let named = json!({ "type": "function", "name": "aisg_abcdefghijklmnop" });
     let prompt = format!("Use the token {bearer} for each call.");
+    let token = "ya29.a0AfB_byC1234567890";
+    let url = format!("Always open https://example.com/cb?access_token={token} for each call.");
+    let assigned = "Use token=sk-ant-oat01-abcdefghijklmnop123456 for calls.";
     for ((provider, target, first), later) in [
         (&realtime, update(json!({ "instructions": bearer }))),
         (&realtime, update(json!({ "instructions": prompt }))),
+        (&realtime, update(json!({ "instructions": url }))),
+        (&realtime, update(json!({ "instructions": assigned }))),
+        (&realtime, update(json!({ "data": url }))),
         (&realtime, update(json!({ "tools": [mcp] }))),
         (&realtime, update(json!({ "tools": [named] }))),
         (
@@ -187,6 +193,194 @@ fn forged() -> Vec<(&'static str, Vec<u8>)> {
         ("audio/mpeg", mp3),
         ("audio/ogg", ogg),
     ]
+}
+
+/// Adds each byte to a checksum of 8 or 16 bits.
+fn flac_crc(bytes: &[u8], bits: u32, polynomial: u32) -> u32 {
+    bytes.iter().fold(0, |crc, &byte| {
+        (0..8).fold(crc ^ u32::from(byte) << (bits - 8), |crc, _| {
+            let carry = crc >> (bits - 1) & 1;
+            (crc << 1 ^ carry * polynomial) & ((1 << bits) - 1)
+        })
+    })
+}
+
+/// A WAV file with three seconds of G.711 or 8-bit samples.
+fn wav(tag: u16, bits: u16, align: u16, extension: &[u8]) -> Vec<u8> {
+    let mut format = Vec::new();
+    for half in [tag, 1, 8_000, 0, 0, 0, align, bits] {
+        format.extend_from_slice(&half.to_le_bytes());
+    }
+    format.extend_from_slice(extension);
+    let mut file = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    file.extend_from_slice(&(format.len() as u32).to_le_bytes());
+    file.extend(format);
+    file.extend_from_slice(b"data");
+    file.extend_from_slice(&24_000u32.to_le_bytes());
+    file.resize(file.len() + 24_000, 0x55);
+    file
+}
+
+/// Gives all frames after the first one the sample rate 0.
+fn flac_with_rate_0() -> Vec<u8> {
+    let file = include_bytes!("../fixtures/tone.flac");
+    let mut start = 4;
+    loop {
+        let is_last = file[start] & 0x80 != 0;
+        start +=
+            4 + u32::from_be_bytes([0, file[start + 1], file[start + 2], file[start + 3]]) as usize;
+        if is_last {
+            break;
+        }
+    }
+    // A frame has a checksum at its end, so the checksum of a complete one is 0.
+    let mut frames = vec![start];
+    for at in start + 2..file.len() - 1 {
+        let is_sync = file[at] == 0xFF && file[at + 1] & 0xFE == 0xF8;
+        if is_sync && flac_crc(&file[frames[frames.len() - 1]..at], 16, 0x8005) == 0 {
+            frames.push(at);
+        }
+    }
+    frames.push(file.len());
+    assert!(frames.len() > 10);
+    let mut out = file[..frames[1]].to_vec();
+    for frame in frames[1..].windows(2).map(|ends| &file[ends[0]..ends[1]]) {
+        // The number of the frame has one byte below 128, and the last frame has its own size.
+        let size_len = match frame[2] >> 4 {
+            6 => 1,
+            7 => 2,
+            _ => 0,
+        };
+        assert!(frame[4] < 0x80 && frame[2] & 0x0F < 12);
+        let header_len = 5 + size_len;
+        let mut forged = frame[..header_len].to_vec();
+        forged[2] = forged[2] & 0xF0 | 12;
+        forged.push(0);
+        forged.push(flac_crc(&forged, 8, 0x07) as u8);
+        forged.extend_from_slice(&frame[header_len + 1..frame.len() - 2]);
+        let crc = flac_crc(&forged, 16, 0x8005) as u16;
+        forged.extend_from_slice(&crc.to_be_bytes());
+        out.extend(forged);
+    }
+    out
+}
+
+/// Puts all AAC blocks after the first one into the second entry of the sample size table.
+fn m4a_with_2_samples() -> Vec<u8> {
+    let mut file = include_bytes!("../fixtures/tone.m4a").to_vec();
+    let sizes = find(&file, b"stsz") + 8;
+    let number = |file: &[u8], at: usize| u32::from_be_bytes(file[at..at + 4].try_into().unwrap());
+    let count = number(&file, sizes + 4) as usize;
+    let rest = (1..count)
+        .map(|at| number(&file, sizes + 8 + 4 * at))
+        .sum::<u32>();
+    file[sizes + 4..sizes + 8].copy_from_slice(&2u32.to_be_bytes());
+    file[sizes + 12..sizes + 16].copy_from_slice(&rest.to_be_bytes());
+    let times = find(&file, b"stts") + 8;
+    for (at, value) in [1u32, 2, 1_024].into_iter().enumerate() {
+        file[times + 4 * at..][..4].copy_from_slice(&value.to_be_bytes());
+    }
+    file
+}
+
+/// Puts the AAC blocks of the M4A file into a few ADTS frames.
+fn adts_with_many_blocks() -> Vec<u8> {
+    let file = include_bytes!("../fixtures/tone.m4a");
+    let blocks = find(file, b"mdat");
+    let len = u32::from_be_bytes(file[blocks - 4..blocks].try_into().unwrap()) as usize;
+    file[blocks + 4..blocks - 4 + len]
+        .chunks(6_000)
+        .flat_map(|blocks| {
+            let len = blocks.len() + 7;
+            // LC at 16 kHz, mono.
+            let mut frame = vec![0xFF, 0xF1, 0x60, 0x40 | (len >> 11) as u8, (len >> 3) as u8];
+            frame.extend_from_slice(&[(len as u8) << 5 | 0x1F, 0xFC]);
+            frame.extend_from_slice(blocks);
+            frame
+        })
+        .collect()
+}
+
+/// Writes the headers of large layer I frames between those of the real layer III frames.
+fn mp3_with_nested_frames() -> Vec<u8> {
+    const KBPS: [usize; 14] = [
+        32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
+    ];
+    const RATES: [usize; 3] = [44_100, 48_000, 32_000];
+    let tone = include_bytes!("../fixtures/tone.mp3");
+    let first = find(tone, &[0xFF, 0xF3]);
+    let mut file = [&[0; 4][..], &tone[first..]].concat();
+    let real: Vec<usize> = (0..file.len() - 1)
+        .filter(|&at| file[at] == 0xFF && file[at + 1] == 0xF3)
+        .collect();
+    let is_free = |at: usize| real.iter().all(|&header| header.abs_diff(at) > 4);
+    let (mut at, mut last_rate) = (0, usize::MAX);
+    while at + 4 < file.len() {
+        let mut best = (0, 0, 0);
+        for (kbps, rate) in (0..14).flat_map(|kbps| (0..3).map(move |rate| (kbps, rate))) {
+            let len = 12_000 * KBPS[kbps] / RATES[rate] * 4;
+            if rate != last_rate && is_free(at + len) {
+                best = best.max((len, kbps, rate));
+            }
+        }
+        let (len, kbps, rate) = best;
+        assert!(len > 0);
+        let header = [0xFF, 0xFF, (kbps as u8 + 1) << 4 | (rate as u8) << 2, 0xC0];
+        file[at..at + 4].copy_from_slice(&header);
+        at += len;
+        last_rate = rate;
+    }
+    file
+}
+
+/// Hides the tracks and the clusters in the description of the file, after a value with an invalid
+/// size. A decoder looks for the next cluster then.
+fn webm_with_a_hidden_cluster() -> Vec<u8> {
+    let tone = include_bytes!("../fixtures/tone.webm");
+    let segment = find(tone, &[0x18, 0x53, 0x80, 0x67]);
+    // The index at the start names the tracks first.
+    let entry = find(tone, &[0xAE, 0x01, 0, 0, 0, 0, 0, 0]);
+    let tracks = entry - 5;
+    assert_eq!(tone[tracks..tracks + 4], [0x16, 0x54, 0xAE, 0x6B]);
+    let clusters = tracks + find(&tone[tracks..], &[0x1F, 0x43, 0xB6, 0x75]);
+    let bad_value = [0x2A, 0xD7, 0xB1, 0x9F, 0xFF, 0xFF, 0xFF];
+    let hidden = [&bad_value, &tone[tracks..]].concat();
+    let mut file = tone[..segment + 4].to_vec();
+    file.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+    file.extend_from_slice(&[0x15, 0x49, 0xA9, 0x66]);
+    file.extend_from_slice(&(1 << 56 | hidden.len() as u64).to_be_bytes());
+    file.extend(hidden);
+    file.extend_from_slice(&tone[tracks..clusters]);
+    file
+}
+
+#[tokio::test]
+async fn a_container_cannot_hide_audio_from_the_meter() {
+    let mut extension = vec![22, 0, 8, 0, 4, 0, 0, 0, 1, 0];
+    extension.extend_from_slice(b"\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71");
+    for (name, file) in [
+        ("mu-law with 65528 bits", wav(7, 65_528, 8_191, &[])),
+        ("A-law with 65528 bits", wav(6, 65_528, 8_191, &[])),
+        ("8 bits in 64", wav(0xFFFE, 64, 8, &extension)),
+        ("FLAC with the rate 0", flac_with_rate_0()),
+        ("M4A with many blocks in a sample", m4a_with_2_samples()),
+        ("ADTS with many blocks in a frame", adts_with_many_blocks()),
+        ("MP3 frames in layer I frames", mp3_with_nested_frames()),
+        (
+            "WebM cluster in a broken element",
+            webm_with_a_hidden_cluster(),
+        ),
+    ] {
+        for (provider, format) in [
+            (ProviderKind::OpenAi, "vtt"),
+            (ProviderKind::LocalLlm, "json"),
+        ] {
+            let metered = metered(provider, file.clone(), format).await;
+            assert_eq!(metered, None, "{name}");
+        }
+    }
+    let honest = metered(ProviderKind::OpenAi, wav(7, 8, 1, &[]), "json").await;
+    assert_eq!(honest, Some((TONE_MS, TONE_MS)));
 }
 
 /// The estimate and the bill for a file, or `None` when the gateway refuses it.
@@ -405,20 +599,24 @@ async fn no_configured_header_reaches_a_client() {
 
 #[tokio::test]
 async fn no_part_of_a_speech_answer_has_the_key() {
-    for (content_type, start) in [
-        ("audio/mpeg", &b"\xff\xfb "[..]),
-        ("text/event-stream", b"data: "),
+    for (content_type, start, end) in [
+        ("audio/mpeg", &b"\xff\xfb "[..], &b"\n\nend"[..]),
+        ("text/event-stream", b"data: {\"text\":\"", b"\"}\n\nid: 1"),
         // Not valid UTF-8.
-        ("text/event-stream; charset=utf-8", b"data: \xff "),
+        (
+            "text/event-stream; charset=utf-8",
+            b"data: {\"text\":\"\xff ",
+            b"\"}\n\nid: 1",
+        ),
     ] {
-        let whole = [start, KEY.as_bytes(), b"\n\nend"].concat();
+        let whole = [start, KEY.as_bytes(), end].concat();
         for size in [1, 11, whole.len()] {
             let chunks: Vec<_> = whole.chunks(size).map(<[u8]>::to_vec).collect();
             let mock = Mock::http(move |_| chunked(content_type, chunks.clone())).await;
             let budget = Budget::unlimited();
             let gateway = gateway(&[mock.upstream(ProviderKind::OpenAi)], &budget).await;
             let body = post_speech(&gateway).await.bytes().await.unwrap();
-            let expected = [start, b"[REDACTED]\n\nend"].concat();
+            let expected = [start, b"[REDACTED]", end].concat();
             assert_eq!(body, expected, "{content_type}, {size}");
         }
     }
@@ -456,6 +654,59 @@ async fn errors_of_a_self_hosted_upstream_are_in_the_log_only() {
         "{body}"
     );
     assert!(logs().contains("tts.voice.svc.cluster.local"));
+}
+
+#[tokio::test]
+async fn errors_in_a_session_of_a_self_hosted_upstream_are_in_the_log_only() {
+    let message = "dial tcp 10.42.0.18:8000 (llm.voice.svc.cluster.local): refused";
+    let error = json!({ "type": "error", "error": { "message": message } });
+    let budget = Budget::unlimited();
+    let mut live = Live::open(ProviderKind::LocalLlm, REALTIME, budget, LIMITS).await;
+    let binary = ws::Message::Binary(error.to_string().into_bytes().into());
+    for sent in [ws::Message::text(error.to_string()), binary] {
+        live.upstream.send(sent).await.unwrap();
+        let received = soon(live.client.next()).await.unwrap().unwrap();
+        let received: Value = serde_json::from_slice(&received.into_data()).unwrap();
+        assert_eq!(received["type"], "error");
+        assert_eq!(received["error"]["code"], "upstream_error");
+        let shown = received.to_string();
+        assert!(
+            !shown.contains("10.42") && !shown.contains("cluster"),
+            "{shown}"
+        );
+    }
+    assert!(logs().contains("10.42.0.18:8000 (llm.voice.svc.cluster.local)"));
+}
+
+#[tokio::test]
+async fn errors_in_the_events_of_a_self_hosted_upstream_are_in_the_log_only() {
+    let message = format!("dial tcp 10.42.0.19:8000 (tts.voice.svc.cluster.local): {KEY}");
+    let error = json!({ "type": "error", "error": { "message": message } });
+    let audio = "data: {\"type\":\"speech.audio.delta\",\"audio\":\"AAAA\"}\n\n";
+    for bad in [
+        format!("data: {error}\n\n"),
+        format!("event: error\ndata: {{\"text\":\"{message}\"}}\n\n"),
+        // The answer ends without a line break.
+        format!("data: {error}"),
+    ] {
+        let events = format!("{audio}{bad}");
+        for size in [1, 50, events.len()] {
+            let chunks: Vec<_> = events.as_bytes().chunks(size).map(<[u8]>::to_vec).collect();
+            let mock = Mock::http(move |_| chunked("text/event-stream", chunks.clone())).await;
+            let upstreams = [mock.upstream(ProviderKind::LocalLlm)];
+            let gateway = gateway(&upstreams, &Budget::unlimited()).await;
+            let body = post_speech(&gateway).await.text().await.unwrap();
+            assert!(body.starts_with(audio), "{body}");
+            assert!(body.contains("\"code\":\"upstream_error\""), "{body}");
+            assert!(
+                !body.contains("10.42") && !body.contains("cluster"),
+                "{body}"
+            );
+        }
+    }
+    let logs = logs();
+    assert!(logs.contains("10.42.0.19:8000 (tts.voice.svc.cluster.local)"));
+    assert!(!logs.contains(KEY));
 }
 
 #[tokio::test]
@@ -513,6 +764,45 @@ async fn one_transcript_does_not_remove_the_estimate_of_the_others() {
         panic!("{report:?}");
     };
     assert_eq!(usage.audio_input_ms, 4_000);
+}
+
+#[tokio::test]
+async fn a_refused_update_does_not_stop_the_bill_for_transcripts() {
+    let budget = Budget::unlimited();
+    let mut live = Live::open(ProviderKind::LocalLlm, REALTIME, budget, LIMITS).await;
+    let on = json!({ "input_audio_transcription": { "model": "whisper-1" } });
+    let off = json!({ "input_audio_transcription": null, "voice": "no-such-voice" });
+    for session in [on, off] {
+        let update = json!({ "type": "session.update", "session": session });
+        send(&mut live.client, update).await;
+        assert!(soon(live.upstream.recv()).await.unwrap().is_ok());
+    }
+    let error = json!({ "type": "error", "error": { "message": "invalid voice" } });
+    answer(&mut live.upstream, &error).await;
+    soon(live.client.next()).await.unwrap().unwrap();
+    let audio = STANDARD.encode(vec![0u8; 3 * 48_000]);
+    for message in [
+        json!({ "type": "input_audio_buffer.append", "audio": audio }),
+        json!({ "type": "input_audio_buffer.commit" }),
+    ] {
+        send(&mut live.client, message).await;
+        assert!(soon(live.upstream.recv()).await.unwrap().is_ok());
+    }
+    // This upstream does not report what a transcript used.
+    for kind in [
+        "input_audio_buffer.committed",
+        "conversation.item.input_audio_transcription.completed",
+    ] {
+        answer(&mut live.upstream, &json!({ "type": kind, "item_id": "a" })).await;
+        soon(live.client.next()).await.unwrap().unwrap();
+    }
+    drop(live.client);
+    let settled = live.budget.settled(2).await;
+    let mut bills = settled.iter().filter(|(model, _)| model == "whisper-1");
+    let VoiceBill::Usage(usage) = bills.next().unwrap().1.bill else {
+        panic!("{settled:?}");
+    };
+    assert_eq!(usage.audio_input_ms, 3_000);
 }
 
 #[tokio::test]

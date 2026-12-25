@@ -389,8 +389,8 @@ impl Session {
             }
         };
         let message = text.and_then(|text| serde_json::from_str::<Value>(text).ok());
-        if let Some(message) = message {
-            self.protocol.upstream(&message, &mut self.bill);
+        if let Some(message) = &message {
+            self.protocol.upstream(message, &mut self.bill);
         }
         // The provider did this work, so it counts even when the client does not get it.
         let bill = self.bill.clone();
@@ -400,10 +400,21 @@ impl Session {
         self.cover(&bill).await?;
         Ok(match frame {
             Frame::Text(text) => {
+                let text = self.upstream.hide_error(&text).unwrap_or(text);
                 let clean = self.upstream.clean(text.into_bytes());
                 Frame::Text(String::from_utf8_lossy(&clean).into_owned())
             }
-            Frame::Binary(data) => Frame::Binary(self.upstream.clean(data.into()).into()),
+            Frame::Binary(data) => {
+                // Other binary frames are audio.
+                let hidden = match message {
+                    Some(_) => std::str::from_utf8(&data)
+                        .ok()
+                        .and_then(|text| self.upstream.hide_error(text)),
+                    None => None,
+                };
+                let data = hidden.map_or(data, Bytes::from);
+                Frame::Binary(self.upstream.clean(data.into()).into())
+            }
         })
     }
 

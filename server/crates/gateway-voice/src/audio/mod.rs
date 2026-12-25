@@ -147,18 +147,23 @@ pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
         FileFormat::Wav if disguise::in_samples(file) => return None,
         FileFormat::Mp3 | FileFormat::Aac if disguise::in_frames(file) => return None,
         // A decoder can choose the codec that the first frame does not have.
-        FileFormat::Mp3 => duration.max(frames_duration(file, Frames::adts())),
-        FileFormat::Aac => duration.max(frames_duration(file, Frames::mp3())),
+        FileFormat::Mp3 => with_frames(file, duration, Frames::adts())?,
+        FileFormat::Aac => with_frames(file, duration, Frames::mp3())?,
         _ => duration,
     };
     Some((format, duration))
 }
 
-/// The length of all frames of one codec, at any place in the file.
-fn frames_duration(file: &[u8], frames: Frames) -> Duration {
-    let mut clock = AudioClock::units(Container::Frames(frames.anywhere()));
-    clock.push(file);
-    clock.elapsed().unwrap_or_default()
+/// The longer one of a duration and the frames of another codec, at any place in the file. `None` when
+/// more of those are inside others.
+fn with_frames(file: &[u8], duration: Duration, other: Frames) -> Option<Duration> {
+    let mut units = UnitClock::new(Container::Frames(other.anywhere()));
+    units.push(file);
+    let Container::Frames(other) = &units.container else {
+        return None;
+    };
+    let total = duration.max(other.elapsed().unwrap_or_default());
+    (!other.hides_frames(total)).then_some(total)
 }
 
 /// Measures an audio stream that arrives in chunks of any size.
@@ -300,6 +305,15 @@ enum Container {
 }
 
 impl Container {
+    /// Sees all bytes of the file before `parse` does, also those inside a unit.
+    fn scan(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Frames(frames) => frames.scan(bytes),
+            Self::Ogg(_) => {}
+            Self::Webm(webm) => webm.scan(bytes),
+        }
+    }
+
     fn parse(&mut self, at: u64, bytes: &[u8]) -> Parsed {
         match self {
             Self::Frames(frames) => frames.parse(bytes),
@@ -350,6 +364,7 @@ impl UnitClock {
             };
             let (taken, rest) = chunk.split_at(wanted.min(chunk.len()));
             chunk = rest;
+            self.container.scan(taken);
             if self.skip > 0 {
                 self.skip -= taken.len();
                 self.at += taken.len() as u64;
@@ -385,7 +400,15 @@ impl UnitClock {
     }
 
     fn is_broken(&self) -> bool {
-        self.is_broken || matches!(&self.container, Container::Frames(frames) if frames.is_noise())
+        self.is_broken
+            || match &self.container {
+                Container::Frames(frames) => {
+                    let total = frames.elapsed().unwrap_or_default();
+                    frames.is_noise() || frames.changes_format() || frames.hides_frames(total)
+                }
+                Container::Ogg(_) => false,
+                Container::Webm(webm) => webm.hides_audio(self.at),
+            }
     }
 
     /// A stream of frames can end in the middle of one, because recorders just stop.

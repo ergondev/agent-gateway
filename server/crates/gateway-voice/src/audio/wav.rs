@@ -4,6 +4,14 @@ use std::time::Duration;
 
 use super::{RawAudio, SAMPLE_RATES};
 
+const PCM: u16 = 1;
+const FLOAT: u16 = 3;
+const A_LAW: u16 = 6;
+const MU_LAW: u16 = 7;
+/// The real format is in the first two bytes of a GUID, and these are its other bytes.
+const EXTENSIBLE: u16 = 0xFFFE;
+const GUID_END: [u8; 14] = *b"\0\0\0\0\x10\0\x80\0\0\xAA\0\x38\x9B\x71";
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct Wav {
     header: Vec<u8>,
@@ -103,15 +111,29 @@ fn format(chunk: &[u8]) -> Option<RawAudio> {
     let rate = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
     let (channels, block_align, bits) = (half(2), half(12), half(14));
     let tag = match half(0) {
-        // WAVE_FORMAT_EXTENSIBLE has the real format in its first two bytes of the GUID.
-        0xFFFE if chunk.len() >= 40 => half(24),
+        EXTENSIBLE => {
+            if chunk.len() < 40 || half(16) < 22 || chunk[26..40] != GUID_END {
+                return None;
+            }
+            // Some decoders read samples of this size, and others the size of the container.
+            let valid_bits = half(18);
+            if valid_bits != 0 && valid_bits.div_ceil(8) * 8 != bits {
+                return None;
+            }
+            half(24)
+        }
         tag => tag,
     };
-    // Decoders derive the frame size from the channels and the bits, so a different `block_align`
-    // would hide audio from the meter.
-    let frame_size = u32::from(channels) * u32::from(bits.div_ceil(8));
-    // PCM, IEEE float, A-law and mu-law.
-    let is_valid = matches!(tag, 1 | 3 | 6 | 7)
+    // A decoder ignores a sample size that its codec cannot have, and plays the bytes at another
+    // rate than the meter.
+    let has_known_size = match tag {
+        PCM => matches!(bits, 8 | 16 | 24 | 32),
+        FLOAT => matches!(bits, 32 | 64),
+        A_LAW | MU_LAW => bits == 8,
+        _ => false,
+    };
+    let frame_size = u32::from(channels) * u32::from(bits / 8);
+    let is_valid = has_known_size
         && SAMPLE_RATES.contains(&rate)
         && block_align > 0
         && u32::from(block_align) == frame_size;
@@ -188,21 +210,77 @@ mod tests {
         }
     }
 
+    /// A mono format at 8 kHz with this size of the samples.
+    fn sized(tag: u16, bits: u16) -> Vec<u8> {
+        let mut out = fmt(tag, 1, 8_000);
+        out[20..22].copy_from_slice(&bits.div_ceil(8).to_le_bytes());
+        out[22..24].copy_from_slice(&bits.to_le_bytes());
+        out
+    }
+
+    fn extensible(tag: u16, bits: u16, valid_bits: u16) -> Vec<u8> {
+        let mut out = sized(EXTENSIBLE, bits);
+        out[4] = 40;
+        out.extend_from_slice(&22u16.to_le_bytes());
+        out.extend_from_slice(&valid_bits.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&GUID_END);
+        out
+    }
+
+    #[test]
+    fn each_codec_has_its_own_sample_sizes() {
+        let audio = data(64_000, 64_000);
+        for (tag, sizes) in [
+            (PCM, &[8, 16, 24, 32][..]),
+            (FLOAT, &[32, 64]),
+            (A_LAW, &[8]),
+            (MU_LAW, &[8]),
+            (0x55, &[]),
+        ] {
+            for bits in [0, 1, 7, 8, 12, 16, 20, 24, 32, 48, 64, 128, 512, 65_528] {
+                let plain = file(&[&sized(tag, bits), &audio]);
+                let extended = file(&[&extensible(tag, bits, bits), &audio]);
+                for file in [plain, extended] {
+                    if sizes.contains(&bits) {
+                        let seconds = 64.0 / f64::from(bits);
+                        assert_duration(&file, Duration::from_secs_f64(seconds));
+                    } else {
+                        assert_refused(&file);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_extensible_format_has_one_sample_size() {
+        let audio = data(64_000, 64_000);
+        for (bits, valid_bits) in [(16, 0), (16, 16), (16, 12), (24, 20)] {
+            let file = file(&[&extensible(PCM, bits, valid_bits), &audio]);
+            assert_duration(&file, Duration::from_secs_f64(64.0 / f64::from(bits)));
+        }
+        let mut other_guid = extensible(PCM, 16, 16);
+        other_guid[47] ^= 1;
+        let mut short_extension = extensible(PCM, 16, 16);
+        short_extension[24] = 0;
+        for format in [
+            extensible(PCM, 64, 8),
+            extensible(PCM, 32, 8),
+            extensible(PCM, 32, 24),
+            extensible(PCM, 16, 24),
+            other_guid,
+            short_extension,
+        ] {
+            assert_refused(&file(&[&format, &audio]));
+        }
+    }
+
     #[test]
     fn unusual_formats_are_refused() {
         let mut align = fmt(1, 1, 16_000);
         align[20] = 64;
-        let mut hidden = fmt(0xFFFE, 1, 16_000);
-        hidden[4] = 40;
-        hidden.resize(48, 0);
-        for (subformat, passes) in [(1, true), (0x55, false)] {
-            hidden[32] = subformat;
-            let file = file(&[&hidden, &data(32_000, 32_000)]);
-            match passes {
-                true => assert_duration(&file, Duration::from_secs(1)),
-                false => assert_refused(&file),
-            }
-        }
         for format in [
             fmt(0x11, 1, 16_000),
             fmt(1, 1, 7_999),

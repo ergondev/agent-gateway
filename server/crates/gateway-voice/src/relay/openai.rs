@@ -80,6 +80,8 @@ struct OpenAi {
     /// Answers that the model gives now. They can run in parallel.
     running: usize,
     transcribes: bool,
+    /// The client asked for transcripts, and the upstream did not confirm it yet.
+    awaits_transcription: bool,
     transcripts: Transcripts,
 }
 
@@ -93,6 +95,7 @@ impl OpenAi {
             session_output: default,
             running: 0,
             transcribes: false,
+            awaits_transcription: false,
             transcripts: Transcripts::default(),
         }
     }
@@ -113,7 +116,8 @@ impl OpenAi {
             Some(_) if new.is_some() && old.is_some() => {
                 return Err(VoiceError::invalid("the session has two transcriptions"));
             }
-            Some(Value::Null) => self.transcribes = false,
+            // The upstream can still refuse the update, and then it continues to transcribe.
+            Some(Value::Null) => self.awaits_transcription = false,
             Some(transcription) => {
                 let model = transcription["model"]
                     .as_str()
@@ -128,9 +132,30 @@ impl OpenAi {
                     ));
                 }
                 self.transcribes = true;
+                self.awaits_transcription = true;
             }
         }
         Ok(())
+    }
+
+    /// Reads from a confirmed session whether the upstream transcribes. A session that does not
+    /// name the transcription changes nothing.
+    fn confirm_transcription(&mut self, session: &Value, bill: &Bill) {
+        let nested = session["audio"]["input"].get("transcription");
+        let mut named = [nested, session.get("input_audio_transcription")]
+            .into_iter()
+            .flatten()
+            .peekable();
+        if named.peek().is_none() {
+            return;
+        }
+        if named.any(|transcription| !transcription.is_null()) {
+            self.transcribes = bill.transcription_model.is_some();
+            self.awaits_transcription = false;
+        } else if !self.awaits_transcription {
+            // An earlier update can be the one that has no transcription.
+            self.transcribes = false;
+        }
     }
 
     /// Updates the estimate for the transcripts that have no report yet.
@@ -211,6 +236,9 @@ impl Protocol for OpenAi {
         match event {
             "session.created" | "session.updated" => {
                 let session = &message["session"];
+                if event == "session.updated" {
+                    self.confirm_transcription(session, bill);
+                }
                 if let Some(format) = format_of(session, INPUT) {
                     self.input = format;
                 }
@@ -467,7 +495,81 @@ mod tests {
         }
         openai.client(&update(Value::Null), &mut bill).unwrap();
         openai.client(&append(), &mut bill).unwrap();
+        // The upstream did not confirm that it stopped.
+        assert_eq!(bill.transcription.total().audio_input_ms, 1_700);
+        let audio = json!({ "input": { "transcription": null } });
+        let updated = json!({ "type": "session.updated", "session": { "audio": audio } });
+        openai.upstream(&updated, &mut bill);
+        openai.client(&append(), &mut bill).unwrap();
         assert_eq!(bill.transcription.total().audio_input_ms, 700);
+    }
+
+    #[test]
+    fn only_the_upstream_can_turn_transcription_off() {
+        let on = json!({ "input_audio_transcription": { "model": "whisper-1" } });
+        let off = json!({ "input_audio_transcription": null });
+        let update = |session: &Value| json!({ "type": "session.update", "session": session });
+        let updated = |session: &Value| json!({ "type": "session.updated", "session": session });
+        let mut refused = off.clone();
+        refused["voice"] = json!("no-such-voice");
+        let error = json!({ "type": "error", "error": { "message": "invalid voice" } });
+        let created = json!({ "type": "session.created", "session": off });
+        let (yes, no) = (1_000, 0);
+        // Each message, and whether the client sends it.
+        for (messages, billed) in [
+            (
+                vec![
+                    (true, update(&on)),
+                    (true, update(&refused)),
+                    (false, error),
+                ],
+                yes,
+            ),
+            (vec![(true, update(&on)), (false, created)], yes),
+            // The upstream confirms something else, or an update from before.
+            (
+                vec![
+                    (true, update(&on)),
+                    (true, update(&off)),
+                    (false, updated(&json!({}))),
+                ],
+                yes,
+            ),
+            (vec![(true, update(&on)), (false, updated(&off))], yes),
+            (
+                vec![
+                    (true, update(&on)),
+                    (true, update(&off)),
+                    (true, update(&on)),
+                    (false, updated(&on)),
+                    (false, updated(&off)),
+                    (false, updated(&on)),
+                ],
+                yes,
+            ),
+            (
+                vec![
+                    (true, update(&on)),
+                    (false, updated(&on)),
+                    (true, update(&off)),
+                    (false, updated(&off)),
+                ],
+                no,
+            ),
+            // The upstream never transcribed for the client.
+            (vec![(false, updated(&on))], no),
+        ] {
+            let (mut openai, mut bill) = session();
+            for (is_client, message) in &messages {
+                match is_client {
+                    true => openai.client(message, &mut bill).unwrap(),
+                    false => openai.upstream(message, &mut bill),
+                }
+            }
+            openai.client(&append(), &mut bill).unwrap();
+            let total = bill.transcription.total();
+            assert_eq!(total.audio_input_ms, billed, "{messages:?}");
+        }
     }
 
     #[test]

@@ -235,7 +235,7 @@ async fn a_name_in_the_private_network_is_blocked() {
 #[tokio::test]
 async fn the_key_of_the_gateway_never_reaches_a_client_or_a_log() {
     let mut live = Live::openai(Budget::unlimited()).await;
-    let message = |key: &str| json!({ "type": "error", "message": format!("bad key {key}") });
+    let message = |key: &str| json!({ "type": "notice", "message": format!("bad key {key}") });
     let clean = message("[REDACTED]").to_string();
     answer(&mut live.upstream, &message(KEY)).await;
     let received = soon(live.client.next()).await.unwrap().unwrap();

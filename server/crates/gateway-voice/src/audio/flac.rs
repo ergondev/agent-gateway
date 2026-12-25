@@ -4,22 +4,70 @@ use std::time::Duration;
 
 use super::{big_endian, samples_to_duration, SAMPLE_RATES};
 
+/// Audio can look like a header with another sample rate by accident, about once in 50 MB. So this
+/// many are permitted, and one more for each `BYTES_PER_FALSE_HEADER` bytes.
+const FALSE_HEADERS: usize = 3;
+const BYTES_PER_FALSE_HEADER: usize = 4 << 20;
+
 /// Adds up the frames of a file.
 ///
 /// The number of samples at the start of the file is not used, because the client can write any
 /// number there. The length of a frame is not in its header, so this looks for a header at each
 /// byte. The checksum of a header makes a wrong one so rare that it adds next to nothing.
+///
+/// A frame with another sample rate than the file is refused, because decoders do not agree how
+/// long it is. The audio can look like such a header by accident, but only inside a frame whose own
+/// checksum is right.
 pub(super) fn duration(file: &[u8]) -> Option<Duration> {
     let (stream_rate, frames) = metadata(file.strip_prefix(b"fLaC")?)?;
-    frame(frames, stream_rate)?;
-    let mut total = Duration::ZERO;
-    for (at, pair) in frames.windows(2).enumerate() {
-        if pair[0] == 0xFF && pair[1] & 0xFE == 0xF8 {
-            let audio = frame(&frames[at..], stream_rate).unwrap_or_default();
-            total = total.saturating_add(audio);
+    let is_usual = |header: &Header| header.rate == stream_rate;
+    header(frames, stream_rate).filter(is_usual)?;
+    let mut samples = 0u64;
+    let (mut false_headers, mut unusual) = (0, 0);
+    // The checksum since the last start of a frame. It is 0 after a complete frame.
+    let mut crc = 0;
+    for (at, &byte) in frames.iter().enumerate() {
+        if let Some(header) = header(&frames[at..], stream_rate) {
+            let follows_a_frame = crc == 0;
+            samples = samples.saturating_add(header.samples);
+            if !is_usual(&header) {
+                if follows_a_frame {
+                    return None;
+                }
+                unusual += 1;
+            }
+            if follows_a_frame {
+                false_headers += std::mem::take(&mut unusual);
+            }
         }
+        crc = crc16(crc, byte);
     }
-    Some(total)
+    if crc == 0 {
+        false_headers += std::mem::take(&mut unusual);
+    }
+    let max = FALSE_HEADERS + frames.len() / BYTES_PER_FALSE_HEADER;
+    let is_known = false_headers <= max && unusual == 0;
+    is_known.then(|| samples_to_duration(samples, stream_rate))
+}
+
+/// Adds a byte to the checksum of a frame.
+fn crc16(crc: u16, byte: u8) -> u16 {
+    const TABLE: [u16; 256] = {
+        let mut table = [0; 256];
+        let mut at = 0;
+        while at < 256 {
+            let mut crc = (at as u16) << 8;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc << 1) ^ if crc & 0x8000 != 0 { 0x8005 } else { 0 };
+                bit += 1;
+            }
+            table[at] = crc;
+            at += 1;
+        }
+        table
+    };
+    (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)]
 }
 
 /// Reads the sample rate of the stream. Returns it with the bytes after the metadata.
@@ -48,8 +96,17 @@ fn metadata(mut blocks: &[u8]) -> Option<(u64, &[u8])> {
     }
 }
 
-/// Reads a frame header, and returns the length of the audio in the frame.
-fn frame(bytes: &[u8], stream_rate: u64) -> Option<Duration> {
+struct Header {
+    samples: u64,
+    /// 0 when no decoder knows the rate.
+    rate: u64,
+}
+
+/// Reads a frame header with a valid checksum.
+fn header(bytes: &[u8], stream_rate: u64) -> Option<Header> {
+    if bytes.first() != Some(&0xFF) {
+        return None;
+    }
     let head = bytes.get(..5)?;
     let (size_code, rate_code) = (head[2] >> 4, head[2] & 0x0F);
     let is_valid = head[0] == 0xFF
@@ -90,7 +147,7 @@ fn frame(bytes: &[u8], stream_rate: u64) -> Option<Duration> {
         12 => number(1)? * 1_000,
         13 => number(2)?,
         14 => number(2)? * 10,
-        15 => return None,
+        15 => 0,
         code => RATES[usize::from(code) - 1],
     };
     let crc = bytes[..at].iter().fold(0, |crc: u8, &byte| {
@@ -98,11 +155,7 @@ fn frame(bytes: &[u8], stream_rate: u64) -> Option<Duration> {
             (crc << 1) ^ if crc & 0x80 != 0 { 0x07 } else { 0 }
         })
     });
-    if rate == 0 || *bytes.get(at)? != crc {
-        return None;
-    }
-    // Decoders do not agree which of two rates counts.
-    Some(samples_to_duration(samples, rate.min(stream_rate)))
+    (*bytes.get(at)? == crc).then_some(Header { samples, rate })
 }
 
 #[cfg(test)]
@@ -127,10 +180,12 @@ mod tests {
         frame.extend_from_slice(more);
         let crc = (0..=255).find(|&crc| {
             let header = [frame.as_slice(), &[crc]].concat();
-            super::frame(&header, 44_100).is_some()
+            super::header(&header, 44_100).is_some()
         });
         frame.push(crc.unwrap());
-        frame.resize(200, 0x55);
+        frame.resize(198, 0x55);
+        let crc = frame.iter().fold(0, |crc, &byte| crc16(crc, byte));
+        frame.extend_from_slice(&crc.to_be_bytes());
         frame
     }
 
@@ -144,17 +199,67 @@ mod tests {
     }
 
     #[test]
-    fn each_frame_can_have_its_own_size_and_rate() {
+    fn each_frame_can_have_its_own_size() {
         let frames = [
             flac_frame(0x10, &[]),
             flac_frame(0x60, &[99]),
-            flac_frame(0x7D, &[0x0F, 0x9F, 0x3E, 0x80]),
-            // A frame that claims to be faster than the stream.
-            flac_frame(0x13, &[]),
+            // The rate of the stream in Hz.
+            flac_frame(0x7D, &[0x0F, 0x9F, 0xAC, 0x44]),
+            flac_frame(0x19, &[]),
         ];
-        let expected =
-            samples_to_duration(192 + 100 + 192, 44_100) + samples_to_duration(4_000, 16_000);
+        let expected = samples_to_duration(192 + 100 + 4_000 + 192, 44_100);
         assert_duration(&[start(44_100, 0), frames.concat()].concat(), expected);
+    }
+
+    /// Frames with the rate 0, an invalid rate, and rates below and above that of the stream.
+    fn frames_with_other_rates() -> [Vec<u8>; 6] {
+        [
+            flac_frame(0xCC, &[0]),
+            flac_frame(0xCD, &[0, 0]),
+            flac_frame(0xCF, &[]),
+            flac_frame(0xCD, &[0, 1]),
+            flac_frame(0xC4, &[]),
+            flac_frame(0xC3, &[]),
+        ]
+    }
+
+    #[test]
+    fn a_frame_with_another_rate_is_refused() {
+        let good = flac_frame(0xC0, &[]);
+        for other in frames_with_other_rates() {
+            let mut broken = good.clone();
+            broken[100] ^= 1;
+            for frames in [
+                [other.clone(), good.clone()],
+                [good.clone(), other.clone()],
+                // The checksum of the frame before it is wrong.
+                [broken, other.clone()],
+            ] {
+                assert_refused(&[start(44_100, 0), frames.concat()].concat());
+                let more = [frames.concat(), good.clone()].concat();
+                assert_refused(&[start(44_100, 0), more].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn audio_can_look_like_a_few_headers() {
+        let false_header = &frames_with_other_rates()[4][..8];
+        let mut frame = flac_frame(0xC0, &[]);
+        frame.truncate(198);
+        frame[50..58].copy_from_slice(false_header);
+        let crc = frame.iter().fold(0, |crc, &byte| crc16(crc, byte));
+        frame.extend_from_slice(&crc.to_be_bytes());
+        // They count as audio, so nobody can hide a frame like this.
+        for (count, passes) in [(1, true), (3, true), (4, false)] {
+            let file = [start(44_100, 0), frame.repeat(count)].concat();
+            match passes {
+                true => {
+                    assert_duration(&file, samples_to_duration(2 * 4_096 * count as u64, 44_100))
+                }
+                false => assert_refused(&file),
+            }
+        }
     }
 
     #[test]

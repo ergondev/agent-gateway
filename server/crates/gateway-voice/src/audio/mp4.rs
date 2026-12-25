@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::frames::max_aac_block;
 use super::{big_endian, samples_to_duration};
 
 /// Samples in one AAC frame. Some encoders use 960.
@@ -117,9 +118,13 @@ fn track(track: &[u8]) -> Option<Duration> {
     if number(description, 4)? != 1 || description.get(12..16)? != b"mp4a" {
         return None;
     }
-    let rate = aac_rate(only(description, "esds")?)?;
+    let (rate, channels) = aac_config(only(description, "esds")?)?;
     let sizes = only(track, "stsz")?;
     let frames = number(sizes, 8)?;
+    // A decoder plays all blocks in an entry, but an encoder writes one.
+    if largest_frame(sizes)? > max_aac_block(channels) as u64 {
+        return None;
+    }
     if has(track, "stz2") || !plays_once(track) {
         return None;
     }
@@ -146,6 +151,17 @@ fn track(track: &[u8]) -> Option<Duration> {
     (audio <= samples_to_duration(ticks, scale).saturating_add(last_frame)).then_some(audio)
 }
 
+/// The size of the largest entry in a sample size table.
+fn largest_frame(sizes: &[u8]) -> Option<u64> {
+    let (size_of_all, count) = (number(sizes, 4)?, number(sizes, 8)?);
+    if size_of_all != 0 {
+        return Some(size_of_all);
+    }
+    let len = usize::try_from(count).ok()?.checked_mul(4)?;
+    let entries = sizes.get(12..12usize.checked_add(len)?)?;
+    Some(entries.chunks(4).map(big_endian).max().unwrap_or_default())
+}
+
 /// An edit list can play the same audio again and again.
 fn plays_once(track: &[u8]) -> bool {
     if !has(track, "elst") {
@@ -168,8 +184,8 @@ fn plays_once(track: &[u8]) -> bool {
     played().is_some_and(|count| count <= 1)
 }
 
-/// The sample rate in the configuration of the AAC decoder.
-fn aac_rate(esds: &[u8]) -> Option<u64> {
+/// The sample rate and the channels in the configuration of the AAC decoder.
+fn aac_config(esds: &[u8]) -> Option<(u64, u8)> {
     const RATES: [u64; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
@@ -201,7 +217,7 @@ fn aac_rate(esds: &[u8]) -> Option<u64> {
         15 => take(24),
         index => *RATES.get(index as usize)?,
     };
-    take(4);
+    let channels = take(4) as u8;
     // HE-AAC. The rate above is the one of its AAC part, which has the same length.
     if matches!(kind, 5 | 29) {
         if take(4) == 15 {
@@ -211,7 +227,7 @@ fn aac_rate(esds: &[u8]) -> Option<u64> {
     }
     // Main, LC and LTP.
     let is_known = matches!(kind, 1 | 2 | 4) && (7_350..=96_000).contains(&rate);
-    is_known.then_some(rate)
+    is_known.then_some((rate, channels))
 }
 
 /// The content of an MPEG-4 descriptor with this tag.
@@ -251,6 +267,8 @@ mod tests {
         /// The configuration of the decoder: LC at 16 kHz.
         config: Vec<u8>,
         frames: u32,
+        /// The size of all frames, or 0 and the size of each one.
+        sizes: Vec<u32>,
         times: Vec<u32>,
         edits: Vec<u32>,
         extra: Vec<u8>,
@@ -263,6 +281,7 @@ mod tests {
                 format: "mp4a",
                 config: vec![0x14, 0x08],
                 frames: 125,
+                sizes: vec![100],
                 times: vec![0, 1, 125, 1_024],
                 edits: vec![0, 1, 8_000, 0, 0x1_0000],
                 extra: vec![],
@@ -271,6 +290,14 @@ mod tests {
     }
 
     impl Track {
+        fn size_table(&self) -> Vec<u8> {
+            let (all, each) = match self.sizes[..] {
+                [size] => (size, &[][..]),
+                _ => (0, &self.sizes[1..]),
+            };
+            [words(&[0, all, self.frames]), words(each)].concat()
+        }
+
         fn build(&self) -> Vec<u8> {
             let config = [&[5, self.config.len() as u8][..], &self.config].concat();
             let decoder = [&[4, 13 + config.len() as u8, 0x40][..], &[0; 12], &config].concat();
@@ -280,7 +307,7 @@ mod tests {
             let table = [
                 boxed("stsd", &[words(&[0, 1]), entry].concat()),
                 boxed("stts", &words(&self.times)),
-                boxed("stsz", &words(&[0, 0, self.frames])),
+                boxed("stsz", &self.size_table()),
             ];
             let name = [&[0; 8][..], self.handler.as_bytes(), &[0; 13]].concat();
             let media = [
@@ -346,6 +373,33 @@ mod tests {
         };
         let file = file(&[Track::default(), video, longer, chapters]);
         assert_duration(&file, Duration::from_secs(16));
+    }
+
+    #[test]
+    fn a_frame_has_one_block_at_most() {
+        let mono = vec![0x14, 0x08];
+        let (stereo, surround) = (vec![0x14, 0x10], vec![0x14, 0x38]);
+        for (config, max) in [(mono, 800), (stereo, 1_600), (surround, 1_600)] {
+            let each = |size: u32| [vec![0, size], vec![100; 124]].concat();
+            for (sizes, passes) in [
+                (vec![max], true),
+                (vec![max + 1], false),
+                (each(max), true),
+                (each(max + 1), false),
+                // The table ends too early.
+                (vec![0, 100, 100], false),
+            ] {
+                let track = Track {
+                    config: config.clone(),
+                    sizes,
+                    ..Track::default()
+                };
+                match passes {
+                    true => assert_duration(&file(&[track]), Duration::from_secs(8)),
+                    false => assert_refused(&file(&[track])),
+                }
+            }
+        }
     }
 
     #[test]

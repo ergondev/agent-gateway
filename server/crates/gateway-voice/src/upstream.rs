@@ -10,6 +10,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::http::header::{
     AUTHORIZATION, CONNECTION, CONTENT_TYPE, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
     SEC_WEBSOCKET_VERSION, UPGRADE,
@@ -22,7 +23,7 @@ use gateway_core::{
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
 use reqwest::{Client, RequestBuilder, Response, Upgraded};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
@@ -494,6 +495,85 @@ impl Upstream {
         String::new()
     }
 
+    /// Replaces the errors in a message of a session. Only the log has those of a self-hosted
+    /// upstream. Returns `None` when the message can go to the client as it is.
+    pub(crate) fn hide_error(&self, text: &str) -> Option<String> {
+        if !self.self_hosted {
+            return None;
+        }
+        let shown = match serde_json::from_str::<Value>(text) {
+            Ok(mut message) => {
+                let errors = hide_errors(&mut message);
+                if errors.is_empty() {
+                    return None;
+                }
+                for error in errors {
+                    self.log_error(&error.to_string());
+                }
+                message.to_string()
+            }
+            // Only an error text or a page is not JSON.
+            Err(_) => {
+                self.log_error(text);
+                generic_error().to_string()
+            }
+        };
+        Some(shown)
+    }
+
+    /// The same for complete lines of server-sent events. `is_error` keeps between the calls whether
+    /// the name of the current event is one of an error.
+    pub(crate) fn hide_errors_in_events(&self, lines: Bytes, is_error: &mut bool) -> Bytes {
+        if !self.self_hosted {
+            return lines;
+        }
+        let mut shown = Vec::with_capacity(lines.len());
+        for line in lines.split_inclusive(|&byte| byte == b'\n') {
+            let content = line.trim_ascii_end();
+            let end = &line[content.len()..];
+            let is_field = |name: &&[u8]| content.starts_with(name);
+            // A client can take this for the end of a line.
+            let is_split = content.contains(&b'\r');
+            if let Some(name) = content.strip_prefix(b"event:") {
+                *is_error = is_error_name(&String::from_utf8_lossy(name.trim_ascii()));
+            } else if content.is_empty() {
+                *is_error = false;
+            }
+            if let Some(data) = content.strip_prefix(b"data:") {
+                let data = String::from_utf8_lossy(data.trim_ascii());
+                let hidden = match &*data {
+                    "" => None,
+                    data if *is_error => {
+                        self.log_error(data);
+                        Some(generic_error().to_string())
+                    }
+                    "[DONE]" => None,
+                    data => self.hide_error(data),
+                };
+                match hidden {
+                    Some(error) => shown.extend_from_slice(format!("data: {error}").as_bytes()),
+                    None => shown.extend_from_slice(content),
+                }
+            } else if content.is_empty()
+                || !is_split && [&b"event:"[..], b"id:", b"retry:"].iter().any(is_field)
+            {
+                shown.extend_from_slice(content);
+            } else {
+                // A client ignores this line, but it can have a text of the server.
+                self.log_error(&String::from_utf8_lossy(content));
+                shown.push(b':');
+            }
+            shown.extend_from_slice(end);
+        }
+        shown.into()
+    }
+
+    fn log_error(&self, text: &str) {
+        let text = self.secrets.redact(text);
+        let shown: String = text.chars().take(MAX_LOGGED_CHARS).collect();
+        tracing::warn!(upstream = %self.name, message = ?shown, "a voice upstream sent an error");
+    }
+
     /// Removes the credentials of the gateway from content of the provider, and nothing else.
     pub(crate) fn clean(&self, content: Vec<u8>) -> Vec<u8> {
         self.secrets.clean(content)
@@ -561,9 +641,69 @@ fn sensitive(value: &str) -> Option<HeaderValue> {
     Some(value)
 }
 
+/// The event for the client when a self-hosted upstream sends an error.
+fn generic_error() -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": "server_error",
+            "code": "upstream_error",
+            "message": "the log of the gateway has the details",
+        },
+    })
+}
+
+/// Whether an event with this name is an error, such as `error` or `speech.audio.error`.
+fn is_error_name(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with("error")
+}
+
+/// Replaces an error event, and the errors at any depth of another one. Returns what was there. The
+/// rest of an event can have a conversation, which must not be in a log.
+fn hide_errors(message: &mut Value) -> Vec<Value> {
+    let is_error = match message.get("type").and_then(Value::as_str) {
+        Some(kind) => is_error_name(kind),
+        None => find_error_message(message).is_some(),
+    };
+    if is_error {
+        return vec![std::mem::replace(message, generic_error())];
+    }
+    let mut errors = Vec::new();
+    hide_nested_errors(message, &mut errors);
+    errors
+}
+
+fn hide_nested_errors(value: &mut Value, errors: &mut Vec<Value>) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                hide_nested_errors(item, errors);
+            }
+        }
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                match name.as_str() {
+                    "error" if value.is_null() => {}
+                    "error" => {
+                        let generic = generic_error()["error"].take();
+                        errors.push(std::mem::replace(value, generic));
+                    }
+                    // A function of the client can have a parameter with this name.
+                    "tools" => {}
+                    _ => hide_nested_errors(value, errors),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Finds the message in the error formats of the supported providers.
 fn error_message(body: &[u8]) -> Option<String> {
-    let body: Value = serde_json::from_slice(body).ok()?;
+    find_error_message(&serde_json::from_slice(body).ok()?)
+}
+
+fn find_error_message(body: &Value) -> Option<String> {
     [
         "/error/message",
         "/detail/message",
@@ -783,6 +923,106 @@ mod tests {
         assert!(with(&[("x-unusual", "eu")]).is_err());
     }
 
+    fn private() -> Upstream {
+        upstream(|config| {
+            config.provider = ProviderKind::LocalLlm;
+            config.base_url = Some("http://10.0.0.7".to_string());
+        })
+        .unwrap()
+    }
+
+    const DIAL: &str = "dial tcp 10.42.0.17:8000 (llm.voice.svc.cluster.local): refused";
+
+    #[test]
+    fn errors_in_a_message_of_a_self_hosted_upstream_are_hidden() {
+        for message in [
+            json!({ "type": "error", "error": { "message": DIAL } }),
+            json!({ "type": "Error", "description": DIAL }),
+            json!({ "type": "speech.audio.error", "text": DIAL }),
+            json!({ "error": DIAL }),
+            json!({ "detail": DIAL }),
+            json!({ "message": DIAL }),
+            json!({ "type": "response.done", "response": {
+                "id": "resp_1", "status_details": { "type": "failed", "error": { "message": DIAL } },
+            }}),
+            json!({ "type": "x.failed", "items": [{ "error": DIAL }, { "error": DIAL }] }),
+        ] {
+            let text = message.to_string();
+            let hidden = private().hide_error(&text).expect("an error");
+            assert!(
+                !hidden.contains("10.42") && !hidden.contains("cluster"),
+                "{hidden}"
+            );
+            let hidden: Value = serde_json::from_str(&hidden).unwrap();
+            if message["type"] == "response.done" {
+                assert_eq!(hidden["response"]["id"], "resp_1");
+            }
+            assert_eq!(upstream(|_| {}).unwrap().hide_error(&text), None);
+        }
+        assert!(private().hide_error(DIAL).is_some());
+        let mut answer = json!({ "text": "private", "error": DIAL });
+        assert_eq!(
+            hide_errors(&mut answer),
+            [json!({ "text": "private", "error": DIAL })]
+        );
+        let mut answer = json!({ "type": "x", "text": "private", "error": DIAL });
+        assert_eq!(hide_errors(&mut answer), [json!(DIAL)]);
+        let tool = json!({ "parameters": { "properties": { "error": { "type": "string" } } } });
+        for message in [
+            json!({ "type": "session.updated", "session": { "tools": [tool] } }),
+            json!({ "type": "response.done", "response": { "error": null } }),
+            json!({ "type": "response.output_text.delta", "delta": "an error" }),
+        ] {
+            assert_eq!(
+                private().hide_error(&message.to_string()),
+                None,
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn errors_in_the_events_of_a_self_hosted_upstream_are_hidden() {
+        let good = "id: 1\r\nevent: speech.audio.delta\r\ndata: {\"audio\":\"AAAA\"}\r\n\r\n";
+        let done = "retry: 5\ndata:\ndata: [DONE]\n\n";
+        for bad in [
+            format!("data: {{\"type\":\"error\",\"error\":{{\"message\":\"{DIAL}\"}}}}\n\n"),
+            format!("event: error\ndata: {{\"text\":\"{DIAL}\"}}\n\n"),
+            format!("event: error\ndata: {DIAL}\n\n"),
+            format!("data: {DIAL}\n\n"),
+            format!("{DIAL}\n\n"),
+            format!(": {DIAL}\n\n"),
+            format!("id: 1\rdata: {DIAL}\n\n"),
+            format!("data: {{\"type\":\"error\",\ndata: \"message\":\"{DIAL}\"}}\n\n"),
+        ] {
+            let events = format!("{good}{bad}{good}{done}");
+            for whole in [true, false] {
+                let mut is_error = false;
+                let parts: Vec<&str> = match whole {
+                    true => vec![&events],
+                    false => events.split_inclusive('\n').collect(),
+                };
+                let shown: Vec<u8> = parts
+                    .iter()
+                    .flat_map(|part| {
+                        let part = Bytes::copy_from_slice(part.as_bytes());
+                        private().hide_errors_in_events(part, &mut is_error)
+                    })
+                    .collect();
+                let shown = String::from_utf8(shown).unwrap();
+                assert!(
+                    !shown.contains("10.42") && !shown.contains("cluster"),
+                    "{shown}"
+                );
+                assert!(shown.starts_with(good), "{shown}");
+                assert!(shown.ends_with(&format!("{good}{done}")), "{shown}");
+            }
+            let public = upstream(|_| {}).unwrap();
+            let same = public.hide_errors_in_events(events.clone().into(), &mut false);
+            assert_eq!(same, events);
+        }
+    }
+
     #[test]
     fn only_a_public_provider_explains_its_errors() {
         let message = "no route to tts.internal (10.0.0.7) for sk-proj-0123456789";
@@ -791,11 +1031,7 @@ mod tests {
         assert_eq!(public.explain(StatusCode::BAD_REQUEST, message), expected);
         assert_eq!(public.close_reason(1011, message), expected);
 
-        let private = upstream(|config| {
-            config.provider = ProviderKind::LocalLlm;
-            config.base_url = Some("http://10.0.0.7".to_string());
-        })
-        .unwrap();
+        let private = private();
         for shown in [
             private.explain(StatusCode::BAD_REQUEST, message),
             private.close_reason(1011, message),

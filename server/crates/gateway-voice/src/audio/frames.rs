@@ -11,6 +11,30 @@ const MP4_BOXES: [&[u8]; 12] = [
     b"uuid", b"wide",
 ];
 
+/// The most bytes that one AAC block has for a channel. The standard permits 6144 bits, which are 768
+/// bytes (ISO/IEC 14496-3), but FFmpeg writes up to 785 at its highest bit rate.
+const AAC_BLOCK_PER_CHANNEL: usize = 800;
+
+/// How many formats a codec can have.
+const FORMATS: usize = 32;
+
+/// Normal audio has bytes that look like headers. In a test with tones, noise and silence they had at
+/// most a tenth of the length of the file in one format, so a quarter is permitted.
+const PERMITTED_PART: u32 = 4;
+/// The same for a file with a few frames.
+const PERMITTED_MIN: Duration = Duration::from_secs(1);
+
+/// The most bytes in one AAC block.
+///
+/// A client can claim more channels than the blocks have, and then put more blocks into a frame. So
+/// this counts two at most. Files with more channels stay below that at usual bit rates.
+pub(super) fn max_aac_block(channels: u8) -> usize {
+    match channels {
+        1 => AAC_BLOCK_PER_CHANNEL,
+        _ => 2 * AAC_BLOCK_PER_CHANNEL,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Codec {
     Mp3,
@@ -20,7 +44,18 @@ enum Codec {
 enum Header {
     NeedMore(usize),
     Invalid,
-    Frame { len: usize, duration: Duration },
+    Frame(Frame),
+    /// An AAC frame that is larger than its blocks can be. A decoder plays all that is in it.
+    TooLarge(Frame),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Frame {
+    len: usize,
+    duration: Duration,
+    /// A number below `FORMATS` for the version, the layer and the sample rate. An encoder does not
+    /// change them.
+    format: u8,
 }
 
 /// Adds up the frames. Between them it does what decoders do: it looks for the next frame at each
@@ -30,8 +65,18 @@ pub(super) struct Frames {
     codec: Codec,
     /// `None` before the first frame.
     total: Option<Duration>,
+    is_anywhere: bool,
     frame_bytes: u64,
     noise_bytes: u64,
+    /// The format of the first frame.
+    format: Option<u8>,
+    changes_format: bool,
+    /// The length of the headers at all places, for each format.
+    found: [Duration; FORMATS],
+    /// The part of it that the total has.
+    counted: [Duration; FORMATS],
+    /// The last bytes that `scan` had.
+    window: u64,
 }
 
 impl Frames {
@@ -46,6 +91,7 @@ impl Frames {
     /// Also finds frames after a start that is not a tag or a frame.
     pub(super) fn anywhere(mut self) -> Self {
         self.total = Some(Duration::ZERO);
+        self.is_anywhere = true;
         self
     }
 
@@ -53,8 +99,30 @@ impl Frames {
         Self {
             codec,
             total: None,
+            is_anywhere: false,
             frame_bytes: 0,
             noise_bytes: 0,
+            format: None,
+            changes_format: false,
+            found: [Duration::ZERO; FORMATS],
+            counted: [Duration::ZERO; FORMATS],
+            window: 0,
+        }
+    }
+
+    /// Looks for headers at each byte. `parse` does not see the inside of a frame, but a decoder
+    /// that does not accept the frame looks there for others.
+    pub(super) fn scan(&mut self, bytes: &[u8]) {
+        let len = self.codec.header_len();
+        for &byte in bytes {
+            self.window = self.window << 8 | u64::from(byte);
+            let last = self.window.to_be_bytes();
+            let header = &last[last.len() - len..];
+            if header[0] == 0xFF {
+                if let Header::Frame(frame) | Header::TooLarge(frame) = self.codec.header(header) {
+                    add(&mut self.found, frame);
+                }
+            }
         }
     }
 
@@ -66,13 +134,18 @@ impl Frames {
         }
         match self.codec.header(bytes) {
             Header::NeedMore(len) => Parsed::NeedMore(len),
-            Header::Frame { len, duration } => {
-                self.total = Some(self.total.unwrap_or_default().saturating_add(duration));
-                self.frame_bytes += len as u64;
-                Parsed::Unit(len)
+            Header::Frame(frame) => {
+                let total = self.total.unwrap_or_default();
+                self.total = Some(total.saturating_add(frame.duration));
+                self.frame_bytes += frame.len as u64;
+                self.changes_format |= *self.format.get_or_insert(frame.format) != frame.format;
+                add(&mut self.counted, frame);
+                Parsed::Unit(frame.len)
             }
+            // Other audio can look like one frame of this kind by accident.
+            Header::TooLarge(_) if !self.is_anywhere => Parsed::Broken,
             Header::Invalid if self.total.is_none() => Parsed::Broken,
-            Header::Invalid => {
+            Header::Invalid | Header::TooLarge(_) => {
                 self.noise_bytes += 1;
                 Parsed::Unit(1)
             }
@@ -85,9 +158,28 @@ impl Frames {
         self.noise_bytes > self.frame_bytes
     }
 
+    /// Whether the format is not the same in all frames. A decoder can then drop the frame, and
+    /// look for others inside it.
+    pub(super) fn changes_format(&self) -> bool {
+        self.changes_format
+    }
+
+    /// Whether there are frames that the total does not have. The headers have one format, because
+    /// a decoder needs some of them to find the next.
+    pub(super) fn hides_frames(&self, total: Duration) -> bool {
+        let pairs = self.found.iter().zip(&self.counted);
+        let hidden = pairs.map(|(found, counted)| found.saturating_sub(*counted));
+        hidden.max().unwrap_or_default() > total / PERMITTED_PART + PERMITTED_MIN
+    }
+
     pub(super) fn elapsed(&self) -> Option<Duration> {
         self.total
     }
+}
+
+fn add(lengths: &mut [Duration; FORMATS], frame: Frame) {
+    let length = &mut lengths[usize::from(frame.format)];
+    *length = length.saturating_add(frame.duration);
 }
 
 /// Reads the tags and the zeros at the start of a file. Returns `None` at the first frame.
@@ -128,8 +220,15 @@ pub(super) fn adts_len(bytes: &[u8]) -> Option<usize> {
 impl Codec {
     fn frame_len(self, bytes: &[u8]) -> Option<usize> {
         match self.header(bytes) {
-            Header::Frame { len, .. } => Some(len),
+            Header::Frame(frame) | Header::TooLarge(frame) => Some(frame.len),
             _ => None,
+        }
+    }
+
+    fn header_len(self) -> usize {
+        match self {
+            Self::Mp3 => 4,
+            Self::Adts => 7,
         }
     }
 
@@ -138,26 +237,19 @@ impl Codec {
         if bytes.first() != Some(&0xFF) || bytes.get(1).is_some_and(|&byte| byte < 0xE0) {
             return Header::Invalid;
         }
-        let len = match self {
-            Self::Mp3 => 4,
-            Self::Adts => 7,
-        };
+        let len = self.header_len();
         if bytes.len() < len {
             return Header::NeedMore(len);
         }
-        let header = match self {
-            Self::Mp3 => mpeg_header(bytes),
+        match self {
+            Self::Mp3 => mpeg_header(bytes).map_or(Header::Invalid, Header::Frame),
             Self::Adts => adts_header(bytes),
-        };
-        header.map_or(Header::Invalid, |(len, duration)| Header::Frame {
-            len,
-            duration,
-        })
+        }
     }
 }
 
 /// Reads a frame of MPEG audio layer I, II or III. A decoder for MP3 plays all of them.
-fn mpeg_header(header: &[u8]) -> Option<(usize, Duration)> {
+fn mpeg_header(header: &[u8]) -> Option<Frame> {
     const V1_L1: [usize; 14] = [
         32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448,
     ];
@@ -192,23 +284,51 @@ fn mpeg_header(header: &[u8]) -> Option<(usize, Duration)> {
     let kbps = *table.get(usize::from(header[2] >> 4).checked_sub(1)?)?;
     let padding = usize::from((header[2] >> 1) & 1);
     let len = (samples / 8 / slot * kbps * 1_000 / rate + padding) * slot;
-    Some((len, samples_to_duration(samples as u64, rate as u64)))
+    Some(Frame {
+        len,
+        duration: samples_to_duration(samples as u64, rate as u64),
+        format: {
+            let version_and_layer = match (header[1] >> 1) & 0b1111 {
+                // The version 2.5 has the bits 00, and 01 is not a version.
+                bits @ 0b0001..=0b0011 => bits - 1,
+                bits => bits % 4 + if is_v1 { 5 } else { 2 },
+            };
+            3 * version_and_layer + rate_index as u8
+        },
+    })
 }
 
-fn adts_header(header: &[u8]) -> Option<(usize, Duration)> {
+fn adts_header(header: &[u8]) -> Header {
     const RATES: [u64; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
     ];
-    if header[1] & 0xF6 != 0xF0 {
-        return None;
-    }
-    let rate = *RATES.get(usize::from((header[2] >> 2) & 0x0F))?;
+    let format = (header[2] >> 2) & 0x0F;
+    let rate = match RATES.get(usize::from(format)) {
+        Some(&rate) if header[1] & 0xF6 == 0xF0 => rate,
+        _ => return Header::Invalid,
+    };
     let len = (usize::from(header[3] & 0b11) << 11)
         | (usize::from(header[4]) << 3)
         | usize::from(header[5] >> 5);
-    let samples = 1_024 * (u64::from(header[6] & 0b11) + 1);
-    (len >= 7).then(|| (len, samples_to_duration(samples, rate)))
+    let blocks = usize::from(header[6] & 0b11) + 1;
+    let channels = (header[2] & 1) << 2 | header[3] >> 6;
+    // A decoder plays all blocks in a frame, also those that the header does not count. Without a
+    // checksum the header has 7 bytes. With one it has 9, and two more for each other block.
+    let header_len = match header[1] & 1 {
+        1 => 7,
+        _ => 7 + 2 * blocks,
+    };
+    let frame = Frame {
+        len,
+        duration: samples_to_duration(1_024 * blocks as u64, rate),
+        format,
+    };
+    match len {
+        0..7 => Header::Invalid,
+        _ if len > header_len + blocks * max_aac_block(channels) => Header::TooLarge(frame),
+        _ => Header::Frame(frame),
+    }
 }
 
 #[cfg(test)]
@@ -292,11 +412,104 @@ mod tests {
 
     #[test]
     fn one_frame_of_the_other_codec_hides_nothing() {
-        let mut large = vec![0xFF, 0xF1, 0x40, 0x43, 0xFF, 0xFF, 0xFC];
-        large.extend(mp3(19));
-        large.resize(8_191, 0);
-        // Each AAC frame has 19 frames of MP3 in it.
-        assert_duration(&large.repeat(5), mp3_length(95));
+        // Each AAC frame has 3 frames of MP3 in it.
+        let mut large = adts(2, 1_543);
+        large.truncate(7);
+        large.extend(mp3(3));
+        large.resize(1_543, 0);
+        assert_duration(&large.repeat(5), mp3_length(15));
+    }
+
+    /// A frame of AAC at 24 kHz.
+    fn adts(channels: u8, len: usize) -> Vec<u8> {
+        let mut frame = vec![
+            0xFF,
+            0xF1,
+            0x58 | channels >> 2,
+            channels << 6 | (len >> 11) as u8,
+            (len >> 3) as u8,
+            (len as u8) << 5 | 0x1F,
+            0xFC,
+        ];
+        frame.resize(len, 0);
+        frame
+    }
+
+    #[test]
+    fn an_aac_frame_has_the_size_of_its_blocks_at_most() {
+        for (channels, max) in [(1, 800), (2, 1_600), (0, 1_600), (7, 1_600)] {
+            let block = samples_to_duration(1_024, 24_000);
+            assert_duration(&adts(channels, 7 + max).repeat(5), 5 * block);
+            let large = adts(channels, 7 + max + 1);
+            assert_refused(&large.repeat(5));
+            // One of them is enough, also in the middle.
+            assert_refused(&[adts(1, 700).repeat(9), large, adts(1, 700).repeat(9)].concat());
+            // The header can count more blocks.
+            let mut two = adts(channels, 7 + 2 * max);
+            two[6] |= 1;
+            assert_duration(&two.repeat(5), 10 * block);
+        }
+    }
+
+    #[test]
+    fn frames_inside_other_frames_are_refused() {
+        // MPEG-2.5 layer III, 8 kbps, 8 kHz: 72 bytes. The same with 160 kbps: 1440 bytes.
+        let mut inner = vec![0xFF, 0xE3, 0x18, 0xC4];
+        inner.resize(72, 0);
+        let same_format = [0xFF, 0xE3, 0xE8, 0xC4];
+        // MPEG-1 layer I, 448 kbps, 32 kHz: 672 bytes.
+        let layer_1 = [0xFF, 0xFF, 0xE8, 0xC0];
+        for (outer, len, gap) in [
+            (same_format, 1_440, 0),
+            (same_format, 1_440, 5),
+            (layer_1, 672, 0),
+            (layer_1, 672, 1),
+        ] {
+            let mut file = [&[0; 4][..], &inner.repeat(400)].concat();
+            for start in (0..file.len() - 4).step_by(len + gap) {
+                file[start..start + 4].copy_from_slice(&outer);
+            }
+            assert_refused(&file);
+            // The same after a frame of the other codec.
+            assert_refused(&[adts(1, 100), file].concat());
+        }
+        let row = adts(1, 100).repeat(7);
+        let outer = [&adts(1, 768)[..7], &row, &[0; 61]].concat();
+        assert_refused(&outer.repeat(5));
+    }
+
+    #[test]
+    fn another_layer_or_sample_rate_is_refused() {
+        for (header, len) in [
+            // Layer I, and layer III with 48 kHz and in MPEG-2.
+            ([0xFF, 0xFF, 0x10, 0x00], 32),
+            ([0xFF, 0xFB, 0x94, 0x00], 384),
+            ([0xFF, 0xF3, 0x90, 0x00], 261),
+        ] {
+            let mut other = header.to_vec();
+            other.resize(len, 0);
+            assert_refused(&[mp3(9), other.clone(), mp3(9)].concat());
+            assert_refused(&[other, mp3(9)].concat());
+        }
+        // The bit rate and the channels can change.
+        let mut other = vec![0xFF, 0xFB, 0xA0, 0xC0];
+        other.resize(522, 0);
+        let file = [mp3(9), other, mp3(9)].concat();
+        assert_duration(&file, mp3_length(19));
+    }
+
+    #[test]
+    fn each_format_has_its_own_number() {
+        let mut formats = Vec::new();
+        for (version_and_layer, rate) in (0..16u8).flat_map(|v| (0..4).map(move |r| (v, r))) {
+            let header = [0xFF, 0xE1 | version_and_layer << 1, 0x10 | rate << 2, 0];
+            formats.extend(mpeg_header(&header).map(|frame| frame.format));
+        }
+        assert_eq!(formats.len(), 27);
+        assert!(formats.iter().all(|&format| usize::from(format) < FORMATS));
+        formats.sort_unstable();
+        formats.dedup();
+        assert_eq!(formats.len(), 27);
     }
 
     #[test]

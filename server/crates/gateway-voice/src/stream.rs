@@ -218,6 +218,7 @@ impl Job {
         client: &mpsc::Sender<io::Result<Bytes>>,
     ) -> Result<(), VoiceError> {
         let mut held = Vec::new();
+        let mut is_error = false;
         loop {
             let chunk = tokio::select! {
                 chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
@@ -227,6 +228,11 @@ impl Job {
             let part = match chunk {
                 Some(chunk) => self.scanner.push(chunk, &mut self.usage)?,
                 None => self.scanner.finish(&mut self.usage),
+            };
+            let part = match self.scanner {
+                Scanner::Audio(_) => part,
+                // The scanner returns complete lines.
+                Scanner::Events(_) => self.upstream.hide_errors_in_events(part, &mut is_error),
             };
             self.account.cover(self.usage).await?;
             held.extend_from_slice(&part);
