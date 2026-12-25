@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use deadpool_postgres::{Config, Pool, PoolConfig, PoolError, Runtime, Timeouts};
+use deadpool_postgres::{Config, Manager, Pool, PoolConfig, PoolError, Runtime, Timeouts};
 use gateway_core::TokenHash;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_postgres::{NoTls, Row};
@@ -30,6 +30,9 @@ pub const DEFAULT_POOL_CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default timeout for recycling an idle pooled connection.
 pub const DEFAULT_POOL_RECYCLE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default limit for data that the server host does not acknowledge.
+pub const DEFAULT_TCP_USER_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Configuration options for `PostgresStore` TLS enforcement and timeouts.
 #[derive(Debug, Clone)]
 pub struct PostgresOptions {
@@ -40,6 +43,10 @@ pub struct PostgresOptions {
     pub pool_wait_timeout: Duration,
     pub pool_create_timeout: Duration,
     pub pool_recycle_timeout: Duration,
+    /// Closes a connection when the server host does not acknowledge sent data for this long. Without
+    /// it, a connection to a host that is gone looks healthy for many minutes. A `tcp_user_timeout`
+    /// in the URL wins. It has an effect only on Linux.
+    pub tcp_user_timeout: Duration,
 }
 
 impl Default for PostgresOptions {
@@ -50,6 +57,7 @@ impl Default for PostgresOptions {
             pool_wait_timeout: DEFAULT_POOL_WAIT_TIMEOUT,
             pool_create_timeout: DEFAULT_POOL_CREATE_TIMEOUT,
             pool_recycle_timeout: DEFAULT_POOL_RECYCLE_TIMEOUT,
+            tcp_user_timeout: DEFAULT_TCP_USER_TIMEOUT,
         }
     }
 }
@@ -119,6 +127,42 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect, StoreError> {
     Ok(MakeRustlsConnect::new(tls_config))
 }
 
+/// Creates a connection pool after a check of the TLS policy (see [`validate_tls_policy`]), with a
+/// time limit for every step that opens, checks, or waits for a connection.
+///
+/// All stores of the gateway create their pools here, so they follow one policy.
+pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool, StoreError> {
+    let use_tls = validate_tls_policy(database_url, options.allow_insecure_plaintext_db)?;
+
+    let mut cfg = Config::new();
+    cfg.url = Some(database_url.to_string());
+    cfg.connect_timeout = Some(options.connect_timeout);
+    let mut pg_cfg = cfg
+        .get_pg_config()
+        .map_err(|e| StoreError::InvalidInput(format!("invalid postgres URL: {e}")))?;
+    if pg_cfg.get_tcp_user_timeout().is_none() {
+        pg_cfg.tcp_user_timeout(options.tcp_user_timeout);
+    }
+
+    let manager = if use_tls {
+        Manager::new(pg_cfg, build_rustls_connector()?)
+    } else {
+        Manager::new(pg_cfg, NoTls)
+    };
+    Pool::builder(manager)
+        .config(PoolConfig {
+            timeouts: Timeouts {
+                wait: Some(options.pool_wait_timeout),
+                create: Some(options.pool_create_timeout),
+                recycle: Some(options.pool_recycle_timeout),
+            },
+            ..PoolConfig::default()
+        })
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|e| StoreError::Backend(format!("failed to create postgres pool: {e}")))
+}
+
 fn map_pool_error(err: PoolError) -> StoreError {
     match err {
         PoolError::Timeout(kind) => {
@@ -167,29 +211,9 @@ impl PostgresStore {
         database_url: &str,
         options: PostgresOptions,
     ) -> Result<Self, StoreError> {
-        let use_tls = validate_tls_policy(database_url, options.allow_insecure_plaintext_db)?;
-
-        let mut cfg = Config::new();
-        cfg.url = Some(database_url.to_string());
-        cfg.connect_timeout = Some(options.connect_timeout);
-        cfg.pool = Some(PoolConfig {
-            timeouts: Timeouts {
-                wait: Some(options.pool_wait_timeout),
-                create: Some(options.pool_create_timeout),
-                recycle: Some(options.pool_recycle_timeout),
-            },
-            ..PoolConfig::default()
-        });
-
-        let pool = if use_tls {
-            let tls = build_rustls_connector()?;
-            cfg.create_pool(Some(Runtime::Tokio1), tls)
-        } else {
-            cfg.create_pool(Some(Runtime::Tokio1), NoTls)
-        }
-        .map_err(|e| StoreError::Backend(format!("failed to create postgres pool: {e}")))?;
-
-        Ok(Self { pool })
+        Ok(Self {
+            pool: create_pool(database_url, &options)?,
+        })
     }
 
     /// Runs the idempotent initial schema migration.
