@@ -481,3 +481,96 @@ fn initial_sql_migration_defines_expected_tables_and_syntax() {
     );
     assert!(sql.trim_end().ends_with(';'));
 }
+
+#[tokio::test]
+async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
+    let store = InMemoryStore::new();
+    let t0 = Utc::now();
+    let h1 = hash_token("agw_create_1");
+    let h2 = hash_token("agw_create_2");
+
+    // update_or_rotate_app on missing app returns Ok(None) without creating it.
+    let missing = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "ghost-app".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 60,
+            rotate: true,
+            force: false,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0,
+        })
+        .await
+        .expect("missing app update should not error");
+    assert!(missing.is_none());
+    assert!(store.get_app_auth("ghost-app").await.unwrap().is_none());
+
+    // create_app inserts a new app.
+    let created = store
+        .create_app(UpsertAppTokenRequest {
+            app_name: "unique-app".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            allowed_models: Some(vec!["gpt-5".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: t0,
+        })
+        .await
+        .expect("first create should succeed");
+    assert!(created.created);
+    assert!(!created.rotated);
+
+    // Duplicate create_app returns StoreError::Conflict and leaves the existing hash intact.
+    let duplicate = store
+        .create_app(UpsertAppTokenRequest {
+            app_name: "unique-app".to_string(),
+            new_token_hash: h2.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(false),
+            now: t0 + Duration::seconds(1),
+        })
+        .await;
+    assert!(matches!(duplicate, Err(StoreError::Conflict(_))));
+    assert!(store
+        .lookup_by_token_hash(h1.as_str())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(store
+        .lookup_by_token_hash(h2.as_str())
+        .await
+        .unwrap()
+        .is_none());
+
+    // Revoked app is not revived by update_or_rotate_app.
+    assert!(store.revoke_app("unique-app").await.unwrap());
+    let after_revoke = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "unique-app".to_string(),
+            new_token_hash: h2,
+            overlap_secs: 60,
+            rotate: true,
+            force: false,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now: t0 + Duration::seconds(2),
+        })
+        .await
+        .expect("update after revoke should not error");
+    assert!(after_revoke.is_none());
+    assert!(store.get_app_auth("unique-app").await.unwrap().is_none());
+}

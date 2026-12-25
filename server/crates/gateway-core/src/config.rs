@@ -428,6 +428,9 @@ fn default_retry_after_secs() -> u64 {
 pub struct GatewayConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
+    /// Identifier reported by this replica in Admin API overview and event metadata.
+    #[serde(default)]
+    pub replica_id: Option<String>,
     #[serde(default = "default_admin_ui_enabled")]
     pub admin_ui_enabled: bool,
     #[serde(default = "default_shutdown_grace_secs")]
@@ -455,6 +458,7 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             bind_addr: default_bind_addr(),
+            replica_id: None,
             admin_ui_enabled: default_admin_ui_enabled(),
             shutdown_grace_secs: default_shutdown_grace_secs(),
             drain_delay_secs: default_drain_delay_secs(),
@@ -507,6 +511,12 @@ impl GatewayConfig {
             let trimmed = addr.trim();
             if !trimmed.is_empty() {
                 self.bind_addr = trimmed.to_string();
+            }
+        }
+        if let Some(id) = get("GATEWAY_REPLICA_ID") {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                self.replica_id = Some(trimmed.to_string());
             }
         }
         if let Some(raw) = get("ADMIN_UI_ENABLED") {

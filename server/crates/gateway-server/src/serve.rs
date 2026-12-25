@@ -14,8 +14,8 @@ use axum::serve::Listener;
 use axum::Router;
 use gateway_core::LimitsConfig;
 use http_body::{Frame, SizeHint};
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use hyper_util::server::conn::auto;
 use hyper_util::server::graceful::GracefulShutdown;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -24,8 +24,10 @@ use tracing::debug;
 
 use crate::AppState;
 
-/// Accepts HTTP/1 connections until `shutdown` is ready, and then waits until the open requests end.
+/// Accepts HTTP/1.1 and HTTP/2 (prior-knowledge h2c) connections until `shutdown` is ready, and
+/// then waits until the open requests end.
 ///
+/// Supporting both protocols on the same listener allows REST and gRPC traffic to share one port.
 /// `axum::serve` has no time limits. Protocol upgrades are off, because no route needs them.
 pub async fn serve<L: Listener>(
     mut listener: L,
@@ -34,9 +36,17 @@ pub async fn serve<L: Listener>(
     shutdown: impl Future<Output = ()>,
 ) {
     let write_timeout = Duration::from_secs(limits.response_write_timeout_secs.into());
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(limits.header_read_timeout_secs.into()));
+    let header_read_timeout = Duration::from_secs(limits.header_read_timeout_secs.into());
+    let mut http = auto::Builder::new(TokioExecutor::new());
+    http.http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout);
+    http.http2()
+        .timer(TokioTimer::new())
+        .max_concurrent_streams(u32::try_from(limits.max_concurrent_requests).ok())
+        .keep_alive_interval(Some(Duration::from_secs(30)))
+        .keep_alive_timeout(Duration::from_secs(20))
+        .max_header_list_size(16 * 1024);
     let service = TowerToHyperService::new(app);
     let connections = GracefulShutdown::new();
     let mut shutdown = pin!(shutdown);
@@ -50,9 +60,12 @@ pub async fn serve<L: Listener>(
             timeout: write_timeout,
             stalled: None,
         });
-        let connection = connections.watch(http.serve_connection(stream, service.clone()));
+        let http = http.clone();
+        let service = service.clone();
+        let watcher = connections.watcher();
         tokio::spawn(async move {
-            if let Err(error) = connection.await {
+            let connection = http.serve_connection(stream, service);
+            if let Err(error) = watcher.watch(connection).await {
                 debug!(%error, "connection ended with an error");
             }
         });
