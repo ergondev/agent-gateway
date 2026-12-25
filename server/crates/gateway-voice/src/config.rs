@@ -12,6 +12,10 @@ pub struct VoiceConfig {
     pub limits: VoiceLimits,
     /// The first route that has the model and supports the operation serves a request.
     pub routes: Vec<VoiceRoute>,
+    /// Names of upstream headers whose values are not secret. The gateway removes the values of all
+    /// other configured headers from what the upstream sends.
+    #[serde(default)]
+    pub public_headers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,9 +48,18 @@ pub struct VoiceLimits {
     pub connect_timeout_secs: u64,
     /// Longest wait for the next bytes of an HTTP upstream.
     pub response_timeout_secs: u64,
-    /// Closes a live session after this time without a message in either direction. Also ends an HTTP
-    /// answer that the client does not read for this time.
+    /// Closes a live session after this time without a message in either direction. Messages of the
+    /// client that cost nothing, such as `KeepAlive`, do not count. Also ends an HTTP answer that the
+    /// client does not read for this time.
     pub idle_timeout_secs: u64,
+    /// Longest time to receive the whole body of a request. A body that arrives slowly keeps its
+    /// slot for this time at most.
+    pub request_timeout_secs: u64,
+    /// Longest time of a live session.
+    pub max_session_secs: u64,
+    /// How many messages of a client a live session reads in one second. The rest waits, which
+    /// slows the client down.
+    pub max_messages_per_second: u64,
     /// How many seconds of audio a live session reserves ahead, and how often it asks its budget
     /// guard when it is quiet.
     pub budget_step_secs: u64,
@@ -65,6 +78,9 @@ impl VoiceLimits {
             ("connect_timeout_secs", self.connect_timeout_secs),
             ("response_timeout_secs", self.response_timeout_secs),
             ("idle_timeout_secs", self.idle_timeout_secs),
+            ("request_timeout_secs", self.request_timeout_secs),
+            ("max_session_secs", self.max_session_secs),
+            ("max_messages_per_second", self.max_messages_per_second),
             ("budget_step_secs", self.budget_step_secs),
         ] {
             if value == 0 {
@@ -87,6 +103,14 @@ impl VoiceLimits {
 
     pub(crate) fn idle_timeout(&self) -> Duration {
         Duration::from_secs(self.idle_timeout_secs)
+    }
+
+    pub(crate) fn request_timeout(&self) -> Duration {
+        Duration::from_secs(self.request_timeout_secs)
+    }
+
+    pub(crate) fn max_session(&self) -> Duration {
+        Duration::from_secs(self.max_session_secs)
     }
 
     pub(crate) fn budget_step(&self) -> Duration {

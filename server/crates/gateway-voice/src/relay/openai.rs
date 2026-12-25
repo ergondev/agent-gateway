@@ -1,14 +1,17 @@
 //! `GET /v1/realtime`: the OpenAI Realtime API.
 
+use std::time::Duration;
+
 use axum::extract::{Request, State};
 use axum::response::Response;
 use serde_json::Value;
 
+use super::transcripts::Transcripts;
 use super::{base64_size, AudioTokens, Bill, Opening, Plan, Protocol, Tally};
 use crate::audio::{RawAudio, SAMPLE_RATES};
 use crate::error::VoiceError;
 use crate::gateway::{Operation, VoiceGateway};
-use crate::usage::{self, Kind};
+use crate::usage::{self, seconds, Kind};
 
 /// All events that a client can send.
 const CLIENT_EVENTS: [&str; 11] = [
@@ -23,6 +26,17 @@ const CLIENT_EVENTS: [&str; 11] = [
     "response.cancel",
     "response.create",
     "session.update",
+];
+
+/// Those of the events that cost nothing. The audio in the buffer already counts.
+const FREE_EVENTS: [&str; 7] = [
+    "conversation.item.delete",
+    "conversation.item.retrieve",
+    "conversation.item.truncate",
+    "input_audio_buffer.clear",
+    "input_audio_buffer.commit",
+    "output_audio_buffer.clear",
+    "response.cancel",
 ];
 
 /// One token for 100 ms of input audio, and one for 50 ms of output audio.
@@ -66,6 +80,7 @@ struct OpenAi {
     /// Answers that the model gives now. They can run in parallel.
     running: usize,
     transcribes: bool,
+    transcripts: Transcripts,
 }
 
 impl OpenAi {
@@ -78,6 +93,7 @@ impl OpenAi {
             session_output: default,
             running: 0,
             transcribes: false,
+            transcripts: Transcripts::default(),
         }
     }
 
@@ -86,15 +102,17 @@ impl OpenAi {
         if !matches!(session["type"].as_str(), None | Some("realtime")) {
             return Err(VoiceError::invalid("the session type must be realtime"));
         }
-        let input = &session["audio"]["input"];
-        if !input["format"].is_null() {
-            let format = audio_format(&input["format"])
-                .ok_or_else(|| VoiceError::invalid("the input audio format is not supported"))?;
+        if let Some(format) = checked_format(session, INPUT)? {
             // The upstream can still refuse the update and keep the old format.
             self.input = self.input.slower(format);
         }
-        match input.get("transcription") {
+        let old = session.get("input_audio_transcription");
+        let new = session["audio"]["input"].get("transcription");
+        match new.or(old) {
             None => {}
+            Some(_) if new.is_some() && old.is_some() => {
+                return Err(VoiceError::invalid("the session has two transcriptions"));
+            }
             Some(Value::Null) => self.transcribes = false,
             Some(transcription) => {
                 let model = transcription["model"]
@@ -113,6 +131,12 @@ impl OpenAi {
             }
         }
         Ok(())
+    }
+
+    /// Updates the estimate for the transcripts that have no report yet.
+    fn count_transcripts(&self, bill: &mut Bill) {
+        let waiting = self.transcripts.waiting(self.transcribes);
+        bill.transcription.waiting(waiting);
     }
 
     /// Measures text, audio and images at any depth of a message.
@@ -151,6 +175,8 @@ impl Protocol for OpenAi {
             if !model.is_null() && *model != *self.model {
                 return Err(VoiceError::invalid("a session cannot change its model"));
             }
+            check_tools(&message[part]["tools"])?;
+            checked_format(&message[part], OUTPUT)?;
         }
         if event == "input_audio_buffer.append" {
             let audio = message["audio"]
@@ -158,15 +184,22 @@ impl Protocol for OpenAi {
                 .ok_or_else(|| VoiceError::invalid("audio must be a base64 string"))?;
             let duration = self.input.duration(base64_size(audio));
             bill.main.input_audio(duration);
-            if self.transcribes {
-                bill.transcription.input_audio(duration);
-            }
+            self.transcripts.append(duration);
+            self.count_transcripts(bill);
             return Ok(());
         }
-        if event == "session.update" {
-            self.update_session(&message["session"], bill)?;
+        match event {
+            "input_audio_buffer.commit" => self.transcripts.ask_commit(),
+            "input_audio_buffer.clear" => self.transcripts.ask_clear(),
+            "session.update" => {
+                self.update_session(&message["session"], bill)?;
+                self.count_transcripts(bill);
+            }
+            _ => {}
         }
-        self.measure(message, bill);
+        if !FREE_EVENTS.contains(&event) {
+            self.measure(message, bill);
+        }
         Ok(())
     }
 
@@ -174,13 +207,14 @@ impl Protocol for OpenAi {
         const TRANSCRIPTION: &str = "conversation.item.input_audio_transcription.";
         let event = message["type"].as_str().unwrap_or_default();
         let delta = message["delta"].as_str().unwrap_or_default();
+        let item = message["item_id"].as_str().unwrap_or_default();
         match event {
             "session.created" | "session.updated" => {
-                let audio = &message["session"]["audio"];
-                if let Some(format) = audio_format(&audio["input"]["format"]) {
+                let session = &message["session"];
+                if let Some(format) = format_of(session, INPUT) {
                     self.input = format;
                 }
-                if let Some(format) = audio_format(&audio["output"]["format"]) {
+                if let Some(format) = format_of(session, OUTPUT) {
                     self.session_output = format;
                     // An answer that runs keeps its format.
                     self.output = match self.running {
@@ -191,8 +225,7 @@ impl Protocol for OpenAi {
             }
             "response.created" => {
                 self.running += 1;
-                let format = &message["response"]["audio"]["output"]["format"];
-                if let Some(format) = audio_format(format) {
+                if let Some(format) = format_of(&message["response"], OUTPUT) {
                     // The audio events do not name the format of their answer.
                     self.output = self.output.slower(format);
                 }
@@ -212,29 +245,83 @@ impl Protocol for OpenAi {
                     bill.main.report(usage, self.running > 0);
                 }
             }
+            "input_audio_buffer.speech_stopped" => {
+                let end = message["audio_end_ms"].as_u64().map(Duration::from_millis);
+                self.transcripts.speech_stopped(end);
+            }
+            "input_audio_buffer.committed" => self.transcripts.committed(item, self.transcribes),
+            "input_audio_buffer.cleared" => self.transcripts.cleared(),
             _ => match event.strip_prefix(TRANSCRIPTION) {
                 Some("completed") => {
-                    let usage = usage::openai(&message["usage"], Kind::Audio, Kind::Text);
-                    if let Some(usage) = usage {
+                    let usage = &message["usage"];
+                    let audio = usage["seconds"].as_f64().and_then(seconds);
+                    if let Some(usage) = usage::openai(usage, Kind::Audio, Kind::Text) {
                         bill.transcription.report(usage, false);
+                        self.transcripts.reported(item, audio.unwrap_or_default());
                     }
                 }
-                Some(_) => bill.transcription.output_text(delta.len()),
+                Some("failed") => self.transcripts.failed(item),
+                Some(_) => self.transcripts.text(item, delta.len()),
                 None => bill.main.output_text(delta.len()),
             },
         }
+        self.count_transcripts(bill);
     }
 }
 
+/// The names of a format in the nested and in the older flat form of a session.
+type Direction = (&'static str, &'static str);
+const INPUT: Direction = ("input", "input_audio_format");
+const OUTPUT: Direction = ("output", "output_audio_format");
+
+/// The formats in a session or an answer. Servers can read either form.
+fn formats(part: &Value, (new, old): Direction) -> impl Iterator<Item = &Value> {
+    let formats = [&part["audio"][new]["format"], &part[old]];
+    formats.into_iter().filter(|format| !format.is_null())
+}
+
+fn format_of(part: &Value, direction: Direction) -> Option<RawAudio> {
+    formats(part, direction).find_map(audio_format)
+}
+
+/// Reads the format that a client asks for. Without a known format there is no bill.
+fn checked_format(part: &Value, direction: Direction) -> Result<Option<RawAudio>, VoiceError> {
+    let mut slowest: Option<RawAudio> = None;
+    for format in formats(part, direction) {
+        let format = audio_format(format)
+            .ok_or_else(|| VoiceError::invalid("the audio format is not supported"))?;
+        slowest = Some(slowest.map_or(format, |other| other.slower(format)));
+    }
+    Ok(slowest)
+}
+
 fn audio_format(format: &Value) -> Option<RawAudio> {
-    match format["type"].as_str()? {
+    match format.as_str().or(format["type"].as_str())? {
         "audio/pcm" => {
             let rate = format["rate"].as_u64().unwrap_or(24_000);
             let rate = u32::try_from(rate).ok()?;
             SAMPLE_RATES.contains(&rate).then(|| RawAudio::pcm16(rate))
         }
-        "audio/pcmu" | "audio/pcma" => Some(RawAudio::g711()),
+        "pcm16" => Some(RawAudio::pcm16(24_000)),
+        "audio/pcmu" | "audio/pcma" | "g711_ulaw" | "g711_alaw" => Some(RawAudio::g711()),
         _ => None,
+    }
+}
+
+/// Permits only functions of the client. The provider runs the others itself: they have a fee that
+/// the usage does not show, and `mcp` sends a credential to any server.
+fn check_tools(tools: &Value) -> Result<(), VoiceError> {
+    const FIELDS: [&str; 5] = ["description", "name", "parameters", "strict", "type"];
+    let is_function = |tool: &Value| {
+        tool["type"] == "function"
+            && tool
+                .as_object()
+                .is_some_and(|tool| tool.keys().all(|name| FIELDS.contains(&name.as_str())))
+    };
+    match tools {
+        Value::Null => Ok(()),
+        Value::Array(tools) if tools.iter().all(is_function) => Ok(()),
+        _ => Err(VoiceError::invalid("only function tools are supported")),
     }
 }
 
@@ -381,6 +468,117 @@ mod tests {
         openai.client(&update(Value::Null), &mut bill).unwrap();
         openai.client(&append(), &mut bill).unwrap();
         assert_eq!(bill.transcription.total().audio_input_ms, 700);
+    }
+
+    #[test]
+    fn a_transcript_does_not_remove_the_estimate_of_the_others() {
+        let (mut openai, mut bill) = session();
+        let update = json!({ "session": {
+            "input_audio_transcription": { "model": "whisper-1" },
+        }, "type": "session.update" });
+        let commit = json!({ "type": "input_audio_buffer.commit" });
+        let event = |kind: &str, item: &str| {
+            let usage = json!({ "type": "duration", "seconds": 1 });
+            json!({ "type": kind, "item_id": item, "usage": usage })
+        };
+        openai.client(&update, &mut bill).unwrap();
+        for message in [&append(), &append(), &append(), &commit, &append(), &commit] {
+            openai.client(message, &mut bill).unwrap();
+        }
+        for item in ["first", "second"] {
+            openai.upstream(&event("input_audio_buffer.committed", item), &mut bill);
+        }
+        let completed = "conversation.item.input_audio_transcription.completed";
+        openai.upstream(&event(completed, "second"), &mut bill);
+        assert_eq!(bill.transcription.total().audio_input_ms, 4_000);
+        openai.upstream(&event(completed, "first"), &mut bill);
+        assert_eq!(bill.transcription.total().audio_input_ms, 2_000);
+    }
+
+    #[test]
+    fn the_older_flat_fields_count_too() {
+        let (mut openai, mut bill) = session();
+        let update = |fields: Value| json!({ "type": "session.update", "session": fields });
+        let old = update(json!({
+            "input_audio_format": "g711_ulaw",
+            "input_audio_transcription": { "model": "whisper-1" },
+        }));
+        openai.client(&old, &mut bill).unwrap();
+        assert_eq!(bill.transcription_model.as_deref(), Some("whisper-1"));
+        openai.client(&append(), &mut bill).unwrap();
+        assert_eq!(bill.main.total().audio_input_tokens, 60);
+        assert_eq!(bill.transcription.total().audio_input_ms, 6_000);
+
+        let updated = json!({ "type": "session.updated", "session": {
+            "output_audio_format": "g711_alaw",
+        }});
+        openai.upstream(&updated, &mut bill);
+        let delta = json!({ "type": "response.audio.delta", "delta": second() });
+        openai.upstream(&delta, &mut bill);
+        assert_eq!(bill.main.total().audio_output_tokens, 120);
+
+        let transcription = json!({ "model": "whisper-1" });
+        for fields in [
+            json!({ "input_audio_format": "opus" }),
+            json!({ "output_audio_format": 1 }),
+            json!({ "audio": { "output": { "format": { "type": "audio/opus" } } } }),
+            json!({ "input_audio_transcription": { "model": "gpt-4o-transcribe" } }),
+            json!({ "input_audio_transcription": {} }),
+            json!({
+                "input_audio_transcription": transcription,
+                "audio": { "input": { "transcription": transcription } },
+            }),
+        ] {
+            assert!(
+                openai.client(&update(fields.clone()), &mut bill).is_err(),
+                "{fields}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_functions_of_the_client_are_tools() {
+        let (mut openai, mut bill) = session();
+        let mut send = |tools: &Value, event: &str, part: &str| {
+            let message = json!({ "type": event, part: { "tools": tools } });
+            openai.client(&message, &mut bill).is_ok()
+        };
+        let function = json!({
+            "type": "function", "name": "light", "description": "a", "parameters": {},
+        });
+        for (tools, passes) in [
+            (json!([function]), true),
+            (json!([]), true),
+            (Value::Null, true),
+            (
+                json!([function, { "type": "mcp", "server_url": "https://example.com" }]),
+                false,
+            ),
+            (
+                json!([{ "type": "function", "server_url": "https://example.com" }]),
+                false,
+            ),
+            (json!([{ "type": "web_search" }]), false),
+            (json!([{ "name": "light" }]), false),
+            (json!({ "type": "mcp" }), false),
+        ] {
+            assert_eq!(send(&tools, "session.update", "session"), passes, "{tools}");
+            assert_eq!(
+                send(&tools, "response.create", "response"),
+                passes,
+                "{tools}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_events_cost_nothing() {
+        let (mut openai, mut bill) = session();
+        for event in FREE_EVENTS {
+            let message = json!({ "type": event, "item_id": "item_1" });
+            openai.client(&message, &mut bill).unwrap();
+        }
+        assert_eq!(bill.main.total(), VoiceUsage::default());
     }
 
     #[test]

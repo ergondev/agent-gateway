@@ -236,7 +236,8 @@ async fn deepgram_bills_the_length_of_the_provider() {
     live.upstream.send(frame).await.unwrap();
     let (messages, code, reason) = closed(&mut live.client).await;
     assert!(messages.is_empty());
-    assert_eq!((code, reason.as_str()), (1000, "done"));
+    // The reason of a self-hosted upstream is in the log only.
+    assert_eq!((code, reason.as_str()), (1000, ""));
     assert_eq!(live.budget.usage().await.audio_input_ms, 1_250);
 }
 

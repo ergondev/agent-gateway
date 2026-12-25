@@ -1,5 +1,6 @@
 //! HTTP bodies: requests from the client, and answers that the gateway measures while they stream.
 
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,10 +25,27 @@ use crate::gateway::Caller;
 use crate::upstream::Upstream;
 use crate::usage::{self, millis, Kind};
 
-pub(crate) async fn read_json<T: DeserializeOwned>(request: Request) -> Result<T, VoiceError> {
-    let body = Bytes::from_request(request, &())
+/// Reads a request body. A client that sends it slowly would keep its slot for any time without the
+/// limit.
+pub(crate) async fn in_time<T>(
+    limit: Duration,
+    body: impl Future<Output = Result<T, VoiceError>>,
+) -> Result<T, VoiceError> {
+    timeout(limit, body)
         .await
-        .map_err(|rejection| body_error(rejection.status(), rejection.body_text()))?;
+        .unwrap_or(Err(VoiceError::SlowRequest))
+}
+
+pub(crate) async fn read_json<T: DeserializeOwned>(
+    request: Request,
+    limit: Duration,
+) -> Result<T, VoiceError> {
+    let body = in_time(limit, async {
+        Bytes::from_request(request, &())
+            .await
+            .map_err(|rejection| body_error(rejection.status(), rejection.body_text()))
+    })
+    .await?;
     serde_json::from_slice(&body)
         .map_err(|error| VoiceError::invalid(format!("invalid JSON body: {error}")))
 }
@@ -199,6 +217,7 @@ impl Job {
         answer: &mut reqwest::Response,
         client: &mpsc::Sender<io::Result<Bytes>>,
     ) -> Result<(), VoiceError> {
+        let mut held = Vec::new();
         loop {
             let chunk = tokio::select! {
                 chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
@@ -210,12 +229,10 @@ impl Job {
                 None => self.scanner.finish(&mut self.usage),
             };
             self.account.cover(self.usage).await?;
-            let part = match self.scanner {
-                Scanner::Events(_) => self.upstream.clean(part),
-                Scanner::Audio(_) => part,
-            };
+            held.extend_from_slice(&part);
+            let part = self.upstream.clean_part(&mut held, ended);
             if !part.is_empty() {
-                match timeout(self.idle_timeout, client.send(Ok(part))).await {
+                match timeout(self.idle_timeout, client.send(Ok(part.into()))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => return Ok(()),
                     Err(_) => return Err(VoiceError::invalid("the client does not read")),

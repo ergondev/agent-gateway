@@ -204,6 +204,7 @@ struct Record {
     dropped: usize,
     stopped: Option<VoiceRefusal>,
     hangs: bool,
+    settling_hangs: bool,
 }
 
 /// A budget guard with one rule, which records all calls.
@@ -261,6 +262,11 @@ impl Budget {
         self.record.lock().unwrap().hangs = true;
     }
 
+    /// Makes the store slow only when it records the use, or fast again.
+    pub fn hang_settling(&self, hangs: bool) {
+        self.record.lock().unwrap().settling_hangs = hangs;
+    }
+
     async fn wait_if_it_hangs(&self) {
         let hangs = self.record.lock().unwrap().hangs;
         if hangs {
@@ -269,6 +275,10 @@ impl Budget {
     }
 
     /// Waits until this many sessions have settled.
+    pub fn settled_now(&self) -> usize {
+        self.record.lock().unwrap().settled.len()
+    }
+
     pub async fn settled(&self, count: usize) -> Vec<(String, VoiceReport)> {
         soon(async {
             loop {
@@ -346,6 +356,9 @@ impl VoiceBudgetSession for Session {
     }
 
     async fn settle(mut self: Box<Self>, report: VoiceReport) {
+        while self.budget.record.lock().unwrap().settling_hangs {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         self.settled = true;
         let mut record = self.budget.record.lock().unwrap();
         record.settled.push((self.model.clone(), report));
@@ -371,6 +384,9 @@ pub const LIMITS: VoiceLimits = VoiceLimits {
     connect_timeout_secs: 2,
     response_timeout_secs: 2,
     idle_timeout_secs: 5,
+    request_timeout_secs: 5,
+    max_session_secs: 60,
+    max_messages_per_second: 1_000,
     budget_step_secs: 1,
 };
 
@@ -402,6 +418,7 @@ pub async fn gateway_with(
         VoiceConfig {
             limits,
             routes: upstreams.iter().map(route).collect(),
+            public_headers: Vec::new(),
         },
         upstreams,
         Arc::new(Guard(Arc::clone(budget))),

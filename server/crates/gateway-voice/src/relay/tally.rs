@@ -61,6 +61,12 @@ impl Tally {
         self.input_audio = self.input_audio.max(duration);
     }
 
+    /// The audio and the text that the provider did not report yet.
+    pub(crate) fn waiting(&mut self, (audio, text_bytes): (Duration, usize)) {
+        self.input_audio = audio;
+        self.output_text = text_bytes as u64;
+    }
+
     /// The provider has the final length of the audio.
     pub(crate) fn final_audio(&mut self, duration: Duration) {
         self.input_audio = duration;
@@ -145,6 +151,14 @@ pub(crate) struct Bill {
     /// OpenAI bills the transcript of the input audio as a request to a second model.
     pub(crate) transcription: Tally,
     pub(crate) transcription_model: Option<String>,
+}
+
+impl Bill {
+    /// Whether the other bill has the same price.
+    pub(crate) fn costs_the_same(&self, other: &Self) -> bool {
+        self.main.total().costs_the_same(other.main.total())
+            && (self.transcription.total()).costs_the_same(other.transcription.total())
+    }
 }
 
 #[cfg(test)]

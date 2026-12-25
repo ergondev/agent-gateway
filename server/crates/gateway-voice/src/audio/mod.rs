@@ -1,0 +1,503 @@
+//! Audio duration measurement without a decoder.
+//!
+//! The gateway meters audio before it forwards it, and the client can write any duration into the
+//! header of a container. So a duration here is the sum of the audio frames that a decoder plays.
+//! Audio that the gateway cannot measure like this has no duration, and the gateway refuses it.
+
+mod disguise;
+mod flac;
+mod frames;
+mod mp4;
+mod ogg;
+mod opus;
+mod wav;
+mod webm;
+
+use std::time::Duration;
+
+use self::frames::Frames;
+use self::ogg::Ogg;
+use self::wav::Wav;
+use self::webm::Webm;
+
+const NANOS_PER_SEC: u128 = 1_000_000_000;
+
+/// Sample rates that raw audio may declare.
+pub(crate) const SAMPLE_RATES: std::ops::RangeInclusive<u32> = 8_000..=192_000;
+
+/// Uncompressed or companded audio with a constant byte rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawAudio {
+    bytes_per_second: u64,
+}
+
+impl RawAudio {
+    /// Builds a format from its sample rate, channel count and bytes in one sample.
+    pub(crate) fn new(sample_rate: u32, channels: u16, bytes_per_sample: u16) -> Self {
+        let bytes_per_second =
+            u64::from(sample_rate) * u64::from(channels) * u64::from(bytes_per_sample);
+        Self {
+            bytes_per_second: bytes_per_second.max(1),
+        }
+    }
+
+    /// Mono 16-bit PCM.
+    pub(crate) fn pcm16(sample_rate: u32) -> Self {
+        Self::new(sample_rate, 1, 2)
+    }
+
+    /// Mono G.711 at 8 kHz (mu-law or A-law).
+    pub(crate) fn g711() -> Self {
+        Self::new(8_000, 1, 1)
+    }
+
+    /// Duration of `bytes`, rounded up to the next nanosecond.
+    pub(crate) fn duration(self, bytes: u64) -> Duration {
+        nanos_to_duration(
+            (u128::from(bytes) * NANOS_PER_SEC).div_ceil(u128::from(self.bytes_per_second)),
+        )
+    }
+
+    /// Returns the format that gives the longer duration for the same bytes.
+    pub(crate) fn slower(self, other: Self) -> Self {
+        if other.bytes_per_second < self.bytes_per_second {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+/// A kind of audio file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileFormat {
+    Wav,
+    Mp3,
+    /// AAC in ADTS frames.
+    Aac,
+    Flac,
+    /// Opus in Ogg pages.
+    Ogg,
+    /// WebM or Matroska.
+    Webm,
+    /// MP4 or M4A.
+    Mp4,
+}
+
+impl FileFormat {
+    /// Finds the format from the first bytes of a file.
+    pub(crate) fn detect(head: &[u8]) -> Option<Self> {
+        if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
+            Some(Self::Wav)
+        } else if head.starts_with(b"OggS") {
+            Some(Self::Ogg)
+        } else if head.starts_with(b"fLaC") {
+            Some(Self::Flac)
+        } else if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+            Some(Self::Webm)
+        } else if head.get(4..8) == Some(b"ftyp") {
+            Some(Self::Mp4)
+        } else if head.starts_with(b"ID3") || frames::mpeg_len(head).is_some() {
+            Some(Self::Mp3)
+        } else if frames::adts_len(head).is_some() {
+            Some(Self::Aac)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mime(self) -> &'static str {
+        match self {
+            Self::Wav => "audio/wav",
+            Self::Mp3 => "audio/mpeg",
+            Self::Aac => "audio/aac",
+            Self::Flac => "audio/flac",
+            Self::Ogg => "audio/ogg",
+            Self::Webm => "audio/webm",
+            Self::Mp4 => "audio/mp4",
+        }
+    }
+
+    /// A clock for a format that the gateway can measure while it arrives.
+    pub(crate) fn clock(self) -> Option<AudioClock> {
+        match self {
+            Self::Wav => Some(AudioClock::wav()),
+            Self::Mp3 => Some(AudioClock::mp3()),
+            Self::Aac => Some(AudioClock::aac()),
+            Self::Ogg => Some(AudioClock::ogg_opus()),
+            Self::Webm => Some(AudioClock::webm()),
+            Self::Flac | Self::Mp4 => None,
+        }
+    }
+}
+
+/// Measures a complete file.
+pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
+    let format = FileFormat::detect(file)?;
+    let duration = match format {
+        FileFormat::Flac => flac::duration(file)?,
+        FileFormat::Mp4 => mp4::duration(file)?,
+        _ => {
+            let mut clock = format.clock()?;
+            clock.push(file);
+            clock.finish()?
+        }
+    };
+    let duration = match format {
+        FileFormat::Wav if disguise::in_samples(file) => return None,
+        FileFormat::Mp3 | FileFormat::Aac if disguise::in_frames(file) => return None,
+        // A decoder can choose the codec that the first frame does not have.
+        FileFormat::Mp3 => duration.max(frames_duration(file, Frames::adts())),
+        FileFormat::Aac => duration.max(frames_duration(file, Frames::mp3())),
+        _ => duration,
+    };
+    Some((format, duration))
+}
+
+/// The length of all frames of one codec, at any place in the file.
+fn frames_duration(file: &[u8], frames: Frames) -> Duration {
+    let mut clock = AudioClock::units(Container::Frames(frames.anywhere()));
+    clock.push(file);
+    clock.elapsed().unwrap_or_default()
+}
+
+/// Measures an audio stream that arrives in chunks of any size.
+#[derive(Debug, Clone)]
+pub(crate) struct AudioClock {
+    kind: ClockKind,
+}
+
+#[derive(Debug, Clone)]
+enum ClockKind {
+    Raw { format: RawAudio, bytes: u64 },
+    Wav(Wav),
+    Units(UnitClock),
+    Unknown,
+}
+
+impl AudioClock {
+    pub(crate) fn raw(format: RawAudio) -> Self {
+        Self {
+            kind: ClockKind::Raw { format, bytes: 0 },
+        }
+    }
+
+    pub(crate) fn wav() -> Self {
+        Self {
+            kind: ClockKind::Wav(Wav::default()),
+        }
+    }
+
+    pub(crate) fn mp3() -> Self {
+        Self::units(Container::Frames(Frames::mp3()))
+    }
+
+    /// AAC in ADTS frames.
+    pub(crate) fn aac() -> Self {
+        Self::units(Container::Frames(Frames::adts()))
+    }
+
+    /// Opus in Ogg pages.
+    pub(crate) fn ogg_opus() -> Self {
+        Self::units(Container::Ogg(Ogg::default()))
+    }
+
+    fn webm() -> Self {
+        Self::units(Container::Webm(Webm::default()))
+    }
+
+    pub(crate) fn unknown() -> Self {
+        Self {
+            kind: ClockKind::Unknown,
+        }
+    }
+
+    fn units(container: Container) -> Self {
+        Self {
+            kind: ClockKind::Units(UnitClock::new(container)),
+        }
+    }
+
+    /// Adds a chunk, and returns the duration that it adds.
+    pub(crate) fn advance(&mut self, chunk: &[u8]) -> Duration {
+        let before = self.elapsed().unwrap_or_default();
+        self.push(chunk);
+        self.elapsed().unwrap_or_default().saturating_sub(before)
+    }
+
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
+        match &mut self.kind {
+            ClockKind::Raw { bytes, .. } => *bytes = bytes.saturating_add(chunk.len() as u64),
+            ClockKind::Wav(wav) => wav.push(chunk),
+            ClockKind::Units(units) => units.push(chunk),
+            ClockKind::Unknown => {}
+        }
+    }
+
+    /// Whether the audio has something that the clock cannot measure. A client could hide audio
+    /// there.
+    pub(crate) fn is_broken(&self) -> bool {
+        match &self.kind {
+            ClockKind::Raw { .. } => false,
+            ClockKind::Wav(wav) => wav.is_broken(),
+            ClockKind::Units(units) => units.is_broken(),
+            ClockKind::Unknown => true,
+        }
+    }
+
+    /// Duration of the audio so far, or `None` before the first audio.
+    pub(crate) fn elapsed(&self) -> Option<Duration> {
+        match &self.kind {
+            ClockKind::Raw { format, bytes } => Some(format.duration(*bytes)),
+            ClockKind::Wav(wav) => wav.elapsed(),
+            ClockKind::Units(units) => units.container.elapsed(),
+            ClockKind::Unknown => None,
+        }
+    }
+
+    /// Duration of a complete file, or `None` when the gateway cannot measure all of it.
+    fn finish(&self) -> Option<Duration> {
+        let is_complete = match &self.kind {
+            ClockKind::Units(units) => units.is_complete(),
+            _ => true,
+        };
+        (is_complete && !self.is_broken())
+            .then(|| self.elapsed())
+            .flatten()
+    }
+}
+
+fn nanos_to_duration(nanos: u128) -> Duration {
+    Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+}
+
+fn samples_to_duration(samples: u64, sample_rate: u64) -> Duration {
+    nanos_to_duration((u128::from(samples) * NANOS_PER_SEC).div_ceil(u128::from(sample_rate)))
+}
+
+/// Reads a big-endian number of at most 8 bytes.
+fn big_endian(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(0, |value, &byte| (value << 8) | u64::from(byte))
+}
+
+/// What a container finds at the start of some bytes.
+enum Parsed {
+    /// The container needs this many bytes to know, which is more than it has.
+    NeedMore(usize),
+    /// A unit of this length, such as a page or a frame.
+    Unit(usize),
+    /// The container does not know what a decoder does with these bytes.
+    Broken,
+}
+
+#[derive(Debug, Clone)]
+enum Container {
+    Frames(Frames),
+    Ogg(Ogg),
+    Webm(Webm),
+}
+
+impl Container {
+    fn parse(&mut self, at: u64, bytes: &[u8]) -> Parsed {
+        match self {
+            Self::Frames(frames) => frames.parse(bytes),
+            Self::Ogg(ogg) => ogg.parse(bytes),
+            Self::Webm(webm) => webm.parse(at, bytes),
+        }
+    }
+
+    fn elapsed(&self) -> Option<Duration> {
+        match self {
+            Self::Frames(frames) => frames.elapsed(),
+            Self::Ogg(ogg) => ogg.elapsed(),
+            Self::Webm(webm) => webm.elapsed(),
+        }
+    }
+}
+
+/// Splits a stream into the units of its container. It keeps only the start of a unit in memory.
+#[derive(Debug, Clone)]
+struct UnitClock {
+    container: Container,
+    /// The place of `start` in the file.
+    at: u64,
+    start: Vec<u8>,
+    wanted: usize,
+    /// Bytes of the last unit that did not arrive yet.
+    skip: usize,
+    is_broken: bool,
+}
+
+impl UnitClock {
+    fn new(container: Container) -> Self {
+        Self {
+            container,
+            at: 0,
+            start: Vec::new(),
+            wanted: 1,
+            skip: 0,
+            is_broken: false,
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() && !self.is_broken {
+            let wanted = match self.skip {
+                0 => self.wanted - self.start.len(),
+                skip => skip,
+            };
+            let (taken, rest) = chunk.split_at(wanted.min(chunk.len()));
+            chunk = rest;
+            if self.skip > 0 {
+                self.skip -= taken.len();
+                self.at += taken.len() as u64;
+                continue;
+            }
+            self.start.extend_from_slice(taken);
+            if self.start.len() == self.wanted {
+                self.parse();
+            }
+        }
+    }
+
+    fn parse(&mut self) {
+        self.wanted = 1;
+        while !self.start.is_empty() {
+            match self.container.parse(self.at, &self.start) {
+                Parsed::NeedMore(wanted) => {
+                    self.wanted = wanted;
+                    return;
+                }
+                Parsed::Unit(len) => {
+                    let here = len.min(self.start.len());
+                    self.start.drain(..here);
+                    self.at += here as u64;
+                    self.skip = len - here;
+                }
+                Parsed::Broken => {
+                    self.is_broken = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn is_broken(&self) -> bool {
+        self.is_broken || matches!(&self.container, Container::Frames(frames) if frames.is_noise())
+    }
+
+    /// A stream of frames can end in the middle of one, because recorders just stop.
+    fn is_complete(&self) -> bool {
+        matches!(self.container, Container::Frames(_)) || (self.skip == 0 && self.start.is_empty())
+    }
+}
+
+/// Clock for an ElevenLabs output format, such as `pcm_24000` or `mp3_44100_128`.
+pub(crate) fn elevenlabs_clock(format: &str) -> Option<AudioClock> {
+    let mut parts = format.split('_');
+    let codec = parts.next()?;
+    let sample_rate = parts.next()?.parse().ok()?;
+    if !SAMPLE_RATES.contains(&sample_rate) {
+        return None;
+    }
+    match codec {
+        "mp3" => Some(AudioClock::mp3()),
+        "opus" => Some(AudioClock::ogg_opus()),
+        "wav" => Some(AudioClock::wav()),
+        "pcm" => Some(AudioClock::raw(RawAudio::pcm16(sample_rate))),
+        "ulaw" | "alaw" => Some(AudioClock::raw(RawAudio::new(sample_rate, 1, 1))),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every chunk size must give the same answer, because networks split audio at any byte.
+    fn measure_in_chunks(file: &[u8]) -> Option<Duration> {
+        let whole = measure(file).map(|(_, duration)| duration);
+        if let Some(clock) = FileFormat::detect(file).and_then(FileFormat::clock) {
+            let mut alone = None;
+            for size in [file.len().max(1), 1, 2, 3, 7, 64, 1_000] {
+                let mut clock = clock.clone();
+                file.chunks(size).for_each(|chunk| clock.push(chunk));
+                let measured = clock.finish();
+                assert!(whole.is_none() || measured.is_some(), "chunk size {size}");
+                let expected = *alone.get_or_insert(measured);
+                assert_eq!(measured, expected, "chunk size {size}");
+            }
+        }
+        whole
+    }
+
+    pub(super) fn assert_duration(file: &[u8], expected: Duration) {
+        let measured = measure_in_chunks(file).expect("measurable audio");
+        let drift = measured.abs_diff(expected);
+        assert!(
+            drift < Duration::from_micros(10),
+            "measured {measured:?}, expected {expected:?}"
+        );
+    }
+
+    pub(super) fn assert_refused(file: &[u8]) {
+        assert_eq!(measure_in_chunks(file), None);
+    }
+
+    #[test]
+    fn raw_audio_duration_is_exact() {
+        assert_eq!(
+            RawAudio::pcm16(16_000).duration(640),
+            Duration::from_millis(20)
+        );
+        assert_eq!(RawAudio::g711().duration(8_000), Duration::from_secs(1));
+        assert_eq!(
+            RawAudio::new(48_000, 2, 2).duration(192_000),
+            Duration::from_secs(1)
+        );
+    }
+
+    #[test]
+    fn slower_format_gives_the_longer_duration() {
+        let pcm = RawAudio::pcm16(24_000);
+        assert_eq!(pcm.slower(RawAudio::g711()), RawAudio::g711());
+        assert_eq!(RawAudio::g711().slower(pcm), RawAudio::g711());
+    }
+
+    #[test]
+    fn unknown_formats_have_no_duration() {
+        assert_refused(&[0x42; 64]);
+        assert_refused(b"");
+        assert!(AudioClock::unknown().is_broken());
+    }
+
+    #[test]
+    fn random_bytes_never_panic() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let data: Vec<u8> = std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .take(20_000)
+        .collect();
+        let starts: [&[u8]; 8] = [
+            b"RIFF\0\0\0\0WAVE",
+            b"OggS\0\x02",
+            b"fLaC\x80\0\0\x22",
+            &[0x1A, 0x45, 0xDF, 0xA3, 0x80, 0x18, 0x53, 0x80, 0x67, 0xFF],
+            b"\0\0\0\x08ftyp\0\0\x20\0moov",
+            b"ID3\x04\0\0\0\0\0\0",
+            &[0xFF, 0xFB, 0x90, 0x00],
+            &[0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC],
+        ];
+        for start in starts {
+            for offset in 0..64 {
+                measure(&[start, &data[offset..]].concat());
+            }
+        }
+    }
+}

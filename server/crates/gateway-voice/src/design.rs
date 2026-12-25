@@ -100,7 +100,8 @@ pub(crate) async fn design(State(gateway): State<VoiceGateway>, request: Request
 
 async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, VoiceError> {
     let caller = gateway.admit(&request)?;
-    let request: DesignRequest = read_json(request).await?;
+    let limit = gateway.limits().request_timeout();
+    let request: DesignRequest = read_json(request, limit).await?;
     request.validate()?;
     let model = &request.model_id;
     let upstream = gateway.route(Operation::VoiceDesign, model)?;

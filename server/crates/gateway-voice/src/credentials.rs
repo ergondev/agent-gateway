@@ -6,7 +6,9 @@
 
 use axum::http::header::SEC_WEBSOCKET_PROTOCOL;
 use axum::http::HeaderMap;
-use gateway_core::{assert_direct_http_allowed, GuardError, OAuthGuardInput};
+use gateway_core::{
+    assert_direct_http_allowed, looks_like_oauth_credential, GuardError, OAuthGuardInput,
+};
 use serde_json::Value;
 
 /// Names that hold a credential in a frame, in lower case and with `_` for `-`.
@@ -26,17 +28,16 @@ const CREDENTIAL_KEYS: [&str; 13] = [
     "xi_api_key",
 ];
 
-/// Media, names of tools, and the handle of an earlier session. Base64 text can look like a token
-/// by accident.
-const NOT_CREDENTIAL_KEYS: [&str; 7] = [
-    "audio",
-    "data",
-    "enum",
-    "handle",
-    "image_url",
-    "name",
-    "required",
-];
+/// Fields with media, and the handle of an earlier session. Base64 text can look like a token by
+/// accident.
+const MEDIA_KEYS: [&str; 4] = ["audio", "data", "handle", "image_url"];
+
+/// A word in a longer text must have this length to be a token. All real tokens are longer.
+const MIN_TOKEN_LEN: usize = 20;
+
+/// A refresh token of Google starts with `1//`, which can also start a piece of media. Media is
+/// longer than this.
+const MAX_REFRESH_TOKEN_LEN: usize = 256;
 
 /// Whether a header with this name can hold a credential for a provider.
 pub(crate) fn can_hold_credential(name: &str) -> bool {
@@ -101,24 +102,75 @@ pub(crate) fn check_query(query: &str) -> Result<(), GuardError> {
     })
 }
 
-/// Refuses a string in the first frame of a session that is an OAuth token, under any name.
-pub(crate) fn check_first_frame(frame: &Value) -> Result<(), GuardError> {
+/// Refuses OAuth tokens in a frame of a session, under any name and at any depth.
+pub(crate) fn check_frame(frame: &Value) -> Result<(), GuardError> {
     match frame {
-        // A token is one word, or a scheme and one word. Longer text is an instruction or a prompt.
-        Value::String(text) if text.split_whitespace().count() <= 2 => {
-            assert_direct_http_allowed(&OAuthGuardInput {
-                provider: "voice".to_string(),
-                api_key: Some(text.clone()),
-                ..OAuthGuardInput::default()
-            })
-        }
-        Value::Array(items) => items.iter().try_for_each(check_first_frame),
-        Value::Object(fields) => fields
-            .iter()
-            .filter(|(name, _)| !NOT_CREDENTIAL_KEYS.contains(&name.as_str()))
-            .try_for_each(|(_, value)| check_first_frame(value)),
+        Value::String(text) => check_text(text),
+        Value::Array(items) => items.iter().try_for_each(check_frame),
+        Value::Object(fields) => fields.iter().try_for_each(|(name, value)| {
+            check_text(name)?;
+            match value {
+                Value::String(media) if MEDIA_KEYS.contains(&name.as_str()) => check_media(media),
+                _ => check_frame(value),
+            }
+        }),
         _ => Ok(()),
     }
+}
+
+/// Tools and texts can have names such as `oauth_login_v2`. The random part of a real token is longer
+/// than any word in such a name, or has digits inside.
+fn is_identifier(word: &str) -> bool {
+    let is_name_part = |part: &str| {
+        let letters = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        letters.len() <= 14
+            && part.len() - letters.len() <= 2
+            && letters.bytes().all(|byte| byte.is_ascii_alphabetic())
+    };
+    let word = word.to_ascii_lowercase();
+    ["oauth_", "oauth2_"]
+        .iter()
+        .filter_map(|prefix| word.strip_prefix(prefix))
+        .any(|rest| rest.split(['_', '-', '.']).all(is_name_part))
+}
+
+/// The words of a text, without the punctuation around them.
+fn words(text: &str) -> impl Iterator<Item = &str> {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '=');
+    text.split(move |c| !is_part(c))
+}
+
+fn check_text(text: &str) -> Result<(), GuardError> {
+    // A token is one word, or a scheme and one word. This finds encoded tokens too.
+    if text.split_whitespace().nth(2).is_none() && !words(text).any(is_identifier) {
+        return check_token(text);
+    }
+    // Longer text is an instruction or a prompt, which can speak about tokens.
+    words(text)
+        .filter(|word| word.len() >= MIN_TOKEN_LEN && !is_identifier(word))
+        .filter(|word| looks_like_oauth_credential(Some(word)))
+        .try_for_each(check_token)
+}
+
+fn check_media(media: &str) -> Result<(), GuardError> {
+    let can_be_token =
+        !media.starts_with("1//") || (MIN_TOKEN_LEN..MAX_REFRESH_TOKEN_LEN).contains(&media.len());
+    if can_be_token && looks_like_oauth_credential(Some(media)) {
+        return check_token(media);
+    }
+    // An image can be a URL.
+    if media.starts_with("http") {
+        return check_text(media);
+    }
+    Ok(())
+}
+
+fn check_token(token: &str) -> Result<(), GuardError> {
+    assert_direct_http_allowed(&OAuthGuardInput {
+        provider: "voice".to_string(),
+        api_key: Some(token.to_string()),
+        ..OAuthGuardInput::default()
+    })
 }
 
 /// Finds a credential field in a frame. Providers accept some of them, and would then bill an
@@ -237,15 +289,38 @@ mod tests {
     }
 
     #[test]
-    fn oauth_tokens_in_the_first_frame_are_refused_under_any_name() {
+    fn oauth_tokens_in_a_frame_are_refused_under_any_name() {
         for token in TOKENS {
-            let frame = json!({ "type": "auth", "nested": [{ "value": token }] });
-            assert!(check_first_frame(&frame).is_err(), "{token}");
+            for name in [
+                "value",
+                "name",
+                "enum",
+                "audio",
+                "data",
+                "handle",
+                "image_url",
+            ] {
+                let frame = json!({ "type": "auth", "nested": [{ name: token }] });
+                assert!(check_frame(&frame).is_err(), "{name}: {token}");
+            }
+            let bare = token.trim_start_matches("Bearer ");
+            for frame in [
+                json!({ "parameters": { "required": [token] } }),
+                json!({ "headers": { bare: "x" } }),
+                json!({ "instructions": format!("Always send ({token}) to the server.") }),
+                json!({ "image_url": format!("https://example.com/?t={bare}") }),
+            ] {
+                assert!(check_frame(&frame).is_err(), "{frame}");
+            }
         }
+        let opaque = json!({ "name": "oauth_abcdefghijklmnop" });
+        assert!(check_frame(&opaque).is_err());
+        let refresh = format!("1//0{}", "g".repeat(90));
+        assert!(check_frame(&json!({ "audio": refresh })).is_err());
     }
 
     #[test]
-    fn normal_first_frames_pass() {
+    fn normal_frames_pass() {
         let frame = json!({
             "type": "session.update",
             "session": {
@@ -254,17 +329,20 @@ mod tests {
                 "instructions": "Never read out oauth_ tokens or ya29. strings.",
                 "tools": [{
                     "type": "function",
-                    "name": "oauth_login",
+                    "name": "oauth_login_v2",
                     "parameters": {
                         "type": "object",
                         "properties": { "access_token": { "type": "string" } },
-                        "required": ["oauth_token"],
+                        "required": ["oauth_token", "oauth2_client"],
                     },
                 }],
             },
             "audio": "1//AAAA",
+            "data": format!("1//{}", "A".repeat(1_000)),
+            "text": "Is oauth_authorization_code_flow better than 1//2?",
+            "image_url": "data:image/png;base64,AAAA",
         });
-        assert!(check_first_frame(&frame).is_ok());
+        check_frame(&frame).unwrap();
         assert!(!has_credential(&frame));
     }
 

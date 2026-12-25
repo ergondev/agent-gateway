@@ -14,13 +14,15 @@ use reqwest::multipart::{Form, Part};
 use reqwest::RequestBuilder;
 use serde_json::{json, Value};
 
-use crate::audio::AudioClock;
+use crate::audio::{measure, AudioClock, FileFormat};
 use crate::budget::VoiceUsage;
 use crate::error::VoiceError;
 use crate::gateway::{to_the_end, Operation, VoiceGateway};
-use crate::stream::{add_report, body_error, respond, served, EventScanner, Job, Scanner};
+use crate::stream::{add_report, body_error, in_time, respond, served, EventScanner, Job, Scanner};
 use crate::upstream::{content_type, Upstream};
 use crate::usage::{self, millis, seconds, Kind};
+
+const PLAIN_TEXT: HeaderValue = HeaderValue::from_static("text/plain; charset=utf-8");
 
 /// Form fields that an OpenAI-compatible server gets unchanged.
 const FIELDS: [&str; 10] = [
@@ -36,11 +38,28 @@ const FIELDS: [&str; 10] = [
     "timestamp_granularities",
 ];
 
+/// Those of the fields that can have more than one value.
+const LISTS: [&str; 4] = [
+    "include",
+    "known_speaker_names",
+    "known_speaker_references",
+    "timestamp_granularities",
+];
+
+/// What the client wants to get.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Format {
+    Json,
+    /// The provider would not say how long the audio is, so the gateway asks for JSON and gives the
+    /// client the text in it.
+    Text,
+    Subtitles,
+}
+
 struct Upload {
     model: String,
     audio: Bytes,
     file_name: String,
-    content_type: Option<String>,
     fields: Vec<(String, String)>,
 }
 
@@ -55,15 +74,18 @@ impl Upload {
         let mut fields = Vec::new();
         while let Some(field) = form.next_field().await.map_err(failed)? {
             let name = field.name().unwrap_or_default().to_string();
+            let is_new = !fields.iter().any(|(earlier, _)| *earlier == name);
             match name.trim_end_matches("[]") {
                 "file" if file.is_none() => {
                     let file_name = field.file_name().unwrap_or("audio").to_string();
-                    let content_type = field.content_type().map(str::to_string);
                     let audio = field.bytes().await.map_err(failed)?;
-                    file = Some((audio, file_name, content_type));
+                    file = Some((audio, file_name));
                 }
                 "model" if model.is_none() => model = Some(field.text().await.map_err(failed)?),
-                known if FIELDS.contains(&known) => {
+                list if LISTS.contains(&list) => {
+                    fields.push((name, field.text().await.map_err(failed)?));
+                }
+                _ if FIELDS.contains(&name.as_str()) && is_new => {
                     fields.push((name, field.text().await.map_err(failed)?));
                 }
                 _ => {
@@ -74,33 +96,33 @@ impl Upload {
             }
         }
         let missing = |name| VoiceError::invalid(format!("form field \"{name}\" is missing"));
-        let (audio, file_name, content_type) = file.ok_or_else(|| missing("file"))?;
+        let (audio, file_name) = file.ok_or_else(|| missing("file"))?;
         Ok(Self {
             model: model.ok_or_else(|| missing("model"))?,
             audio,
             file_name,
-            content_type,
             fields,
         })
     }
 
-    fn has_field(&self, name: &str, value: &str) -> bool {
-        self.fields.iter().any(|(k, v)| k == name && v == value)
+    fn format(&self) -> Format {
+        let mut fields = self.fields.iter();
+        let format = fields.find(|(name, _)| name == "response_format");
+        match format.map(|(_, value)| value.as_str()) {
+            Some("text") => Format::Text,
+            Some("srt" | "vtt") => Format::Subtitles,
+            _ => Format::Json,
+        }
     }
 
     /// Measures the audio. The scan of a large file would block other requests.
-    async fn duration(&self) -> Result<Duration, VoiceError> {
+    async fn measure(&self) -> Result<(FileFormat, Duration), VoiceError> {
         let audio = self.audio.clone();
-        let scan = move || {
-            let mut clock = AudioClock::sniff(&audio);
-            clock.push(&audio);
-            clock.elapsed()
-        };
-        let duration = tokio::task::spawn_blocking(scan).await;
-        duration.unwrap_or_default().ok_or_else(|| {
+        let measured = tokio::task::spawn_blocking(move || measure(&audio)).await;
+        measured.unwrap_or_default().ok_or_else(|| {
             VoiceError::invalid(
                 "the gateway cannot measure this audio file. \
-                 Use WAV, MP3, AAC, FLAC, Ogg Opus, WebM or MP4",
+                 Use WAV, MP3, FLAC, or a complete file with AAC (MP4) or Opus (Ogg, WebM)",
             )
         })
     }
@@ -113,20 +135,22 @@ pub(crate) async fn transcribe(State(gateway): State<VoiceGateway>, request: Req
 
 async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, VoiceError> {
     let caller = gateway.admit(&request)?;
-    let upload = Upload::read(request).await?;
+    let limit = gateway.limits().request_timeout();
+    let upload = in_time(limit, Upload::read(request)).await?;
     let model = upload.model.clone();
     let upstream = gateway.route(Operation::Transcription, &model)?;
+    let (file_format, duration) = upload.measure().await?;
     let usage = VoiceUsage {
-        audio_input_ms: millis(upload.duration().await?),
+        audio_input_ms: millis(duration),
         input_bytes: upload.audio.len() as u64,
         ..VoiceUsage::default()
     };
-    let plain_text = upload.has_field("response_format", "text");
+    let format = upload.format();
     let deepgram_result = upstream.provider() == ProviderKind::Deepgram;
     let upstream_request = if deepgram_result {
-        deepgram(&upstream, upload, &caller.headers)?
+        deepgram(&upstream, upload, file_format, &caller.headers)?
     } else {
-        openai(&upstream, upload, &caller.headers)?
+        openai(&upstream, upload, file_format, &caller.headers)?
     };
     let modality = Operation::Transcription.modality();
     let account = gateway
@@ -164,10 +188,14 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             }
         };
         let (response, usage) = if deepgram_result {
-            deepgram_transcript(&body, plain_text, usage)
+            deepgram_transcript(&body, format, usage)
         } else {
-            let usage = openai_usage(&body, usage);
-            (Some(respond(content_type, body)), usage)
+            let usage = openai_usage(&body, format, usage);
+            let response = match format {
+                Format::Text => plain_transcript(&body),
+                Format::Json | Format::Subtitles => Some(respond(content_type, body)),
+            };
+            (response, usage)
         };
         account.settle(served(usage)).await;
         response.ok_or_else(|| VoiceError::upstream("the upstream sent an invalid transcript"))
@@ -175,30 +203,44 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     .await
 }
 
+/// Takes the text out of a JSON transcript. The API ends a plain transcript with a line break.
+fn plain_transcript(body: &[u8]) -> Option<Response> {
+    let transcript: Value = serde_json::from_slice(body).ok()?;
+    let text = transcript["text"].as_str()?;
+    Some(respond(PLAIN_TEXT, format!("{text}\n")))
+}
+
 fn openai(
     upstream: &Upstream,
     upload: Upload,
+    file_format: FileFormat,
     headers: &HeaderMap,
 ) -> Result<RequestBuilder, VoiceError> {
     let length = upload.audio.len() as u64;
-    let mut file = Part::stream_with_length(upload.audio, length).file_name(upload.file_name);
-    if let Some(content_type) = &upload.content_type {
-        file = file
-            .mime_str(content_type)
-            .map_err(|_| VoiceError::invalid("the content type of the file is not valid"))?;
-    }
+    let file = Part::stream_with_length(upload.audio, length)
+        .file_name(upload.file_name)
+        .mime_str(file_format.mime())
+        .map_err(|_| VoiceError::Internal)?;
     let path = ["v1", "audio", "transcriptions"];
     let builder = upstream.request(Method::POST, &path, &[], &upload.model, headers)?;
     let mut form = Form::new().text("model", upload.model);
-    for (name, value) in upload.fields {
+    for (name, mut value) in upload.fields {
+        if (name.as_str(), value.as_str()) == ("response_format", "text") {
+            value = "json".to_string();
+        }
         form = form.text(name, value);
     }
     Ok(builder.multipart(form.part("file", file)))
 }
 
-/// Reads the numbers of the provider. A plain transcript has none, so the measured time stays.
-fn openai_usage(body: &[u8], mut usage: VoiceUsage) -> VoiceUsage {
+/// Reads the numbers of the provider. The measured time stays when there are none.
+fn openai_usage(body: &[u8], format: Format, mut usage: VoiceUsage) -> VoiceUsage {
     usage.output_bytes = body.len() as u64;
+    if format == Format::Subtitles {
+        let end = millis(last_subtitle(body));
+        usage.audio_input_ms = usage.audio_input_ms.max(end);
+        return usage;
+    }
     let transcript: Value = serde_json::from_slice(body).unwrap_or_default();
     let report = usage::openai(&transcript["usage"], Kind::Audio, Kind::Text);
     // `verbose_json` has the duration, and not always a usage object.
@@ -211,9 +253,28 @@ fn openai_usage(body: &[u8], mut usage: VoiceUsage) -> VoiceUsage {
     usage
 }
 
+/// The end of the last subtitle in SRT or WebVTT, such as `00:01:02,500 --> 00:01:04,000`. The audio
+/// is at least this long.
+fn last_subtitle(body: &[u8]) -> Duration {
+    let time = |text: &str| {
+        let mut total = 0.0;
+        for part in text.split(':') {
+            total = total * 60.0 + part.replace(',', ".").parse::<f64>().ok()?;
+        }
+        seconds(total)
+    };
+    String::from_utf8_lossy(body)
+        .lines()
+        .filter_map(|line| line.split_once("-->")?.1.split_whitespace().next())
+        .filter_map(time)
+        .max()
+        .unwrap_or_default()
+}
+
 fn deepgram(
     upstream: &Upstream,
     upload: Upload,
+    file_format: FileFormat,
     headers: &HeaderMap,
 ) -> Result<RequestBuilder, VoiceError> {
     let mut query = vec![
@@ -231,20 +292,18 @@ fn deepgram(
             }
         }
     }
-    let content_type = upload
-        .content_type
-        .unwrap_or_else(|| "application/octet-stream".to_string());
     let path = ["v1", "listen"];
     let builder = upstream.request(Method::POST, &path, &query, &upload.model, headers)?;
     Ok(builder
-        .header(CONTENT_TYPE, content_type)
+        // The provider would take a JSON body for the address of a file.
+        .header(CONTENT_TYPE, file_format.mime())
         .body(upload.audio))
 }
 
 /// Converts a Deepgram result to the OpenAI format.
 fn deepgram_transcript(
     body: &[u8],
-    plain_text: bool,
+    format: Format,
     mut usage: VoiceUsage,
 ) -> (Option<Response>, VoiceUsage) {
     usage.output_bytes = body.len() as u64;
@@ -255,9 +314,8 @@ fn deepgram_transcript(
     }
     let text = result["results"]["channels"][0]["alternatives"][0]["transcript"].as_str();
     let response = text.map(|text| {
-        if plain_text {
-            let content_type = HeaderValue::from_static("text/plain; charset=utf-8");
-            respond(content_type, text.to_string())
+        if format == Format::Text {
+            respond(PLAIN_TEXT, text.to_string())
         } else {
             let usage = json!({ "type": "duration", "seconds": duration });
             let body = json!({ "text": text, "usage": usage });
@@ -268,4 +326,28 @@ fn deepgram_transcript(
         }
     });
     (response, usage)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitles_show_the_least_length() {
+        for (subtitles, milliseconds) in [
+            (
+                "1\n00:00:01,000 --> 00:00:02,500\nHi\n\n2\n01:00:03,000 --> 01:00:04,250\nyou",
+                3_604_250,
+            ),
+            (
+                "WEBVTT\n\n00:01.000 --> 01:02.500 align:start\nHi --> there\n",
+                62_500,
+            ),
+            ("no time --> at all", 0),
+            ("", 0),
+        ] {
+            let end = last_subtitle(subtitles.as_bytes());
+            assert_eq!(millis(end), milliseconds, "{subtitles}");
+        }
+    }
 }

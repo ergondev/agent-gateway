@@ -16,8 +16,8 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use gateway_core::{
-    assert_direct_http_allowed, redact_secrets, ConfigError, CredentialKind, GuardError,
-    OAuthGuardInput, ProviderKind, UpstreamConfig,
+    assert_direct_http_allowed, ConfigError, CredentialKind, GuardError, OAuthGuardInput,
+    ProviderKind, UpstreamConfig,
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
@@ -30,8 +30,8 @@ use tokio_tungstenite::WebSocketStream;
 use url::{Host, Url};
 
 use crate::config::{invalid, VoiceLimits};
-use crate::credentials::can_hold_credential;
 use crate::error::VoiceError;
+use crate::scrub::{header_secrets, Secrets, MIN_HEADER_SECRET_LEN};
 
 /// Caller headers that the gateway forwards. All other caller headers stop here.
 const FORWARDED_HEADERS: [&str; 4] = [
@@ -66,6 +66,9 @@ const METADATA_ADDRESSES: [IpAddr; 5] = [
     IpAddr::V6(Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0023)),
     IpAddr::V6(Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254)),
 ];
+
+/// How much of an error text goes to the log.
+const MAX_LOGGED_CHARS: usize = 1_000;
 
 #[derive(Debug)]
 struct BlockedAddress;
@@ -219,8 +222,8 @@ pub(crate) struct Upstream {
     base_url: Url,
     /// Headers from the configuration, with the credential.
     headers: HeaderMap,
-    /// Values that must never reach a client or a log.
-    secrets: Vec<String>,
+    secrets: Secrets,
+    self_hosted: bool,
     reach: Reach,
     client: Client,
     connect_timeout: Duration,
@@ -229,7 +232,12 @@ pub(crate) struct Upstream {
 }
 
 impl Upstream {
-    pub(crate) fn new(config: &UpstreamConfig, limits: &VoiceLimits) -> Result<Self, ConfigError> {
+    /// The values of all configured headers are secret, unless their names are in `public_headers`.
+    pub(crate) fn new(
+        config: &UpstreamConfig,
+        limits: &VoiceLimits,
+        public_headers: &[String],
+    ) -> Result<Self, ConfigError> {
         config.validate()?;
         let field = |name: &str| format!("upstreams.{}.{name}", config.name);
 
@@ -260,8 +268,19 @@ impl Upstream {
             let parsed = HeaderName::try_from(name).ok().zip(sensitive(text));
             let (name, value) =
                 parsed.ok_or_else(|| invalid(field("headers"), "has an invalid header"))?;
-            if can_hold_credential(name.as_str()) {
-                secrets.push(text.clone());
+            let is_public = public_headers
+                .iter()
+                .any(|public| public.eq_ignore_ascii_case(name.as_str()));
+            if !is_public {
+                // The gateway would find a short value in normal content all the time.
+                if text.len() < MIN_HEADER_SECRET_LEN {
+                    let message = format!(
+                        "header \"{name}\" is too short for a secret. \
+                         If it is not one, add it to voice.public_headers"
+                    );
+                    return Err(invalid(field("headers"), message));
+                }
+                secrets.extend(header_secrets(text));
             }
             headers.insert(name, value);
         }
@@ -304,7 +323,8 @@ impl Upstream {
             api_key: config.api_key.clone(),
             base_url,
             headers,
-            secrets,
+            secrets: Secrets::new(secrets),
+            self_hosted,
             reach,
             client,
             connect_timeout: limits.connect_timeout(),
@@ -447,38 +467,41 @@ impl Upstream {
             .unwrap_or_else(|| "no details".to_string());
         VoiceError::UpstreamStatus {
             status,
-            message: self.redact(&message),
+            message: self.explain(status, &message),
             retry_after,
         }
     }
 
-    /// Removes credentials from an error text of the provider.
-    pub(crate) fn redact(&self, text: &str) -> String {
-        let secrets: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
-        redact_secrets(text, &secrets)
+    /// The error text of the provider for the client. Only the log has that of a self-hosted
+    /// upstream, because it can name hosts of the private network.
+    fn explain(&self, status: StatusCode, message: &str) -> String {
+        let message = self.secrets.redact(message);
+        if !self.self_hosted {
+            return message;
+        }
+        let shown: String = message.chars().take(MAX_LOGGED_CHARS).collect();
+        tracing::warn!(upstream = %self.name, %status, message = ?shown, "a voice upstream refused");
+        "the log of the gateway has the details".to_string()
+    }
+
+    /// The reason in a close frame of the upstream, for the client.
+    pub(crate) fn close_reason(&self, code: u16, reason: &str) -> String {
+        let reason = self.secrets.redact(reason);
+        if !self.self_hosted || reason.is_empty() {
+            return reason;
+        }
+        tracing::info!(upstream = %self.name, code, ?reason, "a voice upstream closed a session");
+        String::new()
     }
 
     /// Removes the credentials of the gateway from content of the provider, and nothing else.
-    ///
-    /// Returns `None` when the content has none.
-    pub(crate) fn scrub(&self, text: &str) -> Option<String> {
-        let found = |secret: &&String| !secret.is_empty() && text.contains(secret.as_str());
-        self.secrets
-            .iter()
-            .filter(found)
-            .fold(None, |clean, secret| {
-                let clean = clean.as_deref().unwrap_or(text);
-                Some(clean.replace(secret.as_str(), "[REDACTED]"))
-            })
+    pub(crate) fn clean(&self, content: Vec<u8>) -> Vec<u8> {
+        self.secrets.clean(content)
     }
 
-    /// Removes the credentials of the gateway from a text body.
-    pub(crate) fn clean<T: AsRef<[u8]> + From<Vec<u8>>>(&self, body: T) -> T {
-        let text = std::str::from_utf8(body.as_ref()).ok();
-        match text.and_then(|text| self.scrub(text)) {
-            Some(clean) => clean.into_bytes().into(),
-            None => body,
-        }
+    /// The same for a part of a stream. See [`Secrets::clean_part`].
+    pub(crate) fn clean_part(&self, held: &mut Vec<u8>, is_last: bool) -> Vec<u8> {
+        self.secrets.clean_part(held, is_last)
     }
 
     pub(crate) fn transport(&self, error: &reqwest::Error) -> VoiceError {
@@ -491,7 +514,7 @@ impl Upstream {
         }
         tracing::warn!(
             upstream = %self.name,
-            error = %self.redact(&format!("{error:?}")),
+            error = %self.secrets.redact(&format!("{error:?}")),
             "a voice upstream failed"
         );
         if error.is_timeout() && !error.is_connect() {
@@ -680,6 +703,7 @@ mod tests {
         assert_eq!(error_message(b"<html>"), None);
     }
 
+    /// Header `x-region` is public.
     fn upstream(edit: impl FnOnce(&mut UpstreamConfig)) -> Result<Upstream, ConfigError> {
         let mut config = UpstreamConfig {
             name: "test".to_string(),
@@ -704,9 +728,12 @@ mod tests {
             connect_timeout_secs: 1,
             response_timeout_secs: 1,
             idle_timeout_secs: 1,
+            request_timeout_secs: 1,
+            max_session_secs: 1,
+            max_messages_per_second: 1,
             budget_step_secs: 1,
         };
-        Upstream::new(&config, &limits)
+        Upstream::new(&config, &limits, &["X-Region".to_string()])
     }
 
     #[test]
@@ -733,21 +760,48 @@ mod tests {
     }
 
     #[test]
-    fn scrub_removes_only_the_credentials_of_the_gateway() {
-        let upstream = upstream(|config| {
-            config.headers = [
-                ("x-secret-key".to_string(), "hunter22".to_string()),
-                ("x-region".to_string(), "europe".to_string()),
-            ]
-            .into();
+    fn every_header_is_secret_unless_it_is_public() {
+        let with = |headers: &[(&str, &str)]| {
+            upstream(|config| {
+                let header = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+                config.headers = headers.iter().map(header).collect();
+            })
+        };
+        let upstream = with(&[
+            ("cf-access-client-secret", "cfsecret0123"),
+            ("proxy-authorization", "Bearer plainsecret0123"),
+            ("x-unusual", "hunter2222"),
+            ("x-region", "eu"),
+        ])
+        .unwrap();
+        let sent = "sk-proj-0123456789 cfsecret0123 plainsecret0123 hunter2222 eu sk-proj-other";
+        let clean = upstream.clean(sent.into());
+        assert_eq!(
+            String::from_utf8(clean).unwrap(),
+            "[REDACTED] [REDACTED] [REDACTED] [REDACTED] eu sk-proj-other"
+        );
+        assert!(with(&[("x-unusual", "eu")]).is_err());
+    }
+
+    #[test]
+    fn only_a_public_provider_explains_its_errors() {
+        let message = "no route to tts.internal (10.0.0.7) for sk-proj-0123456789";
+        let public = upstream(|_| {}).unwrap();
+        let expected = "no route to tts.internal (10.0.0.7) for [REDACTED]";
+        assert_eq!(public.explain(StatusCode::BAD_REQUEST, message), expected);
+        assert_eq!(public.close_reason(1011, message), expected);
+
+        let private = upstream(|config| {
+            config.provider = ProviderKind::LocalLlm;
+            config.base_url = Some("http://10.0.0.7".to_string());
         })
         .unwrap();
-        assert_eq!(upstream.scrub("europe, sk-proj-other"), None);
-        assert_eq!(
-            upstream
-                .scrub("sk-proj-0123456789 hunter22 europe")
-                .as_deref(),
-            Some("[REDACTED] [REDACTED] europe")
-        );
+        for shown in [
+            private.explain(StatusCode::BAD_REQUEST, message),
+            private.close_reason(1011, message),
+        ] {
+            assert!(!shown.contains("internal"), "{shown}");
+            assert!(!shown.contains("10.0.0.7"), "{shown}");
+        }
     }
 }

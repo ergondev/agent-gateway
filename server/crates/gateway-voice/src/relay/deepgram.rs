@@ -5,7 +5,7 @@ use axum::response::Response;
 use serde_json::Value;
 
 use super::{Bill, Opening, Plan, Protocol};
-use crate::audio::{AudioClock, RawAudio, SAMPLE_RATES};
+use crate::audio::{AudioClock, FileFormat, RawAudio, SAMPLE_RATES};
 use crate::error::VoiceError;
 use crate::gateway::{Operation, VoiceGateway};
 use crate::usage::seconds;
@@ -123,12 +123,15 @@ impl Protocol for Deepgram {
         if audio.is_empty() {
             return Ok(());
         }
-        let clock = self.clock.get_or_insert_with(|| AudioClock::sniff(audio));
+        let clock = self.clock.get_or_insert_with(|| {
+            let clock = FileFormat::detect(audio).and_then(FileFormat::clock);
+            clock.unwrap_or(AudioClock::unknown())
+        });
         let added = clock.advance(audio);
         if clock.elapsed().is_none() {
             self.unmeasured_bytes += audio.len();
         }
-        if !clock.is_live() || self.unmeasured_bytes > MAX_HEADER_BYTES {
+        if clock.is_broken() || self.unmeasured_bytes > MAX_HEADER_BYTES {
             return Err(VoiceError::invalid(
                 "the gateway cannot measure this audio. Set encoding and sample_rate",
             ));

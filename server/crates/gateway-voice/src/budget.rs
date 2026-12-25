@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use axum::http::Extensions;
 use gateway_core::{ProviderKind, RequestAttribution};
 use thiserror::Error;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VoiceModality {
@@ -122,6 +122,10 @@ impl VoiceUsage {
             .all(|(needed, approved)| *needed <= approved)
     }
 
+    pub(crate) fn costs_the_same(self, other: Self) -> bool {
+        self.fits(other) && other.fits(self)
+    }
+
     /// Adds some seconds of speech to each quantity that the session uses.
     pub(crate) fn ahead(self, seconds: u64) -> Self {
         let mut ahead = self.to_array();
@@ -186,8 +190,9 @@ pub struct VoiceReport {
 
 /// Admits voice requests under the caps of their app.
 ///
-/// The gateway waits for `open` and `cover` for `connect_timeout_secs` at most. Then it treats the
-/// budget as [`VoiceRefusal::Unavailable`], so that a store that hangs cannot keep a session open.
+/// The gateway waits for each call for `connect_timeout_secs` at most. After that,
+/// `open` and `cover` count as [`VoiceRefusal::Unavailable`], and [`VoiceBudgetSession::settle`]
+/// continues without the request. So a store that hangs cannot keep a session, a slot or the drain.
 #[async_trait]
 pub trait VoiceBudgetGuard: Send + Sync {
     /// Checks the model, the caps and the breaker, before the gateway contacts the provider.
@@ -218,6 +223,16 @@ pub trait VoiceBudgetSession: Send {
     fn stopped(&self) -> Option<VoiceRefusal>;
 
     /// Records the real use. It can be more than a cap, because the money is spent.
+    ///
+    /// The gateway calls this once, and does not know if it worked. So the implementation must:
+    ///
+    /// - Retry until the store has the report. The gateway never cancels this future. After
+    ///   `connect_timeout_secs` it writes the report to the log and frees the slot of the request,
+    ///   and the future continues in a task of its own.
+    /// - Permit new requests of the app while this waits. Until it ends, the store has only the
+    ///   budget that `open` and `cover` approved. Count that against the caps.
+    /// - Keep that approved budget in the store, not only in memory. The process can stop before
+    ///   this ends, and then the approved budget is all that is left to charge.
     async fn settle(self: Box<Self>, report: VoiceReport);
 }
 
@@ -288,7 +303,31 @@ impl Account {
     }
 
     pub(crate) async fn settle(self, report: VoiceReport) {
-        self.session.settle(report).await;
+        let started = Instant::now();
+        let mut settlement = tokio::spawn(self.session.settle(report));
+        let ended = match timeout(self.limit, &mut settlement).await {
+            Ok(ended) => ended,
+            Err(_) => {
+                tracing::error!(?report, "the budget guard is slow to settle, and continues");
+                tokio::spawn(async move {
+                    let ended = settlement.await;
+                    let seconds = started.elapsed().as_secs();
+                    log_settlement(ended.is_ok(), report, seconds);
+                });
+                return;
+            }
+        };
+        if ended.is_err() {
+            log_settlement(false, report, started.elapsed().as_secs());
+        }
+    }
+}
+
+fn log_settlement(is_settled: bool, report: VoiceReport, seconds: u64) {
+    if is_settled {
+        tracing::info!(seconds, "a slow settlement ended");
+    } else {
+        tracing::error!(?report, seconds, "the budget guard lost a report");
     }
 }
 

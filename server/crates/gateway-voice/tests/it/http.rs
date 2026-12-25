@@ -423,8 +423,9 @@ async fn upstream_errors_have_no_credential_and_no_bill() {
         let request = gateway.post("/v1/audio/speech").json(&speech("tts-1"));
         let (actual, actual_code, message) = error(request.send().await.unwrap()).await;
         assert_eq!((actual, actual_code.as_str()), (status, code));
-        assert!(message.contains("Incorrect API key provided"), "{message}");
-        assert!(!message.contains("gateway-key"), "{message}");
+        // The mock is a self-hosted upstream, so only the log has its message.
+        assert!(message.contains(&upstream_status.to_string()), "{message}");
+        assert!(!message.contains("Incorrect API key"), "{message}");
         assert_eq!(mock.seen().len(), 1);
         let (_, report) = budget.settled(1).await.remove(0);
         assert_eq!(report.bill, VoiceBill::Nothing);

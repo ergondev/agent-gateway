@@ -21,6 +21,9 @@ pub(crate) enum VoiceError {
     #[error("the request body is larger than the configured limit")]
     TooLarge,
 
+    #[error("the request body did not arrive in time")]
+    SlowRequest,
+
     #[error("model \"{0}\" is not available for this operation")]
     UnknownModel(String),
 
@@ -79,6 +82,7 @@ impl VoiceError {
             Self::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
             Self::TooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "request_too_large"),
+            Self::SlowRequest => (StatusCode::REQUEST_TIMEOUT, "request_timeout"),
             Self::UnknownModel(_) => (StatusCode::NOT_FOUND, "model_not_found"),
             Self::Guard(error) => (StatusCode::FORBIDDEN, guard_code(error)),
             Self::Blocked => (StatusCode::FORBIDDEN, "ssrf_blocked"),

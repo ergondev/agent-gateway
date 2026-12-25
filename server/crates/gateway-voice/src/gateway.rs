@@ -131,7 +131,7 @@ impl VoiceGateway {
                 ));
             }
             if upstream.enabled {
-                let upstream = Upstream::new(upstream, &config.limits)?;
+                let upstream = Upstream::new(upstream, &config.limits, &config.public_headers)?;
                 routes.push((route, Arc::new(upstream)));
             }
         }

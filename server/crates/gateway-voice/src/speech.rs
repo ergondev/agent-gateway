@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, Method};
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::Response;
 use gateway_core::ProviderKind;
 use reqwest::RequestBuilder;
@@ -55,7 +55,8 @@ pub(crate) async fn speech(State(gateway): State<VoiceGateway>, request: Request
 
 async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, VoiceError> {
     let caller = gateway.admit(&request)?;
-    let request: SpeechRequest = read_json(request).await?;
+    let limit = gateway.limits().request_timeout();
+    let request: SpeechRequest = read_json(request, limit).await?;
     if request.input.is_empty() {
         return Err(VoiceError::invalid("input must not be empty"));
     }
@@ -85,11 +86,17 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             }
         };
         let content_type = content_type(&answer);
-        let scanner = if content_type.as_bytes().starts_with(b"text/event-stream") {
-            let kinds = (Kind::Text, Kind::Audio);
-            Scanner::Events(EventScanner::new(clock, kinds, max_line_bytes))
-        } else {
-            Scanner::Audio(clock)
+        let scanner = match Content::of(&content_type) {
+            Some(Content::Events) => {
+                let kinds = (Kind::Text, Kind::Audio);
+                Scanner::Events(EventScanner::new(clock, kinds, max_line_bytes))
+            }
+            Some(Content::Audio) => Scanner::Audio(clock),
+            None => {
+                let error = VoiceError::upstream("the upstream answered without audio");
+                account.settle(error.report()).await;
+                return Err(error);
+            }
         };
         let job = Job {
             caller,
@@ -102,6 +109,26 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         Ok(respond(content_type, job.body(answer)))
     })
     .await
+}
+
+enum Content {
+    Audio,
+    Events,
+}
+
+impl Content {
+    /// Any other content is an error text or a page, and not speech.
+    fn of(content_type: &HeaderValue) -> Option<Self> {
+        let name = content_type.to_str().ok()?.split(';').next()?.trim();
+        match name.to_ascii_lowercase().as_str() {
+            "text/event-stream" => Some(Self::Events),
+            // Self-hosted servers use these names for audio.
+            "application/octet-stream" | "application/ogg" | "binary/octet-stream" => {
+                Some(Self::Audio)
+            }
+            name => name.starts_with("audio/").then_some(Self::Audio),
+        }
+    }
 }
 
 fn openai(
@@ -151,7 +178,15 @@ fn deepgram(
     request: &SpeechRequest,
     headers: &HeaderMap,
 ) -> Result<(RequestBuilder, AudioClock), VoiceError> {
-    let model = format!("{}-{}", request.model, plain_voice(request)?);
+    let voice = plain_voice(request)?;
+    // The voice `2-thalia-en` would make another model out of `aura`, with another price.
+    let is_name = |byte: u8| byte.is_ascii_alphabetic() || byte == b'-';
+    if voice.starts_with('-') || !voice.bytes().all(is_name) {
+        return Err(VoiceError::invalid(
+            "a voice of this model has a name and a language, such as thalia-en",
+        ));
+    }
+    let model = format!("{}-{voice}", request.model);
     let raw = [("sample_rate", "24000"), ("encoding", "linear16")];
     let (format, clock) = match request.response_format.as_deref() {
         None | Some("mp3") => (vec![("encoding", "mp3")], AudioClock::mp3()),

@@ -8,6 +8,7 @@ pub(crate) mod elevenlabs;
 pub(crate) mod gemini;
 pub(crate) mod openai;
 mod tally;
+mod transcripts;
 
 use std::sync::{Arc, Mutex as SyncMutex, PoisonError};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use gateway_core::redact_secrets;
 use serde_json::Value;
 use tokio::sync::{oneshot, Mutex};
-use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
+use tokio::time::{interval, sleep, sleep_until, timeout, Instant, MissedTickBehavior};
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -31,7 +32,7 @@ use url::form_urlencoded;
 
 pub(crate) use self::tally::{AudioTokens, Bill, Tally};
 use crate::budget::{Account, VoiceBill, VoiceRefusal, VoiceReport};
-use crate::credentials::{check_first_frame, has_credential};
+use crate::credentials::{check_frame, has_credential};
 use crate::error::VoiceError;
 use crate::gateway::{Caller, Operation, VoiceGateway};
 use crate::json::parse_strict;
@@ -107,6 +108,12 @@ impl Opening {
         })
     }
 
+    /// Forgets the query, which can have a credential of the client.
+    pub(crate) fn without_query(mut self) -> Self {
+        self.query.clear();
+        self
+    }
+
     pub(crate) fn parameter(&self, name: &str) -> Option<&str> {
         let mut query = self.query.iter();
         query.find_map(|(key, value)| (key == name).then_some(value.as_str()))
@@ -170,7 +177,7 @@ impl Opening {
                 let first = timeout(limit, first_message(&mut client))
                     .await
                     .map_err(|_| VoiceError::invalid("the first message did not arrive"))??;
-                let plan = plan(&parse(&first, true)?)?;
+                let plan = plan(&parse(&first)?)?;
                 let (session, upstream) = Session::dial(&gateway, self.caller, plan, &[]).await?;
                 Ok((session, upstream, Frame::Text(first)))
             };
@@ -211,12 +218,10 @@ async fn first_message(client: &mut WebSocket) -> Result<String, VoiceError> {
 }
 
 /// Reads a message of the client, and refuses credentials in it.
-fn parse(text: &str, first: bool) -> Result<Value, VoiceError> {
+fn parse(text: &str) -> Result<Value, VoiceError> {
     let message = parse_strict(text)
         .map_err(|_| VoiceError::invalid("a message must be JSON without duplicate names"))?;
-    if first {
-        check_first_frame(&message)?;
-    }
+    check_frame(&message)?;
     if has_credential(&message) {
         return Err(VoiceError::invalid(
             "a message must not have a credential, because the gateway has its own",
@@ -265,6 +270,8 @@ enum End {
     ClientGone,
     UpstreamClosed(Option<CloseFrame>),
     Idle,
+    /// The session reached its longest time.
+    Expired,
     Error(VoiceError),
 }
 
@@ -278,8 +285,6 @@ struct Session {
     bill: Bill,
     account: Account,
     transcription: Option<Account>,
-    /// The first message can hold a login, so it gets a stricter check.
-    greeted: bool,
 }
 
 impl Session {
@@ -318,7 +323,6 @@ impl Session {
             bill,
             account,
             transcription: None,
-            greeted: false,
         };
         Ok((session, socket))
     }
@@ -339,11 +343,14 @@ impl Session {
     }
 
     /// Checks a frame of the client, and returns the frame for the upstream.
-    async fn pass_up(&mut self, frame: Frame) -> Result<Frame, VoiceError> {
+    async fn pass_up(&mut self, frame: Frame, activity: &Activity) -> Result<Frame, VoiceError> {
         // The provider does not bill a frame that stays here. So the bill changes last, also when
         // the session ends while the budget guard still decides.
         let mut bill = self.bill.clone();
         let frame = self.read_client(frame, &mut bill)?;
+        if !bill.costs_the_same(&self.bill) {
+            activity.touch();
+        }
         self.cover(&bill).await?;
         self.bill = bill;
         Ok(frame)
@@ -353,8 +360,7 @@ impl Session {
         match frame {
             Frame::Text(text) => {
                 bill.main.traffic(text.len(), 0);
-                let message = parse(&text, !self.greeted)?;
-                self.greeted = true;
+                let message = parse(&text)?;
                 self.protocol.client(&message, bill)?;
                 // The order of the names in a tool schema can matter to a model, so the message goes
                 // on as it is.
@@ -369,7 +375,8 @@ impl Session {
     }
 
     /// Measures a frame of the upstream, and returns the frame for the client.
-    async fn pass_down(&mut self, frame: Frame) -> Result<Frame, VoiceError> {
+    async fn pass_down(&mut self, frame: Frame, activity: &Activity) -> Result<Frame, VoiceError> {
+        let before = self.bill.clone();
         let text = match &frame {
             Frame::Text(text) => {
                 self.bill.main.traffic(0, text.len());
@@ -387,12 +394,16 @@ impl Session {
         }
         // The provider did this work, so it counts even when the client does not get it.
         let bill = self.bill.clone();
+        if !bill.costs_the_same(&before) {
+            activity.touch();
+        }
         self.cover(&bill).await?;
-        let clean = text.and_then(|text| self.upstream.scrub(text));
-        Ok(match (clean, &frame) {
-            (Some(clean), Frame::Text(_)) => Frame::Text(clean),
-            (Some(clean), Frame::Binary(_)) => Frame::Binary(clean.into()),
-            (None, _) => frame,
+        Ok(match frame {
+            Frame::Text(text) => {
+                let clean = self.upstream.clean(text.into_bytes());
+                Frame::Text(String::from_utf8_lossy(&clean).into_owned())
+            }
+            Frame::Binary(data) => Frame::Binary(self.upstream.clean(data.into()).into()),
         })
     }
 
@@ -453,6 +464,7 @@ impl Session {
             End::ClientGone => (1000, String::new()),
             End::UpstreamClosed(frame) => upstream_reason(&upstream, frame.as_ref()),
             End::Idle => (1001, "idle_timeout".to_string()),
+            End::Expired => (1001, "session_limit".to_string()),
             End::Error(error) => {
                 gateway.record_refusal(error);
                 close_reason(error)
@@ -480,10 +492,12 @@ impl Session {
             },
         };
         let settle = async {
-            account.settle(report(usage)).await;
-            if let Some(account) = transcription {
-                account.settle(report(bill.transcription.total())).await;
-            }
+            let transcription = async {
+                if let Some(account) = transcription {
+                    account.settle(report(bill.transcription.total())).await;
+                }
+            };
+            tokio::join!(account.settle(report(usage)), transcription);
         };
         let limit = gateway.limits().connect_timeout();
         let linger = match &end {
@@ -513,7 +527,16 @@ async fn send_up(
     client: &mut SplitStream<WebSocket>,
     upstream: &mut SplitSink<UpstreamSocket, Message>,
 ) -> End {
+    let mut pace = Pace::new(
+        session
+            .lock()
+            .await
+            .gateway
+            .limits()
+            .max_messages_per_second,
+    );
     loop {
+        pace.wait().await;
         let frame = match first.take() {
             Some(frame) => frame,
             None => match client.next().await {
@@ -524,8 +547,7 @@ async fn send_up(
                 Some(Err(error)) => return client_error(error),
             },
         };
-        activity.touch();
-        let frame = match session.lock().await.pass_up(frame).await {
+        let frame = match session.lock().await.pass_up(frame, activity).await {
             Ok(frame) => frame,
             Err(error) => return End::Error(error),
         };
@@ -557,8 +579,7 @@ async fn send_down(
             }
             Some(Err(_)) => return lost_upstream(),
         };
-        activity.touch();
-        let frame = match session.lock().await.pass_down(frame).await {
+        let frame = match session.lock().await.pass_down(frame, activity).await {
             Ok(frame) => frame,
             Err(error) => return End::Error(error),
         };
@@ -568,12 +589,45 @@ async fn send_down(
     }
 }
 
-/// Stops a session that is idle, that lost its budget, or whose process stops.
+/// Slows a client down that sends too many messages.
+///
+/// The gateway stops to read, and then the network makes the client wait. So a client that sends all
+/// its messages at once after a short break does not lose its session.
+struct Pace {
+    limit: u64,
+    second: Instant,
+    count: u64,
+}
+
+impl Pace {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            second: Instant::now(),
+            count: 0,
+        }
+    }
+
+    async fn wait(&mut self) {
+        const SECOND: Duration = Duration::from_secs(1);
+        if self.count >= self.limit {
+            sleep_until(self.second + SECOND).await;
+        }
+        if self.second.elapsed() >= SECOND {
+            self.second = Instant::now();
+            self.count = 0;
+        }
+        self.count += 1;
+    }
+}
+
+/// Stops a session that is idle or too long, that lost its budget, or whose process stops.
 async fn watch(gateway: &VoiceGateway, session: &Mutex<Session>, activity: &Activity) -> End {
     let limits = *gateway.limits();
     let mut ticks = interval(WATCH_INTERVAL);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut asked = Instant::now();
+    let started = Instant::now();
+    let mut asked = started;
     loop {
         ticks.tick().await;
         if gateway.must_close_sessions() {
@@ -583,6 +637,9 @@ async fn watch(gateway: &VoiceGateway, session: &Mutex<Session>, activity: &Acti
         }
         if activity.idle() >= limits.idle_timeout() {
             return End::Idle;
+        }
+        if started.elapsed() >= limits.max_session() {
+            return End::Expired;
         }
         let ask_guard = asked.elapsed() >= limits.budget_step();
         if ask_guard {
@@ -594,7 +651,7 @@ async fn watch(gateway: &VoiceGateway, session: &Mutex<Session>, activity: &Acti
     }
 }
 
-/// The time of the last message in either direction.
+/// The time of the last message in either direction that costs something.
 struct Activity(SyncMutex<Instant>);
 
 impl Activity {
@@ -667,8 +724,8 @@ fn close_reason(error: &VoiceError) -> (u16, String) {
 fn upstream_reason(upstream: &Upstream, frame: Option<&CloseFrame>) -> (u16, String) {
     match frame {
         Some(frame) if frame.code.is_allowed() => {
-            let reason = shorten(upstream.redact(&frame.reason));
-            (frame.code.into(), reason)
+            let code = frame.code.into();
+            (code, shorten(upstream.close_reason(code, &frame.reason)))
         }
         _ => (1000, String::new()),
     }

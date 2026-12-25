@@ -79,7 +79,13 @@ impl Protocol for ElevenLabs {
         {
             return Err(VoiceError::invalid("the message has an unknown field"));
         }
-        let text = message["text"].as_str().unwrap_or_default();
+        let text = match message.get("text") {
+            None => "",
+            // The provider could read a list or a number as text.
+            Some(text) => text
+                .as_str()
+                .ok_or_else(|| VoiceError::invalid("text must be a string"))?,
+        };
         bill.main.characters(text.chars().count());
         Ok(())
     }
@@ -113,7 +119,14 @@ mod tests {
         let total = bill.main.total();
         assert_eq!(total.tts_characters, 7);
         assert_eq!(total.audio_output_ms, 1_000);
-        for message in [json!({ "text": "a", "context_id": "b" }), json!(["text"])] {
+        for message in [
+            json!({ "text": "a", "context_id": "b" }),
+            json!(["text"]),
+            json!({ "text": ["a long text"] }),
+            json!({ "text": { "a": "b" } }),
+            json!({ "text": 12345 }),
+            json!({ "text": null }),
+        ] {
             assert!(elevenlabs.client(&message, &mut bill).is_err(), "{message}");
         }
     }

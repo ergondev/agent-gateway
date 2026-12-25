@@ -260,10 +260,13 @@ async fn the_key_of_the_gateway_never_reaches_a_client_or_a_log() {
     live.upstream.send(frame).await.unwrap();
     let (_, code, reason) = closed(&mut live.client).await;
     assert_eq!(code, 4001);
-    assert_eq!(reason, "key [REDACTED] and [REDACTED] expired");
+    assert_eq!(reason, "");
     live.budget.settled(1).await;
 
+    // The mock is a self-hosted upstream, so its reason is in the log only.
     let logs = logs();
+    let reason = "key [REDACTED] and [REDACTED] expired";
+    assert!(logs.contains(reason), "{logs}");
     assert!(logs.contains("a live voice session ended"), "{logs}");
     for secret in [KEY, "a private sentence"].into_iter().chain(TOKENS) {
         assert!(!logs.contains(secret), "{logs}");

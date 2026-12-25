@@ -7,7 +7,7 @@ use base64::Engine as _;
 use serde_json::Value;
 
 use super::{base64_size, AudioTokens, Bill, Opening, Plan, Protocol, Tally};
-use crate::audio::{AudioClock, RawAudio, SAMPLE_RATES};
+use crate::audio::{self, RawAudio, SAMPLE_RATES};
 use crate::error::VoiceError;
 use crate::gateway::{Operation, VoiceGateway};
 use crate::usage;
@@ -20,14 +20,17 @@ const AUDIO_TOKENS: AudioTokens = AudioTokens {
     output: 25,
 };
 
-/// The count for one image, or for one second of video.
+/// The count for one image.
 const IMAGE_TOKENS: u64 = 258;
 
 pub(crate) async fn connect(State(gateway): State<VoiceGateway>, request: Request) -> Response {
     // The Google SDKs always send a `key`. It stays here, because the gateway has its own.
     let result = Opening::new(&gateway, request, &["key"])
         .await
-        .map(|opening| opening.start_after_first_message(&gateway, plan));
+        .map(|opening| {
+            let opening = opening.without_query();
+            opening.start_after_first_message(&gateway, plan)
+        });
     gateway.respond(result)
 }
 
@@ -114,15 +117,16 @@ fn measure_media(mime: &str, data: &str, bill: &mut Bill) -> Result<(), VoiceErr
             .decode(data)
             .or_else(|_| URL_SAFE.decode(data))
             .ok()
-            .and_then(|audio| {
-                let mut clock = AudioClock::sniff(&audio);
-                clock.push(&audio);
-                clock.elapsed()
-            })
+            .and_then(|audio| audio::measure(&audio))
+            .map(|(_, duration)| duration)
             .ok_or_else(|| VoiceError::invalid("the gateway cannot measure this audio"))?;
         bill.main.input_audio(duration);
-    } else if mime.starts_with("image/") || mime.starts_with("video/") {
+    } else if mime.starts_with("image/") {
         bill.main.input_tokens(IMAGE_TOKENS);
+    } else if mime.starts_with("video/") {
+        return Err(VoiceError::invalid(
+            "video files are not supported. Send the frames as images",
+        ));
     } else {
         bill.main.input_text(data.len());
     }
@@ -246,6 +250,8 @@ mod tests {
             json!("text"),
             json!({ "realtimeInput": { "audio": blob("audio/pcm;rate=1") } }),
             json!({ "realtimeInput": { "audio": blob("audio/opus") } }),
+            json!({ "realtimeInput": { "video": blob("video/mp4") } }),
+            json!({ "realtimeInput": { "mediaChunks": [blob("Video/WebM")] } }),
             json!({ "realtimeInput": { "audio": {
                 "mimeType": "audio/pcm;rate=48000", "mime_type": "audio/pcm;rate=8000", "data": "AAAA",
             }}}),
@@ -255,6 +261,16 @@ mod tests {
         ] {
             assert!(gemini.client(&message, &mut bill).is_err(), "{message}");
         }
+    }
+
+    #[test]
+    fn a_video_frame_is_an_image() {
+        let (mut gemini, mut bill) = session();
+        let before = bill.main.total().input_tokens;
+        let frame = json!({ "mimeType": "image/jpeg", "data": "AAAA" });
+        let message = json!({ "realtimeInput": { "video": frame } });
+        gemini.client(&message, &mut bill).unwrap();
+        assert!(bill.main.total().input_tokens >= before + IMAGE_TOKENS);
     }
 
     #[test]
