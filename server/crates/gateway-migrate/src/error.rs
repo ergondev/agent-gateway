@@ -1,5 +1,6 @@
-use gateway_core::redact_secrets;
 use thiserror::Error;
+
+use crate::text::line;
 
 /// Failure of an import or of the parity harness.
 ///
@@ -30,7 +31,7 @@ pub(crate) fn describe_pg_error(err: &tokio_postgres::Error) -> String {
         Some(db) => format!("{} (SQLSTATE {})", db.message(), db.code().code()),
         None => err.to_string(),
     };
-    redact_secrets(&text, &[])
+    line(&text)
 }
 
 pub(crate) fn source_pg(context: &str, err: &tokio_postgres::Error) -> MigrateError {

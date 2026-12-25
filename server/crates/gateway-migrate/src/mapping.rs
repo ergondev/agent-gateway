@@ -7,6 +7,7 @@ use crate::catalog::{track_name, LegacyProvider};
 use crate::legacy::{AppTarget, LegacyApp};
 use crate::registry::{Identity, Placement, Registries, Registry};
 use crate::target::Entity;
+use crate::text::label;
 
 /// The legacy gateway sends a pool request to the least used account of the pool.
 const POOL_STRATEGY: &str = "least_used";
@@ -71,6 +72,8 @@ pub const NOT_IMPORTED: &[MappingRule] = &[
     rule("provider_holds", "-", "unused by the legacy gateway, which keeps cooldowns in memory: cooldown_until stays NULL"),
     rule("usage_readings", "-", "quota snapshots are stale within minutes: agent-gateway must read its own"),
     rule("gateway_usage_history", "-", "already a part of gateway_usage: importing it would count usage twice"),
+    rule("gateway_apps.provider, target, reserve_percent, default_project", "-", "app_tokens has no column for them: a warning names each app that loses one"),
+    rule("gateway_apps: other columns", "-", "owner, namespace, style, consumer and last use have no target"),
     rule("gateway_usage: other columns", "-", "timings, tool calls, stop reasons and attempt numbers have no target"),
 ];
 
@@ -87,16 +90,42 @@ pub struct AppSettings {
 
 pub fn app_settings(app: &LegacyApp) -> AppSettings {
     AppSettings {
-        app: app.name.clone(),
-        provider: app.provider.clone(),
+        app: label(&app.name),
+        provider: label(&app.provider),
         account_choice: match &app.target {
-            AppTarget::Pin { identity } => format!("pin {identity}"),
+            AppTarget::Pin { identity } => format!("pin {}", label(identity)),
             AppTarget::Pool { route: None } => "pool".to_string(),
-            AppTarget::Pool { route: Some(route) } => format!("pool {route}"),
+            AppTarget::Pool { route: Some(route) } => format!("pool {}", label(route)),
         },
         reserve_percent: app.reserve_percent,
-        default_project: app.default_project.clone(),
+        default_project: app.default_project.as_deref().map(label),
     }
+}
+
+/// Names what an app loses, so nobody issues a token for it and expects the old limits.
+fn lost_settings(app: &LegacyApp) -> Option<String> {
+    let settings = app_settings(app);
+    let mut lost = Vec::new();
+    match &app.target {
+        AppTarget::Pin { .. } => lost.push(format!("the account ({})", settings.account_choice)),
+        AppTarget::Pool { route: Some(_) } => {
+            lost.push(format!("the pool route ({})", settings.account_choice));
+        }
+        AppTarget::Pool { route: None } => {}
+    }
+    if let Some(percent) = settings.reserve_percent {
+        lost.push(format!("the reserve limit ({percent}%)"));
+    }
+    if let Some(project) = settings.default_project {
+        lost.push(format!("the default project ({project})"));
+    }
+    (!lost.is_empty()).then(|| {
+        format!(
+            "app {} loses {}: agent-gateway cannot store it, so nothing enforces it after the import",
+            settings.app,
+            lost.join(", ")
+        )
+    })
 }
 
 pub fn map_app(app: &LegacyApp) -> Result<Entity, String> {
@@ -170,7 +199,7 @@ pub fn map_registry(legacy: &LegacyProvider, registry: &Registry) -> (Vec<Entity
 
 /// Facts about apps and registries that an operator has to know before cutover.
 pub fn catalogue_warnings(apps: &[LegacyApp], registries: &Registries) -> Vec<String> {
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = apps.iter().filter_map(lost_settings).collect();
     for app in apps {
         let AppTarget::Pin { identity } = &app.target else {
             continue;
@@ -180,15 +209,17 @@ pub fn catalogue_warnings(apps: &[LegacyApp], registries: &Registries) -> Vec<St
             .is_some_and(|registry| registry.account(identity).is_none());
         if app.state == "active" && missing {
             warnings.push(format!(
-                "app {} is pinned to {identity}, which is not an active {} account",
-                app.name, app.provider
+                "app {} is pinned to {}, which is not an active {} account",
+                label(&app.name),
+                label(identity),
+                label(&app.provider)
             ));
         }
     }
-    let unserved: Vec<&str> = apps
+    let unserved: Vec<String> = apps
         .iter()
         .filter(|app| app.state == "active" && !LegacyProvider::is_served(&app.provider))
-        .map(|app| app.name.as_str())
+        .map(|app| label(&app.name))
         .collect();
     if !unserved.is_empty() {
         warnings.push(format!(
@@ -209,8 +240,8 @@ pub fn catalogue_warnings(apps: &[LegacyApp], registries: &Registries) -> Vec<St
                 warnings.push(format!(
                     "{provider} account {} is in the pools {}: only the first is imported, because an \
                      agent-gateway account has one pool",
-                    account.name,
-                    pools.join(", ")
+                    label(&account.name),
+                    pools.into_iter().map(label).collect::<Vec<_>>().join(", ")
                 ));
             }
         }
@@ -320,8 +351,28 @@ mod tests {
         .unwrap();
         let registries = Registries::from([("kimi".to_string(), registry)]);
         let warnings = catalogue_warnings(&[kimi], &registries);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].ends_with("so they arrive disabled: shop"));
-        assert!(warnings[1].starts_with("agent-gateway does not serve kimi"));
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[1].ends_with("so they arrive disabled: shop"));
+        assert!(warnings[2].starts_with("agent-gateway does not serve kimi"));
+    }
+
+    #[test]
+    fn an_app_that_loses_a_limit_is_named() {
+        let warnings = |extra: &str| {
+            let app = app("claude", &format!(r#","state":"active"{extra}"#));
+            catalogue_warnings(&[app], &Registries::new())
+        };
+        let lost = &warnings(r#","reserve_percent":90,"default_project":"acme/shop""#)[0];
+        assert!(lost.starts_with("app shop loses the account (pin one), "));
+        assert!(lost.contains("the reserve limit (90%), the default project (acme/shop)"));
+
+        let pool = |target: &str| {
+            let mut app = app("zai", r#","state":"active""#);
+            app.target = decode(target).unwrap();
+            lost_settings(&app)
+        };
+        assert_eq!(pool(r#"{"kind":"pool"}"#), None);
+        let route = pool(r#"{"kind":"pool","route":"plan"}"#).unwrap();
+        assert!(route.contains("the pool route (pool plan)"), "{route}");
     }
 }

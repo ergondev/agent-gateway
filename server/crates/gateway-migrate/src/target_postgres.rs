@@ -25,10 +25,25 @@ const TABLES_SQL: &str = "\
            to_regclass('legacy_import_usage') IS NOT NULL \
            AND to_regclass('legacy_import_entities') IS NOT NULL";
 
-const IMPORTED_USAGE_SQL: &str = "\
-    SELECT i.ledger_id, i.source_ts, i.fingerprint, l.id IS NOT NULL AS in_ledger \
-    FROM legacy_import_usage i LEFT JOIN usage_ledger l ON l.id = i.ledger_id \
-    WHERE i.source_ts = ANY($1)";
+/// The columns of a `UsageRecord`, from `usage_ledger` as `l` and `legacy_import_usage` as `i`.
+macro_rules! usage_columns {
+    () => {
+        "l.created_at, l.app_name, l.project_id, l.session_id, l.provider, l.model, l.track, \
+         l.input_tokens, l.output_tokens, l.cached_tokens, l.status_code, l.latency_ms, \
+         i.legacy_provider, i.account, i.requested_model, i.client, i.status, \
+         i.cache_write_tokens, i.cache_write_1h_tokens, i.reasoning_tokens, i.cost_usd_micros"
+    };
+}
+
+const IMPORTED_USAGE_SQL: &str = concat!(
+    "SELECT i.ledger_id, i.source_ts, i.fingerprint, \
+         (SELECT to_jsonb(r)::text FROM (SELECT ",
+    usage_columns!(),
+    ") r WHERE l.id IS NOT NULL), \
+         COALESCE(num_nonnulls(l.issue_id, l.agent_id) > 0 OR l.voice_usd_micros <> 0, false) \
+     FROM legacy_import_usage i LEFT JOIN usage_ledger l ON l.id = i.ledger_id \
+     WHERE i.source_ts = ANY($1)"
+);
 
 const INSERT_USAGE_SQL: &str = "\
     WITH input AS MATERIALIZED ( \
@@ -58,14 +73,12 @@ const INSERT_USAGE_SQL: &str = "\
     ) \
     SELECT ledger_id FROM input";
 
-const READ_USAGE_SQL: &str = "\
-    SELECT to_jsonb(r)::text FROM ( \
-        SELECT l.created_at, l.app_name, l.project_id, l.session_id, l.provider, l.model, l.track, \
-            l.input_tokens, l.output_tokens, l.cached_tokens, l.status_code, l.latency_ms, \
-            i.legacy_provider, i.account, i.requested_model, i.client, i.status, \
-            i.cache_write_tokens, i.cache_write_1h_tokens, i.reasoning_tokens, i.cost_usd_micros \
-        FROM legacy_import_usage i JOIN usage_ledger l ON l.id = i.ledger_id \
-        WHERE i.ledger_id = ANY($1)) r";
+const READ_USAGE_SQL: &str = concat!(
+    "SELECT to_jsonb(r)::text FROM (SELECT ",
+    usage_columns!(),
+    " FROM legacy_import_usage i JOIN usage_ledger l ON l.id = i.ledger_id \
+      WHERE i.ledger_id = ANY($1)) r"
+);
 
 const TOTALS_SQL: &str = "\
     SELECT count(*), COALESCE(sum(l.input_tokens), 0)::bigint, \
@@ -108,23 +121,19 @@ impl<'a> PostgresTarget<'a> {
     }
 
     /// Creates missing tables and opens the target for writing.
+    ///
+    /// The tables are a part of the import transaction, so a rolled back import leaves none of them.
+    /// Tables that exist already are not changed, so a running gateway can keep writing to them.
     pub async fn open(client: &'a mut Client) -> Result<Self, MigrateError> {
-        // The schema goes in its own short transaction, so its locks do not last for the whole import.
-        let schema = Self::locked(client).await?;
-        let failed = |err| target_pg("cannot create the tables", &err);
-        let (has_gateway_tables, _) = existing_tables(&schema).await?;
-        if !has_gateway_tables {
-            schema
-                .batch_execute(INITIAL_SCHEMA_SQL)
-                .await
-                .map_err(failed)?;
-        }
-        schema
-            .batch_execute(IMPORT_SCHEMA_SQL)
-            .await
-            .map_err(failed)?;
-        schema.commit().await.map_err(failed)?;
         let tx = Self::locked(client).await?;
+        let failed = |err| target_pg("cannot create the tables", &err);
+        let (has_gateway_tables, has_import_tables) = existing_tables(&tx).await?;
+        if !has_gateway_tables {
+            tx.batch_execute(INITIAL_SCHEMA_SQL).await.map_err(failed)?;
+        }
+        if !has_import_tables {
+            tx.batch_execute(IMPORT_SCHEMA_SQL).await.map_err(failed)?;
+        }
         Self::new(tx, true).await
     }
 
@@ -222,6 +231,11 @@ fn digest(row: &Row, column: usize) -> Result<Digest, MigrateError> {
         .ok_or_else(|| MigrateError::Target("a stored fingerprint is not valid".to_string()))
 }
 
+fn usage_record(json: &str) -> Result<UsageRecord, MigrateError> {
+    serde_json::from_str(json)
+        .map_err(|_| MigrateError::Target("cannot decode stored usage".to_string()))
+}
+
 #[async_trait]
 impl Target for PostgresTarget<'_> {
     async fn imported_rows(&mut self) -> Result<i64, MigrateError> {
@@ -247,8 +261,12 @@ impl Target for PostgresTarget<'_> {
                 Ok(ImportedUsage {
                     ledger_id: row.get(0),
                     source_ts: row.get(1),
-                    fingerprint: digest(row, 2)?,
-                    in_ledger: row.get(3),
+                    written: digest(row, 2)?,
+                    stored: row
+                        .get::<_, Option<&str>>(3)
+                        .map(usage_record)
+                        .transpose()?,
+                    has_foreign_values: row.get(4),
                 })
             })
             .collect()
@@ -273,11 +291,7 @@ impl Target for PostgresTarget<'_> {
         self.query(READ_USAGE_SQL, &[&ids], "read inserted usage")
             .await?
             .iter()
-            .map(|row| {
-                serde_json::from_str::<UsageRecord>(row.get(0))
-                    .map(|record| record.fingerprint())
-                    .map_err(|_| MigrateError::Target("cannot decode inserted usage".to_string()))
-            })
+            .map(|row| usage_record(row.get(0)).map(|record| record.fingerprint()))
             .collect()
     }
 

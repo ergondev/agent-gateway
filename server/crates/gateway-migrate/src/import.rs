@@ -2,8 +2,13 @@
 //!
 //! The legacy ledger has no primary key, and the legacy gateway rewrites rows after it inserts them:
 //! price corrections, project repairs and history revisions. So no column identifies a row. The
-//! importer compares whole rows instead: for each time in the source, the rows it imported earlier
-//! become exactly the rows that the source has now. A repeat finds equal rows and changes nothing.
+//! importer compares whole rows instead, for each time in the source. A repeat finds equal rows and
+//! changes nothing.
+//!
+//! A row that was imported earlier and that the source no longer has can be an old version, or a row
+//! that a partial export left out. The rows alone do not tell which. So the importer keeps it, unless
+//! the operator says that the source is complete ([`ImportOptions::reconcile_delete`]). A row that the
+//! source still has and marks as superseded is no such guess, so it is always removed.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -17,20 +22,41 @@ use crate::mapping::{app_settings, catalogue_warnings, map_app, map_registry, IN
 use crate::report::{EntityCounts, ImportReport, Mode};
 use crate::source::Source;
 use crate::target::{Entity, EntityKind, EntityState, ImportedUsage, Target};
+use crate::text::label;
 use crate::usage::{UsageRecord, UsageTotals};
 
 /// Usage rows written at a time. Rows of one time always go together.
 const BATCH_ROWS: usize = 1_000;
 
+#[derive(Debug, Clone, Copy)]
+pub struct ImportOptions {
+    pub mode: Mode,
+    /// The source is complete, so an imported row that it no longer has is removed from the target.
+    pub reconcile_delete: bool,
+}
+
+/// The safe default: rows that the source no longer has are kept.
+impl From<Mode> for ImportOptions {
+    fn from(mode: Mode) -> Self {
+        Self {
+            mode,
+            reconcile_delete: false,
+        }
+    }
+}
+
 /// Runs the import inside the transaction of `target`. The caller commits or drops the target.
 pub async fn run(
     source: &mut dyn Source,
     target: &mut dyn Target,
-    mode: Mode,
+    options: impl Into<ImportOptions>,
 ) -> Result<ImportReport, MigrateError> {
-    let mut report = ImportReport::new(mode);
+    let options = options.into();
+    let mut report = ImportReport::new(options.mode);
     // Usage goes first, so the locks on the entity rows are held for a short time only.
-    UsageImport::new(target, &mut report).run(source).await?;
+    UsageImport::new(target, &mut report, options.reconcile_delete)
+        .run(source)
+        .await?;
     import_entities(source, target, &mut report).await?;
     Ok(report)
 }
@@ -39,6 +65,8 @@ pub async fn run(
 struct Group {
     at: DateTime<Utc>,
     rows: Vec<UsageRecord>,
+    /// Rows that the source has and no longer counts.
+    superseded: Vec<UsageRecord>,
     has_rejected: bool,
 }
 
@@ -54,23 +82,30 @@ struct Notes {
 struct UsageImport<'a> {
     target: &'a mut dyn Target,
     report: &'a mut ImportReport,
+    reconcile_delete: bool,
+    /// Source rows that the target holds after the run.
     totals: UsageTotals,
+    /// Rows of earlier imports that stay on the target without an equal source row.
+    kept: UsageTotals,
     notes: Notes,
     /// Rows of earlier imports whose time the source still has.
     found_earlier: i64,
-    /// The target keeps rows that are not in `totals`, because a time was pruned or held.
-    left_alone: bool,
 }
 
 impl<'a> UsageImport<'a> {
-    fn new(target: &'a mut dyn Target, report: &'a mut ImportReport) -> Self {
+    fn new(
+        target: &'a mut dyn Target,
+        report: &'a mut ImportReport,
+        reconcile_delete: bool,
+    ) -> Self {
         Self {
             target,
             report,
+            reconcile_delete,
             totals: UsageTotals::default(),
+            kept: UsageTotals::default(),
             notes: Notes::default(),
             found_earlier: 0,
-            left_alone: false,
         }
     }
 
@@ -112,6 +147,7 @@ impl<'a> UsageImport<'a> {
                     batch.push(Group {
                         at,
                         rows: Vec::new(),
+                        superseded: Vec::new(),
                         has_rejected: false,
                     });
                 }
@@ -132,13 +168,14 @@ impl<'a> UsageImport<'a> {
                 let at = group.at.to_rfc3339_opts(SecondsFormat::Micros, true);
                 self.report.usage.rejected += 1;
                 let place = format!("row {number} in time order, at {at}");
-                self.report.reject("gateway_usage", place, reason);
+                self.report.reject("gateway_usage", &place, &reason);
                 group.has_rejected = true;
                 return;
             }
         };
         if !converted.active {
             self.report.usage.superseded += 1;
+            group.superseded.push(converted.record);
             return;
         }
         let record = converted.record;
@@ -152,12 +189,12 @@ impl<'a> UsageImport<'a> {
         if LegacyProvider::find(&record.legacy_provider).is_none() {
             self.notes
                 .unknown_providers
-                .insert(record.legacy_provider.clone());
+                .insert(label(&record.legacy_provider));
         }
         group.rows.push(record);
     }
 
-    /// Makes the imported rows of each time equal to the source rows of that time.
+    /// Compares the imported rows of each time with the source rows of that time, and writes the changes.
     async fn reconcile(&mut self, groups: Vec<Group>) -> Result<(), MigrateError> {
         let times: Vec<DateTime<Utc>> = groups.iter().map(|group| group.at).collect();
         let mut earlier: HashMap<DateTime<Utc>, Vec<ImportedUsage>> = HashMap::new();
@@ -171,41 +208,20 @@ impl<'a> UsageImport<'a> {
         for group in groups {
             let earlier = earlier.remove(&group.at).unwrap_or_default();
             let rows = group.rows.len() as u64;
-            if earlier.iter().any(|row| !row.in_ledger) {
-                self.report.usage.pruned += rows;
-                self.left_alone = true;
-                continue;
-            }
-            // Without the rejected row, the importer cannot tell which earlier row it replaces.
-            if group.has_rejected && !earlier.is_empty() {
-                self.report.usage.held += rows;
-                self.left_alone = true;
-                continue;
-            }
-            let mut unmatched: HashMap<Digest, Vec<i64>> = HashMap::new();
-            for row in earlier {
-                unmatched
-                    .entry(row.fingerprint)
-                    .or_default()
-                    .push(row.ledger_id);
-            }
-            let already_queued = insert.len();
-            for row in group.rows {
-                self.count(&row)?;
-                let same = unmatched.get_mut(&row.fingerprint()).and_then(Vec::pop);
-                if same.is_none() {
-                    insert.push(row);
+            // Without the ledger row, or the rejected one, the importer cannot tell what replaces what.
+            let is_pruned = earlier.iter().any(|row| row.stored.is_none());
+            if is_pruned || (group.has_rejected && !earlier.is_empty()) {
+                if is_pruned {
+                    self.report.usage.pruned += rows;
+                } else {
+                    self.report.usage.held += rows;
                 }
+                for row in earlier.iter().filter_map(|row| row.stored.as_ref()) {
+                    add(&mut self.kept, row)?;
+                }
+                continue;
             }
-            let added = (insert.len() - already_queued) as u64;
-            let before = remove.len();
-            remove.extend(unmatched.into_values().flatten());
-            let gone = (remove.len() - before) as u64;
-            let replaced = added.min(gone);
-            self.report.usage.unchanged += rows - added;
-            self.report.usage.replaced += replaced;
-            self.report.usage.imported += added - replaced;
-            self.report.usage.removed += gone - replaced;
+            self.reconcile_time(group, earlier, &mut insert, &mut remove)?;
         }
 
         if self.report.mode == Mode::DryRun {
@@ -228,16 +244,102 @@ impl<'a> UsageImport<'a> {
         Ok(())
     }
 
+    /// Decides what happens to the source rows and to the imported rows of one time.
+    ///
+    /// The comparison uses the rows as the tables hold them now, and not the recorded fingerprint, so a
+    /// change that somebody made on the target does not stay hidden.
+    fn reconcile_time(
+        &mut self,
+        group: Group,
+        earlier: Vec<ImportedUsage>,
+        insert: &mut Vec<UsageRecord>,
+        remove: &mut Vec<i64>,
+    ) -> Result<(), MigrateError> {
+        let mut changed = Vec::new();
+        let mut stored: HashMap<Digest, Vec<(ImportedUsage, UsageRecord)>> = HashMap::new();
+        for mut row in earlier {
+            let Some(record) = row.stored.take() else {
+                continue;
+            };
+            if row.has_foreign_values {
+                changed.push((row, record));
+            } else {
+                let rows = stored.entry(record.fingerprint()).or_default();
+                rows.push((row, record));
+            }
+        }
+        let mut unequal = Vec::new();
+        for row in group.rows {
+            if stored
+                .get_mut(&row.fingerprint())
+                .and_then(Vec::pop)
+                .is_some()
+            {
+                self.count(&row)?;
+                self.report.usage.unchanged += 1;
+            } else {
+                unequal.push(row);
+            }
+        }
+
+        // The importer wrote these rows from a source row that is still there, and somebody changed them
+        // on the target. The recorded fingerprint proves which row it was, so the row is repaired.
+        let mut written: HashMap<Digest, Vec<(ImportedUsage, UsageRecord)>> = HashMap::new();
+        changed.extend(stored.into_values().flatten());
+        for (row, record) in changed {
+            let is_changed = row.has_foreign_values || row.written != record.fingerprint();
+            self.report.usage.drifted += u64::from(is_changed);
+            written.entry(row.written).or_default().push((row, record));
+        }
+        let mut added = Vec::new();
+        for row in unequal {
+            match written.get_mut(&row.fingerprint()).and_then(Vec::pop) {
+                Some((changed, _)) => {
+                    self.count(&row)?;
+                    self.report.usage.replaced += 1;
+                    remove.push(changed.ledger_id);
+                    insert.push(row);
+                }
+                None => added.push(row),
+            }
+        }
+
+        let mut gone = Vec::new();
+        for row in &group.superseded {
+            gone.extend(written.get_mut(&row.fingerprint()).and_then(Vec::pop));
+        }
+        let superseded = gone.len();
+        gone.extend(written.into_values().flatten());
+        if gone.len() > superseded && !self.reconcile_delete {
+            self.report.usage.unmatched += gone.len() as u64;
+            self.report.usage.conflicting += added.len() as u64;
+            for (_, record) in &gone {
+                add(&mut self.kept, record)?;
+            }
+            return Ok(());
+        }
+        let replaced = added.len().min(gone.len());
+        self.report.usage.replaced += replaced as u64;
+        self.report.usage.imported += (added.len() - replaced) as u64;
+        self.report.usage.removed += (gone.len() - replaced) as u64;
+        for row in &added {
+            self.count(row)?;
+        }
+        insert.append(&mut added);
+        remove.extend(gone.iter().map(|(row, _)| row.ledger_id));
+        Ok(())
+    }
+
     fn count(&mut self, row: &UsageRecord) -> Result<(), MigrateError> {
-        let by_provider = self
-            .report
-            .usage_by_provider
-            .entry(row.legacy_provider.clone())
-            .or_default();
-        by_provider
-            .add(row)
-            .and_then(|()| self.totals.add(row))
-            .ok_or_else(|| MigrateError::Source("a usage total is out of range".to_string()))
+        let provider = match LegacyProvider::find(&row.legacy_provider) {
+            Some(known) => known.name.to_string(),
+            None => label(&row.legacy_provider),
+        };
+        add(
+            self.report.usage_by_provider.entry(provider).or_default(),
+            row,
+        )?;
+        add(&mut self.totals, row)
     }
 
     async fn finish(self, imported_before: i64) -> Result<(), MigrateError> {
@@ -247,10 +349,7 @@ impl<'a> UsageImport<'a> {
         self.report.usage_rows_imported = usage.imported;
         self.report.skipped_duplicates = usage.unchanged;
         self.report.total_cost_micros = self.totals.cost_micros;
-        self.report.total_tokens = self
-            .totals
-            .tokens()
-            .ok_or_else(|| MigrateError::Source("a usage total is out of range".to_string()))?;
+        self.report.total_tokens = self.totals.tokens().ok_or_else(out_of_range)?;
 
         if self.report.mode == Mode::Apply {
             let expected = imported_before + usage.imported as i64 - usage.removed as i64;
@@ -260,20 +359,27 @@ impl<'a> UsageImport<'a> {
                     "the target has {actual} imported usage rows instead of {expected}"
                 )));
             }
-            let comparable = !self.left_alone && usage.missing_from_source == 0;
-            if comparable && self.target.usage_totals().await? != self.totals {
+            let expected = self.totals.plus(&self.kept).ok_or_else(out_of_range)?;
+            let comparable = usage.missing_from_source == 0;
+            if comparable && self.target.usage_totals().await? != expected {
                 return Err(MigrateError::Reconcile(
                     "the usage totals of the target differ from the source".to_string(),
                 ));
             }
         }
-        self.report.warnings.extend(usage_warnings(
-            &self.report.usage,
-            &self.totals,
-            &self.notes,
-        ));
+        for warning in usage_warnings(&usage, &self.totals, &self.notes) {
+            self.report.warn(&warning);
+        }
         Ok(())
     }
+}
+
+fn add(totals: &mut UsageTotals, row: &UsageRecord) -> Result<(), MigrateError> {
+    totals.add(row).ok_or_else(out_of_range)
+}
+
+fn out_of_range() -> MigrateError {
+    MigrateError::Source("a usage total is out of range".to_string())
 }
 
 fn usage_warnings(
@@ -292,6 +398,22 @@ fn usage_warnings(
         (
             notes.odd_parts,
             "usage rows have more reasoning than output tokens, or more 1-hour than total cache writes: they are stored as they are",
+        ),
+        (
+            usage.removed,
+            "usage rows of an earlier import are removed from the target, because the source does not have them or no longer counts them",
+        ),
+        (
+            usage.unmatched,
+            "usage rows of an earlier import are not in the source, which has other rows of their time: they stay in the target. Add --allow-reconcile-delete only when the source is complete",
+        ),
+        (
+            usage.conflicting,
+            "source rows were not written, because each can be a new version of a row that stays in the target: writing both would count the usage twice",
+        ),
+        (
+            usage.drifted,
+            "imported usage rows were changed on the target after the import: a row that is still in the source gets its imported content again",
         ),
         (
             usage.pruned,
@@ -335,7 +457,7 @@ async fn import_entities(
                 apps.push(app);
                 entities.push(entity);
             }
-            Err(reason) => report.reject("gateway_apps", format!("row {number}"), reason),
+            Err(reason) => report.reject("gateway_apps", &format!("row {number}"), &reason),
         }
     }
     for (name, registry) in source.registries() {
@@ -345,8 +467,8 @@ async fn import_entities(
         let (mapped, invalid_names) = map_registry(provider, registry);
         entities.extend(mapped);
         for invalid in invalid_names {
-            let place = format!("{name}.json: {invalid:?}");
-            report.reject("identities", place, INVALID_NAME.to_string());
+            let place = format!("{name}.json: \"{}\"", label(&invalid));
+            report.reject("identities", &place, INVALID_NAME);
         }
     }
     let mut names = BTreeSet::new();
@@ -358,18 +480,46 @@ async fn import_entities(
                 EntityKind::App => "gateway_apps",
                 EntityKind::Pool | EntityKind::Account => "identities",
             };
-            report.reject(source, name, "the name is there more than once".to_string());
+            report.reject(source, &name, "the name is there more than once");
         }
         is_new
     });
-    report
-        .warnings
-        .extend(catalogue_warnings(&apps, source.registries()));
+    for warning in catalogue_warnings(&apps, source.registries()) {
+        report.warn(&warning);
+    }
     report.app_settings_not_imported = apps.iter().map(app_settings).collect();
 
     for kind in [EntityKind::Pool, EntityKind::Account, EntityKind::App] {
         let states = target.entities(kind).await?;
         let mut counts = EntityCounts::default();
+        let wanted: BTreeSet<&str> = entities
+            .iter()
+            .filter(|entity| entity.kind() == kind)
+            .map(Entity::key)
+            .collect();
+        let missing: Vec<&str> = states
+            .iter()
+            .filter(|(key, state)| {
+                state.current.is_some()
+                    && state.imported.is_some()
+                    && !wanted.contains(key.as_str())
+            })
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if !missing.is_empty() {
+            counts.missing_from_source = missing.len() as u64;
+            report.warn(&format!(
+                "{} {} of an earlier import are not in the source, or were rejected: they stay on the \
+                 target as they are. Disable or remove the ones you do not want: {}",
+                missing.len(),
+                match kind {
+                    EntityKind::Pool => "pools",
+                    EntityKind::Account => "accounts",
+                    EntityKind::App => "apps",
+                },
+                missing.join(", ")
+            ));
+        }
         for entity in entities.iter().filter(|entity| entity.kind() == kind) {
             let state = states.get(entity.key()).copied().unwrap_or_default();
             match decide(state, entity.fingerprint()) {
@@ -388,7 +538,7 @@ async fn import_entities(
                 Decision::Unchanged => counts.unchanged += 1,
                 Decision::Leave => {
                     counts.left_as_is += 1;
-                    report.warnings.push(left_as_is(entity, state));
+                    report.warn(&left_as_is(entity, state));
                 }
             }
         }

@@ -6,9 +6,10 @@ Each command prints its report as JSON on standard output and as text on standar
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Every row was accepted, or every parity gate passed |
+| 0 | No row was rejected or left out because of a conflict, or every parity gate passed |
 | 1 | A row was rejected, a gate failed, or the command failed |
-| 2 | The arguments are wrong |
+| 2 | The command line is wrong |
+| 3 | Nothing failed, but the result is incomplete: source rows are in conflict with rows that stay on the target, or a parity gate has nothing to compare yet |
 
 ## Import
 
@@ -26,7 +27,7 @@ agent-gateway-migrate import --identities-dir ./export/identities --apply
 
 Pass the URLs in the environment. Other users of the host can see command line arguments.
 
-The importer always uses TLS. For a private certificate authority, use `--pg-ca-file`. `sslmode=disable` works for a local server only, unless you add `--allow-insecure-plaintext-db`.
+The importer always uses TLS. For a private certificate authority, use `--pg-ca-file`. `sslmode=disable` works only when each `host` and `hostaddr` is a loopback address, unless you add `--allow-insecure-plaintext-db`.
 
 ### Export directory
 
@@ -43,22 +44,25 @@ psql -At -c 'SELECT to_jsonb(t) FROM gateway_apps t' > gateway_apps.jsonl
 psql -At -c 'SELECT to_jsonb(t) FROM gateway_usage t' > gateway_usage.jsonl
 ```
 
-Do not use `COPY`, because it doubles backslashes. Do not filter the rows: the importer needs the superseded ones to find out what to remove.
+Do not use `COPY`, because it doubles backslashes. Do not filter the rows: the importer needs the superseded ones to find out what to remove, and it cannot see what an export leaves out.
 
 The legacy database encrypts its registries, so an import from Postgres needs `--identities-dir` for accounts and pools.
 
 ### What a repeated run does
 
-The legacy ledger has no primary key, and the legacy gateway corrects prices, projects and history after it writes a row. So the importer compares whole rows. For each time in the source, it makes the imported rows equal to the source rows:
+The legacy ledger has no primary key, and the legacy gateway corrects prices, projects and history after it writes a row. So the importer compares whole rows, for each time in the source:
 
 - Equal rows stay as they are. True duplicates are all kept.
-- A corrected row replaces the old one.
-- A row that the legacy ledger no longer counts is removed.
-- A time that the source no longer has is left alone, so a partial export never deletes data.
+- A row that the source marks as superseded is removed, if it was imported.
+- A row that somebody changed on the target gets its imported content again, if the source still has it. The importer compares the stored columns, and not only the fingerprint that it recorded.
+- An imported row that the source does not have stays. It can be the old version of a corrected row, but it can also be a valid row that a partial export left out. New source rows of the same time are then **not** written, because old and new version together would count the usage twice. The report warns about both, and the exit code is 3.
+- A time that the source does not have is left alone.
 
-One transaction holds the whole import. The importer reads every row back and compares the totals before it commits. A rejected row stops the commit, unless you add `--skip-rejected`.
+To apply corrections, make a full export and add `--allow-reconcile-delete`. For each time in the source, the target then gets exactly the rows of the source, and the other imported rows of that time are **deleted**. Never use it with a partial export. Do a dry run first: `removed` and `replaced` say how many rows it takes away.
 
-Apps, pools and accounts that someone changed or removed on `agent-gateway` are never written again. Token hashes, credentials and cooldowns are never changed.
+One transaction holds the whole import, with the tables that it creates. The importer reads every new row back and compares the totals before it commits. A rejected row stops the commit, unless you add `--skip-rejected`.
+
+Apps, pools and accounts that someone changed or removed on `agent-gateway` are never written again. Token hashes, credentials and cooldowns are never changed. An app, pool or account of an earlier import that the source no longer has stays as it is, and the report names it: disable it yourself if it must not work any more.
 
 ### Mapping
 
@@ -70,15 +74,17 @@ The report lists every column. These points need attention:
 
 ### After the import
 
-1. Run the last import when the legacy gateway has stopped and has written its buffered usage rows.
+1. Run the last import when the legacy gateway has stopped and has written its buffered usage rows. Use the full ledger and `--allow-reconcile-delete`, so late corrections arrive too.
 2. Sign in to each account on `agent-gateway`, and enable it.
-3. Check `app_settings_not_imported` in the report: `agent-gateway` has no per-app provider, account pin, reserve or default project.
+3. Check `app_settings_not_imported` in the report: `agent-gateway` has no per-app provider, account pin, pool route, reserve or default project. A warning names each app that loses a pin, a route, a reserve or a default project. Nothing enforces them any more, so decide on each app before you issue its token.
 4. Issue a token for each app. A legacy token cannot work, because the two gateways hash tokens in different ways:
 
    ```sh
-   curl -X PUT "$GATEWAY/v1/admin/apps/<app>" -H "Authorization: Bearer $GATEWAY_ADMIN_TOKEN" \
-     -d '{"rotate": true, "overlap_secs": 0}'
+   printf 'header = "Authorization: Bearer %s"\n' "$GATEWAY_ADMIN_TOKEN" |
+     curl --config - -X PUT "$GATEWAY/v1/admin/apps/<app>" -d '{"rotate": true, "overlap_secs": 0}'
    ```
+
+   `curl` reads the admin token from standard input, because other users of the host can see command line arguments. `printf` is a part of the shell, so it does not show the token either.
 
 To undo an import of usage rows:
 
@@ -101,17 +107,23 @@ agent-gateway-migrate parity --legacy-url http://legacy:8080 --candidate-url htt
 
 The recorded suite runs the real router, guard and importer in process. It compares them with [`fixtures/parity/scenarios.json`](fixtures/parity/scenarios.json), which records what the legacy gateway does. Use `--fixtures <file>` for another one. A difference between the gateways fails its gate, unless the file declares it with a reason. The report lists the declared differences.
 
+A gate is `UNSUPPORTED` when `agent-gateway` has nothing to compare yet. That is not a pass: `passed` is `false` and the exit code is 3.
+
 | Gate | Checks |
 |---|---|
 | `health_readiness` | `/healthz` and `/readyz`, while serving and while draining |
 | `guard_direct_http` | OAuth credentials are refused on direct HTTP |
 | `guard_oauth_track` | Paid API keys are refused on the official SDK and CLI track |
-| `route_selection` | Each app reaches the same accounts, on the only track the guard allows |
+| `route_selection` | The imported apps, accounts and pools, on the only track the guard allows. Which account serves an app is `UNSUPPORTED`: accounts arrive disabled, and an app has no column for its provider, pin or pool route |
 | `app_auth`, `token_rotation` | App tokens, the overlap of a rotation, and the first token of an imported app |
 | `usage_attribution` | Totals by app and project, and the attribution headers |
 | `metrics` | Every metric, and the counterpart of each legacy metric |
 | `live_probes`, `live_app_auth`, `live_metrics`, `live_version` | The same questions for the two URLs |
 
 The live gates send no credentials and no model request that a gateway may accept. The legacy gateway gets `GET` requests only. Use internal addresses, because a public host can hide `/metrics`.
+
+`live_app_auth` sends requests without a valid token to `/v1/messages` and `/v1/admin/apps`, and expects 401. A route that the build does not have (404), or that is off because the gateway has no admin token (503), is `UNSUPPORTED`.
+
+The URLs must not have credentials, a query or a fragment. The hosts of model providers and of their logins are refused, because one probe sends a made-up token in the shape of an OAuth token. An answer of `/v1/meta` may have 64 KiB, and one of `/metrics` 1 MiB. A longer one fails its gate.
 
 The report ends with what it does not cover. Read that list before a cutover.

@@ -26,13 +26,14 @@ use super::scenarios::{
     AuthRequest, GuardCase, GuardVerdict, Probe, RotationStep, RouteCase, Scenarios, StatusCase,
     Step, UsageTotal,
 };
-use super::{Check, Difference, Gate};
+use super::{Check, Difference, Gate, Outcome};
 use crate::catalog::{track_name, LegacyProvider};
 use crate::error::MigrateError;
 use crate::legacy::{decode, AppTarget, LegacyApp, LegacyUsage};
-use crate::mapping::{map_registry, UNPOOLED_SUFFIX};
+use crate::mapping::{map_app, map_registry, UNPOOLED_SUFFIX};
 use crate::registry::{Registries, Registry};
 use crate::target::{unissued_token_hash, Entity};
+use crate::text::{label, line};
 use crate::usage::UsageRecord;
 
 /// A route behind the app token middleware. It answers with the attribution of the request.
@@ -75,7 +76,7 @@ fn status_check<S: Step>(
             name: case.step.name(),
             legacy: case.legacy.to_string(),
             candidate: candidate.to_string(),
-            reason: reason.clone(),
+            reason: line(reason),
         });
     }
     let expected = case.candidate.unwrap_or(case.legacy);
@@ -238,7 +239,7 @@ fn route_checks(scenarios: &Scenarios) -> Result<Vec<Check>, MigrateError> {
     let mut registries = Registries::new();
     for (provider, registry) in &scenarios.routes.registries {
         let registry = Registry::parse(registry.get())
-            .map_err(|reason| failed(format!("{provider} registry: {reason}")))?;
+            .map_err(|reason| failed(format!("{} registry: {reason}", label(provider))))?;
         registries.insert(provider.clone(), registry);
     }
     let mut checks = Vec::new();
@@ -248,40 +249,73 @@ fn route_checks(scenarios: &Scenarios) -> Result<Vec<Check>, MigrateError> {
     Ok(checks)
 }
 
+/// Compares a legacy app with the rows that an import writes for it.
+///
+/// The accounts of the app come from the imported rows only. The settings that the importer drops must
+/// not fill the gaps, because `agent-gateway` never sees them.
 fn route_case_checks(
     case: &RouteCase,
     registries: &Registries,
 ) -> Result<Vec<Check>, MigrateError> {
     let app: LegacyApp = decode(case.app.get()).map_err(failed)?;
+    let name = label(&app.name);
     let legacy = LegacyProvider::find(&app.provider)
-        .ok_or_else(|| failed(format!("{} has an unknown provider", app.name)))?;
+        .ok_or_else(|| failed(format!("{name} has an unknown provider")))?;
     let provider = legacy
         .provider
         .ok_or_else(|| failed(format!("agent-gateway does not serve {}", legacy.name)))?;
-
-    let registry = registries.get(&app.provider);
-    let entities = registry.map_or_else(Vec::new, |registry| map_registry(legacy, registry).0);
-    let pinned = match (&app.target, registry) {
-        (AppTarget::Pin { identity }, Some(registry)) => Some(
-            registry
-                .account(identity)
-                .map(|account| format!("{}-{}", legacy.name, account.name)),
-        ),
-        _ => None,
+    let Entity::App { enabled, .. } = map_app(&app).map_err(failed)? else {
+        return Err(failed(format!("{name} is not an app")));
     };
-    let accounts: BTreeSet<&str> = entities
-        .iter()
-        .filter_map(|entity| match entity {
-            Entity::Account { id, pool_name, .. } => Some((id, pool_name)),
-            _ => None,
-        })
-        .filter(|(id, pool_name)| match &pinned {
-            Some(pinned) => pinned.as_ref() == Some(id),
-            None => !pool_name.ends_with(UNPOOLED_SUFFIX),
-        })
-        .map(|(id, _)| id.as_str())
+    let registry = registries.get(&app.provider);
+    let accounts: Vec<Account> = registry
+        .map_or_else(Vec::new, |registry| map_registry(legacy, registry).0)
+        .into_iter()
+        .filter_map(Account::from_entity)
         .collect();
     let expected: BTreeSet<&str> = case.accounts.iter().map(String::as_str).collect();
+
+    let mut checks = vec![Check::equal(
+        format!("{name}: the imported app is enabled"),
+        app.state == "active",
+        enabled,
+    )];
+    let columns =
+        |column: fn(&Account) -> &str| -> BTreeSet<&str> { accounts.iter().map(column).collect() };
+    checks.push(Check::equal(
+        format!("{name}: provider of the imported accounts"),
+        format!("{:?}", BTreeSet::from([case.provider.as_str()])),
+        format!("{:?}", columns(|account| &account.provider)),
+    ));
+    checks.push(Check::equal(
+        format!("{name}: track of the imported accounts"),
+        format!("{:?}", BTreeSet::from([track_name(case.track)])),
+        format!("{:?}", columns(|account| &account.track)),
+    ));
+
+    let imported: BTreeSet<&str> = match &app.target {
+        AppTarget::Pin { identity } => registry
+            .and_then(|registry| registry.account(identity))
+            .map(|account| format!("{}-{}", legacy.name, account.name))
+            .and_then(|id| accounts.iter().find(|account| account.id == id))
+            .map(|account| account.id.as_str())
+            .into_iter()
+            .collect(),
+        AppTarget::Pool { .. } => accounts
+            .iter()
+            .filter(|account| account.is_pooled())
+            .map(|account| account.id.as_str())
+            .collect(),
+    };
+    checks.push(Check::equal(
+        match &app.target {
+            AppTarget::Pin { .. } => format!("{name}: the pinned account is imported"),
+            AppTarget::Pool { .. } => format!("{name}: members of the imported pools"),
+        },
+        format!("{expected:?}"),
+        format!("{imported:?}"),
+    ));
+    checks.push(reachable_check(&name, &app, &expected, &accounts));
 
     let accepts = |track: Track| {
         UpstreamConfig {
@@ -302,34 +336,83 @@ fn route_case_checks(
         Track::DirectHttp => Track::OAuthOfficialSdkCli,
         Track::OAuthOfficialSdkCli => Track::DirectHttp,
     };
-    let name = &app.name;
-    Ok(vec![
-        Check::equal(
-            format!("{name}: provider"),
-            case.provider.as_str(),
-            provider.as_str(),
-        ),
-        Check::equal(
-            format!("{name}: track"),
-            track_name(case.track),
-            track_name(legacy.track()),
-        ),
-        Check::equal(
-            format!("{name}: accounts"),
-            format!("{expected:?}"),
-            format!("{accounts:?}"),
-        ),
-        Check::equal(
-            format!("{name}: the track accepts the credential type"),
-            true,
-            accepts(case.track),
-        ),
-        Check::equal(
-            format!("{name}: the other track accepts the credential type"),
-            false,
-            accepts(other),
-        ),
-    ])
+    checks.push(Check::equal(
+        format!("{name}: the track accepts the credential type"),
+        true,
+        accepts(case.track),
+    ));
+    checks.push(Check::equal(
+        format!("{name}: the other track accepts the credential type"),
+        false,
+        accepts(other),
+    ));
+    Ok(checks)
+}
+
+/// The columns of an imported account that decide which app can use it.
+struct Account {
+    id: String,
+    provider: String,
+    track: String,
+    pool_name: String,
+    disabled: bool,
+}
+
+impl Account {
+    fn from_entity(entity: Entity) -> Option<Self> {
+        match entity {
+            Entity::Account {
+                id,
+                provider,
+                track,
+                pool_name,
+                disabled,
+                ..
+            } => Some(Self {
+                id,
+                provider,
+                track,
+                pool_name,
+                disabled,
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_pooled(&self) -> bool {
+        !self.pool_name.ends_with(UNPOOLED_SUFFIX)
+    }
+}
+
+/// The accounts that the app reaches with the imported rows as they are.
+///
+/// An app row names no provider, account or pool route, and imported accounts are disabled. So an app
+/// that had an account on the legacy gateway cannot show the same choice here. That is unsupported, and
+/// never a pass.
+fn reachable_check(
+    name: &str,
+    app: &LegacyApp,
+    expected: &BTreeSet<&str>,
+    accounts: &[Account],
+) -> Check {
+    let reachable: BTreeSet<&str> = accounts
+        .iter()
+        .filter(|account| !account.disabled && account.is_pooled())
+        .map(|account| account.id.as_str())
+        .collect();
+    let check = format!("{name}: accounts the app can use after the import");
+    if expected.is_empty() {
+        return Check::equal(check, "{}".to_string(), format!("{reachable:?}"));
+    }
+    let choice = match &app.target {
+        AppTarget::Pin { .. } => "account pin",
+        AppTarget::Pool { route: Some(_) } => "pool route",
+        AppTarget::Pool { route: None } => "provider",
+    };
+    let actual = format!(
+        "{reachable:?}, because accounts arrive disabled and app_tokens has no column for the {choice}"
+    );
+    Check::new(check, Outcome::Unsupported, format!("{expected:?}"), actual)
 }
 
 async fn auth_checks(
@@ -539,9 +622,9 @@ async fn metric_checks(
         if let (None, Some(reason)) = (&pair.candidate, &pair.reason) {
             differences.push(Difference {
                 name: "metric".to_string(),
-                legacy: pair.legacy.clone(),
+                legacy: label(&pair.legacy),
                 candidate: "none".to_string(),
-                reason: reason.clone(),
+                reason: line(reason),
             });
         }
     }

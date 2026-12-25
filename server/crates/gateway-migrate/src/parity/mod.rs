@@ -8,6 +8,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::error::MigrateError;
+use crate::text::line;
 
 pub mod live;
 pub mod scenarios;
@@ -18,16 +19,41 @@ pub use scenarios::Scenarios;
 
 /// What a passed report does not prove.
 const NOT_COVERED: &[&str] = &[
-    "the account a pool picks for one request: agent-gateway does not select accounts from the database yet",
+    "the account that serves a request: agent-gateway does not select accounts from the database yet, so route_selection cannot pass",
     "daily caps and model lists: agent-gateway stores them and does not enforce them yet",
     "model requests: the harness sends none, so answers, streams and live ledger rows are not compared",
     "the exact build of a running agent-gateway: /v1/meta gives its version, which many builds share",
 ];
 
+/// The result of a check, a gate or a report. The worst one of a group is the result of the group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    /// `agent-gateway` has nothing to compare yet. This proves no parity, so it is not a pass.
+    Unsupported,
+    Fail,
+}
+
+impl Outcome {
+    /// The worst result, or `Fail` for an empty group, because it proves nothing.
+    fn worst(outcomes: impl Iterator<Item = Self>) -> Self {
+        outcomes.max().unwrap_or(Self::Fail)
+    }
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Unsupported => "UNSUPPORTED",
+            Self::Fail => "FAIL",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Check {
     pub name: String,
-    pub passed: bool,
+    pub outcome: Outcome,
     pub expected: String,
     pub actual: String,
 }
@@ -38,20 +64,35 @@ impl Check {
         expected: T,
         actual: T,
     ) -> Self {
+        let outcome = if expected == actual {
+            Outcome::Pass
+        } else {
+            Outcome::Fail
+        };
+        Self::new(name, outcome, expected, actual)
+    }
+
+    /// The values can come from a scenario file or from a remote gateway, so they are cleaned.
+    pub fn new(
+        name: impl Into<String>,
+        outcome: Outcome,
+        expected: impl fmt::Display,
+        actual: impl fmt::Display,
+    ) -> Self {
         Self {
-            name: name.into(),
-            passed: expected == actual,
-            expected: expected.to_string(),
-            actual: actual.to_string(),
+            name: line(&name.into()),
+            outcome,
+            expected: line(&expected.to_string()),
+            actual: line(&actual.to_string()),
         }
     }
 }
 
-/// A required group of checks. A gate without checks fails, because it proves nothing.
+/// A required group of checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gate {
     pub name: &'static str,
-    pub passed: bool,
+    pub outcome: Outcome,
     pub checks: Vec<Check>,
 }
 
@@ -59,7 +100,7 @@ impl Gate {
     pub fn new(name: &'static str, checks: Vec<Check>) -> Self {
         Self {
             name,
-            passed: !checks.is_empty() && checks.iter().all(|check| check.passed),
+            outcome: Outcome::worst(checks.iter().map(|check| check.outcome)),
             checks,
         }
     }
@@ -76,8 +117,9 @@ pub struct Difference {
 
 #[derive(Debug, Serialize)]
 pub struct ParityReport {
-    /// `true` only when every gate passed.
+    /// `true` only when every gate passed. An unsupported gate did not.
     pub passed: bool,
+    pub outcome: Outcome,
     pub recorded_from: String,
     pub gates: Vec<Gate>,
     pub differences: Vec<Difference>,
@@ -93,9 +135,11 @@ pub async fn run(
     if let Some(urls) = live {
         gates.extend(live::run(urls, scenarios).await?);
     }
+    let outcome = Outcome::worst(gates.iter().map(|gate| gate.outcome));
     Ok(ParityReport {
-        passed: gates.iter().all(|gate| gate.passed),
-        recorded_from: scenarios.recorded_from.clone(),
+        passed: outcome == Outcome::Pass,
+        outcome,
+        recorded_from: line(&scenarios.recorded_from),
         gates,
         differences,
         not_covered: NOT_COVERED,
@@ -104,28 +148,34 @@ pub async fn run(
 
 impl fmt::Display for ParityReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let word = |passed: bool| if passed { "PASS" } else { "FAIL" };
-        writeln!(f, "Parity: {}\n", word(self.passed))?;
-        writeln!(f, "{:<22}{:<8}{:>8}", "gate", "result", "checks")?;
+        writeln!(f, "Parity: {}\n", self.outcome.word())?;
+        writeln!(f, "{:<22}{:<13}{:>8}", "gate", "result", "checks")?;
         for gate in &self.gates {
-            let passed = gate.checks.iter().filter(|check| check.passed).count();
+            let is_pass = |check: &&Check| check.outcome == Outcome::Pass;
+            let passed = gate.checks.iter().filter(is_pass).count();
             writeln!(
                 f,
-                "{:<22}{:<8}{:>8}",
+                "{:<22}{:<13}{:>8}",
                 gate.name,
-                word(gate.passed),
+                gate.outcome.word(),
                 format!("{passed}/{}", gate.checks.len())
             )?;
         }
-        let failed: Vec<_> = self
-            .gates
-            .iter()
-            .flat_map(|gate| gate.checks.iter().map(move |check| (gate.name, check)))
-            .filter(|(_, check)| !check.passed)
-            .collect();
-        if !failed.is_empty() {
-            writeln!(f, "\nFailed checks")?;
-            for (gate, check) in failed {
+        for (title, outcome) in [
+            ("Failed checks", Outcome::Fail),
+            ("Unsupported checks", Outcome::Unsupported),
+        ] {
+            let checks: Vec<_> = self
+                .gates
+                .iter()
+                .flat_map(|gate| gate.checks.iter().map(move |check| (gate.name, check)))
+                .filter(|(_, check)| check.outcome == outcome)
+                .collect();
+            if checks.is_empty() {
+                continue;
+            }
+            writeln!(f, "\n{title}")?;
+            for (gate, check) in checks {
                 writeln!(
                     f,
                     "  - {gate}: {}: expected {}, got {}",
@@ -156,9 +206,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_gate_without_checks_fails() {
-        assert!(!Gate::new("empty", Vec::new()).passed);
-        assert!(Gate::new("one", vec![Check::equal("x", 1, 1)]).passed);
-        assert!(!Gate::new("one", vec![Check::equal("x", 1, 2)]).passed);
+    fn a_gate_has_the_worst_result_of_its_checks() {
+        let (pass, fail) = (Check::equal("x", 1, 1), Check::equal("x", 1, 2));
+        let unsupported = Check::new("x", Outcome::Unsupported, 1, "nothing");
+        let outcome = |checks: &[&Check]| {
+            Gate::new("gate", checks.iter().copied().cloned().collect()).outcome
+        };
+        assert_eq!(outcome(&[]), Outcome::Fail);
+        assert_eq!(outcome(&[&pass]), Outcome::Pass);
+        assert_eq!(outcome(&[&pass, &unsupported]), Outcome::Unsupported);
+        assert_eq!(outcome(&[&fail, &unsupported, &pass]), Outcome::Fail);
+    }
+
+    #[test]
+    fn a_check_never_shows_a_credential_or_a_terminal_sequence() {
+        let check = Check::equal("a\u{1b}[2Jb", "sk-ant-oat01-hunter2", "\u{7}ok");
+        assert_eq!((check.name.as_str(), check.actual.as_str()), ("ab", "ok"));
+        assert_eq!(check.expected, "[REDACTED]");
     }
 }

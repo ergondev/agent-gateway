@@ -6,10 +6,11 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use gateway_core::AppToken;
-use gateway_migrate::import::run;
+use gateway_migrate::import::{run, ImportOptions};
 use gateway_migrate::pg::{connect, ConnectOptions};
 use gateway_migrate::registry::read_registries;
 use gateway_migrate::report::{ImportReport, Mode};
@@ -45,6 +46,7 @@ const LEGACY_SCHEMA: &str = "
 struct Server {
     base_url: String,
     started: Option<(Child, PathBuf)>,
+    created: Mutex<Vec<String>>,
 }
 
 impl Drop for Server {
@@ -63,6 +65,7 @@ impl Server {
             return Some(Self {
                 base_url: url,
                 started: None,
+                created: Mutex::default(),
             });
         }
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
@@ -105,6 +108,7 @@ impl Server {
         let server = Self {
             base_url: format!("postgres://postgres@127.0.0.1:{port}/postgres?sslmode=disable"),
             started: Some((process, dir)),
+            created: Mutex::default(),
         };
         for _ in 0..100 {
             if connect(&server.base_url, &ConnectOptions::default())
@@ -120,35 +124,35 @@ impl Server {
 
     /// Creates an empty database and returns its URL.
     async fn database(&self, name: &str) -> String {
-        let name = format!("migrate_test_{}_{name}", std::process::id());
-        let admin = client(&self.base_url).await;
-        admin
-            .batch_execute(&format!("CREATE DATABASE {name}"))
+        let started = chrono::Utc::now().timestamp_micros();
+        let name = format!("migrate_test_{}_{started}_{name}", std::process::id());
+        client(&self.base_url)
+            .await
+            .batch_execute(&format!("CREATE DATABASE {}", quoted(&name)))
             .await
             .unwrap();
         let mut url = url::Url::parse(&self.base_url).unwrap();
         url.set_path(&name);
+        self.created.lock().unwrap().push(name);
         url.into()
     }
 
+    /// Drops the databases that this run created, by their exact names. The server can have others.
     async fn drop_databases(&self) {
         let admin = client(&self.base_url).await;
-        let mine = format!("migrate_test_{}_%", std::process::id());
-        for row in admin
-            .query(
-                "SELECT datname FROM pg_database WHERE datname LIKE $1",
-                &[&mine],
-            )
-            .await
-            .unwrap()
-        {
-            let name: String = row.get(0);
+        let created = std::mem::take(&mut *self.created.lock().unwrap());
+        for name in created {
             admin
-                .batch_execute(&format!("DROP DATABASE {name} WITH (FORCE)"))
+                .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", quoted(&name)))
                 .await
                 .unwrap();
         }
     }
+}
+
+/// `name` as an SQL identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
 }
 
 async fn client(url: &str) -> Client {
@@ -177,17 +181,22 @@ async fn legacy_database(server: &Server, name: &str) -> String {
     url
 }
 
-async fn import_from(legacy: &str, target: &str, mode: Mode) -> Result<ImportReport, MigrateError> {
+async fn import_from(
+    legacy: &str,
+    target: &str,
+    options: impl Into<ImportOptions>,
+) -> Result<ImportReport, MigrateError> {
+    let options = options.into();
     let registries = read_registries(&export_dir().join("identities"))?;
     let mut legacy = client(legacy).await;
     let mut source = PostgresSource::open(&mut legacy, registries).await?;
     let mut target_client = client(target).await;
-    if mode == Mode::DryRun {
+    if options.mode == Mode::DryRun {
         let mut target = PostgresTarget::open_read_only(&mut target_client).await?;
-        return run(&mut source, &mut target, mode).await;
+        return run(&mut source, &mut target, options).await;
     }
     let mut target = PostgresTarget::open(&mut target_client).await?;
-    let report = run(&mut source, &mut target, mode).await?;
+    let report = run(&mut source, &mut target, options).await?;
     target.commit().await?;
     Ok(report)
 }
@@ -218,10 +227,39 @@ async fn imports_between_postgres_databases() {
     a_repeated_import_is_a_no_op_from_either_source(&server).await;
     a_dry_run_needs_no_tables_and_creates_none(&server).await;
     changes_in_the_legacy_ledger_reach_the_target(&server).await;
-    an_import_without_a_commit_leaves_no_rows(&server).await;
+    a_change_on_the_target_is_repaired(&server).await;
+    an_import_without_a_commit_leaves_nothing(&server).await;
     two_imports_cannot_run_together(&server).await;
     an_issued_token_survives_the_next_import(&server).await;
+    only_the_databases_of_this_run_are_dropped(&server).await;
+}
+
+async fn only_the_databases_of_this_run_are_dropped(server: &Server) {
+    // A name that the former `LIKE` pattern matched, and that needs quotes.
+    let foreign = format!("migrate_test_{}_\"Other\" run", std::process::id());
+    let admin = client(&server.base_url).await;
+    let create = format!("CREATE DATABASE {}", quoted(&foreign));
+    admin.batch_execute(&create).await.unwrap();
+    let created = server.created.lock().unwrap().clone();
+    assert!(!created.is_empty());
+
     server.drop_databases().await;
+
+    let exists = "SELECT count(*) FROM pg_database WHERE datname = ANY($1)";
+    let count = |names: Vec<String>| {
+        let admin = &admin;
+        async move {
+            admin
+                .query_one(exists, &[&names])
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        }
+    };
+    let (mine, others) = (count(created).await, count(vec![foreign.clone()]).await);
+    let drop = format!("DROP DATABASE {}", quoted(&foreign));
+    admin.batch_execute(&drop).await.unwrap();
+    assert_eq!((mine, others), (0, 1));
 }
 
 async fn a_repeated_import_is_a_no_op_from_either_source(server: &Server) {
@@ -311,7 +349,16 @@ async fn changes_in_the_legacy_ledger_reach_the_target(server: &Server) {
         .await
         .unwrap();
 
-    let report = import_from(&legacy, &target, Mode::Apply).await.unwrap();
+    // The history revision is explicit in the source. The new price can be another request.
+    let report = import_from(&legacy, &target, Mode::DryRun).await.unwrap();
+    assert_eq!((report.usage.replaced, report.usage.unmatched), (1, 1));
+    assert_eq!((report.usage.conflicting, report.usage.removed), (1, 0));
+
+    let complete = ImportOptions {
+        mode: Mode::Apply,
+        reconcile_delete: true,
+    };
+    let report = import_from(&legacy, &target, complete).await.unwrap();
     assert_eq!((report.usage.replaced, report.usage.imported), (2, 0));
     assert_eq!((report.usage.pruned, report.usage.unchanged), (1, 6));
     assert_eq!((report.apps.updated, report.apps.unchanged), (1, 3));
@@ -329,7 +376,35 @@ async fn changes_in_the_legacy_ledger_reach_the_target(server: &Server) {
     assert_eq!(number(&target, cap).await, 7);
 }
 
-async fn an_import_without_a_commit_leaves_no_rows(server: &Server) {
+async fn a_change_on_the_target_is_repaired(server: &Server) {
+    let legacy = legacy_database(server, "drift_legacy").await;
+    let target = server.database("drift_target").await;
+    import_from(&legacy, &target, Mode::Apply).await.unwrap();
+    // The recorded fingerprints stay as they are, so only the columns show the change.
+    client(&target)
+        .await
+        .batch_execute(
+            "UPDATE usage_ledger SET output_tokens = 0 WHERE latency_ms = 900;
+             UPDATE usage_ledger SET voice_usd_micros = 5 WHERE latency_ms = 1200;
+             UPDATE legacy_import_usage SET cost_usd_micros = 0 WHERE status = 'stream_error';",
+        )
+        .await
+        .unwrap();
+
+    let report = import_from(&legacy, &target, Mode::DryRun).await.unwrap();
+    assert_eq!((report.usage.drifted, report.usage.unchanged), (3, 6));
+    let report = import_from(&legacy, &target, Mode::Apply).await.unwrap();
+    assert_eq!((report.usage.drifted, report.usage.replaced), (3, 3));
+    let sums = "SELECT sum(input_tokens + output_tokens + cached_tokens)::bigint FROM usage_ledger";
+    assert_eq!(number(&target, sums).await, 5_130);
+    let unpriced = "SELECT count(*) FROM legacy_import_usage
+                    WHERE status = 'stream_error' AND cost_usd_micros IS NULL";
+    assert_eq!(number(&target, unpriced).await, 1);
+    let report = import_from(&legacy, &target, Mode::Apply).await.unwrap();
+    assert_eq!((report.usage.drifted, report.usage.unchanged), (0, 9));
+}
+
+async fn an_import_without_a_commit_leaves_nothing(server: &Server) {
     let target = server.database("rollback_target").await;
     let mut target_client = client(&target).await;
     let mut files = DirSource::open(&export_dir()).unwrap();
@@ -339,7 +414,10 @@ async fn an_import_without_a_commit_leaves_no_rows(server: &Server) {
         .unwrap();
     drop(uncommitted);
     drop(target_client);
-    assert!(contents(&target).await.is_empty());
+    // Tables, sequences and indexes are rolled back too.
+    let relations = "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = 'public'";
+    assert_eq!(number(&target, relations).await, 0);
 }
 
 async fn two_imports_cannot_run_together(server: &Server) {

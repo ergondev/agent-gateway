@@ -4,12 +4,11 @@ use std::fmt::Display;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
-use reqwest::Url;
 use serde::Serialize;
 
 use crate::error::MigrateError;
-use crate::import;
-use crate::parity::{self, LiveUrls, Scenarios};
+use crate::import::{self, ImportOptions};
+use crate::parity::{self, LiveUrls, Outcome, Scenarios};
 use crate::pg::{connect, ConnectOptions};
 use crate::registry::{read_registries, Registries};
 use crate::report::{ImportReport, Mode};
@@ -77,6 +76,11 @@ struct ImportArgs {
     #[arg(long)]
     skip_rejected: bool,
 
+    /// Remove imported usage rows that the source no longer has, for each time in the source. Use it
+    /// only with a complete source: a partial export would delete valid history.
+    #[arg(long)]
+    allow_reconcile_delete: bool,
+
     /// PEM file with the certificate authority of a Postgres server.
     #[arg(long, value_name = "FILE")]
     pg_ca_file: Option<PathBuf>,
@@ -92,22 +96,39 @@ struct ParityArgs {
     #[arg(long, value_name = "FILE")]
     fixtures: Option<Option<PathBuf>>,
 
-    /// Base URL of the running legacy gateway.
+    /// Base URL of the running legacy gateway, without credentials, a query or a fragment.
+    // Not parsed by clap, because its errors quote the value.
     #[arg(long, value_name = "URL", requires = "candidate_url")]
-    legacy_url: Option<Url>,
+    legacy_url: Option<String>,
 
     /// Base URL of the running agent-gateway.
     #[arg(long, value_name = "URL", requires = "legacy_url")]
-    candidate_url: Option<Url>,
+    candidate_url: Option<String>,
 }
 
-/// Runs a command and prints its report. Returns `false` when rows were rejected or a gate failed.
-pub async fn run(cli: Cli) -> Result<bool, MigrateError> {
+/// The result of a command that ran to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Success,
+    /// A row was rejected or a gate failed.
+    Failure,
+    /// Nothing failed, but source rows were not written or a gate has nothing to compare.
+    Incomplete,
+}
+
+/// Runs a command and prints its report.
+pub async fn run(cli: Cli) -> Result<Status, MigrateError> {
     match cli.command {
         Command::Import(args) => {
             let report = run_import(&args).await?;
             print(&report)?;
-            Ok(accepted(&report, &args))
+            Ok(if !accepted(&report, &args) {
+                Status::Failure
+            } else if report.is_incomplete() {
+                Status::Incomplete
+            } else {
+                Status::Success
+            })
         }
         Command::Parity(args) => {
             let scenarios = match args.fixtures.flatten() {
@@ -117,10 +138,15 @@ pub async fn run(cli: Cli) -> Result<bool, MigrateError> {
             let live = args
                 .legacy_url
                 .zip(args.candidate_url)
-                .map(|(legacy, candidate)| LiveUrls { legacy, candidate });
+                .map(|(legacy, candidate)| LiveUrls::parse(&legacy, &candidate))
+                .transpose()?;
             let report = parity::run(&scenarios, live.as_ref()).await?;
             print(&report)?;
-            Ok(report.passed)
+            Ok(match report.outcome {
+                Outcome::Pass => Status::Success,
+                Outcome::Unsupported => Status::Incomplete,
+                Outcome::Fail => Status::Failure,
+            })
         }
     }
 }
@@ -138,6 +164,10 @@ fn print(report: &(impl Serialize + Display)) -> Result<(), MigrateError> {
 }
 
 async fn run_import(args: &ImportArgs) -> Result<ImportReport, MigrateError> {
+    let import_options = |mode| ImportOptions {
+        mode,
+        reconcile_delete: args.allow_reconcile_delete,
+    };
     let options = ConnectOptions {
         ca_file: args.pg_ca_file.clone(),
         allow_insecure_plaintext_db: args.allow_insecure_plaintext_db,
@@ -160,15 +190,15 @@ async fn run_import(args: &ImportArgs) -> Result<ImportReport, MigrateError> {
 
     let Some(url) = &args.target_pg_url else {
         let mut target = MemoryTarget::default();
-        return import::run(source.as_mut(), &mut target, Mode::DryRun).await;
+        return import::run(source.as_mut(), &mut target, import_options(Mode::DryRun)).await;
     };
     let mut target_client = connect(url, &options).await?;
     if !args.apply {
         let mut target = PostgresTarget::open_read_only(&mut target_client).await?;
-        return import::run(source.as_mut(), &mut target, Mode::DryRun).await;
+        return import::run(source.as_mut(), &mut target, import_options(Mode::DryRun)).await;
     }
     let mut target = PostgresTarget::open(&mut target_client).await?;
-    let mut report = import::run(source.as_mut(), &mut target, Mode::Apply).await?;
+    let mut report = import::run(source.as_mut(), &mut target, import_options(Mode::Apply)).await?;
     // Without the commit, dropping the target rolls everything back.
     if accepted(&report, args) {
         target.commit().await?;

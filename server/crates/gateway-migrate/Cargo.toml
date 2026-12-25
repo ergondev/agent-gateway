@@ -38,4 +38,5 @@ tower = { version = "0.5", default-features = false, features = ["util"] }
 webpki-roots.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 url.workspace = true

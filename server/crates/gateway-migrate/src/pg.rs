@@ -21,7 +21,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ConnectOptions {
     /// PEM file with extra trusted root certificates, for a database with a private authority.
     pub ca_file: Option<PathBuf>,
-    /// Allows `sslmode=disable` to a host that is not the local one.
+    /// Allows `sslmode=disable` to a `host` or `hostaddr` that is not a loopback one.
     pub allow_insecure_plaintext_db: bool,
 }
 
@@ -88,6 +88,8 @@ fn tls_connector(options: &ConnectOptions) -> Result<MakeRustlsConnect, MigrateE
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     use super::*;
 
     #[tokio::test]
@@ -96,6 +98,36 @@ mod tests {
         let err = connect(url, &ConnectOptions::default()).await.unwrap_err();
         assert!(err.to_string().contains("plaintext"), "{err}");
         assert!(!err.to_string().contains("hunter2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn plaintext_to_a_remote_hostaddr_is_refused_before_a_connection() {
+        let url = "postgres://u:pw@localhost:5432/x?sslmode=disable&hostaddr=203.0.113.10";
+        let err = connect(url, &ConnectOptions::default()).await.unwrap_err();
+        assert!(err.to_string().contains("plaintext"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_tls_never_gets_a_plaintext_login() {
+        for query in ["", "?sslmode=prefer", "?sslmode=require&sslmode=disable"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = [0; 8];
+                socket.read_exact(&mut request).await.unwrap();
+                // "N" says that the server has no TLS.
+                socket.write_all(b"N").await.unwrap();
+                let mut login = Vec::new();
+                let _ = socket.read_to_end(&mut login).await;
+                (request, login)
+            });
+            let url = format!("postgres://user:hunter2@127.0.0.1:{port}/x{query}");
+            assert!(connect(&url, &ConnectOptions::default()).await.is_err());
+            let (request, login) = server.await.unwrap();
+            assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47], "not an SSLRequest");
+            assert!(login.is_empty(), "{query}: {login:?}");
+        }
     }
 
     #[tokio::test]

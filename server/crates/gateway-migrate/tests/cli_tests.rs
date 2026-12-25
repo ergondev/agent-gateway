@@ -73,10 +73,11 @@ fn a_rejected_row_fails_the_command_until_it_is_accepted() {
 }
 
 #[test]
-fn parity_succeeds_only_when_every_gate_passes() {
+fn parity_reports_an_unsupported_gate_with_its_own_exit_code() {
     let output = migrate(&["parity"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert_eq!(json(&output)["passed"], true);
+    assert_eq!(output.status.code(), Some(3));
+    assert_eq!(json(&output)["passed"], false);
+    assert_eq!(json(&output)["outcome"], "unsupported");
     assert!(String::from_utf8_lossy(&output.stderr).contains("health_readiness"));
 
     let recorded = std::fs::read_to_string(fixture("parity/scenarios.json")).unwrap();
@@ -86,7 +87,7 @@ fn parity_succeeds_only_when_every_gate_passes() {
     std::fs::write(&changed, scenarios.to_string()).unwrap();
     let output = migrate(&["parity", "--fixtures", changed.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(1));
-    assert_eq!(json(&output)["passed"], false);
+    assert_eq!(json(&output)["outcome"], "fail");
 }
 
 #[test]
@@ -101,6 +102,65 @@ fn a_failure_never_prints_a_connection_url() {
         !stderr.contains("hunter2") && !stderr.contains("db.example.com"),
         "{stderr}"
     );
+}
+
+#[test]
+fn a_wrong_url_or_argument_never_prints_a_credential() {
+    let local = "http://127.0.0.1:1";
+    let secret_url = "http://user:hunter2@127.0.0.1:1/?token=hunter2";
+    for (args, code, reason) in [
+        (
+            vec![
+                "parity",
+                "--legacy-url",
+                secret_url,
+                "--candidate-url",
+                local,
+            ],
+            1,
+            "--legacy-url must not have a user name",
+        ),
+        (
+            vec![
+                "parity",
+                "--legacy-url",
+                local,
+                "--candidate-url",
+                "http://hunter2:x",
+            ],
+            1,
+            "--candidate-url is not a valid URL",
+        ),
+        (
+            vec![
+                "parity",
+                "--legacy-url",
+                local,
+                "--candidate-url",
+                "https://api.openai.com",
+            ],
+            1,
+            "model provider",
+        ),
+        (
+            vec![
+                "parity",
+                "postgres://user:hunter2@db.example.com/x\u{1b}[2J",
+            ],
+            2,
+            "unexpected argument",
+        ),
+    ] {
+        let output = migrate(&args);
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(
+            !stderr.contains("hunter2") && !stderr.contains('\u{1b}'),
+            "{stderr}"
+        );
+        assert!(output.stdout.is_empty());
+    }
 }
 
 #[test]

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::error::MigrateError;
+use crate::text::line;
 
 const VERSION: u32 = 1;
 const RECORDED: &str = include_str!("../../fixtures/parity/scenarios.json");
@@ -173,7 +174,9 @@ impl Scenarios {
     }
 
     pub fn parse(json: &str) -> Result<Self, MigrateError> {
-        let invalid = |reason: String| MigrateError::Config(format!("invalid scenarios: {reason}"));
+        // The decoder can quote a value of the file, and a guard scenario can hold a credential.
+        let invalid =
+            |reason: String| MigrateError::Config(format!("invalid scenarios: {}", line(&reason)));
         let scenarios: Self = serde_json::from_str(json).map_err(|err| invalid(err.to_string()))?;
         if scenarios.version != VERSION {
             return Err(invalid(format!(

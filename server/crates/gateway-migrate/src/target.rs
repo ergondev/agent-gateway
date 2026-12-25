@@ -130,13 +130,17 @@ pub struct EntityState {
 }
 
 /// A usage row that the importer wrote.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ImportedUsage {
     pub ledger_id: i64,
     pub source_ts: DateTime<Utc>,
-    pub fingerprint: Digest,
-    /// `false` when the ledger row is gone, for example because of retention.
-    pub in_ledger: bool,
+    /// The fingerprint of the row as the importer wrote it.
+    pub written: Digest,
+    /// The row as the tables hold it now. `None` when the ledger row is gone, for example because of
+    /// retention.
+    pub stored: Option<UsageRecord>,
+    /// A ledger column that the importer leaves empty has a value now.
+    pub has_foreign_values: bool,
 }
 
 /// The `agent-gateway` database. Nothing is durable until the owner of the target commits it.
@@ -196,8 +200,9 @@ impl Target for MemoryTarget {
             .map(|(id, (source_ts, fingerprint))| ImportedUsage {
                 ledger_id: *id,
                 source_ts: *source_ts,
-                fingerprint: *fingerprint,
-                in_ledger: self.ledger.contains_key(id),
+                written: *fingerprint,
+                stored: self.ledger.get(id).cloned(),
+                has_foreign_values: false,
             })
             .collect())
     }

@@ -6,6 +6,7 @@ use std::fmt;
 use serde::Serialize;
 
 use crate::mapping::{AppSettings, MappingRule, MAPPING, NOT_IMPORTED};
+use crate::text::{label, line};
 use crate::usage::UsageTotals;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -23,6 +24,8 @@ pub struct EntityCounts {
     pub unchanged: u64,
     /// Changed or removed on the target since the last import, so the importer does not touch them.
     pub left_as_is: u64,
+    /// Imported earlier, and not in the source any more. They stay on the target.
+    pub missing_from_source: u64,
 }
 
 /// What happened to every usage row of the source, and to rows of earlier imports.
@@ -34,8 +37,16 @@ pub struct UsageCounts {
     pub unchanged: u64,
     /// Changed in the source since the last import, for example by a price correction.
     pub replaced: u64,
-    /// Imported earlier, and no longer counted by the legacy ledger.
+    /// Imported earlier, and superseded in the source. With `--allow-reconcile-delete`, also those that
+    /// the source does not have any more for a time that it has.
     pub removed: u64,
+    /// Imported earlier, not in the source any more, and kept: the source can be a partial export.
+    pub unmatched: u64,
+    /// Source rows that were not written, because the target keeps `unmatched` rows of their time. One
+    /// can be the new version of the other, and then both together would count the usage twice.
+    pub conflicting: u64,
+    /// Imported rows that somebody changed on the target after the import.
+    pub drifted: u64,
     /// History rows that the legacy ledger does not count.
     pub superseded: u64,
     /// Not written because the target has pruned the ledger rows of that time.
@@ -113,8 +124,18 @@ impl ImportReport {
         }
     }
 
-    pub fn reject(&mut self, source: &str, row: String, reason: String) {
+    /// Source rows are missing from the target, although nothing failed.
+    pub fn is_incomplete(&self) -> bool {
+        self.usage.conflicting > 0
+    }
+
+    pub fn warn(&mut self, warning: &str) {
+        self.warnings.push(line(warning));
+    }
+
+    pub fn reject(&mut self, source: &str, row: &str, reason: &str) {
         self.rejected_rows += 1;
+        let (row, reason) = (label(row), label(reason));
         let same = |known: &&mut Rejection| known.source == source && known.reason == reason;
         match self.rejected.iter_mut().find(same) {
             Some(known) => known.rows += 1,
@@ -144,11 +165,10 @@ impl fmt::Display for ImportReport {
         };
         writeln!(f, "{title}\n")?;
 
-        let header = ["", "imported", "updated", "unchanged", "left as is"];
         writeln!(
             f,
-            "{:<10}{:>12}{:>12}{:>12}{:>12}",
-            header[0], header[1], header[2], header[3], header[4]
+            "{:<10}{:>12}{:>12}{:>12}{:>12}{:>15}",
+            "", "imported", "updated", "unchanged", "left as is", "not in source"
         )?;
         for (name, counts) in [
             ("pools", &self.pools),
@@ -157,8 +177,12 @@ impl fmt::Display for ImportReport {
         ] {
             writeln!(
                 f,
-                "{name:<10}{:>12}{:>12}{:>12}{:>12}",
-                counts.imported, counts.updated, counts.unchanged, counts.left_as_is
+                "{name:<10}{:>12}{:>12}{:>12}{:>12}{:>15}",
+                counts.imported,
+                counts.updated,
+                counts.unchanged,
+                counts.left_as_is,
+                counts.missing_from_source
             )?;
         }
 
@@ -169,6 +193,9 @@ impl fmt::Display for ImportReport {
             ("already imported", usage.unchanged),
             ("replaced", usage.replaced),
             ("removed", usage.removed),
+            ("kept without a match", usage.unmatched),
+            ("in conflict, not written", usage.conflicting),
+            ("changed on the target", usage.drifted),
             ("superseded in the source", usage.superseded),
             ("pruned on the target", usage.pruned),
             ("held back", usage.held),

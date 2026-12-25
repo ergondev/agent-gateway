@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_migrate::digest::Digest;
-use gateway_migrate::import::run;
-use gateway_migrate::registry::{read_registries, Registries};
+use gateway_migrate::import::{run, ImportOptions};
+use gateway_migrate::registry::{read_registries, Registries, Registry};
 use gateway_migrate::report::{EntityCounts, ImportReport, Mode, UsageCounts};
 use gateway_migrate::source::{DirSource, MemorySource, Source};
 use gateway_migrate::target::{
@@ -36,9 +36,25 @@ fn source(apps: &[Value], usage: &[Value]) -> MemorySource {
     MemorySource::new(text(apps), registries, text(usage)).unwrap()
 }
 
+/// The options of `--allow-reconcile-delete`.
+fn complete(mode: Mode) -> ImportOptions {
+    ImportOptions {
+        mode,
+        reconcile_delete: true,
+    }
+}
+
 async fn import(target: &mut MemoryTarget, usage: &[Value]) -> ImportReport {
+    import_with(target, usage, Mode::Apply.into()).await
+}
+
+async fn import_with(
+    target: &mut MemoryTarget,
+    usage: &[Value],
+    options: ImportOptions,
+) -> ImportReport {
     let mut source = source(&rows("gateway_apps"), usage);
-    let report = run(&mut source, target, Mode::Apply).await.unwrap();
+    let report = run(&mut source, target, options).await.unwrap();
     let counts = &report.usage;
     let accounted = counts.imported
         + counts.unchanged
@@ -46,6 +62,7 @@ async fn import(target: &mut MemoryTarget, usage: &[Value]) -> ImportReport {
         + counts.superseded
         + counts.pruned
         + counts.held
+        + counts.conflicting
         + counts.rejected;
     assert_eq!(counts.source_rows, accounted, "{counts:?}");
     report
@@ -75,6 +92,10 @@ fn changes(report: &ImportReport) -> UsageCounts {
         cost_rounding_nanos: 0,
         ..report.usage
     }
+}
+
+fn warned(report: &ImportReport, text: &str) -> bool {
+    report.warnings.iter().any(|warning| warning.contains(text))
 }
 
 fn app<'a>(target: &'a MemoryTarget, name: &str) -> &'a Entity {
@@ -172,12 +193,12 @@ async fn a_dry_run_writes_nothing_and_predicts_the_import() {
     let before = (target.ledger.clone(), target.entities.clone());
 
     let mut dry_source = source(&rows("gateway_apps"), &changed);
-    let dry = run(&mut dry_source, &mut target, Mode::DryRun)
+    let dry = run(&mut dry_source, &mut target, complete(Mode::DryRun))
         .await
         .unwrap();
     assert_eq!((target.ledger.clone(), target.entities.clone()), before);
 
-    let applied = import(&mut target, &changed).await;
+    let applied = import_with(&mut target, &changed, complete(Mode::Apply)).await;
     assert_eq!(dry.usage, applied.usage);
     assert_eq!(dry.usage_by_provider, applied.usage_by_provider);
     assert_eq!((dry.usage.replaced, dry.usage.removed), (1, 1));
@@ -195,7 +216,22 @@ async fn a_corrected_row_is_replaced_and_not_added() {
         let mut target = imported().await;
         let mut changed = rows("gateway_usage");
         changed[0][column] = value;
+
+        // One row cannot tell whether it is a correction or another request of the same time.
+        let ledger = target.ledger.clone();
         let report = import(&mut target, &changed).await;
+        let expected = UsageCounts {
+            unchanged: 8,
+            unmatched: 1,
+            conflicting: 1,
+            ..UsageCounts::default()
+        };
+        assert_eq!(changes(&report), expected, "{column}");
+        assert_eq!(target.ledger, ledger, "{column}");
+        assert!(report.is_incomplete() && warned(&report, "count the usage twice"));
+
+        let report = import_with(&mut target, &changed, complete(Mode::Apply)).await;
+        assert!(!report.is_incomplete());
         let expected = UsageCounts {
             unchanged: 8,
             replaced: 1,
@@ -231,6 +267,89 @@ async fn a_history_revision_never_counts_an_event_twice() {
     assert_eq!(changes(&report), expected);
     assert_eq!(target.ledger.len(), 9);
     assert_eq!(totals(&target).tokens(), Some(TOKENS - 1_500 + 1_300));
+    assert!(warned(
+        &report,
+        "1 usage rows of an earlier import are removed"
+    ));
+}
+
+#[tokio::test]
+async fn a_partial_export_of_one_time_removes_nothing_by_default() {
+    let mut target = imported().await;
+    let ledger = target.ledger.clone();
+    // Rows 2 and 3 of the fixture have the same time.
+    let one = [rows("gateway_usage")[1].clone()];
+
+    for mode in [Mode::DryRun, Mode::Apply] {
+        let report = import_with(&mut target, &one, mode.into()).await;
+        assert_eq!((report.usage.unchanged, report.usage.unmatched), (1, 1));
+        assert_eq!((report.usage.removed, report.usage.replaced), (0, 0));
+        assert_eq!(target.ledger, ledger);
+        assert!(warned(&report, "Add --allow-reconcile-delete only when"));
+    }
+
+    let report = import_with(&mut target, &one, complete(Mode::Apply)).await;
+    assert_eq!((report.usage.unchanged, report.usage.removed), (1, 1));
+    assert_eq!(target.ledger.len(), 8);
+    assert!(warned(
+        &report,
+        "1 usage rows of an earlier import are removed"
+    ));
+}
+
+#[tokio::test]
+async fn a_superseded_row_stays_while_its_new_version_cannot_be_written() {
+    let mut target = imported().await;
+    let mut usage = rows("gateway_usage");
+    let mut other = usage[5].clone();
+    other["latency_ms"] = json!(77);
+    usage.push(other);
+    import(&mut target, &usage).await;
+    let ledger = target.ledger.clone();
+
+    // The time of the revision has an unknown gap too: `other` is not in this export.
+    let mut revised = rows("gateway_usage");
+    revised[5]["historical_active"] = json!(false);
+    revised[6]["historical_active"] = json!(true);
+    let report = import(&mut target, &revised).await;
+    assert_eq!((report.usage.unmatched, report.usage.conflicting), (2, 1));
+    assert_eq!(target.ledger, ledger);
+}
+
+#[tokio::test]
+async fn a_row_that_changed_on_the_target_is_found_and_repaired() {
+    let mut target = imported().await;
+    let ledger = |target: &MemoryTarget| {
+        let mut rows: Vec<_> = target
+            .ledger
+            .values()
+            .map(UsageRecord::fingerprint)
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let before = ledger(&target);
+    let row = target.ledger.values_mut().find(|row| row.latency_ms == 900);
+    row.unwrap().output_tokens = 0;
+
+    let mut same = source(&rows("gateway_apps"), &rows("gateway_usage"));
+    let dry = run(&mut same, &mut target, Mode::DryRun).await.unwrap();
+    assert_eq!((dry.usage.drifted, dry.usage.replaced), (1, 1));
+    assert_ne!(ledger(&target), before);
+
+    let report = import(&mut target, &rows("gateway_usage")).await;
+    let expected = UsageCounts {
+        unchanged: 8,
+        replaced: 1,
+        drifted: 1,
+        ..UsageCounts::default()
+    };
+    assert_eq!(changes(&report), expected);
+    assert_eq!(ledger(&target), before);
+    assert!(warned(
+        &report,
+        "were changed on the target after the import"
+    ));
 }
 
 #[tokio::test]
@@ -249,7 +368,7 @@ async fn equal_rows_are_all_kept() {
 
     usage.truncate(10);
     usage.remove(1);
-    let report = import(&mut target, &usage).await;
+    let report = import_with(&mut target, &usage, complete(Mode::Apply)).await;
     assert_eq!((report.usage.removed, refused(&target)), (2, 1));
 }
 
@@ -270,10 +389,12 @@ async fn a_partial_export_removes_nothing() {
     let report = import(&mut target, &rows("gateway_usage")[..1]).await;
     assert_eq!(report.usage.missing_from_source, 8);
     assert_eq!(target.ledger.len(), 9);
-    assert!(report
-        .warnings
-        .iter()
-        .any(|w| w.contains("no longer in the source")));
+    assert!(warned(&report, "no longer in the source"));
+
+    // The flag is about the times that the source has, so it does not touch the others.
+    let first = &rows("gateway_usage")[..1];
+    let report = import_with(&mut target, first, complete(Mode::Apply)).await;
+    assert_eq!((report.usage.removed, target.ledger.len()), (0, 9));
 }
 
 #[tokio::test]
@@ -371,7 +492,7 @@ async fn an_operator_change_survives_the_next_import() {
         }
     ));
     assert!(!target.entities.contains_key(&tools));
-    let warned = |text: &str| report.warnings.iter().any(|warning| warning.contains(text));
+    let warned = |text: &str| warned(&report, text);
     assert!(warned(
         "app shop was changed on the target after the import"
     ));
@@ -406,6 +527,13 @@ async fn settings_without_a_target_column_and_missing_registries_are_reported() 
         .unwrap();
     assert_eq!(shop.reserve_percent, Some(90.0));
     assert_eq!(shop.default_project.as_deref(), Some("acme/shop"));
+    let text = report.to_string();
+    for lost in [
+        "app shop loses the reserve limit (90%), the default project (acme/shop)",
+        "app tools loses the account (pin a)",
+    ] {
+        assert!(text.contains(lost), "{lost}: {text}");
+    }
     assert!(report
         .warnings
         .iter()
@@ -431,6 +559,77 @@ async fn the_report_holds_no_field_that_can_carry_a_secret() {
         format!("{:?}{:?}", target.entities, target.ledger),
     ] {
         assert!(!text.contains("must-not-appear"));
+    }
+}
+
+#[tokio::test]
+async fn what_the_source_no_longer_has_is_named_and_stays() {
+    let mut target = imported().await;
+    let entities = target.entities.clone();
+    let apps: Vec<Value> = rows("gateway_apps").drain(..3).collect();
+    let text = |rows: &[Value]| rows.iter().map(Value::to_string).collect();
+    let usage = text(&rows("gateway_usage"));
+    let mut smaller = MemorySource::new(text(&apps), Registries::new(), usage).unwrap();
+    let report = run(&mut smaller, &mut target, Mode::Apply).await.unwrap();
+
+    assert_eq!(target.entities, entities);
+    let missing = |counts: EntityCounts| counts.missing_from_source;
+    assert_eq!(
+        (
+            missing(report.pools),
+            missing(report.accounts),
+            missing(report.apps)
+        ),
+        (1, 4, 1)
+    );
+    assert!(warned(
+        &report,
+        "1 apps of an earlier import are not in the source"
+    ));
+    assert!(warned(&report, "the ones you do not want: tools"));
+    assert!(warned(
+        &report,
+        "claude-alpha, claude-beta, claude-gamma, codex-alpha"
+    ));
+}
+
+#[tokio::test]
+async fn source_text_cannot_leak_a_credential_or_control_a_terminal() {
+    const TOKEN: &str = "sk-ant-oat01-hunter2hunter2";
+    let escape = "\u{1b}[2J\u{1b}]0;x\u{7}\u{202e}";
+    let hostile = format!("{escape}{TOKEN}\nline{}", "x".repeat(5_000));
+
+    let mut apps = rows("gateway_apps");
+    apps[0]["provider"] = json!(hostile);
+    apps[2]["default_project"] = json!(hostile);
+    apps[3]["target"] = json!({ "kind": "pin", "identity": hostile });
+    apps.push(
+        json!({ "name": hostile, "provider": "claude", "target": { "kind": "pool" },
+        "state": "active", "created_at": "2026-03-01T00:00:00Z" }),
+    );
+    let mut usage = rows("gateway_usage");
+    usage[9]["provider"] = json!(hostile);
+    let registry = json!({ "version": 1, "identities": [
+        { "name": hostile, "label": "x", "configDir": "/x" },
+        { "name": "main", "label": "x", "configDir": "/p", "swapPool": { "accounts": [hostile] } },
+        { "name": hostile, "label": "x", "configDir": "/q", "swapPool": { "accounts": [hostile] } },
+    ]});
+    let registry = Registry::parse(&registry.to_string()).unwrap();
+    let registries = Registries::from([("codex".to_string(), registry)]);
+    let text = |rows: &[Value]| rows.iter().map(Value::to_string).collect();
+    let mut source = MemorySource::new(text(&apps), registries, text(&usage)).unwrap();
+    let report = run(&mut source, &mut MemoryTarget::default(), Mode::Apply)
+        .await
+        .unwrap();
+
+    let json = serde_json::to_string(&report).unwrap();
+    assert!(json.contains("[REDACTED]") && report.rejected_rows >= 3);
+    for text in [json, report.to_string()] {
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(!text.contains(&"x".repeat(300)));
+        assert!(!text.contains("\\u001b") && !text.contains("\\u0007"));
+        let hidden = |c: char| (c.is_control() && c != '\n') || c == '\u{202e}';
+        assert!(!text.contains(hidden), "{text:?}");
     }
 }
 

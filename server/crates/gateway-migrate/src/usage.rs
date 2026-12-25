@@ -232,6 +232,18 @@ impl UsageTotals {
         Some(())
     }
 
+    /// The sum of two totals, or `None` when it does not fit in 64 bits.
+    pub fn plus(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            rows: self.rows.checked_add(other.rows)?,
+            input_tokens: self.input_tokens.checked_add(other.input_tokens)?,
+            output_tokens: self.output_tokens.checked_add(other.output_tokens)?,
+            cached_tokens: self.cached_tokens.checked_add(other.cached_tokens)?,
+            cost_micros: self.cost_micros.checked_add(other.cost_micros)?,
+            unpriced_rows: self.unpriced_rows.checked_add(other.unpriced_rows)?,
+        })
+    }
+
     /// All tokens. The three classes do not overlap.
     pub fn tokens(&self) -> Option<i64> {
         self.input_tokens
