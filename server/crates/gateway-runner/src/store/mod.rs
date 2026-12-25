@@ -118,6 +118,9 @@ pub trait ClassBStore: Send + Sync {
     async fn enrol(&self, login: StoredLogin, end_active_lease: bool) -> Result<(), ClassBError>;
 
     /// Leases a login that is free and not cooling down.
+    ///
+    /// The caller can drop this future at any time. A lease that it did not receive must not stay
+    /// open.
     async fn issue_lease(&self, request: IssueRequest)
         -> Result<(Lease, SealedLogin), ClassBError>;
 

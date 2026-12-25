@@ -2,8 +2,9 @@ use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
-use deadpool_postgres::{Pool, PoolError, Transaction};
+use deadpool_postgres::{Client, Pool, PoolError, Transaction};
 use gateway_store::StoreError;
+use tokio::sync::oneshot;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::Row;
 
@@ -46,7 +47,7 @@ impl PostgresClassBStore {
         tx.commit().await.map_err(pg_error)
     }
 
-    async fn client(&self) -> Result<deadpool_postgres::Client, ClassBError> {
+    async fn client(&self) -> Result<Client, ClassBError> {
         self.pool.get().await.map_err(|err| match err {
             // The backend text can name hosts and users, so callers only learn that it is down.
             PoolError::Backend(err) => pg_error(err),
@@ -205,6 +206,102 @@ async fn database_now(tx: &Transaction<'_>) -> Result<DateTime<Utc>, ClassBError
     Ok(row.get("now"))
 }
 
+/// Leases a login in one transaction.
+async fn issue_on(
+    client: &mut Client,
+    request: IssueRequest,
+) -> Result<(Lease, SealedLogin), ClassBError> {
+    let tx = client.transaction().await.map_err(pg_error)?;
+    let engine = request.engine.as_str();
+    let row = tx
+        .query_opt(
+            &format!(
+                "SELECT account_id, lease_id, {SEAL_COLUMNS} FROM encrypted_credentials \
+                 WHERE engine = $1 AND ($2::TEXT IS NULL OR account_id = $2) \
+                   AND (leased_until IS NULL OR leased_until <= clock_timestamp()) \
+                   AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp()) \
+                 ORDER BY last_leased_at NULLS FIRST, account_id \
+                 LIMIT 1 FOR UPDATE SKIP LOCKED"
+            ),
+            &[&engine, &request.account_id],
+        )
+        .await
+        .map_err(pg_error)?
+        .ok_or(ClassBError::NoLoginAvailable)?;
+    let now = database_now(&tx).await?;
+    let previous: Option<String> = row.get("lease_id");
+    if let Some(previous) = previous {
+        tx.execute(
+            "UPDATE class_b_leases SET state = 'expired', ended_at = $2, ended_by = 'expiry' \
+             WHERE lease_id = $1 AND state = 'active'",
+            &[&previous, &now],
+        )
+        .await
+        .map_err(pg_error)?;
+    }
+    let (lease, slot) = lease::issue(
+        request.lease_id,
+        request.engine,
+        row.get("account_id"),
+        request.holder,
+        request.ttl,
+        now,
+    )?;
+    tx.execute(
+        "INSERT INTO class_b_leases \
+             (lease_id, engine, account_id, holder, state, issued_at, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &lease.lease_id,
+            &engine,
+            &lease.account_id,
+            &lease.holder,
+            &lease.state.as_str(),
+            &lease.issued_at,
+            &lease.expires_at,
+        ],
+    )
+    .await
+    .map_err(pg_error)?;
+    tx.execute(
+        "UPDATE encrypted_credentials \
+         SET lease_id = $3, leased_until = $4, last_leased_at = $5 \
+         WHERE engine = $1 AND account_id = $2",
+        &[
+            &engine,
+            &lease.account_id,
+            &slot.lease_id,
+            &slot.leased_until,
+            &now,
+        ],
+    )
+    .await
+    .map_err(pg_error)?;
+    tx.commit().await.map_err(pg_error)?;
+    Ok((lease, sealed_from_row(&row)))
+}
+
+/// Ends a lease in one transaction.
+async fn revoke_on(
+    client: &mut Client,
+    engine: Engine,
+    lease_id: &str,
+    revoker: &Revoker,
+    updated: Option<SealedLogin>,
+) -> Result<RevokedLease, ClassBError> {
+    let tx = client.transaction().await.map_err(pg_error)?;
+    let (mut lease, mut slot, now) = lock_lease(&tx, engine, lease_id).await?;
+    let accepts_login = lease::revoke(&mut lease, &mut slot, revoker, now)?;
+    let updated = updated.filter(|_| accepts_login);
+    save_lease(&tx, &lease).await?;
+    save_login(&tx, &lease, &slot, updated.as_ref()).await?;
+    tx.commit().await.map_err(pg_error)?;
+    Ok(RevokedLease {
+        lease,
+        login_stored: updated.is_some(),
+    })
+}
+
 fn count(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
 }
@@ -285,74 +382,23 @@ impl ClassBStore for PostgresClassBStore {
         request: IssueRequest,
     ) -> Result<(Lease, SealedLogin), ClassBError> {
         let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(pg_error)?;
-        let engine = request.engine.as_str();
-        let row = tx
-            .query_opt(
-                &format!(
-                    "SELECT account_id, lease_id, {SEAL_COLUMNS} FROM encrypted_credentials \
-                     WHERE engine = $1 AND ($2::TEXT IS NULL OR account_id = $2) \
-                       AND (leased_until IS NULL OR leased_until <= clock_timestamp()) \
-                       AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp()) \
-                     ORDER BY last_leased_at NULLS FIRST, account_id \
-                     LIMIT 1 FOR UPDATE SKIP LOCKED"
-                ),
-                &[&engine, &request.account_id],
-            )
-            .await
-            .map_err(pg_error)?
-            .ok_or(ClassBError::NoLoginAvailable)?;
-        let now = database_now(&tx).await?;
-        let previous: Option<String> = row.get("lease_id");
-        if let Some(previous) = previous {
-            tx.execute(
-                "UPDATE class_b_leases SET state = 'expired', ended_at = $2, ended_by = 'expiry' \
-                 WHERE lease_id = $1 AND state = 'active'",
-                &[&previous, &now],
-            )
-            .await
-            .map_err(pg_error)?;
-        }
-        let (lease, slot) = lease::issue(
-            request.lease_id,
-            request.engine,
-            row.get("account_id"),
-            request.holder,
-            request.ttl,
-            now,
-        )?;
-        tx.execute(
-            "INSERT INTO class_b_leases \
-                 (lease_id, engine, account_id, holder, state, issued_at, expires_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            &[
-                &lease.lease_id,
-                &engine,
-                &lease.account_id,
-                &lease.holder,
-                &lease.state.as_str(),
-                &lease.issued_at,
-                &lease.expires_at,
-            ],
-        )
-        .await
-        .map_err(pg_error)?;
-        tx.execute(
-            "UPDATE encrypted_credentials \
-             SET lease_id = $3, leased_until = $4, last_leased_at = $5 \
-             WHERE engine = $1 AND account_id = $2",
-            &[
-                &engine,
-                &lease.account_id,
-                &slot.lease_id,
-                &slot.leased_until,
-                &now,
-            ],
-        )
-        .await
-        .map_err(pg_error)?;
-        tx.commit().await.map_err(pg_error)?;
-        Ok((lease, sealed_from_row(&row)))
+        let (answer, caller) = oneshot::channel();
+        // The caller can stop waiting while the database commits. This task goes on without it and
+        // ends a lease that nobody received.
+        tokio::spawn(async move {
+            let Err(Ok((lease, _))) = answer.send(issue_on(&mut client, request).await) else {
+                return;
+            };
+            let holder = Revoker::Holder(lease.holder);
+            let ended = revoke_on(&mut client, lease.engine, &lease.lease_id, &holder, None).await;
+            if let Err(err) = ended {
+                tracing::error!(lease_id = %lease.lease_id, error = %err, "cannot end a lease that nobody received");
+            }
+        });
+        caller.await.unwrap_or_else(|_| {
+            let message = "the store stopped before it answered".to_string();
+            Err(StoreError::Unavailable(message).into())
+        })
     }
 
     async fn find_lease(
@@ -401,17 +447,7 @@ impl ClassBStore for PostgresClassBStore {
         updated: Option<SealedLogin>,
     ) -> Result<RevokedLease, ClassBError> {
         let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(pg_error)?;
-        let (mut lease, mut slot, now) = lock_lease(&tx, engine, lease_id).await?;
-        let accepts_login = lease::revoke(&mut lease, &mut slot, revoker, now)?;
-        let updated = updated.filter(|_| accepts_login);
-        save_lease(&tx, &lease).await?;
-        save_login(&tx, &lease, &slot, updated.as_ref()).await?;
-        tx.commit().await.map_err(pg_error)?;
-        Ok(RevokedLease {
-            lease,
-            login_stored: updated.is_some(),
-        })
+        revoke_on(&mut client, engine, lease_id, revoker, updated).await
     }
 
     async fn cool_down(&self, order: &CooldownOrder) -> Result<(), ClassBError> {

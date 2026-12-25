@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use deadpool_postgres::{Config, Runtime};
+use deadpool_postgres::{Client, Config, Runtime};
 use gateway_core::RequestAttribution;
 use gateway_runner::{
     AccountSignal, ClassBError, ClassBStore, CooldownPolicy, Custody, CustodyConfig, EndedBy,
@@ -62,14 +62,59 @@ async fn the_postgres_store_keeps_the_contract() {
     }
     store.run_migrations().await.expect("idempotent migration");
 
-    let run = check_contract(Arc::new(store)).await;
+    let run = check_contract(Arc::new(store.clone())).await;
     let client = pool.get().await.expect("a connection");
+    a_lease_that_nobody_received_ends(&client, store, format!("lost-{run}")).await;
     let query = "SELECT state, error_code, input_tokens FROM runner_sessions WHERE session_id = $1";
     let row = client.query_one(query, &[&format!("run-{run}")]).await;
     let row = row.expect("the recorded session");
     let recorded: (String, Option<String>, i64) = (row.get(0), row.get(1), row.get(2));
     let expected = ("cancelled".to_string(), Some("runaway".to_string()), 3);
     assert_eq!(recorded, expected);
+}
+
+/// The commit takes longer than the caller waits, so the lease exists before anybody knows it.
+async fn a_lease_that_nobody_received_ends(
+    client: &Client,
+    store: PostgresClassBStore,
+    account: String,
+) {
+    let slow_commit = "\
+        DROP FUNCTION IF EXISTS gateway_test_wait() CASCADE; \
+        CREATE FUNCTION gateway_test_wait() RETURNS trigger LANGUAGE plpgsql AS \
+            'BEGIN PERFORM pg_sleep(1); RETURN NULL; END'; \
+        CREATE CONSTRAINT TRIGGER gateway_test_wait AFTER INSERT ON class_b_leases \
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW \
+            WHEN (NEW.holder = 'impatient') EXECUTE FUNCTION gateway_test_wait();";
+    client.batch_execute(slow_commit).await.expect("a trigger");
+    let custody = |store_timeout| {
+        let config = CustodyConfig {
+            store_timeout,
+            ..CustodyConfig::default()
+        };
+        Custody::new(Arc::new(store.clone()), keyring(&["k1"]), config).expect("valid")
+    };
+    let vault = custody(PATIENCE);
+    enrol(&vault, &account, OLD).await;
+
+    let refused = custody(Duration::from_millis(200))
+        .issue_lease(ENGINE, Some(&account), "impatient", None)
+        .await;
+    assert!(matches!(refused, Err(ClassBError::Store(_))));
+    let freed = async {
+        while issue(&vault, &account, None).await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(PATIENCE, freed).await.expect("the lease ends");
+    let query = "SELECT state, ended_by FROM class_b_leases \
+                 WHERE account_id = $1 AND holder = 'impatient'";
+    let row = client.query_one(query, &[&account]).await;
+    let row = row.expect("the commit went through");
+    let ended: (String, Option<String>) = (row.get(0), row.get(1));
+    assert_eq!(ended, ("revoked".to_string(), Some("holder".to_string())));
+    let clean_up = "DROP FUNCTION gateway_test_wait() CASCADE";
+    client.batch_execute(clean_up).await.expect("dropped");
 }
 
 /// A PostgreSQL server for this test. Only the user of the test can open its socket.
