@@ -50,6 +50,7 @@ const GENERATION_CALLS: &[&str] = &[
     "asyncbatchgeneratecontent",
     "batchembedcontents",
     "batchgeneratecontent",
+    "batchpredictionjobs",
     "completions",
     "converse",
     "converse-stream",
@@ -59,6 +60,7 @@ const GENERATION_CALLS: &[&str] = &[
     "embeddings",
     "generateanswer",
     "generatecontent",
+    "generations",
     "invoke",
     "invoke-with-response-stream",
     "messages",
@@ -72,14 +74,21 @@ const GENERATION_CALLS: &[&str] = &[
 ];
 
 /// Calls that open a model session with an upgrade. Codex does so for `responses`.
-const REALTIME_CALLS: &[&str] = &["bidigeneratecontent", "realtime", "responses"];
+const REALTIME_CALLS: &[&str] = &[
+    "bidigeneratecontent",
+    "bidigeneratecontentconstrained",
+    "realtime",
+    "responses",
+];
 
 /// Calls that a client sends with a `POST`, although no model runs.
 const SIDE_CALLS: &[&str] = &[
     "cancel",
+    "computetokens",
     "count-tokens",
     "count_tokens",
     "counttokens",
+    "fetchpredictoperation",
     "input_tokens",
     "tokenize-text",
 ];

@@ -206,3 +206,41 @@ async fn a_short_cooldown_never_cuts_a_longer_one_and_an_enrolment_ends_it() {
     vault.enrol(Engine::Claude, ACCOUNT, TOKEN).await;
     assert!(vault.can_lease(Engine::Claude, ACCOUNT).await);
 }
+
+#[test]
+fn probe_route_classes() {
+    let cases = [
+        (
+            "GET",
+            "/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained",
+            RouteClass::Model,
+        ),
+        (
+            "POST",
+            "/v1/projects/p/locations/l/publishers/google/models/m:computeTokens",
+            RouteClass::Side,
+        ),
+        (
+            "POST",
+            "/v1/projects/p/locations/l/publishers/google/models/m:fetchPredictOperation",
+            RouteClass::Side,
+        ),
+        (
+            "POST",
+            "/v1/projects/billing/locations/l/batchPredictionJobs",
+            RouteClass::Model,
+        ),
+        (
+            "POST",
+            "/openai/deployments/usage/images/generations",
+            RouteClass::Model,
+        ),
+    ];
+    let mut wrong = 0;
+    for (method, path, expected) in cases {
+        let class = RouteClass::classify(method, path);
+        assert_eq!(class, Ok(expected), "{method} {path}");
+        wrong += usize::from(class != Ok(expected));
+    }
+    assert_eq!(wrong, 0);
+}
