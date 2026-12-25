@@ -7,6 +7,22 @@
 -- Order of turns in round-robin pools. A sequence needs no clock that all replicas agree on.
 CREATE SEQUENCE IF NOT EXISTS account_turns;
 
+-- Safe additive column for pool enable/disable state. Checking `pg_attribute` first avoids taking
+-- an exclusive lock on `pools` when the column already exists.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'pools'::regclass
+          AND attname = 'enabled'
+          AND NOT attisdropped
+    ) THEN
+        ALTER TABLE pools ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT TRUE;
+    END IF;
+END
+$$;
+
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
     -- An account that is deleted and created again has the same id, but another uid.

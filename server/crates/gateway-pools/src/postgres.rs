@@ -14,7 +14,7 @@ use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::SealedCredentials;
 use crate::model::{
     from_name, model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool,
-    PoolState,
+    PoolState, StoredAccount, StoredPool,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow};
 use crate::refresh_lock::{
@@ -205,22 +205,72 @@ impl PoolStore for PostgresPoolStore {
         self.one(
             Purpose::Write,
             "put_pool",
-            "INSERT INTO pools (name, provider, strategy, reserve_threshold_pct, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $5) \
+            "INSERT INTO pools (name, provider, strategy, reserve_threshold_pct, enabled, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6) \
              ON CONFLICT (name) DO UPDATE SET provider = EXCLUDED.provider, \
                  strategy = EXCLUDED.strategy, \
                  reserve_threshold_pct = EXCLUDED.reserve_threshold_pct, \
+                 enabled = EXCLUDED.enabled, \
                  updated_at = EXCLUDED.updated_at",
             &[
                 &pool.name,
                 &pool.provider.as_str(),
                 &pool.strategy.as_str(),
                 &pool.reserve_threshold_pct.map(i32::from),
+                &pool.enabled,
                 &now,
             ],
         )
         .await?;
         Ok(())
+    }
+
+    async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
+        let rows = self
+            .one(
+                Purpose::Read,
+                "list_pools",
+                "SELECT name, provider, strategy, reserve_threshold_pct, enabled, created_at, updated_at \
+                 FROM pools ORDER BY name COLLATE \"C\" ASC",
+                &[],
+            )
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let reserve: Option<i32> = get(row, "reserve_threshold_pct")?;
+                Ok(StoredPool {
+                    pool: Pool {
+                        name: get(row, "name")?,
+                        provider: named(row, "provider")?,
+                        strategy: named(row, "strategy")?,
+                        reserve_threshold_pct: reserve.map(|pct| pct.clamp(1, 100) as u8),
+                        enabled: get(row, "enabled")?,
+                    },
+                    created_at: get(row, "created_at")?,
+                    updated_at: get(row, "updated_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError> {
+        let rows = self
+            .db
+            .run(
+                Purpose::Write,
+                [("DELETE FROM pools WHERE name = $1 RETURNING 1", &[&pool])],
+            )
+            .await
+            .map_err(|e| {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
+                    StoreError::Conflict(format!(
+                        "pool \"{pool}\" still holds accounts; move or delete them first"
+                    ))
+                } else {
+                    e.during("delete_pool")
+                }
+            })?;
+        Ok(!rows[0].is_empty())
     }
 
     async fn put_account(
@@ -283,6 +333,55 @@ impl PoolStore for PostgresPoolStore {
         rows.first().map(account_from).transpose()
     }
 
+    async fn list_accounts(&self, now: DateTime<Utc>) -> Result<Vec<StoredAccount>, StoreError> {
+        let accounts_sql = format!(
+            "SELECT {ACCOUNT_COLUMNS}, a.credentials IS NOT NULL AS stored, \
+                 a.created_at, a.updated_at, {REFRESH_COLUMNS} \
+             FROM {LOGIN_TABLES} ORDER BY a.id COLLATE \"C\" ASC"
+        );
+        let [accounts, cooldowns, windows] = self
+            .db
+            .run(
+                Purpose::Read,
+                [
+                    (&accounts_sql, &[]),
+                    ("SELECT * FROM account_cooldowns", &[]),
+                    ("SELECT * FROM account_quota_windows", &[]),
+                ],
+            )
+            .await
+            .map_err(|e| e.during("list_accounts"))?;
+
+        let mut stored = BTreeMap::<String, StoredAccount>::new();
+        for row in &accounts {
+            let Ok(state) = account_state_from(row, now) else {
+                continue;
+            };
+            let id = state.account.id.clone();
+            stored.insert(
+                id,
+                StoredAccount {
+                    state,
+                    created_at: get(row, "created_at")?,
+                    updated_at: get(row, "updated_at")?,
+                },
+            );
+        }
+        for row in &cooldowns {
+            let id: &str = get(row, "account_id")?;
+            if let (Some(entry), Ok(cooldown)) = (stored.get_mut(id), cooldown_from(row)) {
+                entry.state.cooldowns.push(cooldown);
+            }
+        }
+        for row in &windows {
+            let id: &str = get(row, "account_id")?;
+            if let (Some(entry), Ok(window)) = (stored.get_mut(id), window_from(row)) {
+                entry.state.windows.push(window);
+            }
+        }
+        Ok(stored.into_values().collect())
+    }
+
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
         // The account takes its bindings with it, but many of them would take too long at once.
         self.delete_bindings("account_id = $1", &account_id).await?;
@@ -291,6 +390,33 @@ impl PoolStore for PostgresPoolStore {
             .one(Purpose::Write, "delete_account", sql, &[&account_id])
             .await?;
         Ok(!deleted.is_empty())
+    }
+
+    async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let tx = self.transaction(Purpose::Write).await?;
+        if !lock_account(&tx, account_id).await? {
+            return Err(unknown_account(account_id));
+        }
+        let rows = tx
+            .query(
+                "DELETE FROM account_cooldowns WHERE account_id = $1 RETURNING cooldown_until",
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| e.during("clear_cooldown"))?;
+        let mut had_active = false;
+        for row in &rows {
+            let until: DateTime<Utc> = get(row, "cooldown_until")?;
+            if until > now {
+                had_active = true;
+            }
+        }
+        tx.commit().await.map_err(|e| e.during("clear_cooldown"))?;
+        Ok(had_active)
     }
 
     async fn pool_state(
@@ -303,7 +429,8 @@ impl PoolStore for PostgresPoolStore {
         let model = model_key(model).unwrap_or_default();
         let accounts_sql = format!(
             "SELECT p.name, p.provider AS pool_provider, p.strategy, p.reserve_threshold_pct, \
-                 {ACCOUNT_COLUMNS}, a.credentials IS NOT NULL AS stored, {REFRESH_COLUMNS} \
+                 p.enabled AS pool_enabled, {ACCOUNT_COLUMNS}, \
+                 a.credentials IS NOT NULL AS stored, {REFRESH_COLUMNS} \
              FROM pools p LEFT JOIN ({LOGIN_TABLES}) ON a.pool_name = p.name \
              WHERE p.name = $1"
         );
@@ -341,6 +468,7 @@ impl PoolStore for PostgresPoolStore {
             strategy: named(first, "strategy")?,
             // An admin tool writes this table too. A percent outside 1 to 100 means the nearest one.
             reserve_threshold_pct: reserve.map(|pct| pct.clamp(1, 100) as u8),
+            enabled: get(first, "pool_enabled")?,
         };
 
         let mut states = BTreeMap::new();

@@ -11,11 +11,13 @@ description = "HTTP server binary and router for agent-gateway"
 workspace = true
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 gateway-admin = { path = "../gateway-admin" }
 gateway-core = { path = "../gateway-core" }
+gateway-pools = { path = "../gateway-pools" }
 gateway-proxy = { path = "../gateway-proxy" }
 gateway-store = { path = "../gateway-store" }
 http-body.workspace = true

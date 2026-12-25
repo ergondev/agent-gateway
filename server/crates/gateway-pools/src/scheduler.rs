@@ -8,10 +8,14 @@ use thiserror::Error;
 
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{add, Cooldown, CooldownPolicy, Failure};
-use crate::model::{model_key, Account, AccountRef, Strategy};
+use crate::model::{model_key, Account, AccountRef, Pool, Strategy};
 use crate::quota::QuotaReading;
-use crate::select::{candidates, pick, Candidate, Rules, SelectRequest, Skipped};
+use crate::select::{
+    candidates, candidates_with_optional_track, pick, Candidate, Rules, SelectRequest, SkipReason,
+    Skipped,
+};
 use crate::store::{in_time, PoolStore};
+use gateway_core::Track;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchedulerConfig {
@@ -44,6 +48,36 @@ pub struct Selection {
     pub account: Account,
     /// True when the session already used this account.
     pub sticky: bool,
+}
+
+/// Request parameters for a side-effect-free selection dry run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunRequest {
+    pub pool: String,
+    pub app: String,
+    pub track: Option<Track>,
+    pub model: Option<String>,
+    pub session: Option<String>,
+    pub request_id: String,
+}
+
+/// One account evaluated during [`PoolScheduler::dry_run`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunCandidate {
+    pub account: Account,
+    pub eligible: bool,
+    pub selected: bool,
+    pub skip_reason: Option<SkipReason>,
+    pub cooldown_until: Option<DateTime<Utc>>,
+}
+
+/// Result of [`PoolScheduler::dry_run`]. No affinity, turn, or cooldown state is mutated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DryRunSelection {
+    pub pool: Pool,
+    pub selected: Option<Selection>,
+    pub candidates: Vec<DryRunCandidate>,
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -173,6 +207,132 @@ impl PoolScheduler {
             }
         }
         Ok(selection(chosen, false))
+    }
+
+    /// Evaluates selection rules for a request without mutating session affinity, round-robin
+    /// turns, cooldowns, or quota counters.
+    pub async fn dry_run(
+        &self,
+        request: &DryRunRequest,
+        now: DateTime<Utc>,
+    ) -> Result<DryRunSelection, SelectError> {
+        let key = request
+            .session
+            .as_deref()
+            .map(|session| SessionKey::new(&request.pool, &request.app, session));
+        let model = request.model.as_deref();
+        model_key(model)?;
+        let (state, known) = tokio::join!(
+            self.in_time(self.pools.pool_state(&request.pool, model, now)),
+            self.binding(key.as_ref(), now)
+        );
+        let state = state?.ok_or_else(|| SelectError::UnknownPool(request.pool.clone()))?;
+        let rules = Rules {
+            forgive_after: self.config.cooldowns.forgive_after,
+            max_reading_age: self.config.max_reading_age,
+        };
+        let select_req = SelectRequest {
+            pool: request.pool.clone(),
+            app: request.app.clone(),
+            track: request.track.unwrap_or(Track::DirectHttp),
+            model: request.model.clone(),
+            engine: None,
+            tags: std::collections::BTreeSet::new(),
+            session: request.session.clone(),
+            request_id: request.request_id.clone(),
+            exclude: std::collections::BTreeSet::new(),
+        };
+        let (open, skipped) = candidates_with_optional_track(
+            &state,
+            &select_req,
+            request.track.is_some(),
+            rules,
+            now,
+        );
+
+        let spread = key
+            .as_ref()
+            .map_or(request.request_id.as_str(), SessionKey::as_str);
+        let (selected, selected_id) = if let Some(Some(bound)) = &known {
+            if let Some(own) = open.iter().find(|c| c.state.account.id == bound.account_id) {
+                (
+                    Some(selection(own, true)),
+                    Some(own.state.account.id.clone()),
+                )
+            } else {
+                let chosen = pick(state.pool.strategy, &open, spread);
+                (
+                    chosen.map(|c| selection(c, false)),
+                    chosen.map(|c| c.state.account.id.clone()),
+                )
+            }
+        } else {
+            let chosen = pick(state.pool.strategy, &open, spread);
+            (
+                chosen.map(|c| selection(c, false)),
+                chosen.map(|c| c.state.account.id.clone()),
+            )
+        };
+
+        let skipped_map: std::collections::HashMap<&str, &Skipped> =
+            skipped.iter().map(|s| (s.account_id.as_str(), s)).collect();
+        let open_ids: std::collections::HashSet<&str> =
+            open.iter().map(|c| c.state.account.id.as_str()).collect();
+
+        let mut ranked: Vec<(&crate::model::AccountState, Option<&Candidate<'_>>)> = state
+            .accounts
+            .iter()
+            .map(|acct_state| {
+                let cand = open
+                    .iter()
+                    .find(|c| c.state.account.id == acct_state.account.id);
+                (acct_state, cand)
+            })
+            .collect();
+        ranked.sort_by(|(a, cand_a), (b, cand_b)| {
+            let by_strategy = match state.pool.strategy {
+                Strategy::LeastUsed => match (cand_a, cand_b) {
+                    (Some(ca), Some(cb)) => cb.health.total_cmp(&ca.health),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => std::cmp::Ordering::Equal,
+                },
+                Strategy::Priority | Strategy::RoundRobin => std::cmp::Ordering::Equal,
+            };
+            by_strategy
+                .then(a.account.priority.cmp(&b.account.priority))
+                .then(a.account.id.cmp(&b.account.id))
+        });
+
+        let candidates = ranked
+            .into_iter()
+            .map(|(acct_state, _)| {
+                let id = acct_state.account.id.as_str();
+                let eligible = open_ids.contains(id);
+                let skip = skipped_map.get(id).copied();
+                let cooldown_until = acct_state
+                    .cooldowns
+                    .iter()
+                    .filter(|c| c.until > now)
+                    .map(|c| c.until)
+                    .max()
+                    .or_else(|| skip.and_then(|s| s.until));
+                DryRunCandidate {
+                    account: acct_state.account.clone(),
+                    eligible,
+                    selected: selected_id.as_deref() == Some(id),
+                    skip_reason: skip.map(|s| s.reason),
+                    cooldown_until,
+                }
+            })
+            .collect();
+
+        Ok(DryRunSelection {
+            pool: state.pool,
+            selected,
+            candidates,
+            unreadable: state.unreadable,
+        })
     }
 
     /// Rests an account after a failure. See [`PoolStore::record_failure`].
