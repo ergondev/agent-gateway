@@ -45,6 +45,7 @@ on_every_store!(
     an_import_never_overtakes_a_refresh,
     an_old_refresh_cannot_report_again,
     a_new_account_with_an_old_id_is_another_account,
+    a_new_envelope_changes_nothing_else,
     a_refresh_token_belongs_to_one_account,
     expiring_lists_logins_that_can_be_refreshed,
     logins_come_in_pages,
@@ -1228,6 +1229,8 @@ async fn a_new_account_with_an_old_id_is_another_account(store: TestStore) {
             let finished = old.finish(&ticket, &renewed("late"), 2).await;
             assert_eq!(finished, FinishRefresh::Superseded);
         }
+        let replaced = store.replace_envelope(&old.owner, 1, b"late").await;
+        assert!(!replaced.expect("replace"));
         let late = SealedCredentials {
             kind: old_kind,
             refresh_fingerprint: None,
@@ -1250,6 +1253,23 @@ async fn a_new_account_with_an_old_id_is_another_account(store: TestStore) {
         }
         store.delete_account("a").await.expect("delete");
     }
+}
+
+async fn a_new_envelope_changes_nothing_else(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let ticket = a.go("x", 1).await;
+    let mut expected = a.read().await;
+    for (version, replaced) in [(0, false), (1, true), (2, false)] {
+        let answer = store.replace_envelope(&a.owner, version, b"new").await;
+        assert_eq!(answer.expect("replace"), replaced);
+    }
+    expected.sealed.envelope = b"new".to_vec();
+    assert_eq!(a.read().await, expected);
+    // The refresh that runs does not notice.
+    let finished = a.finish(&ticket, &renewed("t2"), 2).await;
+    assert_eq!(finished, FinishRefresh::Stored { version: 2 });
 }
 
 async fn a_refresh_token_belongs_to_one_account(store: TestStore) {
@@ -1319,18 +1339,24 @@ async fn logins_come_in_pages(store: TestStore) {
         Login::of(&store, id).await.put(id, 0).await.expect("login");
     }
     for size in [1, 2, 5, 6] {
-        let (mut found, mut after) = (Vec::new(), None);
-        loop {
-            let page = store.expiring(at(9999), after.as_deref(), size).await;
-            let page = page.expect("page");
-            assert!(page.logins.len() <= size);
-            found.extend(page.logins.into_iter().map(|(account, _)| account.id));
-            after = page.next;
-            if after.is_none() {
-                break;
+        for expiring in [true, false] {
+            let (mut found, mut after) = (Vec::new(), None);
+            loop {
+                let after_id = after.as_deref();
+                let page = match expiring {
+                    true => store.expiring(at(9999), after_id, size).await,
+                    false => store.all_credentials(after_id, size).await,
+                };
+                let page = page.expect("page");
+                assert!(page.logins.len() <= size);
+                found.extend(page.logins.into_iter().map(|(account, _)| account.id));
+                after = page.next;
+                if after.is_none() {
+                    break;
+                }
             }
+            assert_eq!(found, ids, "pages of {size}");
         }
-        assert_eq!(found, ids, "pages of {size}");
     }
 }
 
@@ -1511,6 +1537,7 @@ async fn credentials_are_written_to_stay() {
         "a failure",
         "the lock",
         "a new token",
+        "a new envelope",
     ];
     let mut tickets = Vec::new();
     for (n, step) in steps.into_iter().enumerate() {
@@ -1519,7 +1546,11 @@ async fn credentials_are_written_to_stay() {
             0 => drop(a.put("t1", now).await.expect("login")),
             1 | 3 => tickets.push(a.go(&format!("x{n}"), now).await),
             2 => drop(a.finish(&tickets[0], &not_used(now), now).await),
-            _ => drop(a.finish(&tickets[1], &renewed("t2"), now).await),
+            4 => drop(a.finish(&tickets[1], &renewed("t2"), now).await),
+            _ => {
+                let replaced = store.replace_envelope(&a.owner, 2, b"new").await;
+                assert!(replaced.expect("replace"));
+            }
         }
         let written = "SELECT string_agg(DISTINCT setting, ',') FROM writes \
                        WHERE what IN ('accounts', 'refresh_token_uses')";
@@ -1633,21 +1664,27 @@ async fn an_account_that_cannot_be_read_is_named() {
     let state = state.expect("pool");
     let ids: Vec<&str> = state.accounts.iter().map(|a| &*a.account.id).collect();
     assert_eq!((ids, state.unreadable), (vec!["a", "c"], vec!["b".into()]));
-    let (mut readable, mut unreadable, mut after) = (Vec::new(), Vec::new(), None);
-    loop {
-        let page = store.expiring(at(9999), after.as_deref(), 1).await;
-        let page = page.expect("page");
-        readable.extend(page.logins.into_iter().map(|(account, _)| account.id));
-        unreadable.extend(page.unreadable);
-        after = page.next;
-        if after.is_none() {
-            break;
+    for expiring in [true, false] {
+        let (mut readable, mut unreadable, mut after) = (Vec::new(), Vec::new(), None);
+        loop {
+            let after_id = after.as_deref();
+            let page = match expiring {
+                true => store.expiring(at(9999), after_id, 1).await,
+                false => store.all_credentials(after_id, 1).await,
+            };
+            let page = page.expect("page");
+            readable.extend(page.logins.into_iter().map(|(account, _)| account.id));
+            unreadable.extend(page.unreadable);
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
         }
+        assert_eq!(
+            (readable, unreadable),
+            (vec!["a".into(), "c".into()], vec!["b".to_string()])
+        );
     }
-    assert_eq!(
-        (readable, unreadable),
-        (vec!["a".into(), "c".into()], vec!["b".to_string()])
-    );
 }
 
 /// The server does not see that a caller has left. The next one must not wait behind its statement.

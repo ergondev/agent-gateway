@@ -148,6 +148,23 @@ pub trait CredentialStore: Send + Sync {
         limit: usize,
     ) -> Result<LoginPage, StoreError>;
 
+    /// All accounts that have credentials. Returns at most `limit` accounts with an id after
+    /// `after`.
+    async fn all_credentials(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError>;
+
+    /// Replaces the envelope of the credentials with this version. The content is the same, so
+    /// nothing else changes. Returns `false` when other credentials are stored by now.
+    async fn replace_envelope(
+        &self,
+        account: &AccountRef,
+        version: i64,
+        envelope: &[u8],
+    ) -> Result<bool, StoreError>;
+
     /// Takes the right to refresh an account, in one atomic step.
     async fn begin_refresh(
         &self,

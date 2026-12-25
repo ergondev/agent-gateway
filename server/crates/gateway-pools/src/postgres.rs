@@ -721,6 +721,36 @@ impl CredentialStore for PostgresPoolStore {
             .await
     }
 
+    async fn all_credentials(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        let condition = "a.credentials IS NOT NULL";
+        self.page("all_credentials", condition, after, limit, &[])
+            .await
+    }
+
+    async fn replace_envelope(
+        &self,
+        account: &AccountRef,
+        version: i64,
+        envelope: &[u8],
+    ) -> Result<bool, StoreError> {
+        let replaced = self
+            .one(
+                Purpose::Credentials,
+                "replace_envelope",
+                "UPDATE accounts SET credentials = $4 \
+                 WHERE id = $1 AND uid = $2 AND credentials_version = $3 \
+                   AND credentials IS NOT NULL \
+                 RETURNING 1",
+                &[&account.id, &account.uid, &version, &envelope],
+            )
+            .await?;
+        Ok(!replaced.is_empty())
+    }
+
     async fn begin_refresh(
         &self,
         start: &RefreshStart,

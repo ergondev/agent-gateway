@@ -229,6 +229,16 @@ pub struct Drained {
     pub unfinished: Vec<String>,
 }
 
+/// What [`OAuthRefreshManager::reseal`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[must_use = "an older key must stay while credentials need it"]
+pub struct Resealed {
+    /// How many credentials have a new envelope.
+    pub resealed: usize,
+    /// Ids of accounts whose credentials could not be sealed again.
+    pub left: Vec<String>,
+}
+
 type Outcome = Result<Access, RefreshError>;
 type Pending = watch::Receiver<Option<Outcome>>;
 
@@ -418,6 +428,57 @@ impl OAuthRefreshManager {
         };
         while running.next().await.is_some() {}
         listed
+    }
+
+    /// Seals credentials again that an older key has sealed, for logins and for API keys. See
+    /// [`EnvelopeKeys`].
+    pub async fn reseal(&self) -> Result<Resealed, RefreshError> {
+        let mut done = Resealed::default();
+        let mut after = None;
+        loop {
+            let size = self.inner.config.page.max(1);
+            let page = self.inner.store.all_credentials(after.as_deref(), size);
+            let page = self.in_time(page).await?;
+            done.left.extend(page.unreadable);
+            for (account, stored) in page.logins {
+                match self.reseal_one(&account, stored).await {
+                    Ok(true) => done.resealed += 1,
+                    Ok(false) => {}
+                    Err(error @ RefreshError::Store(_)) => return Err(error),
+                    Err(error) => {
+                        tracing::error!(account = %account.id, %error, "credentials keep their old key");
+                        done.left.push(account.id);
+                    }
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                return Ok(done);
+            }
+        }
+    }
+
+    /// Returns `false` when there is nothing to do.
+    async fn reseal_one(
+        &self,
+        account: &Account,
+        stored: StoredCredentials,
+    ) -> Result<bool, RefreshError> {
+        let (store, keys) = (&self.inner.store, &self.inner.keys);
+        let owner = owner(account)?;
+        let mut stored = Some(stored);
+        while let Some(old) = stored.filter(|s| s.sealed.key_id() != keys.sealing_key_id()) {
+            // The content stays the same, so this is not the place to ask the guards.
+            let credentials = keys.decrypt(&owner, &old.sealed)?;
+            let new = keys.encrypt(&owner, &credentials)?;
+            let replaced = store.replace_envelope(&owner, old.version, &new.envelope);
+            if self.in_time(replaced).await? {
+                return Ok(true);
+            }
+            // Other credentials have been stored since.
+            stored = self.in_time(store.credentials(&owner)).await?;
+        }
+        Ok(false)
     }
 
     /// Starts no more refreshes, and waits until the results of the running ones are stored, but not

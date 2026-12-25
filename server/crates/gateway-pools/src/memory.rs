@@ -455,6 +455,35 @@ impl CredentialStore for InMemoryPoolStore {
         Ok(inner.page(entries, after, limit))
     }
 
+    async fn all_credentials(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        let inner = self.read();
+        Ok(inner.page(inner.accounts.values(), after, limit))
+    }
+
+    async fn replace_envelope(
+        &self,
+        account: &AccountRef,
+        version: i64,
+        envelope: &[u8],
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.write();
+        if inner.entry_of(account).is_none() {
+            return Ok(false);
+        }
+        let stored = inner.entry(&account.id)?.credentials.as_mut();
+        Ok(match stored.filter(|stored| stored.version == version) {
+            Some(stored) => {
+                stored.sealed.envelope = envelope.to_vec();
+                true
+            }
+            None => false,
+        })
+    }
+
     async fn begin_refresh(
         &self,
         start: &RefreshStart,

@@ -60,8 +60,8 @@ pub use model::{
 pub use postgres::PostgresPoolStore;
 pub use quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 pub use refresh::{
-    Access, Drained, OAuthRefreshManager, RefreshConfig, RefreshError, RefreshFailure, TokenFate,
-    TokenRefresher, UnstoredRefresh,
+    Access, Drained, OAuthRefreshManager, RefreshConfig, RefreshError, RefreshFailure, Resealed,
+    TokenFate, TokenRefresher, UnstoredRefresh,
 };
 pub use refresh_lock::{
     BeginRefresh, BlockReason, FinishRefresh, RefreshRecord, RefreshResult, RefreshStart,

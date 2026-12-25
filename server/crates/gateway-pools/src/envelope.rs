@@ -190,8 +190,9 @@ struct EnvelopeKey {
 ///
 /// 1. Add the new key with [`EnvelopeKeys::also_open_with`]. The old key still seals.
 /// 2. Make the new key the sealing key, and keep the old one with `also_open_with`.
-/// 3. Remove the old key, when nothing is left that it sealed. A login gets the new key with its next
-///    refresh, and an API key when it is stored again.
+/// 3. Call [`crate::OAuthRefreshManager::reseal`] on one replica. It seals every login and every API
+///    key again. Without it, API keys would keep the old key for good.
+/// 4. Remove the old key, when `reseal` reports no failures.
 pub struct EnvelopeKeys {
     sealing: EnvelopeKey,
     older: Vec<EnvelopeKey>,
@@ -537,7 +538,8 @@ mod tests {
             new_key(),
         ];
         let owner = oauth("a");
-        // During a step, replicas of this step and of the last one run together.
+        // During a step, replicas of this step and of the last one run together. The last step comes
+        // after `reseal`, so nothing is left that the old key sealed.
         for (one, other) in [(0, 1), (1, 0), (1, 2), (2, 1), (2, 3), (3, 2)] {
             let sealed = steps[one].seal(&owner, &login()).expect("seal");
             let opened = steps[other].open(&owner, &sealed);

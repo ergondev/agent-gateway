@@ -16,7 +16,7 @@ use gateway_pools::{
     Access, Account, AccountRef, BeginRefresh, BlockReason, CredentialStore, Credentials, Drained,
     EnvelopeError, EnvelopeKeys, FinishRefresh, LoginPage, OAuthRefreshManager, OAuthTokens, Pool,
     RefreshConfig, RefreshError, RefreshFailure, RefreshResult, RefreshStart, RefreshTicket,
-    SealedCredentials, Secret, StoredCredentials, Strategy, TokenFate, TokenRefresher,
+    Resealed, SealedCredentials, Secret, StoredCredentials, Strategy, TokenFate, TokenRefresher,
     UnstoredRefresh,
 };
 use gateway_store::StoreError;
@@ -54,6 +54,7 @@ on_every_store!(
     due_logins_are_refreshed_without_requests,
     due_logins_are_read_in_pages,
     a_login_that_cannot_be_opened_does_not_stop_the_others,
+    an_old_key_can_be_removed,
     keys_are_never_refreshed,
 );
 
@@ -855,6 +856,24 @@ impl CredentialStore for Flaky {
         Self::call(&self.read, self.store.expiring(before, after, limit)).await
     }
 
+    async fn all_credentials(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        self.store.all_credentials(after, limit).await
+    }
+
+    async fn replace_envelope(
+        &self,
+        account: &AccountRef,
+        version: i64,
+        envelope: &[u8],
+    ) -> Result<bool, StoreError> {
+        let replaced = self.store.replace_envelope(account, version, envelope);
+        replaced.await
+    }
+
     async fn begin_refresh(
         &self,
         start: &RefreshStart,
@@ -1099,6 +1118,46 @@ async fn a_login_that_cannot_be_opened_does_not_stop_the_others(store: TestStore
     assert!(unknown, "{access:?}");
 }
 
+/// See [`EnvelopeKeys`] for the steps.
+async fn an_old_key_can_be_removed(store: TestStore) {
+    let cluster = Cluster::new(&store).await;
+    oauth_pool(&*store, Strategy::Priority, &["b", "c"]).await;
+    let key = Account::new("k", "p", ProviderKind::Anthropic, CredentialKind::ApiKey);
+    let key = store.put_account(&key, at(0)).await.expect("account");
+    let api_key = Secret::new("sk-ant-api03-SECRET");
+    let credentials = Credentials::ApiKey(api_key.clone());
+    let version = cluster.replicas[0].sign_in(&key, &credentials, at(0)).await;
+    version.expect("key");
+    // Nobody has the key of this login any more.
+    let b = owner(&*store, "b").await;
+    let lost = keys(8, &[]).seal(&b, &Credentials::OAuth(login_of("b", 1)));
+    let lost = lost.expect("sealed");
+    let version = store.put_credentials(&b, &lost, at(0)).await;
+    version.expect("login");
+
+    let replica = |keys: EnvelopeKeys| {
+        let config = RefreshConfig {
+            page: 1,
+            ..RefreshConfig::default()
+        };
+        OAuthRefreshManager::new(store.clone(), cluster.provider.clone(), keys, config)
+    };
+    let left = vec!["b".to_string()];
+    let both = replica(keys(2, &[1]));
+    for resealed in [2, 0] {
+        let done = both.reseal().await.expect("reseal");
+        let left = left.clone();
+        assert_eq!(done, Resealed { resealed, left });
+    }
+    let new = replica(keys(2, &[]));
+    let access = new.access(&key, at(1)).await.expect("access");
+    assert_eq!((access.secret, access.version), (api_key, 1));
+    // The refresh token is the same, too.
+    let a = stored(&*store, "a").await;
+    check(new.access(&a, at(1)).await, 1);
+    check(new.access(&a, at(3700)).await, 2);
+}
+
 async fn keys_are_never_refreshed(store: TestStore) {
     let pool = Pool::new("keys", ProviderKind::OpenAi, Strategy::Priority);
     store.put_pool(&pool, at(0)).await.expect("pool");
@@ -1200,6 +1259,8 @@ async fn an_account_of_a_newer_version_does_not_stop_the_others() {
         assert!(logs
             .lines()
             .any(|l| l.contains("a login is skipped") && l.contains(&id)));
+        let resealed = replica.reseal().await.expect("reseal");
+        assert_eq!((resealed.resealed, resealed.left), (0, vec![id]));
     })
     .await;
 }
