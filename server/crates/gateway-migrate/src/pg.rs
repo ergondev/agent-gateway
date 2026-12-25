@@ -109,7 +109,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_without_tls_never_gets_a_plaintext_login() {
-        for query in ["", "?sslmode=prefer", "?sslmode=require&sslmode=disable"] {
+        for query in ["", "?sslmode=prefer"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
             let server = tokio::spawn(async move {
@@ -128,6 +128,14 @@ mod tests {
             assert_eq!(request, [0, 0, 0, 8, 4, 210, 22, 47], "not an SSLRequest");
             assert!(login.is_empty(), "{query}: {login:?}");
         }
+
+        // Duplicate sslmode parameters are rejected by validate_tls_policy before connecting.
+        let dup_url = "postgres://user:hunter2@127.0.0.1:1/x?sslmode=require&sslmode=disable";
+        let err = connect(dup_url, &ConnectOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one sslmode"), "{err}");
+        assert!(!err.to_string().contains("hunter2"), "{err}");
     }
 
     #[tokio::test]
