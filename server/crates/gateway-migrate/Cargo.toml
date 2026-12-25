@@ -1,0 +1,37 @@
+[package]
+name = "gateway-migrate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Legacy gateway data importer for agent-gateway"
+
+[lib]
+name = "gateway_migrate"
+
+[[bin]]
+name = "agent-gateway-migrate"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+clap = { version = "4", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+gateway-core = { path = "../gateway-core" }
+gateway-store = { path = "../gateway-store" }
+rustls.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+url.workspace = true
