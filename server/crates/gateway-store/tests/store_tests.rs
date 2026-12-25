@@ -702,15 +702,14 @@ async fn replicas_can_migrate_together() {
         pg.password, pg.port
     );
 
-    let store = PostgresStore::from_url(&url).expect("postgres store");
     let barrier = Arc::new(Barrier::new(8));
     let mut tasks = Vec::with_capacity(8);
     for _ in 0..8 {
-        let store = store.clone();
+        let replica = PostgresStore::from_url(&url).expect("replica postgres store");
         let barrier = barrier.clone();
         tasks.push(tokio::spawn(async move {
             barrier.wait().await;
-            store.run_migrations().await
+            replica.run_migrations().await
         }));
     }
     for task in tasks {
@@ -719,6 +718,32 @@ async fn replicas_can_migrate_together() {
             .expect("concurrent migration");
     }
 
+    let store = PostgresStore::from_url(&url).expect("postgres store");
     // Re-running after tables exist must also remain idempotent.
     store.run_migrations().await.expect("second migration");
+
+    // Confirm the migrated schema tables actually exist and are usable.
+    let pool = gateway_store::create_pool(&url, &gateway_store::PostgresOptions::default())
+        .expect("verification pool");
+    let client = pool.get().await.expect("verification client");
+    for table in [
+        "app_tokens",
+        "pools",
+        "provider_accounts",
+        "usage_ledger",
+        "runaway_state",
+    ] {
+        let row = client
+            .query_one(
+                "SELECT EXISTS ( \
+                     SELECT 1 FROM information_schema.tables \
+                     WHERE table_schema = 'public' AND table_name = $1 \
+                 )",
+                &[&table],
+            )
+            .await
+            .expect("information_schema query");
+        assert!(row.get::<_, bool>(0), "missing migrated table: {table}");
+    }
+    assert!(store.list_apps().await.expect("list_apps").is_empty());
 }
