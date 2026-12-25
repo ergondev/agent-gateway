@@ -33,6 +33,35 @@ pub const METERING_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_met
 /// An arbitrary number that names the advisory lock of the migration.
 const MIGRATION_LOCK: i64 = 0x6167_775f_6d65_7465;
 
+/// How long migration DDL waits for a table lock before failing so it does not stall writes indefinitely.
+const MIGRATION_LOCK_TIMEOUT: &str = "5s";
+
+/// Tables created by [`METERING_SCHEMA_SQL`].
+const EXPECTED_TABLES: &[&str] = &[
+    "usage_ledger_v2",
+    "app_daily_usage_ict",
+    "runaway_circuit_states",
+];
+
+/// Indexes created by [`METERING_SCHEMA_SQL`].
+const EXPECTED_INDEXES: &[&str] = &[
+    "idx_usage_ledger_v2_admitted",
+    "idx_usage_ledger_v2_app_admitted",
+    "idx_usage_ledger_v2_project_issue_admitted",
+    "idx_usage_ledger_v2_session_admitted",
+    "idx_runaway_circuit_states_session",
+    "idx_runaway_circuit_states_expires",
+];
+
+const SCHEMA_READY_SQL: &str = "\
+    SELECT (
+        SELECT COUNT(*) FROM pg_tables
+        WHERE schemaname = current_schema() AND tablename = ANY($1)
+    ) = $2 AND (
+        SELECT COUNT(*) FROM pg_indexes
+        WHERE schemaname = current_schema() AND indexname = ANY($3)
+    ) = $4";
+
 /// How often a change of a runaway state starts again because another replica was first.
 const STATE_RACES: u64 = 100;
 
@@ -179,11 +208,15 @@ impl PostgresMeteringStore {
 
     /// Creates the tables and the indexes that do not exist. Replicas can run it at the same time.
     ///
-    /// When nothing is missing, it locks no table, so a replica can start while the others serve turns. A new index stops
-    /// all turns until it is ready. The `statement_timeout` of the connections does not hold here, because the call can
-    /// have to wait for another replica.
+    /// When every expected table and index exists, it skips the advisory lock and all schema DDL, so a replica can start
+    /// while the others serve turns. When DDL must run, `statement_timeout` is disabled for the transaction and
+    /// `lock_timeout` is bounded so a waiting replica cannot queue production writes indefinitely. Both settings are local
+    /// to the transaction and reset automatically when it ends.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
         let mut client = self.pool.get().await.map_err(pool_error)?;
+        if schema_is_ready(&client).await? {
+            return Ok(());
+        }
         let transaction = client.transaction().await.map_err(pg_error)?;
         transaction
             .batch_execute("SET LOCAL statement_timeout = 0")
@@ -192,6 +225,14 @@ impl PostgresMeteringStore {
         // Without the lock, two replicas that create the same table make one of them fail.
         transaction
             .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+            .await
+            .map_err(pg_error)?;
+        if schema_is_ready(&transaction).await? {
+            return transaction.commit().await.map_err(pg_error);
+        }
+        let lock_timeout = format!("SET LOCAL lock_timeout = '{MIGRATION_LOCK_TIMEOUT}'");
+        transaction
+            .batch_execute(&lock_timeout)
             .await
             .map_err(pg_error)?;
         transaction
@@ -239,6 +280,26 @@ impl PostgresMeteringStore {
 
 fn pool_error(error: PoolError) -> StoreError {
     StoreError::Unavailable(format!("no Postgres connection: {error}"))
+}
+
+async fn schema_is_ready(
+    client: &impl deadpool_postgres::GenericClient,
+) -> Result<bool, StoreError> {
+    let expected_tables = EXPECTED_TABLES.len() as i64;
+    let expected_indexes = EXPECTED_INDEXES.len() as i64;
+    let row = client
+        .query_one(
+            SCHEMA_READY_SQL,
+            &[
+                &EXPECTED_TABLES,
+                &expected_tables,
+                &EXPECTED_INDEXES,
+                &expected_indexes,
+            ],
+        )
+        .await
+        .map_err(pg_error)?;
+    Ok(row.get(0))
 }
 
 fn pg_error(error: tokio_postgres::Error) -> StoreError {
@@ -913,5 +974,25 @@ mod tests {
         assert!(gates.gate("s", 1).try_acquire().is_err());
         drop(first);
         assert!(gates.gate("s", 1).try_acquire().is_ok());
+    }
+
+    #[test]
+    fn expected_schema_lists_match_migration_sql() {
+        fn names_after<'a>(sql: &'a str, prefix: &str) -> Vec<&'a str> {
+            let mut found = Vec::new();
+            for line in sql.lines() {
+                if let Some(rest) = line.trim().strip_prefix(prefix) {
+                    if let Some(name) = rest.split([' ', '(']).next() {
+                        found.push(name);
+                    }
+                }
+            }
+            found
+        }
+
+        let sql_tables = names_after(METERING_SCHEMA_SQL, "CREATE TABLE IF NOT EXISTS ");
+        let sql_indexes = names_after(METERING_SCHEMA_SQL, "CREATE INDEX IF NOT EXISTS ");
+        assert_eq!(sql_tables, EXPECTED_TABLES);
+        assert_eq!(sql_indexes, EXPECTED_INDEXES);
     }
 }
