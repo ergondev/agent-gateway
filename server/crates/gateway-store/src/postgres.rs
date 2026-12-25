@@ -487,6 +487,166 @@ impl AppTokenStore for PostgresStore {
         })
     }
 
+    async fn create_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<UpsertAppTokenResult, StoreError> {
+        let client = self.pool.get().await.map_err(map_pool_error)?;
+        let init_allowed_models = req.allowed_models.unwrap_or_default();
+        let init_daily_token_cap = req.daily_token_cap.flatten();
+        let init_daily_usd_micros_cap = req.daily_usd_micros_cap.flatten();
+        let init_enabled = req.enabled.unwrap_or(true);
+
+        let row = client
+            .query_opt(
+                "INSERT INTO app_tokens ( \
+                     app_name, current_token_hash, previous_token_hash, \
+                     previous_expires_at, allowed_models, daily_token_cap, \
+                     daily_usd_micros_cap, enabled, created_at, updated_at \
+                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $7) \
+                 ON CONFLICT (app_name) DO NOTHING \
+                 RETURNING app_name, current_token_hash, previous_token_hash, \
+                           previous_expires_at, allowed_models, daily_token_cap, \
+                           daily_usd_micros_cap, enabled, created_at, updated_at",
+                &[
+                    &req.app_name,
+                    &req.new_token_hash.as_str(),
+                    &init_allowed_models,
+                    &init_daily_token_cap,
+                    &init_daily_usd_micros_cap,
+                    &init_enabled,
+                    &req.now,
+                ],
+            )
+            .await
+            .map_err(|e| map_pg_error("create app_tokens failed", e))?;
+        let Some(row) = row else {
+            return Err(StoreError::Conflict(format!(
+                "app \"{}\" already exists",
+                req.app_name
+            )));
+        };
+        let record = Self::row_to_auth_record(&row);
+        Ok(UpsertAppTokenResult {
+            created: true,
+            rotated: false,
+            metadata: record.to_metadata(),
+        })
+    }
+
+    async fn update_or_rotate_app(
+        &self,
+        req: UpsertAppTokenRequest,
+    ) -> Result<Option<UpsertAppTokenResult>, StoreError> {
+        let previous_expires_at = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        let mut client = self.pool.get().await.map_err(map_pool_error)?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|e| map_pg_error("transaction start failed", e))?;
+
+        let row = tx
+            .query_opt(
+                "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
+                        allowed_models, daily_token_cap, daily_usd_micros_cap, enabled, \
+                        created_at, updated_at \
+                 FROM app_tokens \
+                 WHERE app_name = $1 \
+                 FOR UPDATE",
+                &[&req.app_name],
+            )
+            .await
+            .map_err(|e| map_pg_error("lock app_tokens failed", e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let current_record = Self::row_to_auth_record(&row);
+
+        let (next_current_hash, next_prev_hash, next_prev_expires) = if req.rotate {
+            let has_active_overlap = current_record.previous_token_hash.is_some()
+                && current_record
+                    .previous_expires_at
+                    .is_some_and(|exp| exp > req.now);
+            if has_active_overlap && !req.force {
+                return Err(StoreError::Conflict(
+                    "previous token overlap window is still active; pass force=true to rotate anyway"
+                        .to_string(),
+                ));
+            }
+            let prev_hash = if previous_expires_at.is_some() {
+                Some(current_record.current_token_hash.as_str().to_string())
+            } else {
+                None
+            };
+            (
+                req.new_token_hash.as_str().to_string(),
+                prev_hash,
+                previous_expires_at,
+            )
+        } else {
+            (
+                current_record.current_token_hash.as_str().to_string(),
+                current_record
+                    .previous_token_hash
+                    .as_ref()
+                    .map(|h| h.as_str().to_string()),
+                current_record.previous_expires_at,
+            )
+        };
+
+        let allowed_models = req.allowed_models.unwrap_or(current_record.allowed_models);
+        let daily_token_cap = match req.daily_token_cap {
+            Some(cap) => cap,
+            None => current_record.daily_token_cap,
+        };
+        let daily_usd_micros_cap = match req.daily_usd_micros_cap {
+            Some(cap) => cap,
+            None => current_record.daily_usd_micros_cap,
+        };
+        let enabled = req.enabled.unwrap_or(current_record.enabled);
+
+        let updated = tx
+            .query_one(
+                "UPDATE app_tokens \
+                 SET current_token_hash = $2, \
+                     previous_token_hash = $3, \
+                     previous_expires_at = $4, \
+                     allowed_models = $5, \
+                     daily_token_cap = $6, \
+                     daily_usd_micros_cap = $7, \
+                     enabled = $8, \
+                     updated_at = $9 \
+                 WHERE app_name = $1 \
+                 RETURNING app_name, allowed_models, daily_token_cap, \
+                           daily_usd_micros_cap, enabled, \
+                           (previous_token_hash IS NOT NULL) AS has_previous_token, \
+                           previous_expires_at, created_at, updated_at",
+                &[
+                    &req.app_name,
+                    &next_current_hash,
+                    &next_prev_hash,
+                    &next_prev_expires,
+                    &allowed_models,
+                    &daily_token_cap,
+                    &daily_usd_micros_cap,
+                    &enabled,
+                    &req.now,
+                ],
+            )
+            .await
+            .map_err(|e| map_pg_error("update app_tokens failed", e))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| map_pg_error("transaction commit failed", e))?;
+
+        Ok(Some(UpsertAppTokenResult {
+            created: false,
+            rotated: req.rotate,
+            metadata: Self::row_to_metadata(&updated),
+        }))
+    }
+
     async fn list_apps(&self) -> Result<Vec<AppTokenMetadata>, StoreError> {
         let client = self.pool.get().await.map_err(map_pool_error)?;
         let rows = client

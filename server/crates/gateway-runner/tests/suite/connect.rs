@@ -57,6 +57,20 @@ impl AppTokenStore for Tokens {
         self.store.upsert_or_rotate_app(request).await
     }
 
+    async fn create_app(
+        &self,
+        request: UpsertAppTokenRequest,
+    ) -> Result<UpsertAppTokenResult, StoreError> {
+        self.store.create_app(request).await
+    }
+
+    async fn update_or_rotate_app(
+        &self,
+        request: UpsertAppTokenRequest,
+    ) -> Result<Option<UpsertAppTokenResult>, StoreError> {
+        self.store.update_or_rotate_app(request).await
+    }
+
     async fn list_apps(&self) -> Result<Vec<AppTokenMetadata>, StoreError> {
         self.store.list_apps().await
     }

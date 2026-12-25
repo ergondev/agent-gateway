@@ -5,6 +5,7 @@ members = [
     "crates/gateway-migrate",
     "crates/gateway-store",
     "crates/gateway-proxy",
+    "crates/gateway-admin",
     "crates/gateway-server",
     "crates/gateway-voice",
     "crates/gateway-pools",
@@ -35,9 +36,12 @@ hmac = "0.12"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
+hyper = { version = "1", features = ["http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
 nix = { version = "0.29", default-features = false, features = ["signal"] }
+prost = "0.14"
+prost-types = "0.14"
+protox = "0.10"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 ring = "0.17"
@@ -52,10 +56,16 @@ thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4"] }
 tokio-postgres-rustls = "0.13"
+tokio-stream = "0.1"
 tokio-util = "0.7"
 toml = "0.8"
+tonic = { version = "0.14", default-features = false }
+tonic-prost = "0.14"
+tonic-prost-build = { version = "0.14", default-features = false }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
+utoipa = { version = "6", features = ["axum_extras", "chrono"] }
+utoipa-axum = "0.3"
 webpki-roots = "0.26"
 zeroize = "1"

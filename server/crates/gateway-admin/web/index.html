@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>agent-gateway</title>
+  <link rel="icon" href="/ui/icon.svg">
+  <link rel="stylesheet" href="/ui/app.css">
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+  <noscript><p class="empty">The console needs JavaScript.</p></noscript>
+
+  <form id="sign-in" hidden>
+    <img src="/ui/icon.svg" alt="" width="56" height="56">
+    <h1>agent-gateway</h1>
+    <label for="token">Admin token</label>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-help sign-in-error">
+    <p id="token-help" class="help">The value of GATEWAY_ADMIN_TOKEN. This tab forgets it when you close it.</p>
+    <p id="sign-in-error" class="form-error" role="alert"></p>
+    <button class="primary">Sign in</button>
+  </form>
+
+  <div id="console" hidden>
+    <header id="bar">
+      <a class="brand" href="/ui/overview"><img src="/ui/icon.svg" alt="" width="28" height="28">agent-gateway</a>
+      <nav aria-label="Console">
+        <a href="/ui/overview">Overview</a>
+        <a href="/ui/accounts">Accounts and pools</a>
+        <a href="/ui/apps">Apps</a>
+        <a href="/ui/usage">Usage and cost</a>
+        <a href="/ui/dry-run">Route inspector</a>
+      </nav>
+      <button id="sign-out" class="quiet" type="button">Sign out</button>
+    </header>
+    <main id="page" tabindex="-1"></main>
+  </div>
+
+  <div id="toast" role="status"></div>
+</body>
+</html>
