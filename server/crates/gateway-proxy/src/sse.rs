@@ -171,12 +171,8 @@ impl SseInspector {
         let large = self.large.get_or_insert_default();
         for bytes in [std::mem::take(&mut self.held).as_slice(), bytes] {
             large.read(bytes);
-            if !large.has_error {
-                out.extend(self.filter.push(bytes));
-                continue;
-            }
-            // From here on, the event gets the same redaction as a small error event.
-            large.error_text.append(&mut self.filter.take_held());
+            // Oversized events get full configured-secret and internal-address redaction even before
+            // an error field is seen, so short credentials or private addresses cannot leak.
             large.error_text.extend_from_slice(bytes);
             if large.error_text.len() > MAX_HELD_EVENT_BYTES {
                 let clean = self.secrets.redact_start(&mut large.error_text);
@@ -190,11 +186,9 @@ impl SseInspector {
         if let Some(large) = self.large.take() {
             if large.has_error {
                 self.stats.error_events += 1;
-                let rest = String::from_utf8_lossy(&large.error_text);
-                out.extend(self.secrets.redact_text(&rest).into_bytes());
-            } else {
-                out.extend(self.filter.finish());
             }
+            let rest = String::from_utf8_lossy(&large.error_text);
+            out.extend(self.secrets.redact_text(&rest).into_bytes());
             return;
         }
         let raw = std::mem::take(&mut self.held);
@@ -429,9 +423,12 @@ fn extract_usage(json: &Value) -> Option<TokenUsage> {
     };
     let mut usage = TokenUsage::default();
     // OpenAI, and the last events of Anthropic. The first event of Anthropic has it in `message`.
+    // Responses API puts it in `response.usage` on `response.completed`.
     for object in [
         json.get("usage"),
         json.get("message").and_then(|message| message.get("usage")),
+        json.get("response")
+            .and_then(|response| response.get("usage")),
     ] {
         usage.merge(&TokenUsage {
             input_tokens: read(object, ["prompt_tokens", "input_tokens"]),
@@ -638,6 +635,32 @@ mod tests {
                 };
                 assert!(out.ends_with(ending), "{size}");
             }
+        }
+    }
+
+    #[test]
+    fn extracts_usage_from_responses_completed_event() {
+        let stream = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":34,\"total_tokens\":46}}}\n\n";
+        let (out, stats) = run(stream.as_bytes(), stream.len());
+        assert_eq!(out, stream);
+        assert_eq!(stats.error_events, 0);
+        assert_eq!(stats.usage.input_tokens, Some(12));
+        assert_eq!(stats.usage.output_tokens, Some(34));
+        assert_eq!(stats.usage.total_tokens, Some(46));
+    }
+
+    #[test]
+    fn cleans_short_secret_and_internal_ip_before_error_in_oversized_event() {
+        let long = "x".repeat(70_000);
+        let stream = format!(
+            "data: {{\"prefix\":\"short-1 http://10.1.2.3:8000/v1\",\"t\":\"{long}\",\"error\":{{\"m\":\"fail\"}}}}\n\n"
+        );
+        for size in [1024, 65_536, stream.len()] {
+            let (out, stats) = run(stream.as_bytes(), size);
+            assert_eq!(stats.error_events, 1, "size {size}");
+            assert!(!out.contains("short-1"), "size {size}");
+            assert!(!out.contains("10.1.2.3"), "size {size}");
+            assert!(out.contains("[REDACTED]"), "size {size}");
         }
     }
 }

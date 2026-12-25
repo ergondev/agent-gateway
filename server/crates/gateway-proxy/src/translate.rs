@@ -153,11 +153,23 @@ pub fn translate_response(
     body: &Value,
     requested_model: Option<&str>,
 ) -> Result<Value, ProxyError> {
+    translate_response_with_redactor(from, to, body, requested_model, str::to_string)
+}
+
+/// Translates a response body, running `redact` on any embedded error message before truncation so
+/// secrets straddling the truncation boundary cannot leak a partial prefix.
+pub(crate) fn translate_response_with_redactor(
+    from: ApiDialect,
+    to: ApiDialect,
+    body: &Value,
+    requested_model: Option<&str>,
+    redact: impl FnOnce(&str) -> String,
+) -> Result<Value, ProxyError> {
     if from == to {
         return Ok(body.clone());
     }
     if is_error_payload(body) {
-        return Err(reported_error(body));
+        return Err(reported_error(body, redact));
     }
     let body = body
         .as_object()
@@ -603,14 +615,15 @@ fn add_text(parts: &mut Vec<Part>, more: &str) {
     }
 }
 
-fn reported_error(body: &Value) -> ProxyError {
+fn reported_error(body: &Value, redact: impl FnOnce(&str) -> String) -> ProxyError {
     let error = body.get("error").unwrap_or(body);
     let message = [error.get("message"), Some(error), error.get("type")]
         .into_iter()
         .flatten()
         .find_map(Value::as_str)
         .unwrap_or("no message");
-    let message: String = message.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
+    let redacted = redact(message);
+    let message: String = redacted.chars().take(MAX_ERROR_MESSAGE_CHARS).collect();
     unusable(format!(
         "the upstream reported an error with status 200: {message}"
     ))
@@ -631,9 +644,17 @@ fn read_usage(usage: Option<&Value>, input: [&str; 2], output: [&str; 2]) -> Opt
 }
 
 fn read_openai_reply(body: &Object) -> Result<Reply, ProxyError> {
-    let choice = body
+    let choices = body
         .get("choices")
-        .and_then(|choices| choices.get(0))
+        .and_then(Value::as_array)
+        .ok_or_else(|| unusable("there are no choices"))?;
+    if choices.len() > 1 {
+        return Err(unusable(
+            "responses with multiple choices cannot be translated without dropping content",
+        ));
+    }
+    let choice = choices
+        .first()
         .ok_or_else(|| unusable("there are no choices"))?;
     let message = choice
         .get("message")
@@ -755,9 +776,14 @@ fn read_gemini_reply(body: &Object) -> Result<Reply, ProxyError> {
         ["promptTokenCount", "prompt_tokens"],
         ["candidatesTokenCount", "completion_tokens"],
     );
-    let candidate = body
-        .get("candidates")
-        .and_then(|candidates| candidates.get(0))
+    let candidates = body.get("candidates").and_then(Value::as_array);
+    if candidates.is_some_and(|list| list.len() > 1) {
+        return Err(unusable(
+            "responses with multiple candidates cannot be translated without dropping content",
+        ));
+    }
+    let candidate = candidates
+        .and_then(|list| list.first())
         .and_then(Value::as_object);
     let Some(candidate) = candidate else {
         // Gemini gives no candidate when it blocks the prompt.
@@ -1400,5 +1426,45 @@ mod tests {
                 assert!(error.to_string().contains("quota"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn rejects_multi_choice_and_multi_candidate_responses() {
+        let multi_openai = json!({
+            "choices": [
+                { "index": 0, "message": { "role": "assistant", "content": "one" }, "finish_reason": "stop" },
+                { "index": 1, "message": { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "t2", "type": "function", "function": { "name": "f", "arguments": "{}" } }
+                ] }, "finish_reason": "tool_calls" }
+            ]
+        });
+        let err = reply(OpenAiChat, AnthropicMessages, multi_openai).unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::BAD_GATEWAY);
+        assert!(err.to_string().contains("multiple choices"), "{err}");
+
+        let multi_gemini = json!({
+            "candidates": [
+                { "content": { "parts": [{ "text": "one" }] }, "finishReason": "STOP" },
+                { "content": { "parts": [{ "functionCall": { "name": "f", "args": {} } }] }, "finishReason": "STOP" }
+            ]
+        });
+        let err = reply(GeminiGenerateContent, AnthropicMessages, multi_gemini).unwrap_err();
+        assert_eq!(err.status_code(), http::StatusCode::BAD_GATEWAY);
+        assert!(err.to_string().contains("multiple candidates"), "{err}");
+    }
+
+    #[test]
+    fn redacts_error_message_before_truncation() {
+        let secret = "super-secret-value-123456";
+        let prefix = "a".repeat(MAX_ERROR_MESSAGE_CHARS - 6);
+        let body = json!({ "error": { "message": format!("{prefix}{secret}") } });
+        let err =
+            translate_response_with_redactor(OpenAiChat, AnthropicMessages, &body, None, |text| {
+                text.replace(secret, "[REDACTED]")
+            })
+            .unwrap_err();
+        let rendered = err.to_string();
+        assert!(!rendered.contains("super-"), "{rendered}");
+        assert!(!rendered.contains(secret), "{rendered}");
     }
 }

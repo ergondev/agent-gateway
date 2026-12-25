@@ -26,12 +26,14 @@ use crate::cloud_auth::CloudAuthHook;
 use crate::error::ProxyError;
 use crate::failover::{should_failover_status, CooldownTracker};
 use crate::inspect::{inspect_request_body_json, json_size_bound};
-use crate::pump::{relay, send_all, ByteStream, Filter, StreamReport};
+use crate::pump::{
+    relay, relay_with_prefix, send_all, send_prefix_and_fail, ByteStream, Filter, StreamReport,
+};
 use crate::redact::Secrets;
-use crate::sse::{SseInspector, SseStreamMetrics};
+use crate::sse::{is_error_payload, SseInspector, SseStreamMetrics};
 use crate::ssrf::{validate_upstream_url, SsrfDnsResolver};
 use crate::translate::{
-    check_translation_allowed, translate_request, translate_response, ApiDialect,
+    check_translation_allowed, translate_request, translate_response_with_redactor, ApiDialect,
 };
 
 /// Longer error bodies of an upstream are cut.
@@ -841,6 +843,11 @@ impl DirectHttpProxy {
         }
 
         let is_event_stream = is_event_stream(response.headers());
+        let is_json = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
         let Some(translation) = outbound.translation else {
             let filter = if is_event_stream {
                 let report = StreamReport {
@@ -849,6 +856,51 @@ impl DirectHttpProxy {
                     provider: upstream.provider.as_str(),
                 };
                 Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
+            } else if is_json {
+                let mut body = Vec::new();
+                let is_complete = match timeout_at(
+                    deadline,
+                    read_capped(&mut response, &mut body, MAX_ERROR_BODY_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(complete)) => complete,
+                    Ok(Err(error)) => {
+                        let prefix = secrets.filter().push(&body);
+                        return Ok(ProxyResponseBody::Streaming(send_prefix_and_fail(
+                            prefix.into(),
+                            transport_error(&upstream.name, error),
+                            permit,
+                            deadline,
+                        )));
+                    }
+                    Err(_) => return Err(ProxyError::UpstreamTimeout),
+                };
+                let is_error = is_complete
+                    && serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .is_some_and(|json| is_error_payload(&json));
+                if is_error {
+                    let clean = run_blocking(&permit, move |_| {
+                        secrets.redact_error_body(body, true, MAX_ERROR_BODY_BYTES)
+                    });
+                    return Ok(ProxyResponseBody::Buffered(clean.await));
+                }
+                if is_complete {
+                    let clean =
+                        run_blocking(&permit, move |_| Bytes::from(secrets.filter().clean(&body)));
+                    return Ok(ProxyResponseBody::Buffered(clean.await));
+                }
+                let mut filter = secrets.filter();
+                let prefix = filter.push(&body);
+                return Ok(ProxyResponseBody::Streaming(relay_with_prefix(
+                    upstream.name.clone(),
+                    response,
+                    prefix.into(),
+                    Filter::Plain(Box::new(filter)),
+                    permit,
+                    deadline,
+                )));
             } else {
                 Filter::Plain(Box::new(secrets.filter()))
             };
@@ -876,7 +928,7 @@ impl DirectHttpProxy {
         }
         let model = model.map(str::to_string);
         let answer = run_blocking(&permit, move |_| {
-            translate_response_body(body, translation, model.as_deref(), &secrets)
+            translate_response_body(body, translation, model.as_deref(), &secrets, max_bytes)
         })
         .await?;
         Ok(ProxyResponseBody::Streaming(send_all(
@@ -903,6 +955,7 @@ fn check_request(permit: &ProxyPermit, req: &ProxyRequest) -> Result<Checked, Pr
         .into_iter()
         .chain(body.model.as_deref())
         .chain(body.models.iter().map(String::as_str))
+        .chain(body.tool_models.iter().map(String::as_str))
         .collect();
     for model in &models {
         check_retired_identifier(model, "models")?;
@@ -994,6 +1047,7 @@ fn translate_response_body(
     translation: Translation,
     model: Option<&str>,
     secrets: &Secrets,
+    max_body_bytes: usize,
 ) -> Result<Bytes, ProxyError> {
     let unusable = |reason: &str| ProxyError::UpstreamResponse(reason.to_string());
     if json_size_bound(&body) > MAX_TRANSLATED_JSON_VALUES {
@@ -1001,14 +1055,31 @@ fn translate_response_body(
     }
     let json = serde_json::from_slice(&body).map_err(|_| unusable("the body is not valid JSON"))?;
     drop(body);
-    let translated = translate_response(translation.upstream, translation.caller, &json, model)
-        .map_err(|error| match error {
-            ProxyError::UpstreamResponse(reason) => {
-                ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
-            }
-            other => other,
-        })?;
-    let clean = secrets.filter().clean(translated.to_string().as_bytes());
+    let translated = translate_response_with_redactor(
+        translation.upstream,
+        translation.caller,
+        &json,
+        model,
+        |text| secrets.redact_error_text(text),
+    )
+    .map_err(|error| match error {
+        ProxyError::UpstreamResponse(reason) => {
+            ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
+        }
+        other => other,
+    })?;
+    let serialized = translated.to_string();
+    if serialized.len() > max_body_bytes {
+        return Err(ProxyError::UpstreamResponse(format!(
+            "the translated body has more than {max_body_bytes} bytes"
+        )));
+    }
+    let clean = secrets.filter().clean(serialized.as_bytes());
+    if clean.len() > max_body_bytes {
+        return Err(ProxyError::UpstreamResponse(format!(
+            "the translated body has more than {max_body_bytes} bytes"
+        )));
+    }
     Ok(clean.into())
 }
 
@@ -1041,5 +1112,97 @@ mod tests {
         };
         let answer = tokio::time::timeout(Duration::from_secs(10), next).await;
         assert!(answer.is_ok());
+    }
+
+    #[tokio::test]
+    async fn check_request_enforces_allowed_and_retired_models_on_hosted_tools() {
+        let admission = Admission::new(&LimitsConfig::default());
+        let allowed = ["claude-sonnet-4-6".to_string(), "gpt-5.2".to_string()];
+        let permit = admission
+            .admit(Caller {
+                app: "app",
+                allowed_models: &allowed,
+            })
+            .await
+            .unwrap();
+        let make_req = |path: &str, body: &str| ProxyRequest {
+            method: Method::POST,
+            path: path.to_string(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::from(body.to_string()),
+            source_dialect: None,
+            preferred_providers: Vec::new(),
+            translate_opt_in: false,
+        };
+
+        // /v1/messages hosted advisor tool with disallowed model
+        let err = check_request(
+            &permit,
+            &make_req(
+                "/v1/messages",
+                r#"{"model":"claude-sonnet-4-6","tools":[{"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-6"}]}"#,
+            ),
+        )
+        .err()
+        .expect("expected disallowed model error");
+        assert!(matches!(err, ProxyError::ModelNotAllowed { .. }), "{err}");
+
+        // /v1/messages hosted advisor tool with retired model
+        let err = check_request(
+            &permit,
+            &make_req(
+                "/v1/messages",
+                r#"{"model":"claude-sonnet-4-6","tools":[{"type":"advisor_20260301","name":"advisor","model":"kimi-k2"}]}"#,
+            ),
+        )
+        .err()
+        .expect("expected retired model error");
+        assert!(matches!(err, ProxyError::Guard(_)), "{err}");
+
+        // /v1/responses hosted image tool with disallowed model
+        let err = check_request(
+            &permit,
+            &make_req(
+                "/v1/responses",
+                r#"{"model":"gpt-5.2","tools":[{"type":"image_generation","model":"gpt-image-1"}]}"#,
+            ),
+        )
+        .err()
+        .expect("expected disallowed model error");
+        assert!(matches!(err, ProxyError::ModelNotAllowed { .. }), "{err}");
+
+        // /v1/responses hosted image tool with retired model
+        let err = check_request(
+            &permit,
+            &make_req(
+                "/v1/responses",
+                r#"{"model":"gpt-5.2","tools":[{"type":"image_generation","model":"kimi-k2"}]}"#,
+            ),
+        )
+        .err()
+        .expect("expected retired model error");
+        assert!(matches!(err, ProxyError::Guard(_)), "{err}");
+    }
+
+    #[test]
+    fn translate_response_body_enforces_max_body_bytes() {
+        let body = serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": { "role": "assistant", "content": "hello world" },
+                "finish_reason": "stop"
+            }]
+        })
+        .to_string()
+        .into_bytes();
+        let translation = Translation {
+            caller: ApiDialect::AnthropicMessages,
+            upstream: ApiDialect::OpenAiChat,
+        };
+        let err = translate_response_body(body, translation, Some("m"), &Secrets::default(), 32)
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
+        assert!(err.to_string().contains("32 bytes"), "{err}");
     }
 }

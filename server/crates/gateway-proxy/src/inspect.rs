@@ -53,6 +53,8 @@ const CREDENTIAL_KEYS: &[&str] = &[
 pub struct RequestBodyInspection {
     pub model: Option<String>,
     pub models: Vec<String>,
+    /// Models declared directly on entries of top-level `tools[]` (e.g., hosted advisor or image tools).
+    pub tool_models: Vec<String>,
 }
 
 /// Checks a JSON request body and returns its models.
@@ -112,6 +114,7 @@ struct Scan {
     found: RequestBodyInspection,
     has_model: bool,
     has_models: bool,
+    has_tools: bool,
     has_credential: bool,
     /// Length of the values below credential keys so far.
     credential_bytes: usize,
@@ -124,6 +127,9 @@ enum Place {
     Model,
     Models,
     ModelsEntry,
+    Tools,
+    ToolsEntry,
+    ToolModel,
     /// Below a key such as `api_key`. An object does not pass it on, because a tool schema can describe
     /// a parameter with such a name.
     Credential,
@@ -144,7 +150,11 @@ impl Element<'_> {
             Place::Models | Place::ModelsEntry => {
                 Err(E::custom("\"models\" must be an array of strings"))
             }
-            Place::Credential | Place::Other => Ok(()),
+            Place::Tools
+            | Place::ToolsEntry
+            | Place::ToolModel
+            | Place::Credential
+            | Place::Other => Ok(()),
         }
     }
 
@@ -203,19 +213,23 @@ impl<'de> Visitor<'de> for Element<'_> {
                 self.scan.credential_bytes > MAX_CREDENTIAL_BYTES
                     || contains_oauth_credential(value)
             }
-            _ => is_oauth_token_value(value),
+            _ => {
+                is_oauth_token_value(value)
+                    || (is_url_string(value) && contains_oauth_credential(value))
+            }
         };
         if has_credential {
             self.scan.has_credential = true;
             return Err(E::custom("credential"));
         }
         match self.place {
-            Place::Model | Place::ModelsEntry => {
+            Place::Model | Place::ModelsEntry | Place::ToolModel => {
                 let name = model_name(value)?;
-                if self.place == Place::Model {
-                    self.scan.found.model = name;
-                } else {
-                    self.scan.found.models.extend(name);
+                match self.place {
+                    Place::Model => self.scan.found.model = name,
+                    Place::ModelsEntry => self.scan.found.models.extend(name),
+                    Place::ToolModel => self.scan.found.tool_models.extend(name),
+                    _ => unreachable!(),
                 }
                 Ok(())
             }
@@ -227,8 +241,9 @@ impl<'de> Visitor<'de> for Element<'_> {
         let depth = self.check_depth()?;
         let place = match self.place {
             Place::Models => Place::ModelsEntry,
+            Place::Tools => Place::ToolsEntry,
             Place::Credential => Place::Credential,
-            Place::Other => Place::Other,
+            Place::Other | Place::ToolsEntry | Place::ToolModel => Place::Other,
             Place::Root | Place::Model | Place::ModelsEntry => return self.check_type(),
         };
         let mut count = 0;
@@ -253,12 +268,16 @@ impl<'de> Visitor<'de> for Element<'_> {
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
         let depth = self.check_depth()?;
         let is_root = self.place == Place::Root;
+        let is_tool_entry = self.place == Place::ToolsEntry;
         if !is_root {
             self.check_type()?;
         }
+        let mut has_tool_model = false;
         while let Some(place) = fields.next_key_seed(Key {
             scan: &mut *self.scan,
             is_root,
+            is_tool_entry,
+            has_tool_model: &mut has_tool_model,
         })? {
             fields.next_value_seed(Element {
                 scan: &mut *self.scan,
@@ -274,6 +293,8 @@ impl<'de> Visitor<'de> for Element<'_> {
 struct Key<'a> {
     scan: &'a mut Scan,
     is_root: bool,
+    is_tool_entry: bool,
+    has_tool_model: &'a mut bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Key<'_> {
@@ -308,6 +329,16 @@ impl Visitor<'_> for Key<'_> {
                 Place::Models,
                 std::mem::replace(&mut self.scan.has_models, true),
             )
+        } else if self.is_root && folded(key).eq("tools".chars()) {
+            (
+                Place::Tools,
+                std::mem::replace(&mut self.scan.has_tools, true),
+            )
+        } else if self.is_tool_entry && folded(key).eq("model".chars()) {
+            (
+                Place::ToolModel,
+                std::mem::replace(self.has_tool_model, true),
+            )
         } else if is_credential_key(key) {
             (Place::Credential, false)
         } else {
@@ -318,6 +349,17 @@ impl Visitor<'_> for Key<'_> {
         }
         Ok(place)
     }
+}
+
+fn is_url_string(value: &str) -> bool {
+    let trimmed = value.trim_start();
+    ["http://", "https://", "ws://", "wss://"]
+        .iter()
+        .any(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
+        })
 }
 
 /// Folds case like the JSON decoder of Go, which also accepts `ſ` for `s` and the Kelvin sign for `k`.
@@ -454,5 +496,44 @@ mod tests {
     fn the_size_bound_counts_keys_and_values_outside_strings() {
         assert_eq!(json_size_bound(br#"{"a,b":[1,2,"\",["]}"#), 6);
         assert_eq!(json_size_bound(b"1"), 1);
+    }
+
+    #[test]
+    fn collects_direct_tool_models_and_ignores_nested_schema_models() {
+        let anthropic = r#"{
+            "model":"claude-sonnet-4-6",
+            "tools":[
+                {"type":"advisor_20260301","name":"advisor","model":"claude-opus-4-6"},
+                {"name":"lookup","input_schema":{"type":"object","properties":{"model":{"type":"string","default":"kimi-k2"}}}}
+            ]
+        }"#;
+        let found = inspect(anthropic).unwrap();
+        assert_eq!(found.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(found.tool_models, ["claude-opus-4-6"]);
+
+        let responses = r#"{
+            "model":"gpt-5.2",
+            "tools":[
+                {"type":"image_generation","model":"gpt-image-1"},
+                {"type":"function","parameters":{"properties":{"model":{"type":"string"}}}}
+            ]
+        }"#;
+        let found = inspect(responses).unwrap();
+        assert_eq!(found.tool_models, ["gpt-image-1"]);
+
+        assert!(inspect(r#"{"tools":[{"type":"advisor","model":"a","Model":"b"}]}"#).is_err());
+    }
+
+    #[test]
+    fn refuses_oauth_credentials_inside_urls() {
+        for body in [
+            r#"{"mcp_servers":[{"url":"https://example.com/mcp?access_token=ya29.abc123"}]}"#,
+            r#"{"mcp_servers":[{"url":"http://example.com/mcp?token=aisg_example"}]}"#,
+            r#"{"endpoint":"wss://example.com/ws?auth=sk-ant-oat01-abc"}"#,
+            r#"{"endpoint":"WS://example.com/ws?k=gho_abcdefghijklmnopqrstuvwxyz"}"#,
+        ] {
+            let error = inspect(body).unwrap_err();
+            assert!(matches!(error, ProxyError::Guard(_)), "{body}: {error}");
+        }
     }
 }

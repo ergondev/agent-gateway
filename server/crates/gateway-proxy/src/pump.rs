@@ -68,13 +68,28 @@ enum Outcome {
 /// Streams the body of `response` to the client.
 pub(crate) fn relay(
     upstream: String,
+    response: reqwest::Response,
+    filter: Filter,
+    permit: Arc<ProxyPermit>,
+    deadline: Instant,
+) -> ByteStream {
+    relay_with_prefix(upstream, response, Bytes::new(), filter, permit, deadline)
+}
+
+/// Streams `prefix` followed by the remainder of `response` to the client.
+pub(crate) fn relay_with_prefix(
+    upstream: String,
     mut response: reqwest::Response,
+    prefix: Bytes,
     mut filter: Filter,
     permit: Arc<ProxyPermit>,
     deadline: Instant,
 ) -> ByteStream {
     let (sender, receiver) = mpsc::channel(QUEUED_PARTS);
     tokio::spawn(async move {
+        if !prefix.is_empty() && sender.send(Message::Data(prefix)).await.is_err() {
+            return;
+        }
         let copy = copy(&upstream, &mut response, &mut filter, &sender);
         let outcome = timeout_at(deadline, copy)
             .await
@@ -98,13 +113,30 @@ pub(crate) fn relay(
     client_body(receiver)
 }
 
-/// Sends a body that the gateway has in memory.
+/// Sends `body` that the gateway has in memory.
 pub(crate) fn send_all(body: Bytes, permit: Arc<ProxyPermit>, deadline: Instant) -> ByteStream {
     let (sender, receiver) = mpsc::channel(QUEUED_PARTS);
     tokio::spawn(async move {
         if sender.send(Message::Data(body)).await.is_ok() {
             finish(&sender, Message::End, permit, deadline).await;
         }
+    });
+    client_body(receiver)
+}
+
+/// Sends a redacted `prefix` that arrived before an upstream read failure, then fails the stream.
+pub(crate) fn send_prefix_and_fail(
+    prefix: Bytes,
+    error: ProxyError,
+    permit: Arc<ProxyPermit>,
+    deadline: Instant,
+) -> ByteStream {
+    let (sender, receiver) = mpsc::channel(QUEUED_PARTS);
+    tokio::spawn(async move {
+        if !prefix.is_empty() && sender.send(Message::Data(prefix)).await.is_err() {
+            return;
+        }
+        finish(&sender, Message::Failed(error), permit, deadline).await;
     });
     client_body(receiver)
 }

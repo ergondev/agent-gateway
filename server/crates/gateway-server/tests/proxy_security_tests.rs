@@ -761,10 +761,10 @@ async fn a_status_that_can_follow_a_paid_answer_does_not_repeat_the_request() {
         (500, true),
         (502, true),
         (503, true),
-        (504, true),
         (525, true),
         (529, true),
         // The proxy in front of the first upstream stopped waiting. The upstream can still work.
+        (504, false),
         (524, false),
         (520, false),
         (501, false),
@@ -993,4 +993,26 @@ async fn a_translated_failure_stays_a_failure_and_a_tool_call_stays_a_tool_call(
         call["content"][0],
         json!({ "type": "tool_use", "id": "t1", "name": "weather", "input": { "city": "Hanoi" } })
     );
+}
+
+#[tokio::test]
+async fn http_200_json_error_body_redacts_short_secret_and_internal_ip() {
+    let mock = Mock::start(|_| {
+        axum::Json(json!({
+            "error": { "message": "failed with short-1 at http://10.1.2.3:8000/v1" }
+        }))
+        .into_response()
+    })
+    .await;
+    let mut upstream = mock.upstream("u", ProviderKind::OpenAi);
+    upstream
+        .headers
+        .insert("x-tenant-key".to_string(), "Bearer short-1".to_string());
+    let gateway = Gateway::start(config(vec![upstream])).await;
+    let response = gateway.send(CHAT, &[], r#"{"model":"m"}"#).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = text(response).await;
+    assert!(!body.contains("short-1"), "{body}");
+    assert!(!body.contains("10.1.2.3"), "{body}");
+    assert!(body.contains("[REDACTED]"), "{body}");
 }
