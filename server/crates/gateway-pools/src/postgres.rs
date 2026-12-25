@@ -28,6 +28,9 @@ use crate::store::{
 };
 use crate::transaction::{Connections, Params, PostgresLimits, Purpose, Tx};
 
+/// Most bindings that one statement deletes. More would hold their locks for too long.
+const DELETE_BATCH: i64 = 1000;
+
 /// Most cooldowns that one failure reads, to find those that nothing depends on any more. Every
 /// failure adds at most one, so the table shrinks all the same.
 const FORGIVEN_BATCH: i64 = 100;
@@ -130,6 +133,34 @@ impl PostgresPoolStore {
 
     async fn transaction(&self, purpose: Purpose) -> Result<Tx, StoreError> {
         self.db.begin(purpose).await.map_err(|e| e.during("begin"))
+    }
+
+    /// Deletes bindings in small steps, so that no request waits long for one of them.
+    async fn delete_bindings(
+        &self,
+        condition: &str,
+        param: &(dyn tokio_postgres::types::ToSql + Sync),
+    ) -> Result<u64, StoreError> {
+        // `MATERIALIZED`: a plain subquery can run more than once, and would then delete more. All
+        // replicas delete from time to time, and must not wait for each other.
+        let sql = format!(
+            "WITH batch AS MATERIALIZED ( \
+                 SELECT session_key FROM session_affinity WHERE {condition} \
+                 LIMIT {DELETE_BATCH} FOR UPDATE SKIP LOCKED) \
+             DELETE FROM session_affinity s USING batch WHERE s.session_key = batch.session_key \
+             RETURNING 1"
+        );
+        let mut deleted = 0;
+        loop {
+            let rows = self
+                .one(Purpose::Write, "delete bindings", &sql, &[param])
+                .await?
+                .len();
+            deleted += rows as u64;
+            if (rows as i64) < DELETE_BATCH {
+                return Ok(deleted);
+            }
+        }
     }
 
     /// Reads logins in the order of their account ids. In `condition`, `$1` is the last id of the page
@@ -253,6 +284,8 @@ impl PoolStore for PostgresPoolStore {
     }
 
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
+        // The account takes its bindings with it, but many of them would take too long at once.
+        self.delete_bindings("account_id = $1", &account_id).await?;
         let sql = "DELETE FROM accounts WHERE id = $1 RETURNING 1";
         let deleted = self
             .one(Purpose::Write, "delete_account", sql, &[&account_id])
@@ -654,13 +687,7 @@ impl AffinityStore for PostgresPoolStore {
     }
 
     async fn purge(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
-        // All replicas purge from time to time. They must not wait for each other.
-        let sql = "DELETE FROM session_affinity WHERE session_key IN ( \
-                       SELECT session_key FROM session_affinity WHERE expires_at <= $1 \
-                       FOR UPDATE SKIP LOCKED) \
-                   RETURNING 1";
-        let deleted = self.one(Purpose::Write, "purge", sql, &[&now]).await?;
-        Ok(deleted.len() as u64)
+        self.delete_bindings("expires_at <= $1", &now).await
     }
 }
 

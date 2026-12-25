@@ -1712,6 +1712,37 @@ async fn an_account_that_cannot_be_read_is_named() {
     }
 }
 
+/// One statement that deletes everything would hold its locks for a long time.
+#[tokio::test]
+async fn bindings_are_deleted_in_small_steps() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    db.sql(
+        "CREATE TABLE steps (size BIGINT); \
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO steps SELECT count(*) FROM gone; RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER note AFTER DELETE ON session_affinity REFERENCING OLD TABLE AS gone \
+             FOR EACH STATEMENT EXECUTE FUNCTION note(); \
+         INSERT INTO session_affinity \
+             SELECT 'a' || n, 'a', to_timestamp(0) FROM generate_series(1, 2500) n; \
+         INSERT INTO session_affinity \
+             SELECT 'b' || n, 'b', 'infinity' FROM generate_series(1, 2500) n",
+    )
+    .await;
+    let steps = "SELECT string_agg(size::text, ' ' ORDER BY size) FROM steps WHERE size > 0";
+    assert_eq!(store.purge(at(0)).await.expect("purge"), 2500);
+    assert_eq!(db.value::<String>(steps).await, "500 1000 1000");
+    db.sql("DELETE FROM steps").await;
+    assert!(store.delete_account("b").await.expect("delete"));
+    assert_eq!(db.value::<String>(steps).await, "500 1000 1000");
+    let left = "SELECT count(*) FROM session_affinity";
+    assert_eq!(db.value::<i64>(left).await, 0);
+}
+
 /// The server does not see that a caller has left. The next one must not wait behind its statement.
 #[tokio::test]
 async fn a_caller_that_leaves_frees_its_connection() {
