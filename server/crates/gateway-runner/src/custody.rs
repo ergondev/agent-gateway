@@ -70,6 +70,15 @@ pub struct Custody {
     config: CustodyConfig,
 }
 
+/// Outcome of moving stored logins to the active master key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RewrapReport {
+    /// Rows that moved to the active master key.
+    pub changed: usize,
+    /// Rows that could not be opened or rewrapped and remain on their previous key.
+    pub failed: usize,
+}
+
 impl Custody {
     pub fn new(
         store: Arc<dyn ClassBStore>,
@@ -215,22 +224,45 @@ impl Custody {
         self.bounded(self.store.cool_down(order)).await
     }
 
-    /// Moves every stored login to the active master key. Returns how many rows changed.
+    /// Moves every stored login that can be opened to the active master key. Rows that fail to
+    /// open are logged (without secret material) and skipped so rotation still updates all healthy
+    /// rows. Returns how many rows changed.
     ///
     /// Every replica must hold the new key before this runs, or it cannot open the changed rows.
     pub async fn rewrap(&self) -> Result<usize, ClassBError> {
+        Ok(self.rewrap_report().await?.changed)
+    }
+
+    /// Moves every stored login that can be opened to the active master key and reports both how
+    /// many rows changed and how many failed to rewrap.
+    ///
+    /// Every replica must hold the new key before this runs, or it cannot open the changed rows.
+    pub async fn rewrap_report(&self) -> Result<RewrapReport, ClassBError> {
         let mut changed = 0;
+        let mut failed = 0;
         let old_rows = self.store.logins_on_other_keys(self.keys.active_key_id());
         for old in self.bounded(old_rows).await? {
-            let Some(new) = self.keys.rewrap(old.engine, &old.account_id, &old.sealed)? else {
-                continue;
+            let new = match self.keys.rewrap(old.engine, &old.account_id, &old.sealed) {
+                Ok(Some(new)) => new,
+                Ok(None) => continue,
+                Err(err) => {
+                    failed += 1;
+                    tracing::error!(
+                        engine = %old.engine,
+                        account_id = %old.account_id,
+                        key_id = %old.sealed.key_id,
+                        error = %err,
+                        "cannot rewrap stored Class B login; leaving row on its previous key"
+                    );
+                    continue;
+                }
             };
             let replaced = self.store.replace_key_wrap(&old, &new);
             if self.bounded(replaced).await? {
                 changed += 1;
             }
         }
-        Ok(changed)
+        Ok(RewrapReport { changed, failed })
     }
 
     pub(crate) async fn start_session(&self, session: &NewSession) -> Result<(), ClassBError> {

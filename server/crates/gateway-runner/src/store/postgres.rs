@@ -213,6 +213,11 @@ async fn issue_on(
 ) -> Result<(Lease, SealedLogin), ClassBError> {
     let tx = client.transaction().await.map_err(pg_error)?;
     let engine = request.engine.as_str();
+    let lock = if request.account_id.is_some() {
+        "FOR UPDATE"
+    } else {
+        "FOR UPDATE SKIP LOCKED"
+    };
     let row = tx
         .query_opt(
             &format!(
@@ -221,7 +226,7 @@ async fn issue_on(
                    AND (leased_until IS NULL OR leased_until <= clock_timestamp()) \
                    AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp()) \
                  ORDER BY last_leased_at NULLS FIRST, account_id \
-                 LIMIT 1 FOR UPDATE SKIP LOCKED"
+                 LIMIT 1 {lock}"
             ),
             &[&engine, &request.account_id],
         )

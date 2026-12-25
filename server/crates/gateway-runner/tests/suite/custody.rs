@@ -725,3 +725,39 @@ fn the_migration_is_idempotent_and_stores_no_plaintext_column() {
         }
     }
 }
+
+#[tokio::test]
+async fn probe_rewrap_goes_past_a_row_that_it_cannot_open() {
+    let old = Vault::with_keys(keyring(&["a0"]));
+    old.enrol(Engine::Agy, "a@example.com", "vendor-access-token-0001")
+        .await;
+    let store = old.store.clone();
+    let config = CustodyConfig::default();
+    let on_k1 = Custody::new(store.clone(), keyring(&["k1"]), config).expect("valid");
+    on_k1
+        .enrol(
+            "b@example.com",
+            &login(Engine::Codex, "vendor-access-token-0001"),
+            false,
+        )
+        .await
+        .expect("stored");
+    let on_k2 = Custody::new(store.clone(), keyring(&["k2", "k1"]), config).expect("valid");
+    let report = on_k2.rewrap_report().await.expect("rewrap finishes");
+    assert_eq!(report.changed, 1);
+    assert_eq!(report.failed, 1);
+    let left: Vec<_> = gateway_runner::ClassBStore::logins_on_other_keys(&*store, "k2")
+        .await
+        .expect("rows")
+        .into_iter()
+        .map(|row| (row.engine, row.account_id))
+        .collect();
+    assert!(
+        !left.contains(&(Engine::Codex, "b@example.com".to_string())),
+        "a good row stays on the old key"
+    );
+    assert!(
+        left.contains(&(Engine::Agy, "a@example.com".to_string())),
+        "the unreadable row stays on its previous key"
+    );
+}

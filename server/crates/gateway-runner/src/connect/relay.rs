@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::io::{split, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{sleep, timeout};
 
-use super::client_hello::{inspect, Hello};
+use super::client_hello::{Hello, HelloInspector};
 use super::meter::OpenTunnel;
 use super::policy::{normal_host, Allowed, TargetKind};
 use super::TimeLimits;
@@ -71,11 +71,12 @@ async fn read_hello(
     host: &str,
 ) -> Result<Vec<u8>, TunnelError> {
     let mut seen = Vec::with_capacity(BUFFER_BYTES);
+    let mut inspector = HelloInspector::default();
     loop {
         if client.read_buf(&mut seen).await? == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
-        match inspect(&seen) {
+        match inspector.inspect(&seen) {
             Hello::Partial => {}
             Hello::ServerName(name) if normal_host(&name).as_deref() == Some(host) => {
                 return Ok(seen);

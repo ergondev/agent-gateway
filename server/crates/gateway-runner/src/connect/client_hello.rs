@@ -18,6 +18,52 @@ pub(super) enum Hello {
     Refused(&'static str),
 }
 
+/// Incremental wrapper around [`inspect`] that only re-parses when another complete TLS record
+/// has arrived, avoiding quadratic work when a client trickles bytes.
+#[derive(Debug, Default)]
+pub(super) struct HelloInspector {
+    /// Byte offset of the start of the next incomplete TLS record.
+    record_offset: usize,
+}
+
+impl HelloInspector {
+    pub(super) fn inspect(&mut self, bytes: &[u8]) -> Hello {
+        if bytes.is_empty() {
+            return Hello::Partial;
+        }
+        if bytes.len() >= MAX_HELLO_BYTES {
+            return inspect(bytes);
+        }
+        let mut advanced = false;
+        while self.record_offset < bytes.len() {
+            let rest = &bytes[self.record_offset..];
+            if rest[0] != HANDSHAKE_RECORD {
+                return Hello::Refused("the tunnel does not start with TLS");
+            }
+            if rest.len() < 5 {
+                break;
+            }
+            let record_len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+            if record_len == 0 {
+                return Hello::Refused("empty TLS record");
+            }
+            let Some(end) = self.record_offset.checked_add(5 + record_len) else {
+                return Hello::Refused("ClientHello is too large");
+            };
+            if bytes.len() < end {
+                break;
+            }
+            self.record_offset = end;
+            advanced = true;
+        }
+        if advanced {
+            inspect(bytes)
+        } else {
+            Hello::Partial
+        }
+    }
+}
+
 pub(super) fn inspect(bytes: &[u8]) -> Hello {
     match handshake_message(bytes) {
         Ok(Some(message)) => match server_name(&message) {
@@ -198,5 +244,51 @@ mod tests {
         let extensions_len_at = 5 + 4 + 2 + 32 + 1 + 4 + 2;
         hello[extensions_len_at] = 0xff;
         assert_eq!(inspect(&hello), Hello::Refused("malformed ClientHello"));
+    }
+
+    #[test]
+    fn incremental_inspector_handles_one_byte_trickle_without_reparsing() {
+        let hello = sample_hello(Some(HOST), false, 64);
+        let mut inspector = HelloInspector::default();
+        for end in 1..hello.len() {
+            assert_eq!(
+                inspector.inspect(&hello[..end]),
+                Hello::Partial,
+                "prefix {end}"
+            );
+        }
+        assert_eq!(
+            inspector.inspect(&hello),
+            Hello::ServerName(HOST.to_string())
+        );
+
+        let mut http = HelloInspector::default();
+        assert_eq!(
+            http.inspect(b"G"),
+            Hello::Refused("the tunnel does not start with TLS")
+        );
+
+        let mut empty = HelloInspector::default();
+        assert_eq!(
+            empty.inspect(&[HANDSHAKE_RECORD, 3, 1, 0, 0]),
+            Hello::Refused("empty TLS record")
+        );
+
+        // Large ClientHello fed one byte at a time stays linear and completes quickly.
+        let mut big_hello = Vec::with_capacity(MAX_HELLO_BYTES);
+        let chunk = [0xaa; 1024];
+        while big_hello.len() + 5 + chunk.len() < MAX_HELLO_BYTES {
+            big_hello.extend_from_slice(&[HANDSHAKE_RECORD, 3, 1, 4, 0]);
+            big_hello.extend_from_slice(&chunk);
+        }
+        let start = std::time::Instant::now();
+        let mut big_inspector = HelloInspector::default();
+        for end in 1..=big_hello.len() {
+            let result = big_inspector.inspect(&big_hello[..end]);
+            if matches!(result, Hello::Refused(_)) {
+                break;
+            }
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
     }
 }
