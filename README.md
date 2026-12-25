@@ -8,6 +8,34 @@ Unified LLM and agent API gateway under **Agent Foundry**.
 
 `agent-gateway` provides a single routing and authentication entry point for agent workloads, isolating upstream provider credentials from downstream runtime environments.
 
+## Configuration and Operations
+
+### `[limits]`
+
+Configure request size, concurrency, and timeout bounds under `[limits]` in the gateway config file:
+
+```toml
+[limits]
+max_body_bytes = 16777216             # Maximum request body and translated response size (bytes)
+max_concurrent_requests = 256         # Global in-flight limit (held until response stream ends)
+max_concurrent_requests_per_app = 128 # Per-app in-flight limit
+queue_timeout_secs = 5                # Wait time for a free slot before returning 503
+header_read_timeout_secs = 120        # Request head / keep-alive idle timeout
+body_read_timeout_secs = 60           # Request body read timeout
+response_write_timeout_secs = 60      # Client stall timeout before closing the connection
+upstream_connect_timeout_secs = 10    # Upstream connect timeout
+upstream_read_timeout_secs = 60       # Upstream idle timeout between chunks
+upstream_total_timeout_secs = 3600    # End-to-end upstream timeout including streaming
+```
+
+### `allow_upstream_pinning`
+
+`allow_upstream_pinning` defaults to `false`. When set to `true`, callers may select a specific enabled upstream by name using the `x-gateway-upstream` request header.
+
+### Daily cap enforcement (fail-closed)
+
+Daily token and USD spend caps (`daily_token_cap`, `daily_usd_micros_cap`) are not yet metered on Track A direct HTTP routes. Any app configured with a non-null daily cap fails closed with HTTP `403` (`daily_cap_not_supported`) so caps cannot be bypassed silently.
+
 ## License
 
 MIT - Copyright (c) 2026 Ergon. See [LICENSE](./LICENSE).
