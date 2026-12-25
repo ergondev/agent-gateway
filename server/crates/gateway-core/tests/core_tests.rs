@@ -288,7 +288,7 @@ fn oauth_track_guard_blocks_paid_api_keys() {
     let bad_keys = [
         "sk-proj-1234567890abcdef",
         "sk-ant-api03-1234567890abcdef",
-        "AIzaSyDummyKeyForTesting123",
+        "AIzaSyDummyKeyForTesting123456789012345",
         "xai-1234567890abcdef",
         basic_sk.as_str(),
         percent_xai,
@@ -495,6 +495,100 @@ fn an_opaque_oauth_token_can_start_like_a_dash_key() {
         &format!("sk-my-team-aB3{openai_mark}aB3"),
     ] {
         assert!(on_oauth_track(key).is_err(), "{key}");
+    }
+}
+
+#[test]
+fn ordinary_identifiers_starting_like_vendor_keys_are_allowed() {
+    let on_oauth_track = |value: &str| {
+        assert_oauth_track_allowed(&OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(value.to_string()),
+            ..Default::default()
+        })
+    };
+
+    for allowed in [
+        "aizawa@example.com",
+        "Aizawa@example.com",
+        "akiane@example.com",
+        "AKIAne@example.com",
+        "xai-ops@example.com",
+        "xai-ops-team@example.com",
+        "xai-engineering@example.com",
+        "xai-service-account@example.com",
+        "xai-infrastructureteam@example.com",
+        "sk-team@example.com",
+        "AIzaShortKey",
+        "AKIA1234567890",
+        "AKIAiosfodnn7example",
+        "xai-short123",
+        "xai-",
+    ] {
+        assert!(!looks_like_paid_api_key(Some(allowed)), "{allowed}");
+        assert!(on_oauth_track(allowed).is_ok(), "{allowed}");
+    }
+
+    let google_key = "AIzaSyDummyKeyForTesting123456789012345";
+    let aws_key = "AKIAIOSFODNN7EXAMPLE";
+    let xai_key_digits = "xai-1234567890abcdef";
+    let xai_key_long = "xai-AbCdEfGhIjKlMnOpQrStUvWxYzAbCdEf";
+    let xai_key_realistic = format!("xai-{}", "aB3dE6fG9hI2jK5l".repeat(5));
+    let xai_pct = "xai%2Dsecretkey123456";
+
+    let mut blocked_values = vec![
+        google_key.to_string(),
+        format!("Bearer {google_key}"),
+        format!(r#"{{"token":"{google_key}"}}"#),
+        format!("AIzaSy{}1234567890_-abcde", "A".repeat(16)),
+        aws_key.to_string(),
+        format!("Bearer {aws_key}"),
+        format!(r#"{{"id":"{aws_key}"}}"#),
+        xai_key_digits.to_string(),
+        format!("Bearer {xai_key_digits}"),
+        xai_key_long.to_string(),
+        xai_key_realistic.clone(),
+        format!(r#"{{"key":"{xai_key_realistic}"}}"#),
+        xai_pct.to_string(),
+    ];
+    for val in blocked_values.drain(..) {
+        assert!(on_oauth_track(&val).is_err(), "expected blocked: {val}");
+    }
+
+    // URL query / path / fragment contexts must remain blocked.
+    for url in [
+        format!("https://example.com/v1?token={google_key}"),
+        format!("https://example.com/{aws_key}/call"),
+        format!("https://example.com/v1#{xai_key_digits}"),
+        format!("https://example.com/v1?p={xai_pct}"),
+    ] {
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            base_url: Some(url.clone()),
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_err(),
+            "expected URL blocked: {url}"
+        );
+    }
+
+    // HTTP header context must remain blocked.
+    for key in [google_key, aws_key, xai_key_digits, xai_pct] {
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_string(), format!("Bearer {key}"));
+        let input = OAuthGuardInput {
+            provider: "openai".to_string(),
+            credential_type: Some("oauth".to_string()),
+            headers,
+            ..Default::default()
+        };
+        assert!(
+            assert_oauth_track_allowed(&input).is_err(),
+            "expected header blocked: {key}"
+        );
     }
 }
 

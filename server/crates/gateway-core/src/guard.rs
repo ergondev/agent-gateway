@@ -37,9 +37,6 @@ pub const PAID_API_KEY_PREFIXES: &[&str] = &[
     "sk_live_",
     "sk_test_",
     "sk_car_",
-    "akia",
-    "aiza",
-    "xai-",
 ];
 
 pub const RETIRED_PROVIDERS: &[&str] = &["kimi", "moonshot"];
@@ -697,7 +694,12 @@ pub fn looks_like_paid_api_key(raw_value: Option<&str>) -> bool {
     if lower.starts_with("sk-ant-oat") || lower.starts_with("sk-ant-ort") {
         return false;
     }
-    if is_unnamed_sk_key(token) || is_hex_api_key(token) {
+    if is_unnamed_sk_key(token)
+        || is_hex_api_key(token)
+        || is_google_api_key(token)
+        || is_aws_access_key_id(token)
+        || is_xai_api_key(token)
+    {
         return true;
     }
     PAID_API_KEY_PREFIXES
@@ -730,6 +732,40 @@ fn is_unnamed_sk_key(token: &str) -> bool {
 fn is_hex_api_key(token: &str) -> bool {
     token.strip_prefix("sk_").is_some_and(|rest| {
         rest.len() >= 32 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// True for Google API keys: `AIza` followed by at least 35 base64url characters.
+///
+/// `aiza` alone matches ordinary names and e-mail addresses such as `aizawa@example.com`.
+fn is_google_api_key(token: &str) -> bool {
+    token.strip_prefix("AIza").is_some_and(|rest| {
+        rest.len() >= 35
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    })
+}
+
+/// True for AWS access key IDs: `AKIA` followed by 16 upper-case letters or digits.
+///
+/// `akia` alone matches ordinary names and e-mail addresses such as `akiane@example.com`.
+fn is_aws_access_key_id(token: &str) -> bool {
+    token.strip_prefix("AKIA").is_some_and(|rest| {
+        rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    })
+}
+
+/// True for xAI API keys: `xai-` followed by a long alphanumeric key suffix.
+///
+/// `xai-` alone matches ordinary identifiers and e-mail addresses such as `xai-ops@example.com`.
+fn is_xai_api_key(token: &str) -> bool {
+    token.strip_prefix("xai-").is_some_and(|rest| {
+        rest.bytes().all(|b| b.is_ascii_alphanumeric())
+            && ((rest.len() >= 12 && rest.bytes().any(|b| b.is_ascii_digit())) || rest.len() >= 32)
     })
 }
 
