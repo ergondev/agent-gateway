@@ -235,6 +235,21 @@ async fn a_caller_needs_a_token_with_the_proxy_scope() {
 }
 
 #[tokio::test]
+async fn a_gateway_that_is_about_to_stop_opens_no_tunnel() {
+    let gateway = Fixture::new().await;
+    // The load balancer still sends requests here.
+    gateway.drain.begin_readiness_drain();
+    let (_tunnel, answer) = gateway.connect(&gateway.model, &gateway.bearer()).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    gateway.drain.begin_inflight_drain();
+    let (_, answer) = gateway.connect(&gateway.model, &gateway.bearer()).await;
+    assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+    assert!(answer.contains("draining"), "{answer}");
+    assert_eq!(gateway.proxy.meter().refusals("draining"), 1);
+    assert_eq!(gateway.drain.inflight_count(), 1);
+}
+
+#[tokio::test]
 async fn other_requests_pass_to_the_router() {
     let gateway = Fixture::new().await;
     let (_, answer) = send(&gateway.gateway, "GET /ping", "").await;

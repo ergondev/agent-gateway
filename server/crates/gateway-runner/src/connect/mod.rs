@@ -30,7 +30,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use gateway_core::{parse_bearer_token, DrainController};
+use gateway_core::{parse_bearer_token, DrainController, DrainPhase};
 use gateway_store::AppTokenStore;
 use hyper_util::rt::TokioIo;
 use serde::Deserialize;
@@ -127,7 +127,18 @@ impl ConnectProxy {
     async fn serve(self, request: Request) -> Response {
         let token = proxy_token(request.headers());
         let authority = request.uri().authority().cloned();
-        let (app, target, upstream) = match self.admit(token, authority).await {
+        let admitted = match self.0.drain.phase() {
+            DrainPhase::Serving | DrainPhase::DrainingReadiness => {
+                self.admit(token, authority).await
+            }
+            // The gateway exits soon, which would cut a new tunnel.
+            DrainPhase::DrainingInflight | DrainPhase::Stopped => Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "draining",
+                "the gateway is shutting down",
+            )),
+        };
+        let (app, target, upstream) = match admitted {
             Ok(admitted) => admitted,
             Err(refusal) => {
                 self.meter().refuse(refusal.code);

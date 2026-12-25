@@ -20,7 +20,7 @@ pub enum RouteClass {
     Account,
 }
 
-/// The path hides its real target, for example with `..` or an encoded slash.
+/// The path hides its real target, for example with an encoded `..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error("the request path is not in a safe form")]
 pub struct UnsafePath;
@@ -170,29 +170,30 @@ impl RouteClass {
 }
 
 /// Splits a path into decoded, lower-case segments, and refuses paths with two readings.
+///
+/// An encoded slash splits too, because it can be part of an id, such as the ARN of a model.
 fn normal_segments(path: &str) -> Result<Vec<String>, UnsafePath> {
     let path = path.split(['?', '#']).next().unwrap_or_default();
+    let path = fully_decoded(path)?;
+    if path.contains('\\') || path.contains(char::is_control) {
+        return Err(UnsafePath);
+    }
     path.split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(normal_segment)
-        .filter(|segment| !matches!(segment, Ok(name) if name.is_empty()))
+        .map(|segment| segment.split(';').next().unwrap_or_default())
+        .filter(|name| !name.is_empty())
+        .map(|name| match name {
+            "." | ".." => Err(UnsafePath),
+            name => Ok(name.to_ascii_lowercase()),
+        })
         .collect()
 }
 
-fn normal_segment(raw: &str) -> Result<String, UnsafePath> {
-    let mut current = raw.to_string();
+fn fully_decoded(path: &str) -> Result<String, UnsafePath> {
+    let mut current = path.to_string();
     for _ in 0..MAX_DECODE_ROUNDS {
         let next = percent_decode(&current)?;
         if next == current {
-            let name = current.split(';').next().unwrap_or_default();
-            let hides_target = matches!(name, "." | "..")
-                || name.contains(['/', '\\'])
-                || name.contains(char::is_control);
-            return if hides_target {
-                Err(UnsafePath)
-            } else {
-                Ok(name.to_ascii_lowercase())
-            };
+            return Ok(current);
         }
         current = next;
     }
