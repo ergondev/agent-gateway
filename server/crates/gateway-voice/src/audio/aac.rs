@@ -347,28 +347,64 @@ fn walk_raw_data_block(sample: &[u8], sbinfo: SubbandInfo, max_channels: usize) 
                     if ext_type != EXT_FILL && ext_type != EXT_FILL_DATA {
                         return false;
                     }
-                    let Some(nibble) = bits.read_bits(4) else {
-                        return false;
-                    };
-                    let mut all_zero = nibble == 0;
-                    let mut all_fill_data = nibble == 0;
-                    let mut printable_ascii = nibble == 0;
-                    for _ in 1..count {
-                        let Some(byte) = bits.read_bits(8) else {
+                    let rem_bits = (count as usize) * 8 - 4;
+                    if ext_type == EXT_FILL_DATA {
+                        let Some(nibble) = bits.read_bits(4) else {
                             return false;
                         };
-                        let b = byte as u8;
-                        all_zero &= b == 0;
-                        all_fill_data &= b == 0xA5 || b == 0;
-                        printable_ascii &= b == 0 || (0x20..=0x7E).contains(&b);
-                    }
-                    let allowed = match ext_type {
-                        EXT_FILL_DATA => all_fill_data,
-                        EXT_FILL => all_zero || (count <= 32 && printable_ascii),
-                        _ => false,
-                    };
-                    if !allowed {
-                        return false;
+                        let mut all_fill_data = nibble == 0;
+                        for _ in 1..count {
+                            let Some(byte) = bits.read_bits(8) else {
+                                return false;
+                            };
+                            let b = byte as u8;
+                            all_fill_data &= b == 0xA5 || b == 0;
+                        }
+                        if !all_fill_data {
+                            return false;
+                        }
+                    } else {
+                        // EXT_FILL (0x0): allow all-zero padding of any length, or a short
+                        // (count <= 32) byte-aligned printable ASCII encoder tag (e.g. FFmpeg's
+                        // `Lavc63.24.100`) with zero alignment bits before and zero tail bits after.
+                        let pad_bits = (8 - (bits.bit_pos() % 8)) % 8;
+                        if pad_bits > rem_bits {
+                            let Some(rem) = bits.read_bits(rem_bits) else {
+                                return false;
+                            };
+                            if rem != 0 {
+                                return false;
+                            }
+                        } else {
+                            let Some(lead) = bits.read_bits(pad_bits) else {
+                                return false;
+                            };
+                            if lead != 0 {
+                                return false;
+                            }
+                            let aligned_bits = rem_bits - pad_bits;
+                            let full_bytes = aligned_bits / 8;
+                            let tail_bits = aligned_bits % 8;
+                            let mut all_zero = true;
+                            let mut printable_ascii = true;
+                            for _ in 0..full_bytes {
+                                let Some(byte) = bits.read_bits(8) else {
+                                    return false;
+                                };
+                                let b = byte as u8;
+                                all_zero &= b == 0;
+                                printable_ascii &= b == 0 || (0x20..=0x7E).contains(&b);
+                            }
+                            let Some(tail) = bits.read_bits(tail_bits) else {
+                                return false;
+                            };
+                            if tail != 0 {
+                                return false;
+                            }
+                            if !(all_zero || (count <= 32 && printable_ascii)) {
+                                return false;
+                            }
+                        }
                     }
                 }
             }
@@ -824,19 +860,36 @@ mod tests {
     }
 
     fn write_fil(w: &mut BitWriter, ext_type: u32, payload: &[u8]) {
-        // Total byte count includes the 4-bit ext_type + 4-bit high nibble + payload bytes.
-        // Here `payload` is the bytes after the first byte (which holds ext_type << 4 | 0).
-        let count = 1 + payload.len();
-        w.put(ID_FIL, 3);
-        if count < 15 {
-            w.put(count as u32, 4);
+        if ext_type == EXT_FILL {
+            // Byte-aligned EXT_FILL encoder tag (matches FFmpeg's `put_bitstream_info`).
+            let count = 2 + payload.len();
+            w.put(ID_FIL, 3);
+            if count < 15 {
+                w.put(count as u32, 4);
+            } else {
+                w.put(15, 4);
+                w.put((count - 14) as u32, 8);
+            }
+            w.put(ext_type, 4);
+            let rem_bits = count * 8 - 4;
+            let pad_bits = (8 - (w.bits.len() % 8)) % 8;
+            w.put(0, pad_bits);
+            w.put_bytes(payload);
+            let tail_bits = rem_bits - pad_bits - payload.len() * 8;
+            w.put(0, tail_bits);
         } else {
-            w.put(15, 4);
-            w.put((count - 14) as u32, 8);
+            let count = 1 + payload.len();
+            w.put(ID_FIL, 3);
+            if count < 15 {
+                w.put(count as u32, 4);
+            } else {
+                w.put(15, 4);
+                w.put((count - 14) as u32, 8);
+            }
+            w.put(ext_type, 4);
+            w.put(0, 4);
+            w.put_bytes(payload);
         }
-        w.put(ext_type, 4);
-        w.put(0, 4);
-        w.put_bytes(payload);
     }
 
     #[test]

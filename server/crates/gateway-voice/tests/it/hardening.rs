@@ -426,6 +426,15 @@ async fn honest_files_have_their_real_length() {
             "{estimate}"
         );
     }
+    // Default FFmpeg AAC/M4A output (without +bitexact, containing byte-aligned Lavc ID_FIL tags).
+    for file in [
+        &include_bytes!("../fixtures/tone_default.aac")[..],
+        include_bytes!("../fixtures/tone_default.m4a"),
+    ] {
+        let metered = metered(ProviderKind::OpenAi, file.to_vec(), "json").await;
+        let (estimate, _) = metered.expect("a default FFmpeg AAC/M4A file");
+        assert!((950..1250).contains(&estimate), "{estimate}");
+    }
 }
 
 #[tokio::test]

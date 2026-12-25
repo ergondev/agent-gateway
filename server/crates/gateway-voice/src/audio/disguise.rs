@@ -39,47 +39,50 @@ pub(super) fn in_frames(file: &[u8]) -> bool {
     anywhere(file, &OTHERS) || has_mpeg_ts(file) || has_mpeg_ps(file)
 }
 
-/// Returns `true` when `file` contains an MPEG-TS packet stream (`0x47` with valid 4-byte TS
-/// headers at a consistent 188, 192, or 204 byte offset modulo stride, even with gaps).
+/// Returns `true` when `file` contains an MPEG-TS packet stream (`0x47` with `AFC != 0`
+/// at a consistent 188, 192, or 204 byte offset modulo stride, even with gaps or TEI set).
 ///
-/// Requires at least 10 valid TS headers at the same phase AND at least two distinct 4-byte
-/// headers so periodic signals (e.g. sine tones) never trigger false positives.
+/// Uses sliding-window density per phase (>= 6 of 10 consecutive slots, or >= 8 of 20)
+/// plus header variation so long normal MP3/AAC files and periodic signals never false-positive.
 fn has_mpeg_ts(file: &[u8]) -> bool {
-    const MIN_TS_PACKETS: u16 = 10;
+    const WIN10_MASK: u32 = (1u32 << 10) - 1;
+    const WIN20_MASK: u32 = (1u32 << 20) - 1;
+    const MIN_IN_10: u32 = 6;
+    const MIN_IN_20: u32 = 8;
     if file.len() < 4 {
         return false;
     }
     let last = file.len() - 4;
     for stride in [188usize, 192, 204] {
-        if file.len() < stride * usize::from(MIN_TS_PACKETS - 1) + 4 {
+        if file.len() < stride * (MIN_IN_10 as usize - 1) + 4 {
             continue;
         }
-        let mut counts = [0u16; 204];
-        let mut first_hdr = [[0u8; 4]; 204];
-        let mut varied = [false; 204];
+        let mut window = [0u32; 204];
+        let mut diff_mask = [0u32; 204];
+        let mut last_hdr = [[0u8; 4]; 204];
         for i in 0..=last {
-            if file[i] != 0x47 {
-                continue;
-            }
-            // Validate TS packet header: TEI == 0, AFC != 0, and valid adaptation field length.
-            let b1 = file[i + 1];
-            let b3 = file[i + 3];
-            if (b1 & 0x80) != 0 || (b3 & 0x30) == 0 {
-                continue;
-            }
-            if (b3 & 0x20) != 0 && file.get(i + 4).is_none_or(|&len| len > 183) {
-                continue;
-            }
             let slot = i % stride;
-            let hdr = [file[i], b1, file[i + 2], b3];
-            if counts[slot] == 0 {
-                first_hdr[slot] = hdr;
-            } else if first_hdr[slot] != hdr {
-                varied[slot] = true;
-            }
-            counts[slot] = counts[slot].saturating_add(1);
-            if counts[slot] >= MIN_TS_PACKETS && varied[slot] {
-                return true;
+            // Ignore TEI (bit 7 of byte 1) because FFmpeg still probes and decodes TEI=1 packets.
+            let is_ts = file[i] == 0x47 && (file[i + 3] & 0x30) != 0;
+            if is_ts {
+                let hdr = [file[i], file[i + 1], file[i + 2], file[i + 3]];
+                let is_diff = last_hdr[slot] != [0; 4] && last_hdr[slot] != hdr;
+                last_hdr[slot] = hdr;
+                window[slot] = (window[slot] << 1) | 1;
+                diff_mask[slot] = (diff_mask[slot] << 1) | u32::from(is_diff);
+                let w10 = window[slot] & WIN10_MASK;
+                let w20 = window[slot] & WIN20_MASK;
+                if (w10.count_ones() >= MIN_IN_10 && (diff_mask[slot] & WIN10_MASK) != 0)
+                    || (w20.count_ones() >= MIN_IN_20 && (diff_mask[slot] & WIN20_MASK) != 0)
+                {
+                    return true;
+                }
+            } else {
+                window[slot] <<= 1;
+                diff_mask[slot] <<= 1;
+                if (window[slot] & WIN20_MASK) == 0 {
+                    last_hdr[slot] = [0; 4];
+                }
             }
         }
     }
@@ -282,19 +285,35 @@ mod tests {
     #[test]
     fn mpeg_ts_and_ps_in_frames_are_refused() {
         let adts = frame(&[0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC], 100);
-        // MPEG-TS packets at 188, 192, and 204 byte strides (with incrementing continuity counter).
-        for stride in [188usize, 192, 204] {
-            let mut ts_stream = Vec::new();
-            for cc in 0u8..12 {
-                let mut ts_pkt = vec![0x11u8; stride];
-                ts_pkt[0] = 0x47;
-                ts_pkt[1] = 0x01; // TEI=0
-                ts_pkt[2] = 0x00;
-                ts_pkt[3] = 0x10 | (cc & 0x0F); // AFC=01 (payload), varying CC
-                ts_stream.extend_from_slice(&ts_pkt);
+        // MPEG-TS packets at 188, 192, and 204 byte strides (both TEI=0 and TEI=1).
+        for tei_bit in [0x00u8, 0x80u8] {
+            for stride in [188usize, 192, 204] {
+                let mut ts_stream = Vec::new();
+                for cc in 0u8..12 {
+                    let mut ts_pkt = vec![0x11u8; stride];
+                    ts_pkt[0] = 0x47;
+                    ts_pkt[1] = tei_bit | 0x01;
+                    ts_pkt[2] = 0x00;
+                    ts_pkt[3] = 0x10 | (cc & 0x0F); // AFC=01 (payload), varying CC
+                    ts_stream.extend_from_slice(&ts_pkt);
+                }
+                assert!(in_frames(&[adts.repeat(5), ts_stream].concat()));
             }
-            assert!(in_frames(&[adts.repeat(5), ts_stream].concat()));
         }
+        // Long normal MP3 (~60 s of pseudo-random frames) must not trigger MPEG-TS false positive.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut long_mp3 = Vec::with_capacity(2_400 * 417);
+        for _ in 0..2_400 {
+            let mut f = vec![0xFFu8, 0xFB, 0x90, 0x00];
+            f.resize_with(417, || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            });
+            long_mp3.extend_from_slice(&f);
+        }
+        assert!(!has_mpeg_ts(&long_mp3));
         // MPEG-PS MPEG-2 pack headers (including 0x40 prefix) with PES audio headers.
         for prefix in [0x44u8, 0x40, 0x21] {
             let mut ps_pack = vec![
