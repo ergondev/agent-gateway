@@ -1,0 +1,370 @@
+{
+  "version": 1,
+  "recorded_from": "the source code of the legacy gateway on 25 December 2026, not live traffic",
+  "probes": [
+    { "step": "healthz_serving", "legacy": 200 },
+    { "step": "readyz_serving", "legacy": 200 },
+    { "step": "healthz_draining", "legacy": 200 },
+    { "step": "readyz_draining", "legacy": 503 }
+  ],
+  "guard": [
+    {
+      "name": "a paid API key",
+      "track": "direct_http",
+      "provider": "anthropic",
+      "credential_type": "api_key",
+      "api_key": "sk-ant-api03-parity",
+      "verdict": "allowed"
+    },
+    {
+      "name": "a local model without a key",
+      "track": "direct_http",
+      "provider": "local_llm",
+      "credential_type": "local",
+      "base_url": "http://127.0.0.1:8000/v1",
+      "verdict": "allowed"
+    },
+    {
+      "name": "the OAuth credential type",
+      "track": "direct_http",
+      "provider": "anthropic",
+      "credential_type": "oauth",
+      "verdict": "oauth_on_direct_http"
+    },
+    {
+      "name": "an OAuth access token in place of an API key",
+      "track": "direct_http",
+      "provider": "anthropic",
+      "credential_type": "api_key",
+      "api_key": "sk-ant-oat01-parity",
+      "verdict": "oauth_on_direct_http"
+    },
+    {
+      "name": "an OAuth access token in a header",
+      "track": "direct_http",
+      "provider": "gemini",
+      "credential_type": "api_key",
+      "headers": { "authorization": "Bearer ya29.parity" },
+      "verdict": "oauth_on_direct_http"
+    },
+    {
+      "name": "an OAuth access token in the URL",
+      "track": "direct_http",
+      "provider": "openai",
+      "credential_type": "api_key",
+      "base_url": "https://api.example.com/v1?access_token=parity",
+      "verdict": "oauth_on_direct_http"
+    },
+    {
+      "name": "a token of the legacy gateway",
+      "track": "direct_http",
+      "provider": "openai",
+      "credential_type": "api_key",
+      "api_key": "aisg_parity",
+      "verdict": "oauth_on_direct_http"
+    },
+    {
+      "name": "a retired provider",
+      "track": "direct_http",
+      "provider": "kimi",
+      "credential_type": "api_key",
+      "verdict": "retired_provider"
+    },
+    {
+      "name": "an official CLI login",
+      "track": "oauth_official_sdk_cli",
+      "provider": "anthropic",
+      "credential_type": "oauth",
+      "verdict": "allowed"
+    },
+    {
+      "name": "the API key credential type",
+      "track": "oauth_official_sdk_cli",
+      "provider": "anthropic",
+      "credential_type": "api_key",
+      "verdict": "paid_api_key_on_oauth"
+    },
+    {
+      "name": "a paid API key in place of a login",
+      "track": "oauth_official_sdk_cli",
+      "provider": "anthropic",
+      "credential_type": "oauth",
+      "api_key": "sk-ant-api03-parity",
+      "verdict": "paid_api_key_on_oauth"
+    },
+    {
+      "name": "an API key header",
+      "track": "oauth_official_sdk_cli",
+      "provider": "openai",
+      "credential_type": "oauth",
+      "headers": { "x-api-key": "parity" },
+      "verdict": "paid_api_key_on_oauth"
+    },
+    {
+      "name": "an API key in the URL",
+      "track": "oauth_official_sdk_cli",
+      "provider": "gemini",
+      "credential_type": "oauth",
+      "base_url": "https://api.example.com/v1?key=parity",
+      "verdict": "paid_api_key_on_oauth"
+    },
+    {
+      "name": "a retired provider",
+      "track": "oauth_official_sdk_cli",
+      "provider": "moonshot",
+      "credential_type": "oauth",
+      "verdict": "retired_provider"
+    }
+  ],
+  "routes": {
+    "registries": {
+      "claude": {
+        "version": 1,
+        "identities": [
+          { "name": "alpha", "label": "Alpha", "configDir": "/legacy/alpha", "aliases": ["a"] },
+          { "name": "beta", "label": "Beta", "configDir": "/legacy/beta" },
+          { "name": "gamma", "label": "Gamma", "configDir": "/legacy/gamma" },
+          { "name": "delta", "label": "Delta", "configDir": "/legacy/delta", "retired": true },
+          {
+            "name": "main",
+            "label": "Main",
+            "configDir": "/legacy/main",
+            "swapPool": { "accounts": ["alpha", "beta", "gamma", "delta"], "disallowed": ["gamma"] }
+          }
+        ]
+      },
+      "codex": {
+        "version": 1,
+        "identities": [
+          { "name": "alpha", "label": "Alpha", "configDir": "/legacy/codex" },
+          {
+            "name": "old",
+            "label": "Old",
+            "configDir": "/legacy/old",
+            "retired": true,
+            "swapPool": { "accounts": ["alpha"] }
+          }
+        ]
+      },
+      "zai": {
+        "version": 1,
+        "identities": [
+          { "name": "one", "label": "One", "configDir": "/legacy/zai-one" },
+          { "name": "two", "label": "Two", "configDir": "/legacy/zai-two" }
+        ]
+      }
+    },
+    "apps": [
+      {
+        "app": {
+          "name": "pool-with-exclusions",
+          "provider": "claude",
+          "target": { "kind": "pool" },
+          "state": "active",
+          "created_at": "2026-06-01T00:00:00+00:00"
+        },
+        "provider": "anthropic",
+        "track": "oauth_official_sdk_cli",
+        "accounts": ["claude-alpha", "claude-beta"]
+      },
+      {
+        "app": {
+          "name": "pin-by-alias",
+          "provider": "claude",
+          "target": "{\"kind\":\"pin\",\"identity\":\"a\"}",
+          "state": "active",
+          "created_at": "2026-06-01T00:00:00+00:00"
+        },
+        "provider": "anthropic",
+        "track": "oauth_official_sdk_cli",
+        "accounts": ["claude-alpha"]
+      },
+      {
+        "app": {
+          "name": "pin-outside-the-pool",
+          "provider": "claude",
+          "target": { "kind": "pin", "identity": "gamma" },
+          "state": "active",
+          "created_at": "2026-06-01T00:00:00+00:00"
+        },
+        "provider": "anthropic",
+        "track": "oauth_official_sdk_cli",
+        "accounts": ["claude-gamma"]
+      },
+      {
+        "app": {
+          "name": "only-retired-pools",
+          "provider": "codex",
+          "target": { "kind": "pool" },
+          "state": "active",
+          "created_at": "2026-06-01T00:00:00+00:00"
+        },
+        "provider": "openai",
+        "track": "oauth_official_sdk_cli",
+        "accounts": []
+      },
+      {
+        "app": {
+          "name": "no-pool-record",
+          "provider": "zai",
+          "target": { "kind": "pool" },
+          "state": "active",
+          "created_at": "2026-06-01T00:00:00+00:00"
+        },
+        "provider": "zai",
+        "track": "direct_http",
+        "accounts": ["zai-one", "zai-two"]
+      }
+    ]
+  },
+  "app_auth": [
+    { "step": "no_token", "legacy": 401 },
+    { "step": "malformed_token", "legacy": 401 },
+    { "step": "unknown_token", "legacy": 401 },
+    { "step": "valid_token", "legacy": 200 },
+    {
+      "step": "token_of_revoked_app",
+      "legacy": 401,
+      "candidate": 403,
+      "reason": "agent-gateway tells the caller that the app is disabled"
+    }
+  ],
+  "token_rotation": [
+    { "step": "first_token", "legacy": 200 },
+    {
+      "step": "rotate",
+      "legacy": 201,
+      "candidate": 200,
+      "reason": "agent-gateway answers 201 only when it creates the app"
+    },
+    { "step": "old_token_during_overlap", "legacy": 200 },
+    { "step": "new_token_during_overlap", "legacy": 200 },
+    {
+      "step": "rotate_again_during_overlap",
+      "legacy": 201,
+      "candidate": 409,
+      "reason": "agent-gateway keeps one old token and needs force to drop it early. Its default overlap is 5 minutes, not 24 hours"
+    },
+    { "step": "old_token_after_overlap", "legacy": 401 },
+    { "step": "new_token_after_overlap", "legacy": 200 },
+    { "step": "old_token_after_rotation_without_overlap", "legacy": 401 },
+    {
+      "step": "imported_app_before_first_token",
+      "legacy": 200,
+      "candidate": 401,
+      "reason": "a legacy token cannot work on agent-gateway, so each imported app needs a new one"
+    },
+    { "step": "imported_app_with_first_token", "legacy": 200 }
+  ],
+  "usage": {
+    "rows": [
+      {
+        "ts": "2026-06-01T10:00:00.123+00:00",
+        "app": "shop",
+        "provider": "claude",
+        "identity": "alpha",
+        "model": "model-a",
+        "project": "acme/shop",
+        "session_key": "session-1",
+        "input_tokens": 10,
+        "output_tokens": 20,
+        "cache_read_tokens": 3000,
+        "cache_write_tokens": 400,
+        "est_cost_usd": 0.0123,
+        "status": "ok",
+        "http_status": 200,
+        "latency_ms": 900
+      },
+      {
+        "ts": "2026-06-01T10:00:05+00:00",
+        "app": "shop",
+        "provider": "claude",
+        "identity": "beta",
+        "model": "model-a",
+        "project": "acme/shop",
+        "session_key": "session-1",
+        "input_tokens": 5,
+        "output_tokens": 1,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "est_cost_usd": null,
+        "status": "stream_error",
+        "http_status": 200,
+        "latency_ms": 50
+      },
+      {
+        "ts": "2026-06-01T10:01:00+00:00",
+        "app": "shop",
+        "provider": "claude",
+        "identity": "-",
+        "model": null,
+        "project": null,
+        "session_key": null,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "est_cost_usd": null,
+        "status": "rejected",
+        "http_status": 429,
+        "latency_ms": 1
+      },
+      {
+        "ts": "2026-06-01T12:00:00+00:00",
+        "app": "historical-ingest",
+        "provider": "codex",
+        "identity": "alpha",
+        "model": "model-b",
+        "project": "acme/tools",
+        "session_key": null,
+        "input_tokens": 100,
+        "output_tokens": 50,
+        "cache_read_tokens": 25,
+        "cache_write_tokens": 0,
+        "est_cost_usd": 0.5,
+        "status": "ok",
+        "http_status": 200,
+        "latency_ms": 0,
+        "historical_key": "tr:codex:alpha:s:1",
+        "historical_active": true
+      },
+      {
+        "ts": "2026-06-01T12:00:00+00:00",
+        "app": "historical-ingest",
+        "provider": "codex",
+        "identity": "alpha",
+        "model": "model-b",
+        "project": "acme/tools",
+        "session_key": null,
+        "input_tokens": 90,
+        "output_tokens": 40,
+        "cache_read_tokens": 25,
+        "cache_write_tokens": 0,
+        "est_cost_usd": 0.4,
+        "status": "ok",
+        "http_status": 200,
+        "latency_ms": 0,
+        "historical_key": "hh:daily:codex:alpha:2026-06-01:model-b",
+        "historical_active": false
+      }
+    ],
+    "totals": [
+      { "app": "historical-ingest", "project": "acme/tools", "requests": 1, "tokens": 175, "cap_tokens": 150 },
+      { "app": "shop", "project": null, "requests": 1, "tokens": 0, "cap_tokens": 0 },
+      { "app": "shop", "project": "acme/shop", "requests": 2, "tokens": 3436, "cap_tokens": 436 }
+    ]
+  },
+  "metrics": [
+    { "legacy": "ais_gateway_requests_total", "candidate": "agent_gateway_requests_total" },
+    { "legacy": "ais_gateway_rejections_total", "candidate": "agent_gateway_requests_total" },
+    { "legacy": "ais_gateway_upstream_seconds", "candidate": "agent_gateway_request_duration_seconds" },
+    { "legacy": "ais_gateway_inflight_requests", "candidate": "agent_gateway_inflight_requests" },
+    { "legacy": "ais_gateway_ready", "candidate": "agent_gateway_ready" },
+    { "legacy": "ais_gateway_drain_phase", "candidate": "agent_gateway_drain_phase" },
+    { "legacy": "ais_gateway_blocked_non_cli_total", "candidate": "agent_gateway_guard_rejections_total" },
+    {
+      "legacy": "ais_gateway_tokens_total",
+      "reason": "agent-gateway counts tokens in the usage ledger only"
+    }
+  ]
+}

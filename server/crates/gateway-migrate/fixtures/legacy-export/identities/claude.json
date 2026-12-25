@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "identities": [
+    {
+      "name": "alpha",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/alpha",
+      "env": {
+        "PROFILE": "must-not-appear"
+      },
+      "aliases": [
+        "a"
+      ]
+    },
+    {
+      "name": "beta",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/beta",
+      "env": {
+        "PROFILE": "must-not-appear"
+      }
+    },
+    {
+      "name": "gamma",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/gamma",
+      "env": {
+        "PROFILE": "must-not-appear"
+      }
+    },
+    {
+      "name": "delta",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/delta",
+      "env": {
+        "PROFILE": "must-not-appear"
+      },
+      "retired": true
+    },
+    {
+      "name": "main",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/main",
+      "env": {
+        "PROFILE": "must-not-appear"
+      },
+      "swapPool": {
+        "accounts": [
+          "alpha",
+          "beta",
+          "gamma"
+        ],
+        "disallowed": [
+          "gamma"
+        ],
+        "thresholdPercent": 95
+      }
+    }
+  ]
+}
