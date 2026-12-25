@@ -1,12 +1,24 @@
 #!/usr/bin/env python3
-"""Verify every metric referenced in deploy/alerts/agent-gateway.yaml is emitted by the Rust server."""
+"""Verify every metric and label referenced in deploy/alerts/agent-gateway.yaml matches metrics.rs.
+
+Also includes mutation self-tests (--self-test) so regressions in the parity check itself fail CI.
+"""
 
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import sys
-from typing import Dict, List, Set, Tuple
+import tempfile
+from typing import Any, Dict, List, Set, Tuple
+
+try:
+    import yaml
+except ImportError as exc:  # pragma: no cover
+    raise SystemExit(
+        "error: PyYAML is required for strict YAML parsing (pip install pyyaml)"
+    ) from exc
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 METRICS_RS = REPO_ROOT / "server" / "crates" / "gateway-core" / "src" / "metrics.rs"
@@ -17,6 +29,13 @@ SCRAPE_META_METRICS: Set[str] = {
     "up",
     "scrape_duration_seconds",
     "scrape_samples_scraped",
+}
+
+# Standard labels attached by Prometheus / VictoriaMetrics at scrape time.
+SCRAPE_META_LABELS: Set[str] = {
+    "__name__",
+    "job",
+    "instance",
 }
 
 PROMQL_KEYWORDS: Set[str] = {
@@ -88,8 +107,13 @@ PROMQL_KEYWORDS: Set[str] = {
 HISTOGRAM_SUFFIXES: Tuple[str, ...] = ("_bucket", "_sum", "_count")
 
 
-def parse_emitted_metrics(metrics_rs: pathlib.Path) -> Tuple[Set[str], Set[str]]:
-    """Extract emitted metric family names and histogram families from metrics.rs."""
+def parse_emitted_metrics(
+    metrics_rs: pathlib.Path,
+) -> Tuple[Set[str], Set[str], Dict[str, Set[str]]]:
+    """Extract emitted metric families, histogram families, and emitted label sets from metrics.rs.
+
+    Validates both '# TYPE' declarations AND emitted sample lines inside render_prometheus().
+    """
     source = metrics_rs.read_text(encoding="utf-8")
 
     const_map: Dict[str, str] = {}
@@ -105,20 +129,20 @@ def parse_emitted_metrics(metrics_rs: pathlib.Path) -> Tuple[Set[str], Set[str]]
         re.DOTALL,
     )
     if not names_block:
-        raise SystemExit(f"error: could not find METRIC_NAMES in {metrics_rs}")
+        raise ValueError(f"could not find METRIC_NAMES in {metrics_rs}")
 
     emitted: Set[str] = set()
     for ident in re.findall(r"\b(METRIC_[A-Z0-9_]+)\b", names_block.group(1)):
         if ident not in const_map:
-            raise SystemExit(f"error: METRIC_NAMES references undefined const {ident}")
+            raise ValueError(f"METRIC_NAMES references undefined const {ident}")
         emitted.add(const_map[ident])
 
-    # Confirm each METRIC_* constant appears in a "# TYPE ... <kind>" line inside render_prometheus.
     render_match = re.search(r"pub fn render_prometheus\b.*", source, re.DOTALL)
     if not render_match:
-        raise SystemExit(f"error: could not find render_prometheus in {metrics_rs}")
+        raise ValueError(f"could not find render_prometheus in {metrics_rs}")
     render_body = render_match.group(0)
 
+    # 1. Parse "# TYPE <const> <kind>" lines.
     rendered_types: Dict[str, str] = {}
     for match in re.finditer(
         r'"# TYPE \{?(METRIC_[A-Z0-9_]+)\}? ([a-z]+)"',
@@ -128,155 +152,262 @@ def parse_emitted_metrics(metrics_rs: pathlib.Path) -> Tuple[Set[str], Set[str]]
         if const_name in const_map:
             rendered_types[const_map[const_name]] = metric_kind
 
-    missing_render = emitted - set(rendered_types.keys())
-    if missing_render:
-        raise SystemExit(
-            f"error: metrics declared in METRIC_NAMES but not rendered with # TYPE: {sorted(missing_render)}"
+    missing_type = emitted - set(rendered_types.keys())
+    if missing_type:
+        raise ValueError(
+            f"metrics declared in METRIC_NAMES but not rendered with # TYPE: {sorted(missing_type)}"
         )
 
     histograms = {name for name, kind in rendered_types.items() if kind == "histogram"}
-    return emitted, histograms
 
+    # 2. Parse actual emitted sample lines inside writeln!(...) strings (excluding # HELP / # TYPE).
+    emitted_samples: Set[str] = set()
+    emitted_labels: Dict[str, Set[str]] = {}
+    histogram_parts: Dict[str, Set[str]] = {h: set() for h in histograms}
 
-def parse_alert_rules(yaml_path: pathlib.Path) -> List[Dict[str, str]]:
-    """Parse alert rules from Prometheus/VictoriaMetrics YAML using only the stdlib."""
-    lines = yaml_path.read_text(encoding="utf-8").splitlines()
-    rules: List[Dict[str, str]] = []
-    current: Dict[str, str] | None = None
-    i = 0
-    n = len(lines)
-
-    def indent_of(line: str) -> int:
-        return len(line) - len(line.lstrip(" "))
-
-    def flush() -> None:
-        nonlocal current
-        if current is not None:
-            rules.append(current)
-            current = None
-
-    while i < n:
-        raw = lines[i]
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            i += 1
+    # Match format strings in render_prometheus that start with {METRIC_...}
+    sample_pattern = re.compile(
+        r'"\{(METRIC_[A-Z0-9_]+)\}(_bucket|_sum|_count)?(?:\{\{((?:[^{}]|\{[^{}]*\})*)\}\})?\s'
+    )
+    for match in sample_pattern.finditer(render_body):
+        const_name, suffix, label_block = (
+            match.group(1),
+            match.group(2) or "",
+            match.group(3) or "",
+        )
+        if const_name not in const_map:
             continue
+        base_name = const_map[const_name]
+        full_name = f"{base_name}{suffix}"
+        emitted_samples.add(full_name)
 
-        m_alert = re.match(r"^(\s*)-\s+alert:\s*(.+?)\s*$", raw)
-        if m_alert:
-            flush()
-            current = {"alert": m_alert.group(2).strip().strip("\"'")}
-            i += 1
-            continue
+        if base_name in histograms and suffix in HISTOGRAM_SUFFIXES:
+            histogram_parts[base_name].add(suffix)
 
-        if current is not None:
-            m_expr = re.match(r"^(\s*)expr:\s*(.*)$", raw)
-            if m_expr:
-                base_indent = len(m_expr.group(1))
-                value = m_expr.group(2).strip()
-                if value in ("|", ">", "|-", ">-", "|+", ">+"):
-                    parts: List[str] = []
-                    i += 1
-                    while i < n:
-                        nxt = lines[i]
-                        if not nxt.strip():
-                            i += 1
-                            continue
-                        if indent_of(nxt) <= base_indent:
-                            break
-                        parts.append(nxt.strip())
-                        i += 1
-                    current["expr"] = " ".join(parts)
-                    continue
-                current["expr"] = value.strip("\"'")
-                i += 1
-                continue
+        labels = set(re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)=\\"', label_block))
+        emitted_labels.setdefault(full_name, set()).update(labels)
+        # Also aggregate base labels for convenience when checking bare family refs (non-histograms).
+        if not suffix:
+            emitted_labels.setdefault(base_name, set()).update(labels)
 
-            m_sev = re.match(r"^\s*severity:\s*(.+?)\s*$", raw)
-            if m_sev:
-                current["severity"] = m_sev.group(1).strip().strip("\"'")
-                i += 1
-                continue
+    # Every non-histogram must have a sample line for the base metric name.
+    missing_samples: List[str] = []
+    for name in sorted(emitted):
+        if name in histograms:
+            missing_suffixes = set(HISTOGRAM_SUFFIXES) - histogram_parts[name]
+            if missing_suffixes:
+                missing_samples.append(f"{name} (missing {sorted(missing_suffixes)})")
+        else:
+            if name not in emitted_samples:
+                missing_samples.append(name)
 
-            m_sum = re.match(r"^\s*summary:\s*(.+?)\s*$", raw)
-            if m_sum:
-                current["summary"] = m_sum.group(1).strip().strip("\"'")
-                i += 1
-                continue
+    if missing_samples:
+        raise ValueError(
+            f"metrics declared in METRIC_NAMES but missing emitted sample lines: {missing_samples}"
+        )
 
-        i += 1
+    return emitted, histograms, emitted_labels
 
-    flush()
+
+def parse_alert_rules(yaml_path: pathlib.Path) -> List[Dict[str, Any]]:
+    """Strictly parse Prometheus/VictoriaMetrics alert rule YAML via PyYAML safe_load."""
+    raw_text = yaml_path.read_text(encoding="utf-8")
+    data = yaml.safe_load(raw_text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{yaml_path}: root YAML document must be a mapping")
+
+    groups = data.get("groups")
+    if not isinstance(groups, list) or not groups:
+        raise ValueError(f"{yaml_path}: 'groups' must be a non-empty list")
+
+    extra_top = set(data.keys()) - {"groups"}
+    if extra_top:
+        raise ValueError(f"{yaml_path}: unexpected top-level keys: {sorted(extra_top)}")
+
+    rules: List[Dict[str, Any]] = []
+    for g_idx, group in enumerate(groups):
+        if not isinstance(group, dict):
+            raise ValueError(f"{yaml_path}: groups[{g_idx}] must be a mapping")
+        g_name = group.get("name")
+        if not isinstance(g_name, str) or not g_name.strip():
+            raise ValueError(f"{yaml_path}: groups[{g_idx}] missing non-empty 'name'")
+        g_rules = group.get("rules")
+        if not isinstance(g_rules, list) or not g_rules:
+            raise ValueError(f"{yaml_path}: group '{g_name}' must have a non-empty 'rules' list")
+
+        for r_idx, rule in enumerate(g_rules):
+            if not isinstance(rule, dict):
+                raise ValueError(f"{yaml_path}: {g_name}.rules[{r_idx}] must be a mapping")
+            if "record" in rule:
+                raise ValueError(
+                    f"{yaml_path}: {g_name}.rules[{r_idx}] is a recording rule ('record: {rule['record']}'), "
+                    "which is not supported in this alert-only rules file"
+                )
+            if "alert" not in rule:
+                raise ValueError(
+                    f"{yaml_path}: {g_name}.rules[{r_idx}] missing 'alert' key (got keys: {sorted(rule.keys())})"
+                )
+            allowed_keys = {"alert", "expr", "for", "keep_firing_for", "labels", "annotations"}
+            unknown_keys = set(rule.keys()) - allowed_keys
+            if unknown_keys:
+                raise ValueError(
+                    f"{yaml_path}: alert '{rule.get('alert')}' has unexpected keys: {sorted(unknown_keys)}"
+                )
+            rules.append(rule)
+
     return rules
 
 
-def extract_promql_metrics(expr: str) -> Set[str]:
-    """Extract candidate metric identifiers from a PromQL expression."""
-    # Remove quoted strings first.
-    cleaned = re.sub(r'"(?:\\.|[^"\\])*"', '""', expr)
-    cleaned = re.sub(r"'(?:\\.|[^'\\])*'", "''", cleaned)
-    # Remove label matcher blocks {...}.
+def _strip_quoted(text: str) -> str:
+    text = re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    text = re.sub(r"'(?:\\.|[^'\\])*'", "''", text)
+    return text
+
+
+def extract_metric_and_label_refs(
+    expr: str,
+) -> Tuple[List[Tuple[str, Set[str]]], Set[str]]:
+    """Extract (metric_name, matcher_labels) pairs and grouping labels from PromQL.
+
+    Also handles {__name__="..."} and {__name__=~"..."} selectors.
+    """
+    metric_refs: List[Tuple[str, Set[str]]] = []
+    grouping_labels: Set[str] = set()
+
+    # Extract explicit grouping labels from by/without/on/ignoring/group_left/group_right clauses.
+    for clause_match in re.finditer(
+        r"\b(?:by|without|on|ignoring|group_left|group_right)\s*\(([^)]*)\)",
+        expr,
+    ):
+        for lbl in re.findall(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\b", clause_match.group(1)):
+            grouping_labels.add(lbl)
+
+    # First pass: inspect vector selectors with label matchers, including {__name__="..."}.
+    consumed_spans: List[Tuple[int, int]] = []
+    selector_pattern = re.compile(r"([a-zA-Z_:][a-zA-Z0-9_:]*)?\s*\{([^{}]*)\}")
+    for m in selector_pattern.finditer(expr):
+        raw_metric = m.group(1)
+        body = m.group(2)
+        labels = set(re.findall(r'([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=~|!=|!~|=)', body))
+
+        if raw_metric and raw_metric not in PROMQL_KEYWORDS:
+            metric_refs.append((raw_metric, labels))
+            consumed_spans.append(m.span())
+        else:
+            # Handle {__name__="metric_name", ...}
+            name_exact = re.findall(r'__name__\s*=\s*"([^"]+)"', body)
+            name_exact += re.findall(r"__name__\s*=\s*'([^']+)'", body)
+            name_regex = re.findall(r'__name__\s*=~\s*"([^"]+)"', body)
+            name_regex += re.findall(r"__name__\s*=~\s*'([^']+)'", body)
+            found_any = False
+            for nm in name_exact:
+                metric_refs.append((nm, labels - {"__name__"}))
+                found_any = True
+            for rgx in name_regex:
+                # For simple anchored alternation like "a|b", validate each literal; otherwise fail closed.
+                parts = rgx.strip("^$").split("|")
+                if all(re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", p) for p in parts):
+                    for p in parts:
+                        metric_refs.append((p, labels - {"__name__"}))
+                else:
+                    metric_refs.append((f"<regex:{rgx}>", labels - {"__name__"}))
+                found_any = True
+            if found_any:
+                consumed_spans.append(m.span())
+
+    # Replace consumed selector spans with spaces so we don't double-count.
+    chars = list(expr)
+    for start, end in consumed_spans:
+        for idx in range(start, end):
+            chars[idx] = " "
+    remainder = "".join(chars)
+
+    # Strip quoted strings, matcher blocks, range selectors, scientific notation, and grouping clauses.
+    cleaned = _strip_quoted(remainder)
     cleaned = re.sub(r"\{[^{}]*\}", "{}", cleaned)
-    # Remove range durations like [5m], [1h30m].
     cleaned = re.sub(r"\[[^\]]+\]", "[]", cleaned)
-    # Remove scientific notation literals (e.g. 1e-9).
     cleaned = re.sub(r"\b\d+(?:\.\d+)?[eE][+-]?\d+\b", "0", cleaned)
-
-    # Identify grouping modifier clauses: by (a, b) / without (a, b) / on (a, b) / ignoring (a, b).
-    def strip_label_list(match: re.Match[str]) -> str:
-        return f"{match.group(1)} ()"
-
     cleaned = re.sub(
         r"\b(by|without|on|ignoring|group_left|group_right)\s*\([^)]*\)",
-        strip_label_list,
+        r"\1 ()",
         cleaned,
     )
 
-    metrics: Set[str] = set()
     for token in re.findall(r"\b([a-zA-Z_:][a-zA-Z0-9_:]*)\b", cleaned):
         if token in PROMQL_KEYWORDS:
             continue
-        metrics.add(token)
-    return metrics
+        metric_refs.append((token, set()))
+
+    return metric_refs, grouping_labels
 
 
-def main() -> int:
-    if not METRICS_RS.is_file():
-        print(f"error: missing {METRICS_RS}", file=sys.stderr)
-        return 1
-    if not ALERTS_YAML.is_file():
-        print(f"error: missing {ALERTS_YAML}", file=sys.stderr)
-        return 1
-
-    emitted, histograms = parse_emitted_metrics(METRICS_RS)
-    rules = parse_alert_rules(ALERTS_YAML)
+def validate_parity(
+    metrics_rs: pathlib.Path, alerts_yaml: pathlib.Path
+) -> Tuple[List[str], Dict[str, Any]]:
+    """Run full parity validation and return (errors, stats)."""
+    emitted, histograms, emitted_labels = parse_emitted_metrics(metrics_rs)
+    rules = parse_alert_rules(alerts_yaml)
 
     if not rules:
-        print(f"error: no alert rules found in {ALERTS_YAML}", file=sys.stderr)
-        return 1
+        return [f"no alert rules found in {alerts_yaml}"], {}
 
     errors: List[str] = []
     verified_refs: Set[str] = set()
 
     for rule in rules:
-        name = rule.get("alert", "<unnamed>")
-        expr = rule.get("expr", "").strip()
-        if not expr:
-            errors.append(f"{name}: missing expr")
+        name = str(rule.get("alert", "<unnamed>")).strip()
+        if not name:
+            errors.append("encountered rule with empty alert name")
             continue
-        if not rule.get("severity"):
+
+        expr = rule.get("expr")
+        if not isinstance(expr, str) or not expr.strip():
+            errors.append(f"{name}: missing or non-string expr")
+            continue
+        expr = expr.strip()
+
+        labels = rule.get("labels")
+        if not isinstance(labels, dict) or not labels.get("severity"):
             errors.append(f"{name}: missing labels.severity")
-        if not rule.get("summary"):
+
+        annotations = rule.get("annotations")
+        if not isinstance(annotations, dict) or not annotations.get("summary"):
             errors.append(f"{name}: missing annotations.summary")
 
-        refs = extract_promql_metrics(expr)
+        refs, grouping_labels = extract_metric_and_label_refs(expr)
         if not refs:
             errors.append(f"{name}: expr references no metrics: {expr}")
             continue
 
-        for metric in sorted(refs):
-            if metric in SCRAPE_META_METRICS or metric in emitted:
+        rule_allowed_labels: Set[str] = set(SCRAPE_META_LABELS)
+        for metric, matcher_labels in refs:
+            if metric.startswith("<regex:"):
+                errors.append(f"{name}: unsupported non-literal __name__ regex selector '{metric}'")
+                continue
+
+            if metric in SCRAPE_META_METRICS:
                 verified_refs.add(metric)
+                # Scrape meta metrics may carry arbitrary target/scrape labels.
+                continue
+
+            # Bare histogram family names are NOT emitted samples; require _bucket/_sum/_count.
+            if metric in histograms:
+                errors.append(
+                    f"{name}: bare histogram metric '{metric}' is not valid in PromQL; "
+                    f"use one of {[metric + s for s in HISTOGRAM_SUFFIXES]}"
+                )
+                continue
+
+            if metric in emitted:
+                verified_refs.add(metric)
+                allowed = emitted_labels.get(metric, set()) | SCRAPE_META_LABELS
+                rule_allowed_labels.update(allowed)
+                unknown_labels = matcher_labels - allowed
+                if unknown_labels:
+                    errors.append(
+                        f"{name}: metric '{metric}' matched unknown label(s) {sorted(unknown_labels)} "
+                        f"(emitted: {sorted(emitted_labels.get(metric, set()))})"
+                    )
                 continue
 
             matched_histogram = False
@@ -285,6 +416,14 @@ def main() -> int:
                     base = metric[: -len(suffix)]
                     if base in histograms:
                         verified_refs.add(metric)
+                        allowed = emitted_labels.get(metric, set()) | SCRAPE_META_LABELS
+                        rule_allowed_labels.update(allowed)
+                        unknown_labels = matcher_labels - allowed
+                        if unknown_labels:
+                            errors.append(
+                                f"{name}: metric '{metric}' matched unknown label(s) {sorted(unknown_labels)} "
+                                f"(emitted: {sorted(emitted_labels.get(metric, set()))})"
+                            )
                         matched_histogram = True
                         break
                     if base in emitted:
@@ -296,9 +435,165 @@ def main() -> int:
             if matched_histogram:
                 continue
 
-            errors.append(
-                f"{name}: references unknown/unemitted metric '{metric}'"
-            )
+            errors.append(f"{name}: references unknown/unemitted metric '{metric}'")
+
+        # Check grouping labels if the rule references only agent-gateway metrics (not scrape meta).
+        if not any(m in SCRAPE_META_METRICS for m, _ in refs):
+            unknown_group = grouping_labels - rule_allowed_labels
+            if unknown_group:
+                errors.append(
+                    f"{name}: groups by unknown label(s) {sorted(unknown_group)} "
+                    f"(allowed: {sorted(rule_allowed_labels - SCRAPE_META_LABELS)})"
+                )
+
+    stats = {
+        "alerts": len(rules),
+        "emitted": len(emitted),
+        "histograms": len(histograms),
+        "verified_refs": sorted(verified_refs),
+    }
+    return errors, stats
+
+
+def run_self_tests() -> int:
+    """Run mutation tests proving the parity script rejects known broken inputs."""
+    base_metrics = METRICS_RS.read_text(encoding="utf-8")
+    failures: List[str] = []
+
+    def expect_rejected(case_name: str, metrics_text: str, alerts_text: str) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            m_path = pathlib.Path(tmp) / "metrics.rs"
+            a_path = pathlib.Path(tmp) / "alerts.yaml"
+            m_path.write_text(metrics_text, encoding="utf-8")
+            a_path.write_text(alerts_text, encoding="utf-8")
+            try:
+                errs, _ = validate_parity(m_path, a_path)
+            except ValueError:
+                return
+            if not errs:
+                failures.append(f"self-test '{case_name}' unexpectedly PASSED")
+
+    # 1. Unknown metric via {__name__="..."}
+    expect_rejected(
+        "__name__ selector unknown metric",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - alert: BadNameSelector
+        expr: sum({__name__="agent_gateway_does_not_exist"}) > 0
+        labels: { severity: warning }
+        annotations: { summary: "bad" }
+""",
+    )
+
+    # 2. Bare histogram name without _bucket/_sum/_count
+    expect_rejected(
+        "bare histogram name",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - alert: BareHistogram
+        expr: rate(agent_gateway_request_duration_seconds[5m]) > 1
+        labels: { severity: warning }
+        annotations: { summary: "bad" }
+""",
+    )
+
+    # 3. Unknown label matcher on emitted metric
+    expect_rejected(
+        "unknown label matcher",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - alert: BadLabel
+        expr: sum(rate(agent_gateway_requests_total{nonexistent="foo"}[5m])) > 0
+        labels: { severity: warning }
+        annotations: { summary: "bad" }
+""",
+    )
+
+    # 4. Recording rule rejected instead of overwriting alert expr
+    expect_rejected(
+        "recording rule rejected",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - record: job:req:rate5m
+        expr: rate(agent_gateway_requests_total[5m])
+""",
+    )
+
+    # 5. Flow mapping with expr before alert and bad metric
+    expect_rejected(
+        "flow mapping bad metric",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - { expr: "agent_gateway_fake_metric > 0", alert: FlowBad, labels: { severity: warning }, annotations: { summary: "bad" } }
+""",
+    )
+
+    # 6. Metric declared with # TYPE but missing emitted sample line
+    broken_metrics = base_metrics.replace(
+        '"{METRIC_UPSTREAMS_CONFIGURED} {}",',
+        '"// removed sample line",',
+    )
+    expect_rejected(
+        "missing emitted sample line",
+        broken_metrics,
+        ALERTS_YAML.read_text(encoding="utf-8"),
+    )
+
+    # 7. Unknown grouping label
+    expect_rejected(
+        "unknown grouping label",
+        base_metrics,
+        """groups:
+  - name: test
+    rules:
+      - alert: BadGroupLabel
+        expr: sum by (bogus_label) (rate(agent_gateway_requests_total[5m])) > 0
+        labels: { severity: warning }
+        annotations: { summary: "bad" }
+""",
+    )
+
+    if failures:
+        print("Self-tests FAILED:", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+
+    print("Self-tests PASSED: 7/7 mutation cases rejected as expected.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run mutation self-tests against the parity validator",
+    )
+    args = parser.parse_args()
+
+    if not METRICS_RS.is_file():
+        print(f"error: missing {METRICS_RS}", file=sys.stderr)
+        return 1
+    if not ALERTS_YAML.is_file():
+        print(f"error: missing {ALERTS_YAML}", file=sys.stderr)
+        return 1
+
+    try:
+        errors, stats = validate_parity(METRICS_RS, ALERTS_YAML)
+    except ValueError as exc:
+        print(f"Alert metric parity check FAILED: {exc}", file=sys.stderr)
+        return 1
 
     if errors:
         print("Alert metric parity check FAILED:", file=sys.stderr)
@@ -308,11 +603,14 @@ def main() -> int:
 
     print(
         f"Alert metric parity check PASSED: "
-        f"{len(rules)} alerts checked, "
-        f"{len(emitted)} emitted metric families ({len(histograms)} histogram), "
-        f"{len(verified_refs)} distinct metric references verified."
+        f"{stats['alerts']} alerts checked, "
+        f"{stats['emitted']} emitted metric families ({stats['histograms']} histogram), "
+        f"{len(stats['verified_refs'])} distinct metric references verified."
     )
-    print(f"Verified references: {', '.join(sorted(verified_refs))}")
+    print(f"Verified references: {', '.join(stats['verified_refs'])}")
+
+    if args.self_test:
+        return run_self_tests()
     return 0
 
 

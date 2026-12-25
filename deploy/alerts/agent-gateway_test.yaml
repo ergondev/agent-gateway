@@ -1,0 +1,82 @@
+rule_files:
+  - agent-gateway.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # Probe traffic (/healthz, /readyz, /metrics) must NOT dilute a full proxy 5xx outage.
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_requests_total{method="GET",route="/healthz",status="200"}'
+        values: '0+60x20'
+      - series: 'agent_gateway_requests_total{method="GET",route="/readyz",status="200"}'
+        values: '0+60x20'
+      - series: 'agent_gateway_requests_total{method="GET",route="/metrics",status="200"}'
+        values: '0+20x20'
+      - series: 'agent_gateway_requests_total{method="POST",route="/v1/chat/completions",status="502"}'
+        values: '0+2x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AgentGatewayHigh5xxErrorRate
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: agent-gateway
+            exp_annotations:
+              summary: "agent-gateway 5xx error rate exceeds 5%"
+              description: "Over 5% of non-probe HTTP requests (excluding /healthz, /readyz, /metrics) returned 5xx responses over the last 5 minutes (current: 100%)."
+
+  # /readyz returning 503 during a graceful drain must NOT trigger the 5xx alert.
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_requests_total{method="GET",route="/readyz",status="503"}'
+        values: '0+30x20'
+      - series: 'agent_gateway_requests_total{method="POST",route="/v1/chat/completions",status="200"}'
+        values: '0+5x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: AgentGatewayHigh5xxErrorRate
+        exp_alerts: []
+
+  # Drain and readiness alerts fire after exceeding the default 30s grace period (for: 1m).
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_ready{instance="gw-1:8080"}'
+        values: '0 0 0 0 0'
+      - series: 'agent_gateway_drain_phase{instance="gw-1:8080"}'
+        values: '2 2 2 2 2'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: AgentGatewayNotReady
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: agent-gateway
+              instance: gw-1:8080
+            exp_annotations:
+              summary: "agent-gateway replica is not ready"
+              description: "Instance gw-1:8080 has reported agent_gateway_ready == 0 for more than 1 minute (exceeds default 30s shutdown grace period: drain_delay_secs=5 + drain_inflight_secs=20)."
+      - eval_time: 2m
+        alertname: AgentGatewayDrainStuck
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: agent-gateway
+              instance: gw-1:8080
+            exp_annotations:
+              summary: "agent-gateway graceful drain has been active for over 1 minute"
+              description: "Instance gw-1:8080 is still in drain phase 2 (1=draining_readiness, 2=draining_inflight, 3=stopped), exceeding default shutdown_grace_secs=30 (drain_delay_secs=5 + drain_inflight_secs=20). Adjust for: if shutdown_grace_secs is raised."
+
+  # Missing scrape targets trigger AgentGatewayTargetMissing.
+  - interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: AgentGatewayTargetMissing
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: agent-gateway
+            exp_annotations:
+              summary: "No agent-gateway scrape targets present"
+              description: "No up metric series matching job=~'.*agent-gateway.*' has been present for more than 2 minutes."

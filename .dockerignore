@@ -3,8 +3,15 @@
 !server/
 !server/**
 
-# Exclude build artifacts, secrets, and editor/test scratch files
+# Exclude build artifacts, secrets, local config, and editor/test scratch files
 server/**/target/
 server/**/.env*
+**/*.env
+**/*.env.*
+**/*.pem
+**/*.key
+server/**/*.toml.local
+server/**/config.local.*
+server/**/secrets.*
 server/**/*.log
 server/**/.DS_Store

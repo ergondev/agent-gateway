@@ -1,6 +1,6 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
 
-FROM rust:1.88-bookworm AS builder
+FROM rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d834f49684058f96cf72079c3626bfe0 AS builder
 
 WORKDIR /app/server
 COPY server/ .
@@ -12,16 +12,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     install -D -m 0755 target/release/gateway-server /out/gateway-server && \
     install -D -m 0755 target/release/agent-gateway-migrate /out/agent-gateway-migrate
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/* && \
-    groupadd --system --gid 65532 nonroot && \
+RUN groupadd --system --gid 65532 nonroot && \
     useradd --system --uid 65532 --gid 65532 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin nonroot
 
-COPY --from=builder --chown=65532:65532 /out/gateway-server /usr/local/bin/gateway-server
-COPY --from=builder --chown=65532:65532 /out/agent-gateway-migrate /usr/local/bin/agent-gateway-migrate
+COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=builder /out/gateway-server /usr/local/bin/gateway-server
+COPY --from=builder /out/agent-gateway-migrate /usr/local/bin/agent-gateway-migrate
 
 USER 65532:65532
 
