@@ -16,6 +16,8 @@
 //!
 //! This crate owns every path under `/v1/admin` and `/ui`. Remove `admin_router` from
 //! `gateway-server` in the same change, because axum panics when two routers define one route.
+//!
+//! `cargo run -p gateway-admin --example admin_demo` serves all three with sample data.
 
 #![forbid(unsafe_code)]
 
