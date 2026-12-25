@@ -196,8 +196,13 @@ fn before_the_first_frame(bytes: &[u8]) -> Option<Parsed> {
         if bytes.len() < 10 {
             return Some(Parsed::NeedMore(10));
         }
-        // A decoder does not take this for a tag.
-        if bytes[3] == 0xFF || bytes[4] == 0xFF || bytes[6..10].iter().any(|&byte| byte > 0x7F) {
+        // A decoder does not take this for a tag. Also refuse footer flag (0x10) on versions
+        // other than ID3v2.4, where decoders disagree on whether a 10-byte footer follows.
+        if bytes[3] == 0xFF
+            || bytes[4] == 0xFF
+            || (bytes[3] != 4 && bytes[5] & 0x10 != 0)
+            || bytes[6..10].iter().any(|&byte| byte > 0x7F)
+        {
             return Some(Parsed::Broken);
         }
         let size = bytes[6..10]
@@ -231,7 +236,6 @@ pub(super) fn adts_len(bytes: &[u8]) -> Option<usize> {
 /// `ms_mask` bytes coinciding with short MPEG-1 Layer I frames) while refusing MP3-in-ADTS
 /// polyglots and hidden MP3 chains inside `ID_DSE`/`ID_FIL`.
 pub(super) fn hides_mp3_chain(file: &[u8], aac_duration: Duration) -> bool {
-    const MIN_CHAIN_FRAMES: usize = 3;
     if file.len() < 4 {
         return false;
     }
@@ -246,6 +250,14 @@ pub(super) fn hides_mp3_chain(file: &[u8], aac_duration: Duration) -> bool {
         }
         let Some(first) = mpeg_header(&file[start..]) else {
             continue;
+        };
+        // Layer II / III chains of >= 2 frames are refused (catches MP2/MP3 packed in pairs).
+        // Layer I (`layer == 0b11`) requires >= 3 to avoid false positives from repeated 96 kHz
+        // stereo 32 kbit/s `ms_mask` bytes (`ff ff e0 00`).
+        let min_chain = if (file[start + 1] & 0x06) == 0x06 {
+            3
+        } else {
+            2
         };
         let fmt_idx = usize::from(first.format);
         if start < covered_until[fmt_idx] {
@@ -268,7 +280,7 @@ pub(super) fn hides_mp3_chain(file: &[u8], aac_duration: Duration) -> bool {
             chain_duration = chain_duration.saturating_add(next.duration);
             pos = pos.saturating_add(next.len);
         }
-        if count >= MIN_CHAIN_FRAMES {
+        if count >= min_chain {
             if chain_duration > aac_duration {
                 return true;
             }
@@ -682,5 +694,10 @@ mod tests {
         mp3_8k.resize(72, 0);
         let polyglot = build_adts_with_dse(&mp3_8k.repeat(3));
         assert_refused(&polyglot);
+
+        // 4. Two-frame chained MPEG Layer III pairs hidden inside valid AAC ID_DSE elements:
+        // MUST also be refused (closes short-chain MP2/MP3 polyglots).
+        let short_chain = build_adts_with_dse(&mp3_8k.repeat(2)).repeat(20);
+        assert_refused(&short_chain);
     }
 }

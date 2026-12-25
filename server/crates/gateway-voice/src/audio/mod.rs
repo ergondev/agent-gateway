@@ -199,7 +199,11 @@ fn aac_adts_valid(file: &[u8]) -> bool {
             let Some(hdr) = file.get(pos..pos + 10) else {
                 return false;
             };
-            if hdr[3] == 0xFF || hdr[4] == 0xFF || hdr[6..10].iter().any(|&b| b > 0x7F) {
+            if hdr[3] == 0xFF
+                || hdr[4] == 0xFF
+                || (hdr[3] != 4 && hdr[5] & 0x10 != 0)
+                || hdr[6..10].iter().any(|&b| b > 0x7F)
+            {
                 return false;
             }
             let size = hdr[6..10]
@@ -223,11 +227,13 @@ fn aac_adts_valid(file: &[u8]) -> bool {
         let rest = &file[pos..];
         if rest.starts_with(b"ID3") {
             let Some(hdr) = rest.get(..10) else {
-                // Truncated trailing ID3 marker allowed in existing test (`adts_sums_frames`)?
-                // Let's handle only full valid ID3 tags; otherwise refuse trailing junk.
                 return false;
             };
-            if hdr[3] == 0xFF || hdr[4] == 0xFF || hdr[6..10].iter().any(|&b| b > 0x7F) {
+            if hdr[3] == 0xFF
+                || hdr[4] == 0xFF
+                || (hdr[3] != 4 && hdr[5] & 0x10 != 0)
+                || hdr[6..10].iter().any(|&b| b > 0x7F)
+            {
                 return false;
             }
             let size = hdr[6..10]

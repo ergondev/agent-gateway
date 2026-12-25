@@ -32,11 +32,56 @@ pub(super) fn in_samples(file: &[u8]) -> bool {
         .take(16)
         .any(|at| has_row(file, at, &formats, FRAMES_AT_START))
         || anywhere(file, &formats)
+        || has_mpeg_ts(file)
+        || has_mpeg_ps(file)
 }
 
-/// Whether a file with MP3 or AAC frames has frames of a third format.
+/// Whether a file with MP3 or AAC frames has frames of a third format or embedded MPEG containers.
 pub(super) fn in_frames(file: &[u8]) -> bool {
-    anywhere(file, &OTHERS)
+    anywhere(file, &OTHERS) || has_mpeg_ts(file) || has_mpeg_ps(file)
+}
+
+/// Returns `true` when `file` contains an MPEG-TS packet sync chain (`0x47` repeated at 188,
+/// 192, or 204 byte spacing anywhere in the file).
+fn has_mpeg_ts(file: &[u8]) -> bool {
+    const MIN_TS_PACKETS: u8 = 5;
+    for stride in [188usize, 192, 204] {
+        if file.len() < stride * usize::from(MIN_TS_PACKETS - 1) + 1 {
+            continue;
+        }
+        let mut runs = [0u8; 204];
+        for (i, &byte) in file.iter().enumerate() {
+            let slot = &mut runs[i % stride];
+            if byte == 0x47 {
+                *slot = slot.saturating_add(1);
+                if *slot >= MIN_TS_PACKETS {
+                    return true;
+                }
+            } else {
+                *slot = 0;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `file` contains MPEG-PS pack headers (`0x00 0x00 0x01 0xBA` with valid
+/// MPEG-1 or MPEG-2 pack marker bits) anywhere in the file.
+fn has_mpeg_ps(file: &[u8]) -> bool {
+    const MIN_PS_PACKS: usize = 3;
+    if file.len() < 5 {
+        return false;
+    }
+    let mut packs = 0usize;
+    for w in file.windows(5) {
+        if w[..4] == [0x00, 0x00, 0x01, 0xBA] && ((w[4] & 0xC4) == 0x44 || (w[4] & 0xF0) == 0x20) {
+            packs += 1;
+            if packs >= MIN_PS_PACKS {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Decoders skip zeros and a tag before the first frame.
@@ -204,6 +249,50 @@ mod tests {
                 assert_refused(&[start.repeat(50), other.repeat(7)].concat());
             }
         }
+    }
+
+    #[test]
+    fn mpeg_ts_and_ps_in_frames_are_refused() {
+        let adts = frame(&[0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC], 100);
+        // MPEG-TS packets at 188, 192, and 204 byte strides.
+        for stride in [188usize, 192, 204] {
+            let mut ts_pkt = vec![0x11u8; stride];
+            ts_pkt[0] = 0x47;
+            assert!(in_frames(&[adts.repeat(5), ts_pkt.repeat(5)].concat()));
+        }
+        // MPEG-PS MPEG-2 pack headers (0x00 0x00 0x01 0xBA, marker 0x44).
+        let mut ps_pack = vec![0x00, 0x00, 0x01, 0xBA, 0x44, 0x00, 0x04, 0x00];
+        ps_pack.resize(64, 0x22);
+        assert!(in_frames(&[adts.repeat(5), ps_pack.repeat(3)].concat()));
+        // MPEG-PS MPEG-1 pack headers (0x00 0x00 0x01 0xBA, marker 0x21).
+        let mut ps1_pack = vec![0x00, 0x00, 0x01, 0xBA, 0x21, 0x00, 0x01, 0x00];
+        ps1_pack.resize(64, 0x22);
+        assert!(in_frames(&[adts.repeat(5), ps1_pack.repeat(3)].concat()));
+    }
+
+    #[test]
+    fn id3v23_footer_flag_is_refused() {
+        let adts_silent = [
+            0xFF, 0xF1, 0x40, 0x40, 0x01, 0x7F, 0xFC, 0x00, 0x00, 0x20, 0x07,
+        ];
+        // Leading ID3v2.3 with undefined footer flag 0x10 on MP3 must be refused.
+        let mp3_frame = frame(&[0xFF, 0xFB, 0x90, 0x00], 417);
+        let mut bad_mp3 = b"ID3\x03\x00\x10\x00\x00\x00\x04test".to_vec();
+        bad_mp3.extend_from_slice(&mp3_frame.repeat(5));
+        assert_refused(&bad_mp3);
+        let mut ok_mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x04test".to_vec();
+        ok_mp3.extend_from_slice(&mp3_frame.repeat(5));
+        assert!(measure(&ok_mp3).is_some());
+
+        // Mid-stream ID3v2.3 with undefined footer flag 0x10 on ADTS must be refused.
+        let mut bad_adts = adts_silent.to_vec();
+        bad_adts.extend_from_slice(b"ID3\x03\x00\x10\x00\x00\x00\x04test");
+        bad_adts.extend_from_slice(&adts_silent);
+        assert_refused(&bad_adts);
+        let mut ok_adts = adts_silent.to_vec();
+        ok_adts.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x04test");
+        ok_adts.extend_from_slice(&adts_silent);
+        assert!(measure(&ok_adts).is_some());
     }
 
     #[test]
