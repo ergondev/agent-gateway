@@ -8,14 +8,17 @@ use gateway_store::StoreError;
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure, FailureKind};
 use crate::envelope::SealedCredentials;
-use crate::model::{model_from_key, model_key, Account, AccountState, LoginState, Pool, PoolState};
+use crate::model::{
+    model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool, PoolState,
+};
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 use crate::refresh_lock::{
-    begin, finish, new_login, BeginRefresh, FinishRefresh, RefreshResult, RefreshStart,
-    RefreshTicket, StoredCredentials,
+    begin, check_new_token, finish, new_login, BeginRefresh, FinishRefresh, RefreshResult,
+    RefreshStart, RefreshTicket, StoredCredentials, TokenUse,
 };
 use crate::store::{
-    check_kind, check_tokens, shared_login, unknown_account, CredentialStore, PoolStore,
+    check_kind, check_tokens, deleted_account, shared_login, unknown_account, CredentialStore,
+    LoginPage, PoolStore,
 };
 
 /// Kind, model key, and source of a quota window.
@@ -23,6 +26,7 @@ type WindowKey = (WindowKind, String, &'static str);
 
 struct Entry {
     account: Account,
+    /// What is known about the refresh token is not here, but in [`Inner::tokens`].
     credentials: Option<StoredCredentials>,
     cooldowns: BTreeMap<String, Cooldown>,
     windows: BTreeMap<WindowKey, QuotaWindow>,
@@ -42,7 +46,11 @@ struct Inner {
     pools: BTreeMap<String, Pool>,
     accounts: BTreeMap<String, Entry>,
     bindings: HashMap<SessionKey, Binding>,
+    /// Every refresh token that was ever sent, by its fingerprint. It outlives the accounts.
+    tokens: HashMap<String, TokenUse>,
     turns: u64,
+    /// Accounts that were ever created. The number is the uid of the next one.
+    created: u64,
 }
 
 impl Inner {
@@ -50,6 +58,39 @@ impl Inner {
         self.accounts
             .get_mut(account_id)
             .ok_or_else(|| unknown_account(account_id))
+    }
+
+    /// The entry of exactly this account.
+    fn entry_of(&self, account: &AccountRef) -> Option<&Entry> {
+        let entry = self.accounts.get(&account.id)?;
+        (entry.account.reference().as_ref() == Some(account)).then_some(entry)
+    }
+
+    /// The credentials, with what is known about the refresh token.
+    fn login(&self, entry: &Entry) -> Option<StoredCredentials> {
+        let mut login = entry.credentials.clone()?;
+        let token = login.sealed.refresh_fingerprint.as_ref();
+        login.token = token.and_then(|token| self.tokens.get(token).cloned());
+        Some(login)
+    }
+
+    fn page<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a Entry>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> LoginPage {
+        let logins: Vec<_> = entries
+            .filter(|entry| after.is_none_or(|after| entry.account.id.as_str() > after))
+            .filter_map(|entry| Some((entry.account.clone(), self.login(entry)?)))
+            .take(limit)
+            .collect();
+        let last = logins.last().filter(|_| logins.len() == limit);
+        LoginPage {
+            next: last.map(|(account, _)| account.id.clone()),
+            logins,
+            unreadable: Vec::new(),
+        }
     }
 
     fn check_not_shared(
@@ -100,7 +141,11 @@ impl PoolStore for InMemoryPoolStore {
         Ok(())
     }
 
-    async fn put_account(&self, account: &Account, _now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn put_account(
+        &self,
+        account: &Account,
+        _now: DateTime<Utc>,
+    ) -> Result<Account, StoreError> {
         account.validate()?;
         let mut inner = self.write();
         if !inner.pools.contains_key(&account.pool) {
@@ -109,14 +154,19 @@ impl PoolStore for InMemoryPoolStore {
                 account.pool
             )));
         }
+        let mut new = account.clone();
         match inner.accounts.get_mut(&account.id) {
             Some(entry) => {
                 account.check_same_identity(&entry.account)?;
-                entry.account = account.clone();
+                new.uid.clone_from(&entry.account.uid);
+                entry.account = new.clone();
             }
+            None if account.uid.is_some() => return Err(deleted_account(&account.id)),
             None => {
+                inner.created += 1;
+                new.uid = Some(inner.created.to_string());
                 let entry = Entry {
-                    account: account.clone(),
+                    account: new.clone(),
                     credentials: None,
                     cooldowns: BTreeMap::new(),
                     windows: BTreeMap::new(),
@@ -125,7 +175,12 @@ impl PoolStore for InMemoryPoolStore {
                 inner.accounts.insert(account.id.clone(), entry);
             }
         }
-        Ok(())
+        Ok(new)
+    }
+
+    async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError> {
+        let inner = self.read();
+        Ok(inner.accounts.get(account_id).map(|e| e.account.clone()))
     }
 
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
@@ -137,6 +192,7 @@ impl PoolStore for InMemoryPoolStore {
     async fn pool_state(
         &self,
         pool: &str,
+        model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError> {
         let inner = self.read();
@@ -149,17 +205,23 @@ impl PoolStore for InMemoryPoolStore {
             .filter(|entry| entry.account.pool == pool.name)
             .map(|entry| AccountState {
                 account: entry.account.clone(),
-                login: match &entry.credentials {
-                    Some(c) => c.login_state(now),
-                    None => LoginState::default(),
+                login: inner
+                    .login(entry)
+                    .map_or_else(LoginState::default, |login| login.login_state(now)),
+                cooldowns: {
+                    let cooldowns = entry.cooldowns.values();
+                    cooldowns.filter(|c| c.applies_to(model)).cloned().collect()
                 },
-                cooldowns: entry.cooldowns.values().cloned().collect(),
-                windows: entry.windows.values().cloned().collect(),
+                windows: {
+                    let windows = entry.windows.values();
+                    windows.filter(|w| w.applies_to(model)).cloned().collect()
+                },
             })
             .collect();
         Ok(Some(PoolState {
             pool: pool.clone(),
             accounts,
+            unreadable: Vec::new(),
         }))
     }
 
@@ -347,43 +409,50 @@ impl AffinityStore for InMemoryPoolStore {
 impl CredentialStore for InMemoryPoolStore {
     async fn put_credentials(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         sealed: &SealedCredentials,
         now: DateTime<Utc>,
     ) -> Result<i64, StoreError> {
+        check_kind(account, sealed)?;
         let mut inner = self.write();
-        let entry = inner.entry(account_id)?;
-        check_kind(&entry.account, sealed)?;
-        inner.check_not_shared(account_id, sealed)?;
-        let entry = inner.entry(account_id)?;
-        let stored = new_login(entry.credentials.take(), sealed.clone(), now);
+        let Some(entry) = inner.entry_of(account) else {
+            return Err(deleted_account(&account.id));
+        };
+        inner.check_not_shared(&account.id, sealed)?;
+        let current = entry.credentials.as_ref();
+        let token = sealed.refresh_fingerprint.as_ref();
+        check_new_token(current, sealed, token.and_then(|t| inner.tokens.get(t)))?;
+        let stored = new_login(current, sealed.clone(), now);
         let version = stored.version;
-        entry.set_credentials(stored);
+        inner.entry(&account.id)?.set_credentials(stored);
         Ok(version)
     }
 
     async fn credentials(
         &self,
-        account_id: &str,
-    ) -> Result<Option<(Account, StoredCredentials)>, StoreError> {
+        account: &AccountRef,
+    ) -> Result<Option<StoredCredentials>, StoreError> {
         let inner = self.read();
-        Ok(inner.accounts.get(account_id).and_then(|entry| {
-            let credentials = entry.credentials.clone()?;
-            Some((entry.account.clone(), credentials))
-        }))
+        Ok(inner.entry_of(account).and_then(|entry| inner.login(entry)))
     }
 
     async fn expiring(
         &self,
         before: DateTime<Utc>,
-    ) -> Result<Vec<(Account, StoredCredentials)>, StoreError> {
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
         let inner = self.read();
-        let logins = inner.accounts.values().filter(|e| e.account.enabled);
-        Ok(logins
-            .filter_map(|entry| Some((entry.account.clone(), entry.credentials.clone()?)))
-            .filter(|(_, c)| c.sealed.refresh_fingerprint.is_some())
-            .filter(|(_, c)| c.sealed.expires_at.is_some_and(|at| at < before))
-            .collect())
+        let entries = inner.accounts.values().filter(|entry| {
+            let login = inner.login(entry);
+            entry.account.enabled
+                && login.is_some_and(|login| {
+                    login.sealed.refresh_fingerprint.is_some()
+                        && login.sealed.expires_at.is_some_and(|at| at < before)
+                        && login.token.is_none_or(|token| token.blocked().is_none())
+                })
+        });
+        Ok(inner.page(entries, after, limit))
     }
 
     async fn begin_refresh(
@@ -392,11 +461,19 @@ impl CredentialStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<BeginRefresh, StoreError> {
         let mut inner = self.write();
-        let entry = inner.accounts.get_mut(&start.account_id);
-        Ok(match entry.and_then(|e| e.credentials.as_mut()) {
-            Some(stored) => begin(stored, start, now),
-            None => BeginRefresh::NotRenewable,
-        })
+        let entry = inner.entry_of(&start.account);
+        let Some(mut login) = entry.and_then(|entry| inner.login(entry)) else {
+            return Ok(BeginRefresh::Gone);
+        };
+        let answer = begin(&mut login, start, now);
+        // With any other answer, `login` can hold another token than the caller wants to send.
+        if matches!(answer, BeginRefresh::Go(_) | BeginRefresh::CutOff { .. }) {
+            if let Some(token) = login.token.take() {
+                inner.tokens.insert(start.fingerprint.clone(), token);
+            }
+            inner.entry(&start.account.id)?.credentials = Some(login);
+        }
+        Ok(answer)
     }
 
     async fn finish_refresh(
@@ -406,19 +483,24 @@ impl CredentialStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<FinishRefresh, StoreError> {
         let mut inner = self.write();
-        let id = &ticket.account_id;
-        let entry = inner.accounts.get(id);
-        let Some(mut stored) = entry.and_then(|e| e.credentials.clone()) else {
-            return Ok(FinishRefresh::Superseded);
-        };
-        let version = stored.version;
-        let outcome = finish(&mut stored, ticket, result, now);
-        inner.check_not_shared(id, &stored.sealed)?;
-        let entry = inner.entry(id)?;
-        if stored.version == version {
-            entry.credentials = Some(stored);
-        } else {
-            entry.set_credentials(stored);
+        let id = &ticket.account.id;
+        let entry = inner.entry_of(&ticket.account);
+        let mut login = entry.and_then(|entry| entry.credentials.clone());
+        let mut token = inner.tokens.get(&ticket.fingerprint).cloned();
+        let version = login.as_ref().map(|login| login.version);
+        let outcome = finish(login.as_mut(), token.as_mut(), ticket, result, now);
+        if let Some(login) = login {
+            // Until here, nothing has changed. A refusal must leave everything as it was.
+            inner.check_not_shared(id, &login.sealed)?;
+            let entry = inner.entry(id)?;
+            if Some(login.version) == version {
+                entry.credentials = Some(login);
+            } else {
+                entry.set_credentials(login);
+            }
+        }
+        if let Some(token) = token {
+            inner.tokens.insert(ticket.fingerprint.clone(), token);
         }
         Ok(outcome)
     }

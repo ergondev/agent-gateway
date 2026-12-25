@@ -15,7 +15,7 @@ use gateway_pools::{
 };
 use gateway_store::StoreError;
 
-use crate::common::{at, capture_logs, logs, oauth_pool, together, Database, Store};
+use crate::common::{at, capture_logs, logs, oauth_pool, owner, together, Database, Store};
 
 on_every_store!(
     a_session_stays_on_its_account,
@@ -269,10 +269,9 @@ async fn a_login_that_has_ended_is_skipped(store: TestStore) {
             expires_at: Some(at(ends)),
             refresh_fingerprint: None,
         };
-        store
-            .put_credentials(id, &sealed, at(0))
-            .await
-            .expect("login");
+        let owner = owner(&*store, id).await;
+        let version = store.put_credentials(&owner, &sealed, at(0)).await;
+        version.expect("login");
     }
     let scheduler = scheduler(&store);
     let mut request = request(Some("s"));
@@ -336,6 +335,80 @@ async fn a_database_that_hangs_ends_with_an_error() {
         let unavailable = matches!(result, Err(StoreError::Unavailable(_)));
         assert!(unavailable, "{result:?}");
     }
+}
+
+/// Another transaction has locked the row of a session, and this replica has few connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_session_does_not_stop_the_other_requests() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let patient: TestStore = Arc::new(db.store());
+    local_pool(&patient, Strategy::Priority, &["a"]).await;
+    choose(&scheduler(&patient), "s", 0).await;
+    let mut other = db.pool.get().await.expect("connection");
+    let tx = other.transaction().await.expect("transaction");
+    let locked = tx.query("SELECT 1 FROM session_affinity FOR UPDATE", &[]);
+    assert_eq!(locked.await.expect("lock").len(), 1);
+
+    // Each of these requests wants to renew the binding, and gives up after 50 milliseconds.
+    let store: TestStore = Arc::new(db.small_store(2));
+    let scheduler = PoolScheduler::new(store.clone(), store, SchedulerConfig::default());
+    let requests = async {
+        for _ in 0..3 {
+            let chosen = together(20, |i| {
+                let scheduler = scheduler.clone();
+                let session = (i % 2 == 0).then_some("s");
+                async move { scheduler.select(&request(session), at(3 * 3600)).await }
+            })
+            .await;
+            for chosen in chosen {
+                assert_eq!(chosen.expect("an account").account.id, "a");
+            }
+        }
+    };
+    // Less than the time after which the pool store gives up.
+    let requests = tokio::time::timeout(Duration::from_secs(8), requests).await;
+    requests.expect("the other requests wait for the locked session");
+
+    // The server ends the statements of the callers that left, although the row is still locked.
+    let waiting = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    let ended = async {
+        while db.value::<i64>(waiting).await > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(8), ended).await;
+    ended.expect("a statement goes on without its caller");
+    tx.rollback().await.expect("rollback");
+}
+
+/// A newer version of the gateway runs beside this one, and has stored something new.
+#[tokio::test]
+async fn an_account_of_a_newer_version_does_not_close_the_pool() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    local_pool(&store, Strategy::Priority, &["a", "b"]).await;
+    db.sql("UPDATE accounts SET provider = 'future' WHERE id = 'a'")
+        .await;
+    let scheduler = scheduler(&store);
+    assert_eq!(choose(&scheduler, "s", 0).await.account.id, "b");
+    let mut other = request(None);
+    other.exclude.insert("b".to_string());
+    let Err(SelectError::NoAccount { skipped, .. }) = scheduler.select(&other, at(0)).await else {
+        panic!("no account is left");
+    };
+    let reasons: Vec<_> = skipped
+        .iter()
+        .map(|s| (s.account_id.as_str(), s.reason))
+        .collect();
+    assert_eq!(
+        reasons,
+        [("a", SkipReason::Unreadable), ("b", SkipReason::Excluded)]
+    );
 }
 
 /// An affinity store with a problem.

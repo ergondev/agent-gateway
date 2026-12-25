@@ -1,11 +1,13 @@
--- Account pools, cooldowns, quota windows, session affinity, and OAuth refresh state (idempotent).
--- The `pools` table comes from 0001_initial_schema.sql.
+-- Account pools, cooldowns, quota windows, session affinity, and OAuth refresh state.
+-- The `pools` table comes from 0001_initial_schema.sql. Needs PostgreSQL 13 or later.
 
 -- Order of turns in round-robin pools. A sequence needs no clock that all replicas agree on.
 CREATE SEQUENCE IF NOT EXISTS account_turns;
 
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
+    -- An account that is deleted and created again has the same id, but another uid.
+    uid TEXT NOT NULL DEFAULT gen_random_uuid()::text,
     pool_name TEXT NOT NULL REFERENCES pools (name),
     provider TEXT NOT NULL,
     -- Runtime that serves the account, such as an official SDK or CLI. NULL: any.
@@ -26,8 +28,15 @@ CREATE TABLE IF NOT EXISTS accounts (
     credentials_version BIGINT NOT NULL DEFAULT 0,
     credentials_stored_at TIMESTAMPTZ,
     credentials_expires_at TIMESTAMPTZ,
-    -- SHA-256 of the refresh token in `credentials`.
+    -- SHA-256 of the refresh token in `credentials`. See `refresh_token_uses`.
     refresh_fingerprint TEXT,
+    -- How the refreshes of `credentials` went. A new login starts from the beginning.
+    refresh_failures INTEGER NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
+    refresh_retry_at TIMESTAMPTZ,
+    refresh_error TEXT,
+    -- When `credentials` came from a refresh, and from which one. NULL after a new login.
+    refreshed_at TIMESTAMPTZ,
+    refreshed_by TEXT,
     -- Last turn of the account in a round-robin pool, from the sequence `account_turns`.
     last_turn BIGINT NOT NULL DEFAULT 0,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -38,18 +47,6 @@ CREATE TABLE IF NOT EXISTS accounts (
             OR num_nonnulls(credentials_expires_at, refresh_fingerprint) = 0)
     )
 );
-
-CREATE INDEX IF NOT EXISTS idx_accounts_pool
-    ON accounts (pool_name);
-
--- Two accounts with the same refresh token would use it twice. That can end the login.
-CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_refresh_fingerprint
-    ON accounts (refresh_fingerprint)
-    WHERE refresh_fingerprint IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_accounts_credentials_expiry
-    ON accounts (credentials_expires_at)
-    WHERE refresh_fingerprint IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS account_cooldowns (
     account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,
@@ -95,37 +92,40 @@ CREATE TABLE IF NOT EXISTS session_affinity (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_session_affinity_account
-    ON session_affinity (account_id);
-
-CREATE INDEX IF NOT EXISTS idx_session_affinity_expires
-    ON session_affinity (expires_at);
-
--- One row per account. It holds the lock of a running refresh, and the token that must not be sent
--- again. Fingerprints are SHA-256 digests. No token is stored here.
-CREATE TABLE IF NOT EXISTS oauth_refresh_locks (
-    account_id TEXT PRIMARY KEY REFERENCES accounts (id) ON DELETE CASCADE,
-    -- The refresh that runs, or that ended without a result.
-    attempt_id TEXT,
-    holder TEXT,
-    lease_expires_at TIMESTAMPTZ,
-    -- The token that the refresh sends. NULL when the provider lets a token be sent again.
-    sent_fingerprint TEXT,
-    -- The refresh token that must never be sent again, and why.
-    blocked_fingerprint TEXT,
-    blocked_reason TEXT
-        CHECK (blocked_reason IN ('rejected', 'unknown_outcome', 'rotated_out')),
-    failures INTEGER NOT NULL DEFAULT 0 CHECK (failures >= 0),
-    retry_at TIMESTAMPTZ,
-    -- When the stored credentials came from a refresh. NULL after a new login.
-    refreshed_at TIMESTAMPTZ,
-    last_error TEXT,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT oauth_refresh_locks_attempt_whole CHECK (
-        num_nulls(attempt_id, holder, lease_expires_at) IN (0, 3)
-        AND (sent_fingerprint IS NULL OR attempt_id IS NOT NULL)
-    ),
-    CONSTRAINT oauth_refresh_locks_block_whole CHECK (
-        num_nulls(blocked_fingerprint, blocked_reason) IN (0, 2)
-    )
+-- Every refresh token that was ever sent to a provider. It is the lock of a running refresh, and the
+-- memory that keeps a used token from being sent again.
+--
+-- It has no reference to `accounts`, and its rows are never deleted. A token can come back with an
+-- import or a backup long after its account got another login or was deleted. One refresh adds at most
+-- one row.
+CREATE TABLE IF NOT EXISTS refresh_token_uses (
+    -- SHA-256 of the token. The token itself is never stored here.
+    fingerprint TEXT PRIMARY KEY,
+    -- The refresh that sent the token last, and the replica that ran it.
+    attempt_id TEXT NOT NULL,
+    holder TEXT NOT NULL,
+    lease_expires_at TIMESTAMPTZ NOT NULL,
+    -- True when the provider lets the token be sent again after a lost answer.
+    reusable BOOLEAN NOT NULL,
+    -- 'sending': the refresh has no result yet. 'free': the token can be sent again.
+    -- All others: the token must never be sent again.
+    state TEXT NOT NULL
+        CHECK (state IN ('sending', 'free', 'rejected', 'unknown_outcome', 'rotated_out')),
+    -- True when the refresh has stored its result. It can do so only once.
+    reported BOOLEAN NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL,
+    CONSTRAINT refresh_token_uses_reported CHECK (NOT (reported AND state = 'sending'))
 );
+
+CREATE INDEX IF NOT EXISTS idx_accounts_pool ON accounts (pool_name);
+
+-- Two accounts with the same refresh token would use it twice. That can end the login.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_refresh_fingerprint ON accounts (refresh_fingerprint)
+    WHERE refresh_fingerprint IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_accounts_credentials_expiry ON accounts (credentials_expires_at)
+    WHERE refresh_fingerprint IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_session_affinity_account ON session_affinity (account_id);
+
+CREATE INDEX IF NOT EXISTS idx_session_affinity_expires ON session_affinity (expires_at);

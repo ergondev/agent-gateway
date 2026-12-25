@@ -104,8 +104,9 @@ impl PoolScheduler {
             .session
             .as_deref()
             .map(|session| SessionKey::new(&request.pool, &request.app, session));
+        let model = request.model.as_deref();
         let (state, known) = tokio::join!(
-            self.in_time(self.pools.pool_state(&request.pool, now)),
+            self.in_time(self.pools.pool_state(&request.pool, model, now)),
             self.binding(key.as_ref(), now)
         );
         let state = state?.ok_or_else(|| SelectError::UnknownPool(request.pool.clone()))?;

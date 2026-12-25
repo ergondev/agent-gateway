@@ -6,20 +6,23 @@ use std::time::Duration;
 
 use gateway_core::{CredentialKind, ProviderKind};
 use gateway_pools::{
-    Account, AccountState, BeginRefresh, Binding, BlockReason, Cooldown, CooldownPolicy, Failure,
-    FailureKind, FinishRefresh, Pool, QuotaLimit, QuotaReading, QuotaUse, QuotaWindow,
-    RefreshResult, RefreshStart, RefreshTicket, SealedCredentials, SessionKey, Strategy,
-    WindowKind,
+    Account, AccountRef, AccountState, BeginRefresh, Binding, BlockReason, Cooldown,
+    CooldownPolicy, Failure, FailureKind, FinishRefresh, Pool, PostgresLimits, PostgresPoolStore,
+    QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, RefreshResult, RefreshStart, RefreshTicket,
+    SealedCredentials, SessionKey, StoredCredentials, Strategy, WindowKind,
 };
-use gateway_store::StoreError;
+use gateway_store::{PostgresOptions, StoreError};
 
-use crate::common::{at, connect, oauth_account, oauth_pool, together, Database, Store};
+use crate::common::{
+    at, connect, in_a_minute, oauth_account, oauth_pool, owner, stored, together, Database, Store,
+};
 
 on_every_store!(
     pools_and_accounts_are_kept,
     wrong_input_changes_nothing,
     every_name_can_be_stored,
     failures_rest_an_account_or_one_model,
+    a_state_has_only_what_counts_for_the_model,
     parallel_failures_are_one_incident,
     cooldowns_without_effect_are_deleted,
     a_success_forgets_only_older_failures,
@@ -36,14 +39,29 @@ on_every_store!(
     only_one_replica_refreshes,
     refresh_failures_are_kept,
     a_new_login_beats_a_running_refresh,
+    a_used_token_never_comes_back,
+    a_token_in_flight_comes_back_only_to_its_login,
+    a_token_outlives_its_account,
+    an_import_never_overtakes_a_refresh,
+    an_old_refresh_cannot_report_again,
+    a_new_account_with_an_old_id_is_another_account,
     a_refresh_token_belongs_to_one_account,
     expiring_lists_logins_that_can_be_refreshed,
+    logins_come_in_pages,
 );
 
 type TestStore = Arc<dyn Store>;
 
+/// All models that these tests use.
+const MODELS: [&str; 6] = ["haiku", "m1", "m2", "newer", "old", "opus"];
+
+/// The state of an account for a request without a model.
 async fn account(store: &TestStore, id: &str) -> AccountState {
-    let state = store.pool_state("p", at(0)).await.expect("state");
+    account_for(store, id, None).await
+}
+
+async fn account_for(store: &TestStore, id: &str, model: Option<&str>) -> AccountState {
+    let state = store.pool_state("p", model, at(0)).await.expect("state");
     let accounts = state.expect("pool").accounts;
     let found = accounts.into_iter().find(|a| a.account.id == id);
     found.expect("account")
@@ -74,13 +92,12 @@ async fn fail(store: &TestStore, id: &str, model: Option<&str>, kind: FailureKin
 
 /// Models that rest, in order. The whole account is `*`.
 async fn resting(store: &TestStore, id: &str) -> Vec<String> {
-    let cooldowns = account(store, id).await.cooldowns;
-    let mut models: Vec<String> = cooldowns
-        .into_iter()
-        .map(|c| c.model.unwrap_or("*".into()))
-        .collect();
-    models.sort();
-    models
+    let mut resting = BTreeSet::new();
+    for model in MODELS {
+        let cooldowns = account_for(store, id, Some(model)).await.cooldowns;
+        resting.extend(cooldowns.into_iter().map(|c| c.model.unwrap_or("*".into())));
+    }
+    resting.into_iter().collect()
 }
 
 fn window<'a>(
@@ -105,24 +122,87 @@ fn sealed(token: &str) -> SealedCredentials {
     }
 }
 
-fn start(attempt: &str, replaces: i64) -> RefreshStart {
-    RefreshStart {
-        account_id: "a".to_string(),
-        attempt_id: attempt.to_string(),
-        holder: "replica".to_string(),
-        replaces,
-        lease: Duration::from_secs(60),
-        reusable_token: false,
+fn renewed(token: &str) -> RefreshResult {
+    RefreshResult::Renewed(sealed(token))
+}
+
+fn not_used(retry: i64) -> RefreshResult {
+    RefreshResult::NotUsed {
+        code: "http_429".to_string(),
+        retry_at: at(retry),
     }
 }
 
-async fn go(store: &TestStore, attempt: &str, replaces: i64, now: i64) -> RefreshTicket {
-    match store
-        .begin_refresh(&start(attempt, replaces), at(now))
-        .await
-    {
-        Ok(BeginRefresh::Go(ticket)) => ticket,
-        other => panic!("expected Go, got {other:?}"),
+fn lost(reason: BlockReason) -> RefreshResult {
+    RefreshResult::Lost {
+        code: "invalid_grant".to_string(),
+        reason,
+    }
+}
+
+/// The credentials of one account, as the replicas use them. A token is its own fingerprint.
+#[derive(Clone)]
+struct Login {
+    store: TestStore,
+    owner: AccountRef,
+}
+
+impl Login {
+    async fn of(store: &TestStore, id: &str) -> Self {
+        Self {
+            store: store.clone(),
+            owner: owner(&**store, id).await,
+        }
+    }
+
+    async fn put(&self, token: &str, now: i64) -> Result<i64, StoreError> {
+        let sealed = sealed(token);
+        self.store
+            .put_credentials(&self.owner, &sealed, at(now))
+            .await
+    }
+
+    async fn read(&self) -> StoredCredentials {
+        let found = self.store.credentials(&self.owner).await.expect("read");
+        found.expect("credentials")
+    }
+
+    fn start(&self, attempt: &str, replaces: i64, token: &str) -> RefreshStart {
+        RefreshStart {
+            account: self.owner.clone(),
+            attempt_id: attempt.to_string(),
+            holder: "replica".to_string(),
+            replaces,
+            fingerprint: token.to_string(),
+            lease: Duration::from_secs(60),
+            reusable_token: false,
+        }
+    }
+
+    async fn begin(&self, attempt: &str, replaces: i64, token: &str, now: i64) -> BeginRefresh {
+        let start = self.start(attempt, replaces, token);
+        let begun = self.store.begin_refresh(&start, at(now)).await;
+        begun.expect("begin")
+    }
+
+    /// Takes the lock for the login that is stored now.
+    async fn go(&self, attempt: &str, now: i64) -> RefreshTicket {
+        let login = self.read().await;
+        let token = login.sealed.refresh_fingerprint.expect("a refresh token");
+        match self.begin(attempt, login.version, &token, now).await {
+            BeginRefresh::Go(ticket) => ticket,
+            other => panic!("expected Go, got {other:?}"),
+        }
+    }
+
+    async fn finish(
+        &self,
+        ticket: &RefreshTicket,
+        result: &RefreshResult,
+        now: i64,
+    ) -> FinishRefresh {
+        let finished = self.store.finish_refresh(ticket, result, at(now)).await;
+        finished.expect("finish")
     }
 }
 
@@ -130,13 +210,21 @@ fn is_invalid<T>(result: Result<T, StoreError>) -> bool {
     matches!(result, Err(StoreError::InvalidInput(_)))
 }
 
+#[track_caller]
+fn check_conflict<T: std::fmt::Debug>(result: Result<T, StoreError>) {
+    assert!(matches!(result, Err(StoreError::Conflict(_))), "{result:?}");
+}
+
 async fn pools_and_accounts_are_kept(store: TestStore) {
-    assert_eq!(store.pool_state("p", at(0)).await.expect("state"), None);
+    assert_eq!(
+        store.pool_state("p", None, at(0)).await.expect("state"),
+        None
+    );
     let mut pool = Pool::new("p", ProviderKind::OpenAi, Strategy::LeastUsed);
     pool.reserve_threshold_pct = Some(90);
     store.put_pool(&pool, at(0)).await.expect("pool");
     let state = store
-        .pool_state("p", at(0))
+        .pool_state("p", None, at(0))
         .await
         .expect("state")
         .expect("pool");
@@ -149,10 +237,16 @@ async fn pools_and_accounts_are_kept(store: TestStore) {
     b.min_remaining_pct = Some(99);
     b.enabled = false;
     b.tags = BTreeSet::from(["eu".to_string(), "team/x".to_string()]);
-    let a = Account::new("a", "p", ProviderKind::OpenAi, CredentialKind::ApiKey);
-    for account in [&b, &a] {
-        store.put_account(account, at(0)).await.expect("account");
+    let mut a = Account::new("a", "p", ProviderKind::OpenAi, CredentialKind::ApiKey);
+    assert_eq!(store.account("a").await.expect("read"), None);
+    for account in [&mut b, &mut a] {
+        let new = store.put_account(account, at(0)).await.expect("account");
+        account.uid = new.uid.clone();
+        assert!(new.uid.is_some());
+        assert_eq!(new, *account);
+        assert_eq!(stored(&*store, &new.id).await, new);
     }
+    assert_ne!(a.uid, b.uid);
     b.weight = 2;
     b.min_remaining_pct = None;
     store.put_account(&b, at(1)).await.expect("change");
@@ -161,7 +255,7 @@ async fn pools_and_accounts_are_kept(store: TestStore) {
     store.put_pool(&pool, at(1)).await.expect("change");
 
     let state = store
-        .pool_state("p", at(0))
+        .pool_state("p", None, at(0))
         .await
         .expect("state")
         .expect("pool");
@@ -174,7 +268,7 @@ async fn pools_and_accounts_are_kept(store: TestStore) {
     store.put_account(&b, at(2)).await.expect("move");
     for (pool, id) in [("p", "a"), ("q", "b")] {
         let state = store
-            .pool_state(pool, at(0))
+            .pool_state(pool, None, at(0))
             .await
             .expect("state")
             .expect("pool");
@@ -205,12 +299,11 @@ async fn wrong_input_changes_nothing(store: TestStore) {
     key.auth_class = CredentialKind::ApiKey;
     let mut openai = oauth_account("a");
     openai.provider = ProviderKind::OpenAi;
-    for changed in [key, openai] {
-        let refused = store.put_account(&changed, at(1)).await;
-        assert!(
-            matches!(refused, Err(StoreError::Conflict(_))),
-            "{refused:?}"
-        );
+    // An account that was read before it was deleted has a uid.
+    let mut deleted = oauth_account("b");
+    deleted.uid = Some("deleted".to_string());
+    for changed in [key, openai, deleted] {
+        check_conflict(store.put_account(&changed, at(1)).await);
     }
 
     let bad_model = failure("a", Some("two words"), FailureKind::RateLimited, 0);
@@ -240,10 +333,11 @@ async fn wrong_input_changes_nothing(store: TestStore) {
 
     let mut key = sealed("t1");
     key.kind = CredentialKind::ApiKey;
-    assert!(is_invalid(store.put_credentials("a", &key, at(1)).await));
-    assert!(is_invalid(
-        store.put_credentials("nobody", &sealed("t1"), at(1)).await
-    ));
+    let mut a = Login::of(&store, "a").await;
+    let wrong_kind = store.put_credentials(&a.owner, &key, at(1)).await;
+    assert!(is_invalid(wrong_kind));
+    a.owner.id = "nobody".to_string();
+    check_conflict(a.put("t1", 1).await);
 
     assert_eq!(account(&store, "a").await, before);
 }
@@ -276,7 +370,7 @@ async fn every_name_can_be_stored(store: TestStore) {
             store.put_account(&account, at(0)).await.expect("account");
         }
         let state = store
-            .pool_state(provider.as_str(), at(0))
+            .pool_state(provider.as_str(), None, at(0))
             .await
             .expect("state");
         let state = state.expect("pool");
@@ -290,10 +384,10 @@ async fn every_name_can_be_stored(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
     use FailureKind::{QuotaExhausted, RateLimited, ServerError, Unauthorized};
     for kind in [RateLimited, QuotaExhausted, ServerError, Unauthorized] {
-        fail(&store, "a", Some(kind.as_str()), kind, 1).await;
-    }
-    for c in account(&store, "a").await.cooldowns {
-        assert_eq!(c.model.as_deref(), Some(c.reason.as_str()));
+        let model = Some(kind.as_str());
+        fail(&store, "a", model, kind, 1).await;
+        let cooldowns = account_for(&store, "a", model).await.cooldowns;
+        assert_eq!(cooldowns[0].reason, kind);
     }
 
     use WindowKind::{Daily, FiveHour, Monthly, Weekly};
@@ -354,11 +448,45 @@ async fn failures_rest_an_account_or_one_model(store: TestStore) {
     };
     assert_eq!(recorded, Some(twice.clone()));
 
-    let state = account(&store, "a").await;
+    let state = account_for(&store, "a", Some("Opus")).await;
     assert_eq!(state.cooldowns.len(), 2);
     assert!(state.cooldowns.contains(&twice));
     assert_eq!(resting(&store, "a").await, ["*", "opus"]);
     assert!(resting(&store, "b").await.is_empty());
+}
+
+async fn a_state_has_only_what_counts_for_the_model(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    for model in [None, Some("opus"), Some("haiku")] {
+        fail(&store, "a", model, FailureKind::RateLimited, 1).await;
+        let limit = QuotaLimit {
+            kind: WindowKind::Daily,
+            model: model.map(str::to_string),
+            limit_tokens: Some(5),
+        };
+        store.set_limit("a", &limit).await.expect("limit");
+    }
+    let all = "*".to_string();
+    for (asked, models) in [
+        (None, vec![&*all]),
+        (Some("Opus"), vec!["*", "opus"]),
+        (Some("other"), vec!["*"]),
+        (Some("no model has this name"), vec!["*"]),
+    ] {
+        let state = account_for(&store, "a", asked).await;
+        let names = |models: Vec<Option<String>>| {
+            let mut names: Vec<String> = models
+                .into_iter()
+                .map(|model| model.unwrap_or(all.clone()))
+                .collect();
+            names.sort();
+            names
+        };
+        let cooldowns = state.cooldowns.into_iter().map(|c| c.model).collect();
+        assert_eq!(names(cooldowns), models, "{asked:?}");
+        let windows = state.windows.into_iter().map(|w| w.model).collect();
+        assert_eq!(names(windows), models, "{asked:?}");
+    }
 }
 
 async fn parallel_failures_are_one_incident(store: TestStore) {
@@ -421,20 +549,14 @@ async fn a_success_forgets_only_older_failures(store: TestStore) {
 
 async fn new_credentials_end_the_rest_of_the_old_ones(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
     fail(&store, "a", None, FailureKind::Unauthorized, 5).await;
     fail(&store, "a", Some("opus"), FailureKind::Unauthorized, 5).await;
     fail(&store, "a", Some("haiku"), FailureKind::RateLimited, 5).await;
 
-    let ticket = go(&store, "x", 1, 6).await;
-    let renewed = RefreshResult::Renewed(sealed("t2"));
-    store
-        .finish_refresh(&ticket, &renewed, at(10))
-        .await
-        .expect("finish");
+    let ticket = a.go("x", 6).await;
+    a.finish(&ticket, &renewed("t2"), 10).await;
     assert_eq!(resting(&store, "a").await, ["haiku"]);
 
     // This request still used the old access token.
@@ -454,10 +576,7 @@ async fn new_credentials_end_the_rest_of_the_old_ones(store: TestStore) {
     assert!(recorded.is_some());
 
     fail(&store, "a", Some("opus"), FailureKind::Unauthorized, 12).await;
-    store
-        .put_credentials("a", &sealed("t3"), at(20))
-        .await
-        .expect("login");
+    a.put("t3", 20).await.expect("login");
     assert_eq!(resting(&store, "a").await, ["*", "haiku"]);
 }
 
@@ -488,7 +607,7 @@ async fn the_latest_reading_counts(store: TestStore) {
         .await
         .expect("no readings");
 
-    let state = account(&store, "a").await;
+    let state = account_for(&store, "a", Some("opus")).await;
     let all = window(&state, WindowKind::Weekly, None, false).expect("window");
     let usage = QuotaUse::Reported {
         used_pct: 40.0,
@@ -503,7 +622,7 @@ async fn the_latest_reading_counts(store: TestStore) {
         .record_readings("a", &new, at(12))
         .await
         .expect("readings");
-    let state = account(&store, "a").await;
+    let state = account_for(&store, "a", Some("opus")).await;
     let all = window(&state, WindowKind::Weekly, None, false).expect("window");
     assert_eq!((all.used_pct(at(12)), all.resets_at), (1.0, None));
     assert_eq!(state.windows.len(), 2);
@@ -524,7 +643,7 @@ async fn limits_count_tokens(store: TestStore) {
     let used = |now: i64| {
         let store = store.clone();
         async move {
-            let state = account(&store, "a").await;
+            let state = account_for(&store, "a", Some("opus")).await;
             let pct = |kind, model| window(&state, kind, model, true).map(|w| w.used_pct(at(now)));
             (
                 pct(WindowKind::Daily, None),
@@ -582,7 +701,8 @@ async fn limits_count_tokens(store: TestStore) {
     let none = limit(WindowKind::Daily, None, None);
     store.set_limit("a", &none).await.expect("no limit");
     assert_eq!(used(midnight).await, (None, Some(2.0)));
-    assert_eq!(account(&store, "a").await.windows.len(), 2);
+    let state = account_for(&store, "a", Some("opus")).await;
+    assert_eq!(state.windows.len(), 2);
 }
 
 async fn parallel_counts_add_up(store: TestStore) {
@@ -610,7 +730,7 @@ async fn parallel_counts_add_up(store: TestStore) {
         }
     })
     .await;
-    let state = account(&store, "a").await;
+    let state = account_for(&store, "a", Some("opus")).await;
     let used = |kind, model| window(&state, kind, model, true).map(|w| w.used_pct(at(1)));
     assert_eq!(used(WindowKind::Weekly, None), Some(20.0));
     assert_eq!(used(WindowKind::FiveHour, None), Some(20.0));
@@ -721,11 +841,9 @@ async fn a_deleted_account_leaves_nothing(store: TestStore) {
         .bind(&key, None, &to("a", 100), at(0))
         .await
         .expect("bind");
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    go(&store, "x", 1, 0).await;
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    a.go("x", 0).await;
     fail(&store, "a", None, FailureKind::RateLimited, 1).await;
     let limit = QuotaLimit {
         kind: WindowKind::Daily,
@@ -737,21 +855,20 @@ async fn a_deleted_account_leaves_nothing(store: TestStore) {
     assert!(store.delete_account("a").await.expect("delete"));
     assert!(!store.delete_account("a").await.expect("delete"));
     assert_eq!(store.binding(&key, at(1)).await.expect("binding"), None);
-    assert_eq!(store.credentials("a").await.expect("credentials"), None);
-    store
-        .put_account(&oauth_account("a"), at(2))
-        .await
-        .expect("account");
-    assert_eq!(account(&store, "a").await, new);
+    assert_eq!(store.credentials(&a.owner).await.expect("read"), None);
+    assert_eq!(store.account("a").await.expect("read"), None);
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let mut again = account(&store, "a").await;
+    assert_ne!(again.account.uid, new.account.uid);
+    again.account.uid = new.account.uid.clone();
+    assert_eq!(again, new);
 }
 
 async fn reports_for_a_deleted_account_do_nothing(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    let ticket = go(&store, "x", 1, 0).await;
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let ticket = a.go("x", 0).await;
     store.delete_account("a").await.expect("delete");
 
     let failure = failure("a", None, FailureKind::RateLimited, 0);
@@ -773,16 +890,8 @@ async fn reports_for_a_deleted_account_do_nothing(store: TestStore) {
         .record_readings("a", &[reading], at(1))
         .await
         .expect("reading");
-    let begun = store
-        .begin_refresh(&start("y", 1), at(1))
-        .await
-        .expect("begin");
-    assert_eq!(begun, BeginRefresh::NotRenewable);
-    let renewed = RefreshResult::Renewed(sealed("t2"));
-    let finished = store
-        .finish_refresh(&ticket, &renewed, at(1))
-        .await
-        .expect("finish");
+    assert_eq!(a.begin("y", 1, "t1", 1).await, BeginRefresh::Gone);
+    let finished = a.finish(&ticket, &renewed("t2"), 1).await;
     assert_eq!(finished, FinishRefresh::Superseded);
 }
 
@@ -815,39 +924,30 @@ async fn turns_go_around(store: TestStore) {
 
 async fn credentials_have_versions(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    assert_eq!(store.credentials("a").await.expect("credentials"), None);
+    let a = Login::of(&store, "a").await;
+    assert_eq!(store.credentials(&a.owner).await.expect("read"), None);
     assert!(!account(&store, "a").await.login.stored);
 
-    let version = store
-        .put_credentials("a", &sealed("t1"), at(5))
-        .await
-        .expect("login");
-    assert_eq!(version, 1);
-    let mut endless = sealed("t2");
-    endless.expires_at = None;
-    endless.refresh_fingerprint = None;
-    let (owner, stored) = store
-        .credentials("a")
-        .await
-        .expect("read")
-        .expect("credentials");
-    assert_eq!((owner, &stored.sealed), (oauth_account("a"), &sealed("t1")));
-    assert_eq!((stored.version, stored.stored_at), (1, at(5)));
+    assert_eq!(a.put("t1", 5).await.expect("login"), 1);
+    let login = a.read().await;
+    assert_eq!((login.version, login.stored_at), (1, at(5)));
+    assert_eq!((login.sealed, login.token), (sealed("t1"), None));
     let login = account(&store, "a").await.login;
     assert!(login.stored && login.renewable);
     assert_eq!(login.expires_at, Some(at(3600)));
 
-    let version = store
-        .put_credentials("a", &endless, at(6))
-        .await
-        .expect("login");
-    assert_eq!(version, 2);
-    let (_, stored) = store
-        .credentials("a")
-        .await
-        .expect("read")
-        .expect("credentials");
-    assert_eq!((stored.sealed, stored.stored_at), (endless, at(6)));
+    let mut endless = sealed("t2");
+    endless.expires_at = None;
+    endless.refresh_fingerprint = None;
+    let version = store.put_credentials(&a.owner, &endless, at(6)).await;
+    assert_eq!(version.expect("login"), 2);
+    let login = a.read().await;
+    assert_eq!((login.sealed, login.stored_at), (endless, at(6)));
+    assert_eq!(
+        a.begin("x", 2, "t2", 7).await,
+        BeginRefresh::NotRenewable,
+        "there is nothing to send"
+    );
     let login = account(&store, "a").await.login;
     assert!(login.stored && !login.renewable);
     assert_eq!(login.expires_at, None);
@@ -855,20 +955,17 @@ async fn credentials_have_versions(store: TestStore) {
 
 async fn only_one_replica_refreshes(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    let begin_all = |replaces: i64, now: i64| {
-        let store = store.clone();
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let begin_all = |now: i64| {
+        let a = a.clone();
         together(30, move |i| {
-            let store = store.clone();
-            let start = start(&format!("attempt-{i}"), replaces);
-            async move { store.begin_refresh(&start, at(now)).await.expect("begin") }
+            let a = a.clone();
+            async move { a.begin(&format!("attempt-{i}"), 1, "t1", now).await }
         })
     };
     let mut ticket = None;
-    for answer in begin_all(1, 1).await {
+    for answer in begin_all(1).await {
         match answer {
             BeginRefresh::Go(new) => assert_eq!(ticket.replace(new), None, "two replicas go"),
             other => assert_eq!(other, BeginRefresh::Busy),
@@ -879,58 +976,40 @@ async fn only_one_replica_refreshes(store: TestStore) {
 
     // The lease ends, and the replica has not reported. One caller finds that out, and nobody
     // sends the token.
-    let mut answers = begin_all(1, 61).await;
+    let mut answers = begin_all(61).await;
     let holder = "replica".to_string();
     let cut_off = BeginRefresh::CutOff { holder };
     let found = answers.iter().position(|answer| *answer == cut_off);
     answers.remove(found.expect("one caller finds it out"));
-    let lost = BeginRefresh::Blocked(BlockReason::UnknownOutcome);
-    assert!(answers.iter().all(|a| *a == lost), "{answers:?}");
+    let blocked = BeginRefresh::Blocked(BlockReason::UnknownOutcome);
+    assert!(answers.iter().all(|a| *a == blocked), "{answers:?}");
 
     // It was only slow. It also stores its result again when the answer is lost.
     let results = together(10, |_| {
-        let (store, ticket) = (store.clone(), ticket.clone());
-        let renewed = RefreshResult::Renewed(sealed("t2"));
-        async move {
-            store
-                .finish_refresh(&ticket, &renewed, at(62))
-                .await
-                .expect("finish")
-        }
+        let (a, ticket) = (a.clone(), ticket.clone());
+        async move { a.finish(&ticket, &renewed("t2"), 62).await }
     })
     .await;
     let stored_once = FinishRefresh::Stored { version: 2 };
     assert!(results.iter().all(|r| *r == stored_once), "{results:?}");
-    for answer in begin_all(1, 63).await {
-        let BeginRefresh::Newer(stored) = answer else {
+    for answer in begin_all(63).await {
+        let BeginRefresh::Newer(newer) = answer else {
             panic!("expected Newer, got {answer:?}");
         };
-        assert_eq!((stored.version, stored.sealed), (2, sealed("t2")));
-        assert_eq!(stored.refresh.refreshed_at, Some(at(62)));
+        assert_eq!((newer.version, newer.sealed), (2, sealed("t2")));
+        assert_eq!(newer.refresh.refreshed_at, Some(at(62)));
     }
-    go(&store, "next", 2, 64).await;
+    a.go("next", 64).await;
 }
 
 async fn refresh_failures_are_kept(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    let ticket = go(&store, "x", 1, 0).await;
-    let limited = RefreshResult::NotUsed {
-        code: "http_429",
-        retry_at: at(30),
-    };
-    let finished = store
-        .finish_refresh(&ticket, &limited, at(1))
-        .await
-        .expect("finish");
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let ticket = a.go("x", 0).await;
+    let finished = a.finish(&ticket, &not_used(30), 1).await;
     assert_eq!(finished, FinishRefresh::Recorded);
-    let answer = store
-        .begin_refresh(&start("y", 1), at(29))
-        .await
-        .expect("begin");
+    let answer = a.begin("y", 1, "t1", 29).await;
     assert_eq!(answer, BeginRefresh::Wait { until: at(30) });
     let login = account(&store, "a").await.login;
     assert_eq!(
@@ -938,102 +1017,259 @@ async fn refresh_failures_are_kept(store: TestStore) {
         (true, Some(at(30)))
     );
 
-    let ticket = go(&store, "y", 1, 30).await;
+    let ticket = a.go("y", 30).await;
     assert_eq!(ticket.failures, 1);
-    let rejected = RefreshResult::Lost {
-        code: "invalid_grant",
-        reason: BlockReason::Rejected,
-    };
-    store
-        .finish_refresh(&ticket, &rejected, at(31))
-        .await
-        .expect("finish");
-    let answer = store
-        .begin_refresh(&start("z", 1), at(9999))
-        .await
-        .expect("begin");
+    for _ in 0..2 {
+        // The second call comes after a lost answer.
+        let finished = a.finish(&ticket, &lost(BlockReason::Rejected), 31).await;
+        assert_eq!(finished, FinishRefresh::Recorded);
+    }
+    let answer = a.begin("z", 1, "t1", 9999).await;
     assert_eq!(answer, BeginRefresh::Blocked(BlockReason::Rejected));
     assert!(!account(&store, "a").await.login.renewable);
-    let (_, stored) = store
-        .credentials("a")
-        .await
-        .expect("read")
-        .expect("credentials");
-    let refresh = stored.refresh;
-    assert_eq!(
-        (refresh.failures, refresh.attempt, refresh.retry_at),
-        (2, None, None)
-    );
-    assert_eq!(refresh.last_error.as_deref(), Some("invalid_grant"));
-    assert_eq!(stored.version, 1, "the access token can still be used");
+    let login = a.read().await;
+    assert_eq!((login.refresh.failures, login.refresh.retry_at), (2, None));
+    assert_eq!(login.refresh.last_error.as_deref(), Some("invalid_grant"));
+    assert_eq!(login.version, 1, "the access token can still be used");
 
-    store
-        .put_credentials("a", &sealed("t2"), at(40))
-        .await
-        .expect("login");
-    assert_eq!(go(&store, "z", 2, 40).await.failures, 0);
+    a.put("t2", 40).await.expect("login");
+    assert_eq!(a.go("z", 40).await.failures, 0);
 }
 
 async fn a_new_login_beats_a_running_refresh(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    let ticket = go(&store, "x", 1, 0).await;
-    store
-        .put_credentials("a", &sealed("n1"), at(1))
-        .await
-        .expect("login");
-    let renewed = RefreshResult::Renewed(sealed("t2"));
-    let finished = store
-        .finish_refresh(&ticket, &renewed, at(2))
-        .await
-        .expect("finish");
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let ticket = a.go("x", 0).await;
+    a.put("n1", 1).await.expect("login");
+    let finished = a.finish(&ticket, &renewed("t2"), 2).await;
     assert_eq!(finished, FinishRefresh::Superseded);
-    let (_, stored) = store
-        .credentials("a")
-        .await
-        .expect("read")
-        .expect("credentials");
-    assert_eq!((stored.version, stored.sealed), (2, sealed("n1")));
-    go(&store, "y", 2, 3).await;
+    let login = a.read().await;
+    assert_eq!((login.version, login.sealed), (2, sealed("n1")));
+    a.go("y", 3).await;
+}
+
+/// An import can bring back a token that was used long ago, also for another account.
+async fn a_used_token_never_comes_back(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    let (a, b) = (Login::of(&store, "a").await, Login::of(&store, "b").await);
+    a.put("t1", 0).await.expect("login");
+    b.put("n1", 0).await.expect("login");
+    for (now, next) in [(1, "t2"), (2, "t3"), (3, "t4")] {
+        let ticket = a.go(next, now).await;
+        let finished = a.finish(&ticket, &renewed(next), now).await;
+        assert_eq!(finished, FinishRefresh::Stored { version: now + 1 });
+    }
+    let before = (a.read().await, b.read().await);
+    for used in ["t1", "t2", "t3"] {
+        check_conflict(a.put(used, 4).await);
+        check_conflict(b.put(used, 4).await);
+    }
+    let after = (a.read().await, b.read().await);
+    assert_eq!(after, before, "the logins that work stay");
+    a.go("next", 5).await;
+}
+
+async fn a_token_in_flight_comes_back_only_to_its_login(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    let (a, b) = (Login::of(&store, "a").await, Login::of(&store, "b").await);
+    a.put("t1", 0).await.expect("login");
+    // One replica has sent the token, and waits for the answer.
+    let first = a.go("x", 0).await;
+    // The same login is stored again. Nobody else can send its token, and it gets the new one.
+    assert_eq!(a.put("t1", 1).await.expect("the same login"), 2);
+    assert_eq!(a.begin("y", 2, "t1", 2).await, BeginRefresh::Busy);
+    let finished = a.finish(&first, &renewed("t2"), 3).await;
+    assert_eq!(finished, FinishRefresh::Stored { version: 3 });
+
+    // This time, another login comes first. Then an import brings the token back.
+    let second = a.go("z", 4).await;
+    a.put("n1", 5).await.expect("a new login");
+    let before = a.read().await;
+    check_conflict(a.put("t2", 6).await);
+    check_conflict(b.put("t2", 6).await);
+    let answer = a.begin("other", 3, "t2", 7).await;
+    assert_eq!(answer, BeginRefresh::Newer(before.clone()));
+    let finished = a.finish(&second, &renewed("t3"), 8).await;
+    assert_eq!(finished, FinishRefresh::Superseded);
+    check_conflict(a.put("t2", 9).await);
+    assert_eq!(a.read().await, before);
+}
+
+async fn a_token_outlives_its_account(store: TestStore) {
+    let mut tokens = (1..).map(|n| format!("t{n}"));
+    for (result, usable) in [
+        (None, false),
+        (Some(lost(BlockReason::UnknownOutcome)), false),
+        (Some(renewed("next")), false),
+        (Some(not_used(5)), true),
+    ] {
+        for reports_before_the_end in [true, false] {
+            oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+            let old = Login::of(&store, "a").await;
+            let token = tokens.next().expect("token");
+            old.put(&token, 0).await.expect("login");
+            let ticket = old.go(&token, 0).await;
+            if let (true, Some(result)) = (reports_before_the_end, &result) {
+                old.finish(&ticket, result, 1).await;
+            }
+            assert!(store.delete_account("a").await.expect("delete"));
+            if let (false, Some(result)) = (reports_before_the_end, &result) {
+                let finished = old.finish(&ticket, result, 1).await;
+                assert_eq!(finished, FinishRefresh::Superseded);
+            }
+
+            oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+            let new = Login::of(&store, "a").await;
+            let signed_in = new.put(&token, 2).await;
+            assert_eq!(signed_in.is_ok(), usable, "{result:?}: {signed_in:?}");
+            store.delete_account("a").await.expect("delete");
+        }
+    }
+}
+
+/// The refresh frees the old token for a moment. No import may get it then.
+async fn an_import_never_overtakes_a_refresh(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    let (a, b) = (Login::of(&store, "a").await, Login::of(&store, "b").await);
+    a.put("t0", 0).await.expect("login");
+    for round in 0..20 {
+        let old = format!("t{round}");
+        let new = format!("t{}", round + 1);
+        let ticket = a.go(&new, round).await;
+        let imports = together(8, |i| {
+            let (a, b, ticket) = (a.clone(), b.clone(), ticket.clone());
+            let (old, new) = (old.clone(), new.clone());
+            async move {
+                if i == 0 {
+                    a.finish(&ticket, &renewed(&new), round).await;
+                    return None;
+                }
+                Some(b.put(&old, round).await)
+            }
+        })
+        .await;
+        for import in imports.into_iter().flatten() {
+            check_conflict(import);
+        }
+    }
+    assert_eq!(store.credentials(&b.owner).await.expect("read"), None);
+    assert_eq!(a.read().await.version, 21);
+}
+
+/// Some providers keep their refresh tokens. Every refresh then has the same one.
+async fn an_old_refresh_cannot_report_again(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let first = a.go("x", 0).await;
+    let stored_once = FinishRefresh::Stored { version: 2 };
+    for now in [1, 2] {
+        // The second call comes after a lost answer.
+        assert_eq!(a.finish(&first, &renewed("t1"), now).await, stored_once);
+    }
+
+    let second = a.go("y", 3).await;
+    let before = a.read().await;
+    for result in [renewed("t1"), not_used(9), lost(BlockReason::Rejected)] {
+        let finished = a.finish(&first, &result, 4).await;
+        assert_eq!(finished, FinishRefresh::Superseded, "{result:?}");
+        assert_eq!(a.read().await, before, "{result:?}");
+    }
+    assert_eq!(a.begin("z", 2, "t1", 5).await, BeginRefresh::Busy);
+    let finished = a.finish(&second, &renewed("t1"), 6).await;
+    assert_eq!(finished, FinishRefresh::Stored { version: 3 });
+    let finished = a.finish(&first, &renewed("t1"), 7).await;
+    assert_eq!(finished, FinishRefresh::Superseded);
+    assert_eq!(a.read().await.version, 3);
+}
+
+async fn a_new_account_with_an_old_id_is_another_account(store: TestStore) {
+    use CredentialKind::{ApiKey, OAuth};
+    oauth_pool(&*store, Strategy::Priority, &[]).await;
+    let put = |kind: CredentialKind, token: &'static str| {
+        let store = store.clone();
+        async move {
+            let account = Account::new("a", "p", ProviderKind::Anthropic, kind);
+            let account = store.put_account(&account, at(0)).await.expect("account");
+            let login = Login::of(&store, "a").await;
+            let credentials = SealedCredentials {
+                kind,
+                refresh_fingerprint: (kind == OAuth).then(|| token.to_string()),
+                ..sealed(token)
+            };
+            let version = store.put_credentials(&login.owner, &credentials, at(0));
+            assert_eq!(version.await.expect("credentials"), 1);
+            (account, login)
+        }
+    };
+    for (old_kind, new_kind, old_token, new_token) in [
+        (ApiKey, OAuth, "k1", "t1"),
+        (OAuth, ApiKey, "t2", "k2"),
+        (OAuth, OAuth, "t3", "t4"),
+    ] {
+        let (old_account, old) = put(old_kind, old_token).await;
+        let ticket = match old_kind {
+            OAuth => Some(old.go(old_token, 1).await),
+            _ => None,
+        };
+        assert!(store.delete_account("a").await.expect("delete"));
+        let (_, new) = put(new_kind, new_token).await;
+        assert_ne!(new.owner.uid, old.owner.uid);
+        let before = new.read().await;
+
+        // Whoever still has the old account gets nothing, and changes nothing.
+        assert_eq!(store.credentials(&old.owner).await.expect("read"), None);
+        for token in [old_token, new_token] {
+            let answer = old.begin("late", 1, token, 2).await;
+            assert_eq!(answer, BeginRefresh::Gone);
+        }
+        if let Some(ticket) = ticket {
+            let finished = old.finish(&ticket, &renewed("late"), 2).await;
+            assert_eq!(finished, FinishRefresh::Superseded);
+        }
+        let late = SealedCredentials {
+            kind: old_kind,
+            refresh_fingerprint: None,
+            ..sealed("late")
+        };
+        check_conflict(store.put_credentials(&old.owner, &late, at(2)).await);
+        check_conflict(store.put_account(&old_account, at(2)).await);
+        assert_eq!(new.read().await, before);
+
+        // Every part of the name counts, and not only the uid.
+        let others: [fn(&mut AccountRef); 3] = [
+            |a| a.uid = "other".to_string(),
+            |a| a.provider = ProviderKind::OpenAi,
+            |a| a.auth_class = CredentialKind::Local,
+        ];
+        for change in others {
+            let mut other = new.owner.clone();
+            change(&mut other);
+            assert_eq!(store.credentials(&other).await.expect("read"), None);
+        }
+        store.delete_account("a").await.expect("delete");
+    }
 }
 
 async fn a_refresh_token_belongs_to_one_account(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
-    store
-        .put_credentials("a", &sealed("t1"), at(0))
-        .await
-        .expect("login");
-    store
-        .put_credentials("b", &sealed("t2"), at(0))
-        .await
-        .expect("login");
-    let shared = store.put_credentials("b", &sealed("t1"), at(1)).await;
-    assert!(matches!(shared, Err(StoreError::Conflict(_))), "{shared:?}");
-    let ticket = go(&store, "x", 1, 1).await;
-    let renewed = RefreshResult::Renewed(sealed("t2"));
-    let shared = store.finish_refresh(&ticket, &renewed, at(2)).await;
-    assert!(matches!(shared, Err(StoreError::Conflict(_))), "{shared:?}");
-    for (id, token) in [("a", "t1"), ("b", "t2")] {
-        let (_, stored) = store
-            .credentials(id)
-            .await
-            .expect("read")
-            .expect("credentials");
-        assert_eq!((stored.version, stored.sealed), (1, sealed(token)));
-    }
+    let (a, b) = (Login::of(&store, "a").await, Login::of(&store, "b").await);
+    a.put("t1", 0).await.expect("login");
+    b.put("t2", 0).await.expect("login");
+    check_conflict(b.put("t1", 1).await);
+    let ticket = a.go("x", 1).await;
+    let before = (a.read().await, b.read().await);
+    let shared = store.finish_refresh(&ticket, &renewed("t2"), at(2)).await;
+    check_conflict(shared);
+    assert_eq!((a.read().await, b.read().await), before);
     // The same login can be stored again for its own account.
-    store
-        .put_credentials("b", &sealed("t2"), at(3))
-        .await
-        .expect("login");
+    b.put("t2", 3).await.expect("login");
 }
 
 async fn expiring_lists_logins_that_can_be_refreshed(store: TestStore) {
     let ids = [
-        "disabled", "endless", "final", "late", "no-login", "soon", "sooner",
+        "disabled", "ended", "endless", "final", "late", "no-login", "soon", "sooner",
     ];
     oauth_pool(&*store, Strategy::Priority, &ids).await;
     let login = |id: &'static str, expires: Option<i64>, token: Option<&str>| {
@@ -1044,10 +1280,9 @@ async fn expiring_lists_logins_that_can_be_refreshed(store: TestStore) {
             ..sealed(id)
         };
         async move {
-            store
-                .put_credentials(id, &credentials, at(0))
-                .await
-                .expect("login")
+            let owner = owner(&*store, id).await;
+            let version = store.put_credentials(&owner, &credentials, at(0)).await;
+            version.expect("login")
         }
     };
     login("sooner", Some(10), Some("sooner")).await;
@@ -1056,17 +1291,47 @@ async fn expiring_lists_logins_that_can_be_refreshed(store: TestStore) {
     login("endless", None, Some("endless")).await;
     login("final", Some(10), None).await;
     login("disabled", Some(10), Some("disabled")).await;
+    login("ended", Some(10), Some("ended")).await;
+    let ended = Login::of(&store, "ended").await;
+    let ticket = ended.go("x", 1).await;
+    ended.finish(&ticket, &lost(BlockReason::Rejected), 2).await;
+    // Another replica refreshes this one now. It may need help later.
+    Login::of(&store, "soon").await.go("y", 1).await;
     let mut disabled = oauth_account("disabled");
     disabled.enabled = false;
     store.put_account(&disabled, at(1)).await.expect("change");
 
-    let found = store.expiring(at(100)).await.expect("logins");
-    let ids: Vec<&str> = found.iter().map(|(a, _)| a.id.as_str()).collect();
+    let page = store.expiring(at(100), None, 9).await.expect("logins");
+    let ids: Vec<&str> = page.logins.iter().map(|(a, _)| a.id.as_str()).collect();
     assert_eq!(ids, ["soon", "sooner"]);
-    assert_eq!(
-        found[0].1.version, 1,
-        "a change of the account keeps its login"
-    );
+    assert_eq!((page.next, page.unreadable.len()), (None, 0));
+    let soon = Login::of(&store, "soon").await;
+    assert_eq!(page.logins[0].0, stored(&*store, "soon").await);
+    assert_eq!(page.logins[0].1, soon.read().await);
+}
+
+/// The logins of a big gateway do not fit into the memory at once.
+async fn logins_come_in_pages(store: TestStore) {
+    let ids = ["B", "a", "a-1", "a1", "b"];
+    oauth_pool(&*store, Strategy::Priority, &ids).await;
+    oauth_pool(&*store, Strategy::Priority, &["empty"]).await;
+    for id in ids {
+        Login::of(&store, id).await.put(id, 0).await.expect("login");
+    }
+    for size in [1, 2, 5, 6] {
+        let (mut found, mut after) = (Vec::new(), None);
+        loop {
+            let page = store.expiring(at(9999), after.as_deref(), size).await;
+            let page = page.expect("page");
+            assert!(page.logins.len() <= size);
+            found.extend(page.logins.into_iter().map(|(account, _)| account.id));
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        assert_eq!(found, ids, "pages of {size}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1094,7 +1359,15 @@ async fn replicas_can_migrate_together() {
     let store: TestStore = Arc::new(db.store());
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
     db.store().run_migrations().await.expect("migration");
-    assert_eq!(account(&store, "a").await.account, oauth_account("a"));
+    let kept = account(&store, "a").await.account;
+    let uid = kept.uid.clone();
+    assert_eq!(
+        kept,
+        Account {
+            uid,
+            ..oauth_account("a")
+        }
+    );
 }
 
 #[tokio::test]
@@ -1106,7 +1379,7 @@ async fn a_lost_database_is_unavailable() {
         "postgres://u:secret@127.0.0.1:{port}/d?sslmode=disable"
     ));
     let store = gateway_pools::PostgresPoolStore::from_pool(pool);
-    let error = gateway_pools::PoolStore::pool_state(&store, "p", at(0))
+    let error = gateway_pools::PoolStore::pool_state(&store, "p", None, at(0))
         .await
         .expect_err("no database");
     assert!(matches!(error, StoreError::Unavailable(_)), "{error:?}");
@@ -1207,4 +1480,300 @@ async fn a_lost_replica_does_not_keep_an_account_locked() {
     let next = tokio::time::timeout(limit, next).await;
     next.expect("the account is still locked");
     call.abort();
+}
+
+/// The server of these tests has `synchronous_commit = off`, as some production servers do.
+#[tokio::test]
+async fn credentials_are_written_to_stay() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    db.sql(
+        "CREATE TABLE writes (what TEXT, setting TEXT); \
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             INSERT INTO writes VALUES (TG_TABLE_NAME, current_setting('synchronous_commit')); \
+             RETURN NULL; \
+         END $$; \
+         CREATE TRIGGER note AFTER INSERT OR UPDATE ON accounts \
+             FOR EACH STATEMENT EXECUTE FUNCTION note(); \
+         CREATE TRIGGER note AFTER INSERT OR UPDATE ON refresh_token_uses \
+             FOR EACH STATEMENT EXECUTE FUNCTION note(); \
+         CREATE TRIGGER note AFTER INSERT OR UPDATE ON session_affinity \
+             FOR EACH STATEMENT EXECUTE FUNCTION note()",
+    )
+    .await;
+    let a = Login::of(&store, "a").await;
+    let steps = [
+        "a new login",
+        "the lock",
+        "a failure",
+        "the lock",
+        "a new token",
+    ];
+    let mut tickets = Vec::new();
+    for (n, step) in steps.into_iter().enumerate() {
+        let now = n as i64;
+        match n {
+            0 => drop(a.put("t1", now).await.expect("login")),
+            1 | 3 => tickets.push(a.go(&format!("x{n}"), now).await),
+            2 => drop(a.finish(&tickets[0], &not_used(now), now).await),
+            _ => drop(a.finish(&tickets[1], &renewed("t2"), now).await),
+        }
+        let written = "SELECT string_agg(DISTINCT setting, ',') FROM writes \
+                       WHERE what IN ('accounts', 'refresh_token_uses')";
+        let written: Option<String> = db.value(written).await;
+        assert_eq!(written.as_deref(), Some("on"), "{step}");
+        db.sql("DELETE FROM writes").await;
+    }
+    let key = SessionKey::new("p", "app", "s");
+    let bound = store.bind(&key, None, &to("a", 10), at(0)).await;
+    bound.expect("bind");
+    let written = "SELECT string_agg(DISTINCT setting, ',') FROM writes";
+    let written: Option<String> = db.value(written).await;
+    assert_eq!(written.as_deref(), Some("off"), "a session can be lost");
+}
+
+/// A whole refresh can run while an import is about to write the same token for another account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_import_sees_the_refresh_that_ran_meanwhile() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    let (a, b) = (Login::of(&store, "a").await, Login::of(&store, "b").await);
+    a.put("t1", 0).await.expect("login");
+    // The import stops right before its write, until the test frees this lock.
+    db.sql(
+        "CREATE FUNCTION pause() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+             PERFORM pg_advisory_xact_lock(7); RETURN NEW; \
+         END $$; \
+         CREATE TRIGGER pause BEFORE UPDATE ON accounts \
+             FOR EACH ROW WHEN (NEW.id = 'b') EXECUTE FUNCTION pause()",
+    )
+    .await;
+    let mut other = db.pool.get().await.expect("connection");
+    let tx = other.transaction().await.expect("transaction");
+    let locked = tx.query("SELECT pg_advisory_xact_lock(7)", &[]).await;
+    locked.expect("lock");
+
+    let importer = b.clone();
+    let import = tokio::spawn(async move { importer.put("t1", 1).await });
+    let paused = "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database \
+                  WHERE d.datname = current_database() AND l.locktype = 'advisory' \
+                    AND NOT l.granted";
+    in_a_minute(async {
+        while db.value::<i64>(paused).await == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let ticket = a.go("x", 1).await;
+    let finished = a.finish(&ticket, &renewed("t2"), 1).await;
+    assert_eq!(finished, FinishRefresh::Stored { version: 2 });
+    tx.commit().await.expect("commit");
+    check_conflict(import.await.expect("task"));
+    assert_eq!(store.credentials(&b.owner).await.expect("read"), None);
+}
+
+/// A backup of the accounts can be restored on its own. It must not bring a token back to life.
+#[tokio::test]
+async fn a_restored_table_does_not_free_a_token() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let a = Login::of(&store, "a").await;
+    a.put("t1", 0).await.expect("login");
+    db.sql("CREATE TABLE backup AS SELECT * FROM accounts")
+        .await;
+    let restore = "UPDATE accounts a SET credentials = b.credentials, \
+                       credentials_version = a.credentials_version + 1, \
+                       refresh_fingerprint = b.refresh_fingerprint, refreshed_by = NULL \
+                   FROM backup b WHERE a.id = b.id";
+
+    // One replica has sent the token, and waits. Then come a new login and the old backup.
+    let ticket = a.go("x", 0).await;
+    a.put("n1", 1).await.expect("login");
+    db.sql(restore).await;
+    assert_eq!(a.begin("y", 3, "t1", 2).await, BeginRefresh::Busy);
+    let holder = "replica".to_string();
+    let answer = a.begin("y", 3, "t1", 60).await;
+    assert_eq!(answer, BeginRefresh::CutOff { holder });
+    let blocked = |reason| BeginRefresh::Blocked(reason);
+    let answer = a.begin("y", 3, "t1", 61).await;
+    assert_eq!(answer, blocked(BlockReason::UnknownOutcome));
+    assert!(!account(&store, "a").await.login.renewable);
+
+    // The answer repairs the login that was restored.
+    let finished = a.finish(&ticket, &renewed("t2"), 90).await;
+    assert_eq!(finished, FinishRefresh::Stored { version: 4 });
+    db.sql(restore).await;
+    let answer = a.begin("y", 5, "t1", 91).await;
+    assert_eq!(answer, blocked(BlockReason::RotatedOut));
+}
+
+/// Another version of the gateway can store names that this one does not know.
+#[tokio::test]
+async fn an_account_that_cannot_be_read_is_named() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let store: TestStore = Arc::new(db.store());
+    oauth_pool(&*store, Strategy::Priority, &["a", "b", "c"]).await;
+    for id in ["a", "b", "c"] {
+        Login::of(&store, id).await.put(id, 0).await.expect("login");
+    }
+    db.sql("UPDATE accounts SET provider = 'future' WHERE id = 'b'")
+        .await;
+    let state = store.pool_state("p", None, at(0)).await.expect("state");
+    let state = state.expect("pool");
+    let ids: Vec<&str> = state.accounts.iter().map(|a| &*a.account.id).collect();
+    assert_eq!((ids, state.unreadable), (vec!["a", "c"], vec!["b".into()]));
+    let (mut readable, mut unreadable, mut after) = (Vec::new(), Vec::new(), None);
+    loop {
+        let page = store.expiring(at(9999), after.as_deref(), 1).await;
+        let page = page.expect("page");
+        readable.extend(page.logins.into_iter().map(|(account, _)| account.id));
+        unreadable.extend(page.unreadable);
+        after = page.next;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        (readable, unreadable),
+        (vec!["a".into(), "c".into()], vec!["b".to_string()])
+    );
+}
+
+/// The server does not see that a caller has left. The next one must not wait behind its statement.
+#[tokio::test]
+async fn a_caller_that_leaves_frees_its_connection() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let limits = PostgresLimits {
+        lock: Duration::from_millis(300),
+        ..PostgresLimits::default()
+    };
+    let store: TestStore = Arc::new(db.small_store(1).with_limits(limits));
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let mut other = db.pool.get().await.expect("connection");
+    let tx = other.transaction().await.expect("transaction");
+    tx.execute("UPDATE accounts SET weight = 2", &[])
+        .await
+        .expect("lock");
+
+    let policy = CooldownPolicy::default();
+    let limited = failure("a", None, FailureKind::RateLimited, 0);
+    let call = || store.record_failure(&limited, &policy, at(1));
+    let short = Duration::from_millis(50);
+    let left = tokio::time::timeout(short, call()).await;
+    assert!(left.is_err(), "the row is locked");
+    // This one needs the only connection.
+    let long = Duration::from_secs(5);
+    let state = tokio::time::timeout(long, store.pool_state("p", None, at(0))).await;
+    let state = state.expect("the connection is not free").expect("state");
+    assert_eq!(state.expect("pool").accounts.len(), 1);
+    // Whoever stays gets an error, and can try again.
+    let refused = tokio::time::timeout(long, call()).await;
+    let refused = refused.expect("no time limit");
+    assert!(
+        matches!(refused, Err(StoreError::Unavailable(_))),
+        "{refused:?}"
+    );
+    tx.rollback().await.expect("rollback");
+    assert!(call().await.expect("failure").is_some());
+    let open = "SELECT count(*) FROM pg_stat_activity \
+                WHERE datname = current_database() AND state LIKE 'idle in transaction%'";
+    assert_eq!(db.value::<i64>(open).await, 0);
+}
+
+/// Many calls can wait for one account. The other requests must still find theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_account_does_not_stop_the_other_calls() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let patient: TestStore = Arc::new(db.store());
+    oauth_pool(&*patient, Strategy::Priority, &["a"]).await;
+    let a = Login::of(&patient, "a").await;
+    a.put("t1", 0).await.expect("login");
+    let mut other = db.pool.get().await.expect("connection");
+    let tx = other.transaction().await.expect("transaction");
+    tx.execute("UPDATE accounts SET weight = 2", &[])
+        .await
+        .expect("lock");
+
+    let long = Duration::from_secs(20);
+    let limits = PostgresLimits {
+        affinity: long,
+        // Nobody gives up before the end of this test.
+        lock: 2 * long,
+        statement: 3 * long,
+        ..PostgresLimits::default()
+    };
+    let store: TestStore = Arc::new(db.small_store(2).with_limits(limits));
+    let waiting: Vec<_> = (0..10)
+        .map(|i| {
+            let (store, owner) = (store.clone(), a.owner.clone());
+            tokio::spawn(async move {
+                if i % 2 == 0 {
+                    let login = Login { store, owner };
+                    return login.put("t2", 1).await.map(|_| ());
+                }
+                let limited = failure("a", None, FailureKind::RateLimited, 0);
+                let policy = CooldownPolicy::default();
+                let recorded = store.record_failure(&limited, &policy, at(1)).await;
+                recorded.map(|_| ())
+            })
+        })
+        .collect();
+    let blocked = "SELECT count(*) FROM pg_stat_activity \
+                   WHERE datname = current_database() AND wait_event_type = 'Lock'";
+    let others = async {
+        while db.value::<i64>(blocked).await == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for n in 0..20 {
+            assert_eq!(account(&store, "a").await.account.weight, 1);
+            assert!(store.credentials(&a.owner).await.expect("read").is_some());
+            let key = SessionKey::new("p", "app", &n.to_string());
+            let bound = store.bind(&key, None, &to("a", 10), at(0)).await;
+            assert_eq!(bound.expect("bind"), to("a", 10));
+            let turn = store.take_turn(&["a"]).await.expect("turn");
+            assert_eq!(turn, None, "the account is locked");
+        }
+        assert_eq!(db.value::<i64>(blocked).await, 1, "the others wait here");
+    };
+    let others = tokio::time::timeout(long, others).await;
+    others.expect("the other calls wait for the locked account");
+    tx.rollback().await.expect("rollback");
+    for call in waiting {
+        call.await.expect("task").expect("the account is free");
+    }
+}
+
+#[tokio::test]
+async fn a_store_from_a_url_follows_the_policy_of_the_gateway() {
+    let remote = "postgres://u:secret@db.example.com/d?sslmode=disable";
+    let refused = PostgresPoolStore::from_url(remote).err();
+    let refused = refused.expect("the password would cross the network in plaintext");
+    assert!(!refused.to_string().contains("secret"));
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    let options = PostgresOptions::default();
+    for store in [
+        PostgresPoolStore::from_url(&db.url),
+        PostgresPoolStore::from_url_with_options(&db.url, &options),
+    ] {
+        let store: TestStore = Arc::new(store.expect("store"));
+        oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+        assert!(store.account("a").await.expect("read").is_some());
+    }
 }

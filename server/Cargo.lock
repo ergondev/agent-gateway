@@ -464,6 +464,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "deadpool-postgres",
+ "futures-util",
  "gateway-core",
  "gateway-store",
  "ring",

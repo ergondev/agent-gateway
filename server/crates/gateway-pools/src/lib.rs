@@ -19,7 +19,7 @@
 //! request.session = Some("conversation-7".to_string());
 //! let sent_at = chrono::Utc::now();
 //! let account = scheduler.select(&request, sent_at).await?.account;
-//! let access = logins.access(&account.id, sent_at).await?;
+//! let access = logins.access(&account, sent_at).await?;
 //! // Send the request with `access.secret`. Then report how it went:
 //! scheduler.report_success(&account.id, None, sent_at).await?;
 //! # Ok(())
@@ -27,7 +27,8 @@
 //! ```
 //!
 //! A server also calls [`OAuthRefreshManager::refresh_due`] and [`AffinityStore::purge`] about once
-//! a minute. When it stops, it calls [`OAuthRefreshManager::drain`] after the last request.
+//! a minute. When it stops, it calls [`OAuthRefreshManager::drain`] after the last request, and keeps
+//! what could not be stored.
 
 #![forbid(unsafe_code)]
 
@@ -44,6 +45,7 @@ mod refresh_lock;
 mod scheduler;
 mod select;
 mod store;
+mod transaction;
 
 pub use affinity::{AffinityStore, Binding, SessionKey};
 pub use cooldown::{Backoff, Cooldown, CooldownPolicy, Failure, FailureKind};
@@ -52,19 +54,20 @@ pub use envelope::{
 };
 pub use memory::InMemoryPoolStore;
 pub use model::{
-    track_allows, Account, AccountState, LoginState, Pool, PoolState, Strategy, MAX_MODEL_LEN,
-    MAX_NAME_LEN,
+    track_allows, Account, AccountRef, AccountState, LoginState, Pool, PoolState, Strategy,
+    MAX_MODEL_LEN, MAX_NAME_LEN,
 };
 pub use postgres::PostgresPoolStore;
 pub use quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 pub use refresh::{
-    Access, OAuthRefreshManager, RefreshConfig, RefreshError, RefreshFailure, TokenFate,
-    TokenRefresher,
+    Access, Drained, OAuthRefreshManager, RefreshConfig, RefreshError, RefreshFailure, TokenFate,
+    TokenRefresher, UnstoredRefresh,
 };
 pub use refresh_lock::{
-    Attempt, BeginRefresh, Block, BlockReason, FinishRefresh, RefreshRecord, RefreshResult,
-    RefreshStart, RefreshTicket, StoredCredentials,
+    BeginRefresh, BlockReason, FinishRefresh, RefreshRecord, RefreshResult, RefreshStart,
+    RefreshTicket, StoredCredentials, TokenState, TokenUse,
 };
 pub use scheduler::{PoolScheduler, SchedulerConfig, SelectError, Selection};
 pub use select::{SelectRequest, SkipReason, Skipped};
-pub use store::{CredentialStore, PoolStore, POOLS_SCHEMA_SQL};
+pub use store::{CredentialStore, LoginPage, PoolStore, POOLS_SCHEMA_SQL};
+pub use transaction::PostgresLimits;

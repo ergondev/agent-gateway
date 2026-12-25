@@ -1,9 +1,13 @@
 //! Rules of the cluster-wide refresh lock. No I/O: every store applies them inside one transaction.
 //!
 //! Many providers replace the refresh token on every use. Sending a used token again can end the
-//! whole login. So the lock does more than keep two refreshes apart. It also remembers which token
-//! was sent, and never lets that token be sent a second time unless the provider clearly did not
-//! use it.
+//! whole login. So the lock does more than keep two refreshes apart. It also remembers every token
+//! that was sent, and never lets one be sent a second time unless the provider clearly did not use
+//! it.
+//!
+//! The lock belongs to the token, and not to the account. What is known about a token stays when
+//! the account gets another login, when the account is deleted, and when the token comes back with
+//! an import or a backup, also for another account.
 //!
 //! No rule that protects a token depends on a clock. A lease that ends too early, for example
 //! because of clock skew, makes other replicas report the login as ended until the refresh stores
@@ -12,11 +16,12 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use gateway_store::StoreError;
 use serde::{Deserialize, Serialize};
 
 use crate::cooldown::add;
 use crate::envelope::SealedCredentials;
-use crate::model::LoginState;
+use crate::model::{from_name, AccountRef, LoginState};
 
 /// Why a refresh token must never be sent again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,34 +45,76 @@ impl BlockReason {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Block {
-    pub fingerprint: String,
-    pub reason: BlockReason,
+/// Whether a refresh token that was sent before can be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TokenState {
+    /// A refresh sends it, and has not reported yet.
+    Sending,
+    /// It can be sent. The provider did not use it the last time, or it keeps its tokens.
+    Free,
+    /// It must never be sent again.
+    Blocked(BlockReason),
 }
 
-/// A refresh that runs, or that ended without a result.
+impl TokenState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sending => "sending",
+            Self::Free => "free",
+            Self::Blocked(reason) => reason.as_str(),
+        }
+    }
+
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sending" => Some(Self::Sending),
+            "free" => Some(Self::Free),
+            reason => from_name(reason).map(Self::Blocked),
+        }
+    }
+}
+
+/// The refresh that sent a token last, and what is known about the token since then.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Attempt {
-    pub id: String,
-    /// The replica that runs it.
+pub struct TokenUse {
+    pub attempt_id: String,
+    /// The replica that ran the refresh.
     pub holder: String,
     pub lease_expires_at: DateTime<Utc>,
-    /// `None` when the provider lets a token be sent again.
-    pub sent_fingerprint: Option<String>,
+    /// True when the provider lets the token be sent again after a lost answer.
+    pub reusable: bool,
+    pub state: TokenState,
+    /// True when the refresh has reported. It counts only once, so a report that comes again
+    /// changes nothing.
+    pub reported: bool,
 }
 
-/// Refresh state of one account.
+impl TokenUse {
+    /// Why the token must never be sent again, if that is recorded.
+    pub(crate) fn blocked(&self) -> Option<BlockReason> {
+        match self.state {
+            TokenState::Blocked(reason) => Some(reason),
+            TokenState::Sending | TokenState::Free => None,
+        }
+    }
+
+    /// True when the refresh did not report in time. Its replica stopped, or lost the database.
+    fn is_overdue(&self, now: DateTime<Utc>) -> bool {
+        self.state == TokenState::Sending && self.lease_expires_at <= now
+    }
+}
+
+/// How the refreshes of a login went. A new login starts with an empty record.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefreshRecord {
-    pub attempt: Option<Attempt>,
-    pub block: Option<Block>,
     /// Failures in a row.
     pub failures: u32,
     /// No refresh starts before this time.
     pub retry_at: Option<DateTime<Utc>>,
     /// When the stored credentials came from a refresh. `None` after a new login.
     pub refreshed_at: Option<DateTime<Utc>>,
+    /// The refresh that they came from.
+    pub refreshed_by: Option<String>,
     /// Short code of the last failure. Never a message or a token.
     pub last_error: Option<String>,
 }
@@ -81,23 +128,56 @@ pub struct StoredCredentials {
     /// When this version was written.
     pub stored_at: DateTime<Utc>,
     pub refresh: RefreshRecord,
+    /// What is known about the refresh token. `None` when it was never sent.
+    pub token: Option<TokenUse>,
 }
 
 impl StoredCredentials {
     pub(crate) fn login_state(&self, now: DateTime<Utc>) -> LoginState {
-        let token = self.sealed.refresh_fingerprint.as_deref();
-        self.refresh.login_state(self.sealed.expires_at, token, now)
+        let has_token = self.sealed.refresh_fingerprint.is_some();
+        login_state(
+            self.sealed.expires_at,
+            has_token,
+            self.token.as_ref(),
+            &self.refresh,
+            now,
+        )
+    }
+
+    fn holds(&self, fingerprint: &str) -> bool {
+        self.sealed.refresh_fingerprint.as_deref() == Some(fingerprint)
+    }
+}
+
+/// What selection needs to know about stored credentials.
+pub(crate) fn login_state(
+    expires_at: Option<DateTime<Utc>>,
+    has_token: bool,
+    token: Option<&TokenUse>,
+    record: &RefreshRecord,
+    now: DateTime<Utc>,
+) -> LoginState {
+    let can_be_sent = token.is_none_or(|token| {
+        token.blocked().is_none() && (token.reusable || !token.is_overdue(now))
+    });
+    LoginState {
+        stored: true,
+        expires_at,
+        renewable: has_token && can_be_sent,
+        refresh_retry_at: record.retry_at,
     }
 }
 
 /// A replica that wants to refresh an account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RefreshStart {
-    pub account_id: String,
+    pub account: AccountRef,
     pub attempt_id: String,
     pub holder: String,
     /// Version of the credentials that the caller wants to replace.
     pub replaces: i64,
+    /// SHA-256 of the refresh token that the caller wants to send.
+    pub fingerprint: String,
     /// Must be longer than the refresh request takes.
     pub lease: Duration,
     /// True when the provider lets a refresh token be sent again after a lost answer.
@@ -105,9 +185,9 @@ pub struct RefreshStart {
 }
 
 /// The right to send one refresh token once.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshTicket {
-    pub account_id: String,
+    pub account: AccountRef,
     pub attempt_id: String,
     pub fingerprint: String,
     /// Failures in a row before this refresh.
@@ -131,21 +211,24 @@ pub enum BeginRefresh {
     Blocked(BlockReason),
     /// No refresh token is stored.
     NotRenewable,
+    /// The account has no credentials, or it was deleted. A new account with the same id does not
+    /// count.
+    Gone,
 }
 
-/// Result of a refresh. Codes are short fixed names such as `invalid_grant`, so they can never hold
-/// a token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Result of a refresh. Codes are short fixed names such as `invalid_grant`. They must never hold a
+/// token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RefreshResult {
     Renewed(SealedCredentials),
     /// The provider did not use the token. It can be sent again at `retry_at`.
     NotUsed {
-        code: &'static str,
+        code: String,
         retry_at: DateTime<Utc>,
     },
     /// The token must never be sent again.
     Lost {
-        code: &'static str,
+        code: String,
         reason: BlockReason,
     },
 }
@@ -156,65 +239,54 @@ pub enum FinishRefresh {
     Stored { version: i64 },
     /// The failure is recorded.
     Recorded,
-    /// A new login replaced the credentials during the refresh. The result was dropped.
+    /// The result says nothing about the credentials that are stored now, and did not change them.
+    /// The account got a new login or was deleted, or a later refresh has sent the token since.
     Superseded,
 }
 
-impl RefreshRecord {
-    /// Why the token with this fingerprint must not be sent, if that is recorded.
-    pub(crate) fn blocks(&self, fingerprint: &str) -> Option<BlockReason> {
-        let block = self.block.as_ref()?;
-        (block.fingerprint == fingerprint).then_some(block.reason)
-    }
-
-    /// The refresh that sent this token and did not report in time. Its replica stopped, or lost
-    /// the database.
-    fn cut_off(&self, fingerprint: &str, now: DateTime<Utc>) -> Option<&Attempt> {
-        self.attempt.as_ref().filter(|a| {
-            a.lease_expires_at <= now && a.sent_fingerprint.as_deref() == Some(fingerprint)
-        })
-    }
-
-    /// What selection needs to know about stored credentials.
-    pub(crate) fn login_state(
-        &self,
-        expires_at: Option<DateTime<Utc>>,
-        fingerprint: Option<&str>,
-        now: DateTime<Utc>,
-    ) -> LoginState {
-        LoginState {
-            stored: true,
-            expires_at,
-            renewable: fingerprint.is_some_and(|token| {
-                self.blocks(token).is_none() && self.cut_off(token, now).is_none()
-            }),
-            refresh_retry_at: self.retry_at,
-        }
-    }
-}
-
-/// Replaces the stored credentials with a new login or key.
-///
-/// What is known about sent tokens stays. The new login can hold the same refresh token.
+/// Replaces the stored credentials with a new login or key. See [`check_new_token`].
 pub(crate) fn new_login(
-    current: Option<StoredCredentials>,
+    current: Option<&StoredCredentials>,
     sealed: SealedCredentials,
     now: DateTime<Utc>,
 ) -> StoredCredentials {
-    let (version, record) = current.map_or_else(Default::default, |c| (c.version, c.refresh));
-    let token = sealed.refresh_fingerprint.as_deref();
     StoredCredentials {
-        version: version + 1,
-        stored_at: now,
-        refresh: RefreshRecord {
-            attempt: record
-                .attempt
-                .filter(|a| a.sent_fingerprint.is_some() && a.sent_fingerprint.as_deref() == token),
-            block: record.block,
-            ..RefreshRecord::default()
-        },
         sealed,
+        version: current.map_or(0, |c| c.version) + 1,
+        stored_at: now,
+        refresh: RefreshRecord::default(),
+        token: None,
     }
+}
+
+/// Refuses a new login whose refresh token is used up, or may be. `token` is what is known about it.
+///
+/// An import or a backup can bring back a token that was sent long ago. Without this check, it
+/// would replace a login that works with one that has ended.
+///
+/// The account can store the token that it holds again while a refresh sends it. The refresh then
+/// delivers the successor.
+pub(crate) fn check_new_token(
+    current: Option<&StoredCredentials>,
+    sealed: &SealedCredentials,
+    token: Option<&TokenUse>,
+) -> Result<(), StoreError> {
+    let held = || {
+        let fingerprint = sealed.refresh_fingerprint.as_deref();
+        fingerprint.is_some_and(|new| current.is_some_and(|c| c.holds(new)))
+    };
+    let usable = match token.map(|token| token.state) {
+        None | Some(TokenState::Free) => true,
+        Some(TokenState::Sending) => held(),
+        Some(TokenState::Blocked(_)) => false,
+    };
+    if usable {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(
+        "this refresh token was already sent to the provider, and only a new login helps"
+            .to_string(),
+    ))
 }
 
 /// Decides if a refresh can start. Only `Go` and `CutOff` change `stored`.
@@ -223,109 +295,130 @@ pub(crate) fn begin(
     start: &RefreshStart,
     now: DateTime<Utc>,
 ) -> BeginRefresh {
-    if stored.version != start.replaces {
+    let changed = stored.version != start.replaces;
+    let Some(fingerprint) = &stored.sealed.refresh_fingerprint else {
+        return match changed {
+            true => BeginRefresh::Newer(stored.clone()),
+            false => BeginRefresh::NotRenewable,
+        };
+    };
+    if changed || *fingerprint != start.fingerprint {
         return BeginRefresh::Newer(stored.clone());
     }
-    let Some(fingerprint) = stored.sealed.refresh_fingerprint.clone() else {
-        return BeginRefresh::NotRenewable;
-    };
-    if let Some(reason) = stored.refresh.blocks(&fingerprint) {
-        return BeginRefresh::Blocked(reason);
-    }
-    if let Some(attempt) = stored.refresh.cut_off(&fingerprint, now) {
-        let holder = attempt.holder.clone();
-        let record = &mut stored.refresh;
-        // The attempt stays. If its replica was only slow, its result still counts.
-        record.block = Some(Block {
-            fingerprint,
-            reason: BlockReason::UnknownOutcome,
-        });
-        record.failures = record.failures.saturating_add(1);
-        record.last_error = Some("cut_off".to_string());
-        return BeginRefresh::CutOff { holder };
-    }
-    let running = stored.refresh.attempt.as_ref();
-    if running.is_some_and(|a| a.lease_expires_at > now) {
-        return BeginRefresh::Busy;
+    if let Some(token) = &mut stored.token {
+        if let Some(reason) = token.blocked() {
+            return BeginRefresh::Blocked(reason);
+        }
+        let can_be_sent_again = token.reusable && start.reusable_token;
+        if token.is_overdue(now) && !can_be_sent_again {
+            // The attempt stays. If its replica was only slow, its result still counts.
+            token.state = TokenState::Blocked(BlockReason::UnknownOutcome);
+            let holder = token.holder.clone();
+            stored.refresh.failures = stored.refresh.failures.saturating_add(1);
+            stored.refresh.last_error = Some("cut_off".to_string());
+            return BeginRefresh::CutOff { holder };
+        }
+        if token.state == TokenState::Sending && !token.is_overdue(now) {
+            return BeginRefresh::Busy;
+        }
     }
     if let Some(until) = stored.refresh.retry_at.filter(|at| *at > now) {
         return BeginRefresh::Wait { until };
     }
-    stored.refresh.attempt = Some(Attempt {
-        id: start.attempt_id.clone(),
+    stored.token = Some(TokenUse {
+        attempt_id: start.attempt_id.clone(),
         holder: start.holder.clone(),
         lease_expires_at: add(now, start.lease),
-        sent_fingerprint: (!start.reusable_token).then(|| fingerprint.clone()),
+        reusable: start.reusable_token,
+        state: TokenState::Sending,
+        reported: false,
     });
-    let ticket = RefreshTicket {
-        account_id: start.account_id.clone(),
+    BeginRefresh::Go(RefreshTicket {
+        account: start.account.clone(),
         attempt_id: start.attempt_id.clone(),
-        fingerprint,
+        fingerprint: start.fingerprint.clone(),
         failures: stored.refresh.failures,
-    };
-    BeginRefresh::Go(ticket)
+    })
 }
 
-/// Applies the result of a refresh to `stored`. Call it again after a lost answer of the store.
+/// Applies the result of a refresh. Call it again after a lost answer of the store: the answer is
+/// then the same, and nothing changes.
+///
+/// `login` is what the account of the ticket holds now. It is `None` when that account does not
+/// exist any more. `token` is what is known about the token of the ticket. It changes in every
+/// case, because the token was sent, whatever became of the account.
 pub(crate) fn finish(
-    stored: &mut StoredCredentials,
+    login: Option<&mut StoredCredentials>,
+    token: Option<&mut TokenUse>,
     ticket: &RefreshTicket,
     result: &RefreshResult,
     now: DateTime<Utc>,
 ) -> FinishRefresh {
-    let current = stored.sealed.refresh_fingerprint.as_deref();
-    let record = &mut stored.refresh;
-    let (code, retry_at, block) = match result {
-        RefreshResult::Renewed(sealed) => {
-            // The stored token is the one that was sent, so this is its successor. This holds even
-            // when the lease has ended.
-            if current == Some(&ticket.fingerprint) {
-                let rotated = sealed.refresh_fingerprint.as_ref() != Some(&ticket.fingerprint);
-                *record = RefreshRecord {
-                    block: rotated.then(|| Block {
-                        fingerprint: ticket.fingerprint.clone(),
-                        reason: BlockReason::RotatedOut,
-                    }),
-                    refreshed_at: Some(now),
-                    ..RefreshRecord::default()
-                };
-                stored.version += 1;
-                stored.stored_at = now;
-                stored.sealed = sealed.clone();
-            } else if current != sealed.refresh_fingerprint.as_deref() {
-                return FinishRefresh::Superseded;
+    // Only the refresh that sent the token last can report. The provider can keep its tokens, so
+    // the token alone does not tell an old refresh from the one that runs now.
+    let Some(token) = token.filter(|token| token.attempt_id == ticket.attempt_id) else {
+        return FinishRefresh::Superseded;
+    };
+    if token.reported {
+        return match login {
+            Some(login) if login.refresh.refreshed_by.as_ref() == Some(&ticket.attempt_id) => {
+                FinishRefresh::Stored {
+                    version: login.version,
+                }
             }
+            Some(login)
+                if login.holds(&ticket.fingerprint)
+                    && !matches!(result, RefreshResult::Renewed(_)) =>
+            {
+                FinishRefresh::Recorded
+            }
+            _ => FinishRefresh::Superseded,
+        };
+    }
+    token.reported = true;
+    token.state = match result {
+        RefreshResult::Renewed(sealed)
+            if sealed.refresh_fingerprint.as_ref() == Some(&ticket.fingerprint) =>
+        {
+            TokenState::Free
+        }
+        RefreshResult::Renewed(_) => TokenState::Blocked(BlockReason::RotatedOut),
+        RefreshResult::NotUsed { .. } => TokenState::Free,
+        RefreshResult::Lost { reason, .. } => TokenState::Blocked(*reason),
+    };
+
+    let Some(login) = login.filter(|login| login.holds(&ticket.fingerprint)) else {
+        return FinishRefresh::Superseded;
+    };
+    let (code, retry_at) = match result {
+        RefreshResult::Renewed(sealed) => {
+            login.sealed = sealed.clone();
+            login.version += 1;
+            login.stored_at = now;
+            login.refresh = RefreshRecord {
+                refreshed_at: Some(now),
+                refreshed_by: Some(ticket.attempt_id.clone()),
+                ..RefreshRecord::default()
+            };
             return FinishRefresh::Stored {
-                version: stored.version,
+                version: login.version,
             };
         }
-        RefreshResult::NotUsed { code, retry_at } => (code, Some(*retry_at), None),
-        RefreshResult::Lost { code, reason } => (
-            code,
-            None,
-            Some(Block {
-                fingerprint: ticket.fingerprint.clone(),
-                reason: *reason,
-            }),
-        ),
+        RefreshResult::NotUsed { code, retry_at } => (code, Some(*retry_at)),
+        RefreshResult::Lost { code, .. } => (code, None),
     };
-    if record.attempt.as_ref().map(|a| &a.id) != Some(&ticket.attempt_id) {
-        return FinishRefresh::Superseded;
-    }
-    record.attempt = None;
-    // This result replaces what another replica recorded about a cut-off.
-    let older = record.block.take();
-    record.block = block.or(older.filter(|b| b.fingerprint != ticket.fingerprint));
-    record.failures = record.failures.saturating_add(1);
-    record.retry_at = retry_at;
-    record.last_error = Some(code.to_string());
+    login.refresh.failures = login.refresh.failures.saturating_add(1);
+    login.refresh.retry_at = retry_at;
+    login.refresh.last_error = Some(code.clone());
     FinishRefresh::Recorded
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use chrono::TimeDelta;
-    use gateway_core::CredentialKind;
+    use gateway_core::{CredentialKind, ProviderKind};
 
     use super::*;
 
@@ -342,307 +435,406 @@ mod tests {
         }
     }
 
-    fn stored(token: &str) -> StoredCredentials {
-        StoredCredentials {
-            sealed: sealed(token),
-            version: 7,
-            stored_at: at(-60),
-            refresh: RefreshRecord::default(),
-        }
-    }
-
-    fn renewable(db: &StoredCredentials, now: i64) -> bool {
-        db.login_state(at(now)).renewable
-    }
-
-    fn start(attempt: &str) -> RefreshStart {
-        RefreshStart {
-            account_id: "a".into(),
-            attempt_id: attempt.into(),
-            holder: "replica".into(),
-            replaces: 7,
-            lease: Duration::from_secs(60),
-            reusable_token: false,
-        }
-    }
-
-    fn go(
-        mut db: StoredCredentials,
-        start: &RefreshStart,
-        now: i64,
-    ) -> (RefreshTicket, StoredCredentials) {
-        match begin(&mut db, start, at(now)) {
-            BeginRefresh::Go(ticket) => (ticket, db),
-            other => panic!("expected Go, got {other:?}"),
-        }
-    }
-
-    /// The answer to a replica that must not send the token.
-    fn refused(db: &StoredCredentials, now: i64) -> BeginRefresh {
-        let mut start = start("other");
-        start.replaces = db.version;
-        let mut copy = db.clone();
-        let answer = begin(&mut copy, &start, at(now));
-        assert_eq!(&copy, db, "a refusal changes nothing");
-        answer
-    }
-
-    /// Another replica finds out that the refresh did not report in time.
-    fn cut_off(db: &mut StoredCredentials, now: i64) {
-        let holder = "replica".to_string();
-        assert_eq!(
-            begin(db, &start("other"), at(now)),
-            BeginRefresh::CutOff { holder }
-        );
-        assert_eq!(db.refresh.last_error.as_deref(), Some("cut_off"));
-    }
-
-    fn login_again(db: StoredCredentials, token: &str) -> StoredCredentials {
-        let version = db.version;
-        let new = new_login(Some(db), sealed(token), at(500));
-        assert_eq!((new.version, new.stored_at), (version + 1, at(500)));
-        new
-    }
-
-    fn go_again(db: StoredCredentials, now: i64) -> (RefreshTicket, StoredCredentials) {
-        let mut again = start("again");
-        again.replaces = db.version;
-        go(db, &again, now)
+    fn renewed(token: &str) -> RefreshResult {
+        RefreshResult::Renewed(sealed(token))
     }
 
     fn not_used(retry: i64) -> RefreshResult {
         RefreshResult::NotUsed {
-            code: "http_429",
+            code: "http_429".into(),
             retry_at: at(retry),
         }
     }
 
+    fn lost(reason: BlockReason) -> RefreshResult {
+        RefreshResult::Lost {
+            code: "invalid_grant".into(),
+            reason,
+        }
+    }
+
+    /// One account, and what is known about every token, as a store keeps them.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Db {
+        login: Option<StoredCredentials>,
+        tokens: HashMap<String, TokenUse>,
+    }
+
+    impl Db {
+        /// The first login has version 1.
+        fn new(token: &str) -> Self {
+            let mut db = Self {
+                login: None,
+                tokens: HashMap::new(),
+            };
+            db.sign_in(token).expect("first login");
+            db
+        }
+
+        fn read(&self) -> StoredCredentials {
+            let mut login = self.login.clone().expect("login");
+            let token = login.sealed.refresh_fingerprint.as_ref();
+            login.token = token.and_then(|token| self.tokens.get(token).cloned());
+            login
+        }
+
+        fn write(&mut self, mut login: StoredCredentials) {
+            let known = login.token.take();
+            if let (Some(token), Some(known)) = (&login.sealed.refresh_fingerprint, known) {
+                self.tokens.insert(token.clone(), known);
+            }
+            self.login = Some(login);
+        }
+
+        fn sign_in(&mut self, token: &str) -> Result<i64, StoreError> {
+            let new = new_login(self.login.as_ref(), sealed(token), at(500));
+            check_new_token(self.login.as_ref(), &new.sealed, self.tokens.get(token))?;
+            let version = new.version;
+            self.write(new);
+            Ok(version)
+        }
+
+        fn begin_with(&mut self, attempt: &str, now: i64, reusable: bool) -> BeginRefresh {
+            let mut login = self.read();
+            let start = RefreshStart {
+                account: AccountRef {
+                    id: "a".into(),
+                    uid: "1".into(),
+                    provider: ProviderKind::Anthropic,
+                    auth_class: CredentialKind::OAuth,
+                },
+                attempt_id: attempt.into(),
+                holder: format!("replica of {attempt}"),
+                replaces: login.version,
+                fingerprint: login.sealed.refresh_fingerprint.clone().unwrap_or_default(),
+                lease: Duration::from_secs(60),
+                reusable_token: reusable,
+            };
+            let answer = begin(&mut login, &start, at(now));
+            self.write(login);
+            answer
+        }
+
+        fn begin(&mut self, attempt: &str, now: i64) -> BeginRefresh {
+            self.begin_with(attempt, now, false)
+        }
+
+        fn go(&mut self, attempt: &str, now: i64) -> RefreshTicket {
+            match self.begin(attempt, now) {
+                BeginRefresh::Go(ticket) => ticket,
+                other => panic!("expected Go, got {other:?}"),
+            }
+        }
+
+        /// The answer to a replica that must not send the token.
+        fn refused(&self, now: i64) -> BeginRefresh {
+            let mut copy = self.clone();
+            let answer = copy.begin("other", now);
+            assert_eq!(&copy, self, "a refusal changes nothing");
+            answer
+        }
+
+        fn finish(
+            &mut self,
+            ticket: &RefreshTicket,
+            result: &RefreshResult,
+            now: i64,
+        ) -> FinishRefresh {
+            let token = self.tokens.get_mut(&ticket.fingerprint);
+            finish(self.login.as_mut(), token, ticket, result, at(now))
+        }
+
+        fn renewable(&self, now: i64) -> bool {
+            self.read().login_state(at(now)).renewable
+        }
+
+        fn record(&self) -> &RefreshRecord {
+            &self.login.as_ref().expect("login").refresh
+        }
+    }
+
+    fn blocked(reason: BlockReason) -> BeginRefresh {
+        BeginRefresh::Blocked(reason)
+    }
+
+    fn cut_off(attempt: &str) -> BeginRefresh {
+        BeginRefresh::CutOff {
+            holder: format!("replica of {attempt}"),
+        }
+    }
+
+    #[track_caller]
+    fn check_refused(answer: Result<i64, StoreError>) {
+        assert!(matches!(answer, Err(StoreError::Conflict(_))), "{answer:?}");
+    }
+
     #[test]
     fn a_token_is_sent_once() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        assert_eq!(refused(&db, 59), BeginRefresh::Busy);
-        assert!(renewable(&db, 59));
-        assert!(!renewable(&db, 60));
+        let mut db = Db::new("t1");
+        assert_eq!(
+            (db.read().version, db.record()),
+            (1, &RefreshRecord::default())
+        );
+        let ticket = db.go("x", 0);
+        assert_eq!(db.refused(59), BeginRefresh::Busy);
+        assert!(db.renewable(59));
+        assert!(!db.renewable(60));
         // The lease ended without a result. Nobody knows if the provider used the token.
-        cut_off(&mut db, 60);
-        let lost = BeginRefresh::Blocked(BlockReason::UnknownOutcome);
-        assert_eq!(refused(&db, 61), lost);
-        assert!(!renewable(&db, 61));
+        assert_eq!(db.begin("y", 60), cut_off("x"));
+        assert_eq!(db.record().last_error.as_deref(), Some("cut_off"));
+        assert_eq!(db.refused(61), blocked(BlockReason::UnknownOutcome));
+        assert!(!db.renewable(61));
 
         // The first replica was only slow. Its result still counts.
-        let done = finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t2")),
-            at(90),
-        );
-        assert_eq!(done, FinishRefresh::Stored { version: 8 });
-        assert!(renewable(&db, 90));
-        assert_eq!(
-            (db.stored_at, db.refresh.refreshed_at),
-            (at(90), Some(at(90)))
-        );
-        let late = begin(&mut db.clone(), &start("y"), at(90));
-        assert_eq!(late, BeginRefresh::Newer(db.clone()));
+        let stored = FinishRefresh::Stored { version: 2 };
+        assert_eq!(db.finish(&ticket, &renewed("t2"), 90), stored);
+        assert!(db.renewable(90));
+        assert_eq!(db.read().stored_at, at(90));
+        assert_eq!(db.record().refreshed_at, Some(at(90)));
 
         // The answer of the store was lost, and the result is written again.
-        let again = finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t2")),
-            at(91),
-        );
-        assert_eq!(
-            (again, db.version),
-            (FinishRefresh::Stored { version: 8 }, 8)
-        );
+        let before = db.clone();
+        assert_eq!(db.finish(&ticket, &renewed("t2"), 91), stored);
+        assert_eq!(db, before);
     }
 
     #[test]
-    fn an_old_token_that_comes_back_is_not_sent() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t2")),
-            at(1),
-        );
-        let db = login_again(db, "t1");
-        assert_eq!(
-            refused(&db, 501),
-            BeginRefresh::Blocked(BlockReason::RotatedOut)
-        );
+    fn a_caller_with_old_credentials_gets_the_new_ones() {
+        let mut db = Db::new("t1");
+        let old = db.read();
+        let ticket = db.go("x", 0);
+        db.finish(&ticket, &renewed("t2"), 1);
+        for (replaces, fingerprint) in [(old.version, "t1"), (old.version, "t2"), (2, "t1")] {
+            let start = RefreshStart {
+                account: ticket.account.clone(),
+                attempt_id: "y".into(),
+                holder: "replica".into(),
+                replaces,
+                fingerprint: fingerprint.into(),
+                lease: Duration::from_secs(60),
+                reusable_token: false,
+            };
+            let answer = begin(&mut db.read(), &start, at(2));
+            assert_eq!(
+                answer,
+                BeginRefresh::Newer(db.read()),
+                "{replaces} {fingerprint}"
+            );
+        }
     }
 
     #[test]
-    fn a_provider_can_keep_the_token() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t1")),
-            at(1),
+    fn a_used_token_never_comes_back() {
+        let mut db = Db::new("t1");
+        for (now, next) in [(1, "t2"), (2, "t3"), (3, "t4")] {
+            let ticket = db.go(next, now);
+            db.finish(&ticket, &renewed(next), now);
+        }
+        for old in ["t1", "t2", "t3"] {
+            let before = db.clone();
+            check_refused(db.sign_in(old));
+            assert_eq!(db, before, "the login that works stays");
+        }
+        // Something else has written the old token, for example a restored table.
+        db.login = Some(new_login(db.login.as_ref(), sealed("t1"), at(9)));
+        assert_eq!(db.refused(10), blocked(BlockReason::RotatedOut));
+        assert!(!db.renewable(10));
+    }
+
+    #[test]
+    fn a_token_that_is_being_sent_comes_back_only_to_its_login() {
+        let mut db = Db::new("t1");
+        let ticket = db.go("x", 0);
+        assert_eq!(db.sign_in("t1").expect("the same login"), 2);
+        assert_eq!(db.refused(1), BeginRefresh::Busy);
+
+        assert_eq!(db.sign_in("n1").expect("a new login"), 3);
+        check_refused(db.sign_in("t1"));
+        let mut restored = db.clone();
+        restored.login = Some(new_login(db.login.as_ref(), sealed("t1"), at(2)));
+        assert_eq!(restored.refused(3), BeginRefresh::Busy);
+        assert_eq!(restored.begin("y", 60), cut_off("x"));
+
+        // The new login is free, and the late result does not touch it.
+        db.go("y", 3);
+        let before = db.login.clone();
+        assert_eq!(
+            db.finish(&ticket, &renewed("t2"), 4),
+            FinishRefresh::Superseded
         );
-        assert_eq!(db.refresh.block, None);
-        go_again(db, 2);
+        assert_eq!(db.login, before);
+        check_refused(db.sign_in("t1"));
+    }
+
+    #[test]
+    fn the_running_refresh_delivers_to_a_login_that_was_stored_again() {
+        let mut db = Db::new("t1");
+        let ticket = db.go("x", 0);
+        db.sign_in("t1").expect("the same login");
+        let done = db.finish(&ticket, &renewed("t2"), 2);
+        assert_eq!(done, FinishRefresh::Stored { version: 3 });
+        assert_eq!(db.read().sealed, sealed("t2"));
+    }
+
+    #[test]
+    fn a_token_outlives_its_account() {
+        for (result, usable) in [
+            (None, false),
+            (Some(lost(BlockReason::UnknownOutcome)), false),
+            (Some(renewed("t2")), false),
+            (Some(not_used(5)), true),
+        ] {
+            let mut db = Db::new("t1");
+            let ticket = db.go("x", 0);
+            db.login = None;
+            if let Some(result) = &result {
+                assert_eq!(db.finish(&ticket, result, 1), FinishRefresh::Superseded);
+            }
+            assert_eq!(db.sign_in("t1").is_ok(), usable, "{result:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_refresh_cannot_report_again() {
+        // This provider keeps its refresh tokens, so every refresh has the same one.
+        let mut db = Db::new("t1");
+        let first = db.go("x", 0);
+        let stored = FinishRefresh::Stored { version: 2 };
+        assert_eq!(db.finish(&first, &renewed("t1"), 1), stored);
+        assert_eq!(db.finish(&first, &renewed("t1"), 2), stored, "lost answer");
+
+        let second = db.go("y", 3);
+        for result in [renewed("t1"), not_used(9), lost(BlockReason::Rejected)] {
+            let before = db.clone();
+            assert_eq!(db.finish(&first, &result, 4), FinishRefresh::Superseded);
+            assert_eq!(
+                db, before,
+                "the lock and the login of the second refresh stay"
+            );
+        }
+        assert_eq!(db.refused(5), BeginRefresh::Busy);
+        let done = db.finish(&second, &renewed("t1"), 6);
+        assert_eq!(done, FinishRefresh::Stored { version: 3 });
+        let again = db.finish(&first, &renewed("t1"), 7);
+        assert_eq!(again, FinishRefresh::Superseded);
+        assert_eq!(db.read().version, 3);
     }
 
     #[test]
     fn a_lost_token_needs_a_new_login() {
         for reason in [BlockReason::Rejected, BlockReason::UnknownOutcome] {
-            let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-            let result = RefreshResult::Lost {
-                code: "invalid_grant",
-                reason,
-            };
-            assert_eq!(
-                finish(&mut db, &ticket, &result, at(1)),
-                FinishRefresh::Recorded
-            );
-            assert_eq!(refused(&db, 99_999), BeginRefresh::Blocked(reason));
-
-            // The same token again does not help. A new token does.
-            let db = login_again(db, "t1");
-            assert_eq!(refused(&db, 501), BeginRefresh::Blocked(reason));
-            go_again(login_again(db, "t2"), 501);
+            let mut db = Db::new("t1");
+            let ticket = db.go("x", 0);
+            for _ in 0..2 {
+                // The second call comes after a lost answer.
+                let done = db.finish(&ticket, &lost(reason), 1);
+                assert_eq!(done, FinishRefresh::Recorded);
+                assert_eq!(db.record().failures, 1);
+            }
+            assert_eq!(db.refused(99_999), blocked(reason));
+            check_refused(db.sign_in("t1"));
+            db.sign_in("t2").expect("a new login");
+            db.go("y", 501);
         }
     }
 
     #[test]
     fn a_failure_that_did_not_use_the_token_waits() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        assert_eq!(
-            finish(&mut db, &ticket, &not_used(30), at(1)),
-            FinishRefresh::Recorded
-        );
-        assert_eq!(refused(&db, 29), BeginRefresh::Wait { until: at(30) });
-        assert_eq!(db.refresh.last_error.as_deref(), Some("http_429"));
+        let mut db = Db::new("t1");
+        let ticket = db.go("x", 0);
+        for _ in 0..2 {
+            let done = db.finish(&ticket, &not_used(30), 1);
+            assert_eq!(done, FinishRefresh::Recorded);
+        }
+        assert_eq!(db.refused(29), BeginRefresh::Wait { until: at(30) });
+        assert_eq!(db.record().last_error.as_deref(), Some("http_429"));
 
-        let (ticket, mut db) = go_again(db, 30);
+        let ticket = db.go("y", 30);
         assert_eq!(ticket.failures, 1);
-        finish(&mut db, &ticket, &not_used(99), at(31));
-        let (ticket, mut db) = go_again(db, 99);
+        db.finish(&ticket, &not_used(99), 31);
+        let ticket = db.go("z", 99);
         assert_eq!(ticket.failures, 2);
-        finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t2")),
-            at(100),
-        );
-        assert_eq!((db.refresh.failures, db.refresh.retry_at), (0, None));
+        db.finish(&ticket, &renewed("t2"), 100);
+        assert_eq!((db.record().failures, db.record().retry_at), (0, None));
     }
 
     #[test]
     fn a_slow_replica_can_still_report() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        cut_off(&mut db, 60);
-        assert_eq!(
-            finish(&mut db, &ticket, &not_used(90), at(70)),
-            FinishRefresh::Recorded
-        );
-        assert_eq!(refused(&db, 89), BeginRefresh::Wait { until: at(90) });
-        go_again(db, 90);
-
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        cut_off(&mut db, 60);
-        let rejected = RefreshResult::Lost {
-            code: "invalid_grant",
-            reason: BlockReason::Rejected,
-        };
-        finish(&mut db, &ticket, &rejected, at(70));
-        assert_eq!(
-            refused(&db, 71),
-            BeginRefresh::Blocked(BlockReason::Rejected)
-        );
+        for (result, then) in [
+            (not_used(90), BeginRefresh::Wait { until: at(90) }),
+            (lost(BlockReason::Rejected), blocked(BlockReason::Rejected)),
+        ] {
+            let mut db = Db::new("t1");
+            let ticket = db.go("x", 0);
+            assert_eq!(db.begin("y", 60), cut_off("x"));
+            assert_eq!(db.finish(&ticket, &result, 70), FinishRefresh::Recorded);
+            assert_eq!(db.refused(71), then);
+        }
     }
 
     #[test]
     fn a_lock_that_was_never_given_opens_nothing() {
-        let (ticket, mut db) = go(stored("t1"), &start("x"), 0);
-        let lost = RefreshResult::Lost {
-            code: "timeout",
-            reason: BlockReason::UnknownOutcome,
-        };
-        finish(&mut db, &ticket, &lost, at(1));
+        let mut db = Db::new("t1");
+        let ticket = db.go("x", 0);
+        db.finish(&ticket, &lost(BlockReason::UnknownOutcome), 1);
         // This caller lost the answer "Blocked", and gives back a lock that it does not have.
         let never = RefreshTicket {
             attempt_id: "never".into(),
             ..ticket
         };
         assert_eq!(
-            finish(&mut db, &never, &not_used(2), at(2)),
+            db.finish(&never, &not_used(2), 2),
             FinishRefresh::Superseded
         );
-        let lost = BeginRefresh::Blocked(BlockReason::UnknownOutcome);
-        assert_eq!(refused(&db, 3), lost);
+        assert_eq!(db.refused(3), blocked(BlockReason::UnknownOutcome));
     }
 
     #[test]
     fn a_late_result_never_harms_a_new_login() {
-        let (ticket, db) = go(stored("t1"), &start("x"), 0);
-        let mut db = login_again(db, "n1");
-        let before = db.clone();
-        let lost = RefreshResult::Lost {
-            code: "invalid_grant",
-            reason: BlockReason::Rejected,
-        };
-        for result in [RefreshResult::Renewed(sealed("t2")), not_used(9), lost] {
-            assert_eq!(
-                finish(&mut db, &ticket, &result, at(501)),
-                FinishRefresh::Superseded
-            );
-            assert_eq!(db, before);
+        for result in [renewed("t2"), not_used(9), lost(BlockReason::Rejected)] {
+            let mut db = Db::new("t1");
+            let ticket = db.go("x", 0);
+            db.sign_in("n1").expect("a new login");
+            let before = db.login.clone();
+            assert_eq!(db.finish(&ticket, &result, 501), FinishRefresh::Superseded);
+            assert_eq!(db.login, before);
         }
-    }
-
-    #[test]
-    fn storing_the_same_token_again_does_not_open_the_lock() {
-        let (ticket, db) = go(stored("t1"), &start("x"), 0);
-        let mut db = login_again(db, "t1");
-        assert_eq!(refused(&db, 1), BeginRefresh::Busy);
-        // The running refresh still delivers the successor of the stored token.
-        let done = finish(
-            &mut db,
-            &ticket,
-            &RefreshResult::Renewed(sealed("t2")),
-            at(2),
-        );
-        assert_eq!(done, FinishRefresh::Stored { version: 9 });
-        assert_eq!(db.sealed, sealed("t2"));
     }
 
     #[test]
     fn a_reusable_token_can_be_sent_again_after_a_crash() {
-        let mut first = start("x");
-        first.reusable_token = true;
-        let (_, db) = go(stored("t1"), &first, 0);
-        assert_eq!(refused(&db, 59), BeginRefresh::Busy);
-        assert!(renewable(&db, 60));
-        go(db, &first, 60);
+        for (then, now) in [(true, false), (false, true), (true, true)] {
+            let mut db = Db::new("t1");
+            let first = db.begin_with("x", 0, then);
+            assert!(matches!(first, BeginRefresh::Go(_)));
+            assert_eq!(db.refused(59), BeginRefresh::Busy);
+            assert_eq!(db.renewable(60), then);
+            // The adapter must say so before the crash and after it.
+            let second = db.begin_with("y", 60, now);
+            assert_eq!(matches!(second, BeginRefresh::Go(_)), then && now);
+        }
     }
 
     #[test]
     fn a_login_without_a_refresh_token_is_not_renewable() {
-        let mut db = stored("t1");
-        db.sealed.refresh_fingerprint = None;
-        assert!(!renewable(&db, 0));
-        assert_eq!(refused(&db, 0), BeginRefresh::NotRenewable);
-    }
-
-    #[test]
-    fn the_first_login_has_version_one() {
-        let db = new_login(None, sealed("t1"), at(0));
-        assert_eq!((db.version, db.refresh), (1, RefreshRecord::default()));
+        let mut db = Db::new("t1");
+        db.login.as_mut().expect("login").sealed.refresh_fingerprint = None;
+        assert!(!db.renewable(0));
+        assert_eq!(db.refused(0), BeginRefresh::NotRenewable);
+        db.sign_in("t1").expect("a login can follow a key");
     }
 
     #[test]
     fn names_round_trip() {
-        for r in [
-            BlockReason::Rejected,
-            BlockReason::UnknownOutcome,
-            BlockReason::RotatedOut,
+        for state in [
+            TokenState::Sending,
+            TokenState::Free,
+            TokenState::Blocked(BlockReason::Rejected),
+            TokenState::Blocked(BlockReason::UnknownOutcome),
+            TokenState::Blocked(BlockReason::RotatedOut),
         ] {
-            assert_eq!(crate::model::from_name(r.as_str()), Some(r));
+            assert_eq!(TokenState::from_name(state.as_str()), Some(state));
         }
+        assert_eq!(TokenState::from_name("lost"), None);
     }
 }

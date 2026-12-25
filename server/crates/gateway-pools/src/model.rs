@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::cooldown::Cooldown;
 use crate::quota::QuotaWindow;
+use crate::store::deleted_account;
 
 /// Longest name of a pool, account, engine, or tag, in bytes.
 pub const MAX_NAME_LEN: usize = 128;
@@ -79,6 +80,12 @@ impl Pool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub id: String,
+    /// Names this account for as long as it exists. The store sets it when it creates the account.
+    /// An account that is deleted and created again has the same id, but another uid.
+    ///
+    /// `None` until a store returns the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<String>,
     pub pool: String,
     pub provider: ProviderKind,
     /// Runtime that serves the account, such as an official SDK or CLI. `None` means any.
@@ -106,6 +113,7 @@ impl Account {
     ) -> Self {
         Self {
             id: id.into(),
+            uid: None,
             pool: pool.into(),
             provider,
             engine: None,
@@ -116,6 +124,16 @@ impl Account {
             enabled: true,
             tags: BTreeSet::new(),
         }
+    }
+
+    /// Names this account, and not only its id. `None` when no store has returned it yet.
+    pub fn reference(&self) -> Option<AccountRef> {
+        Some(AccountRef {
+            id: self.id.clone(),
+            uid: self.uid.clone()?,
+            provider: self.provider,
+            auth_class: self.auth_class,
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<(), StoreError> {
@@ -140,7 +158,11 @@ impl Account {
         Ok(())
     }
 
+    /// Checks that this change is meant for the account that is stored now.
     pub(crate) fn check_same_identity(&self, stored: &Account) -> Result<(), StoreError> {
+        if self.uid.is_some() && self.uid != stored.uid {
+            return Err(deleted_account(&self.id));
+        }
         if (self.provider, self.auth_class) != (stored.provider, stored.auth_class) {
             return Err(StoreError::Conflict(format!(
                 "account {:?} exists with provider {} and auth class {}; create a new account instead",
@@ -151,6 +173,19 @@ impl Account {
         }
         Ok(())
     }
+}
+
+/// The account that credentials belong to.
+///
+/// An id can be used again after its account was deleted, also for another provider or for another
+/// kind of credential. So every call that reads or changes credentials names all four parts. When
+/// one of them differs, the store acts as if the account did not exist.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccountRef {
+    pub id: String,
+    pub uid: String,
+    pub provider: ProviderKind,
+    pub auth_class: CredentialKind,
 }
 
 /// The login of an account, as far as selection needs to know it. It holds no secret.
@@ -170,15 +205,20 @@ pub struct LoginState {
 pub struct AccountState {
     pub account: Account,
     pub login: LoginState,
+    /// Only those that count for the model that was asked for.
     pub cooldowns: Vec<Cooldown>,
+    /// Only those that count for the model that was asked for.
     pub windows: Vec<QuotaWindow>,
 }
 
-/// A pool with the state of all its accounts, ordered by account id.
+/// A pool with the state of its accounts, ordered by account id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PoolState {
     pub pool: Pool,
     pub accounts: Vec<AccountState>,
+    /// Ids of accounts that this version of the gateway cannot read, for example because a newer
+    /// version added their provider. They must not stop the other accounts.
+    pub unreadable: Vec<String>,
 }
 
 /// True when requests of `track` can use accounts of `auth_class`.

@@ -8,7 +8,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use deadpool_postgres::{Manager, Pool as ConnectionPool, Runtime};
 use gateway_core::{CredentialKind, ProviderKind};
 use gateway_pools::{
-    Account, AffinityStore, CredentialStore, Pool, PoolStore, PostgresPoolStore, Strategy,
+    Account, AccountRef, AffinityStore, CredentialStore, Pool, PoolStore, PostgresLimits,
+    PostgresPoolStore, Strategy,
 };
 use gateway_store::{PostgresOptions, PostgresStore};
 use tokio::net::{TcpListener, TcpStream};
@@ -66,6 +67,18 @@ pub async fn oauth_pool(store: &dyn Store, strategy: Strategy, ids: &[&str]) {
             .await
             .expect("account");
     }
+}
+
+/// The account that has this id now, as the store returns it.
+pub async fn stored(store: &dyn Store, id: &str) -> Account {
+    let found = store.account(id).await.expect("read");
+    found.expect("account")
+}
+
+/// Names the account that has this id now.
+pub async fn owner(store: &dyn Store, id: &str) -> AccountRef {
+    let account = stored(store, id).await;
+    account.reference().expect("a stored account has a uid")
 }
 
 /// Runs `n` calls at the same time and returns their results.
@@ -294,7 +307,24 @@ impl Database {
     }
 
     pub fn store(&self) -> PostgresPoolStore {
-        PostgresPoolStore::from_pool(self.pool.clone())
+        patient(self.pool.clone())
+    }
+
+    /// The store of a replica that has only `connections` to the database.
+    pub fn small_store(&self, connections: usize) -> PostgresPoolStore {
+        PostgresPoolStore::from_pool(connect_with(&self.url, connections))
+    }
+
+    /// Runs SQL that no store would run.
+    pub async fn sql(&self, sql: &str) {
+        let client = self.pool.get().await.expect("connection");
+        client.batch_execute(sql).await.expect("SQL");
+    }
+
+    /// The first column of the first row.
+    pub async fn value<T: for<'a> tokio_postgres::types::FromSql<'a>>(&self, sql: &str) -> T {
+        let client = self.pool.get().await.expect("connection");
+        client.query_one(sql, &[]).await.expect("SQL").get(0)
     }
 
     /// The store of a replica that loses its network when `lost` becomes true. Its connections stay
@@ -322,15 +352,27 @@ impl Database {
         let url = self
             .url
             .replace(&format!(":{server}/"), &format!(":{port}/"));
-        PostgresPoolStore::from_pool(connect(&url))
+        patient(connect(&url))
     }
 }
 
+/// A store that has time for sessions. A slow test machine must not change a result.
+fn patient(pool: ConnectionPool) -> PostgresPoolStore {
+    PostgresPoolStore::from_pool(pool).with_limits(PostgresLimits {
+        affinity: Duration::from_secs(20),
+        ..PostgresLimits::default()
+    })
+}
+
 pub fn connect(url: &str) -> ConnectionPool {
+    connect_with(url, 16)
+}
+
+fn connect_with(url: &str, connections: usize) -> ConnectionPool {
     let manager = Manager::new(url.parse().expect("URL"), NoTls);
     let limit = Some(Duration::from_secs(20));
     ConnectionPool::builder(manager)
-        .max_size(16)
+        .max_size(connections)
         .runtime(Runtime::Tokio1)
         .wait_timeout(limit)
         .create_timeout(limit)

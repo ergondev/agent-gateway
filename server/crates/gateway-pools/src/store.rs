@@ -7,7 +7,7 @@ use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::SealedCredentials;
-use crate::model::{Account, Pool, PoolState};
+use crate::model::{Account, AccountRef, Pool, PoolState};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
     BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
@@ -26,16 +26,32 @@ pub trait PoolStore: Send + Sync {
     /// Creates or changes a pool.
     async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
 
-    /// Creates or changes an account. Credentials, cooldowns, and quota windows stay.
-    async fn put_account(&self, account: &Account, now: DateTime<Utc>) -> Result<(), StoreError>;
+    /// Creates or changes an account. Credentials, cooldowns, and quota windows stay. Returns the
+    /// account as it is stored now, with its uid.
+    ///
+    /// Returns [`StoreError::Conflict`] when `account` has the uid of an account that was deleted.
+    async fn put_account(
+        &self,
+        account: &Account,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError>;
+
+    /// The account that has this id now.
+    async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError>;
 
     /// Deletes an account and everything that belongs to it. Returns `false` if it did not exist.
+    ///
+    /// Only the memory of its refresh tokens stays, so that none of them is ever sent again.
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
 
-    /// The pool with all its accounts, or `None` if there is no such pool.
+    /// The pool with its accounts, or `None` if there is no such pool.
+    ///
+    /// It has only the cooldowns and quota windows that count for `model`. So its size depends on
+    /// the number of accounts, and not on how many models the apps have ever asked for.
     async fn pool_state(
         &self,
         pool: &str,
+        model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError>;
 
@@ -86,32 +102,51 @@ pub trait PoolStore: Send + Sync {
     async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
 }
 
+/// Some accounts with their credentials, in the order of their ids.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoginPage {
+    pub logins: Vec<(Account, StoredCredentials)>,
+    /// Ids of accounts that this version of the gateway cannot read, for example because a newer
+    /// version added their provider. They must not stop the other accounts.
+    pub unreadable: Vec<String>,
+    /// Pass this as `after` to get the next page. `None` when this is the last one.
+    pub next: Option<String>,
+}
+
 /// Shared storage of sealed credentials, and the cluster-wide refresh lock.
 ///
-/// Nothing here can read a token.
+/// Nothing here can read a token. A call for an [`AccountRef`] never touches another account that
+/// has the same id now.
+///
+/// After [`StoreError::Unavailable`], a change can be stored or not, because only the answer may be
+/// lost. After every other error, nothing has changed.
 #[async_trait]
 pub trait CredentialStore: Send + Sync {
     /// Stores a new login or key. Returns its version.
     ///
-    /// Returns [`StoreError::Conflict`] when another account has the same refresh token.
+    /// Returns [`StoreError::Conflict`], and keeps the stored credentials, when another account has
+    /// the same refresh token, or when the token was sent before and can be used up.
     async fn put_credentials(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         sealed: &SealedCredentials,
         now: DateTime<Utc>,
     ) -> Result<i64, StoreError>;
 
-    /// The account with its credentials. `None` if there is no such account, or it has none.
+    /// The credentials of an account. `None` when it has none, or does not exist any more.
     async fn credentials(
         &self,
-        account_id: &str,
-    ) -> Result<Option<(Account, StoredCredentials)>, StoreError>;
+        account: &AccountRef,
+    ) -> Result<Option<StoredCredentials>, StoreError>;
 
-    /// Logins of enabled accounts that have a refresh token and end before `before`.
+    /// Logins of enabled accounts that end before `before` and have a refresh token that can still
+    /// be sent. Returns at most `limit` accounts with an id after `after`.
     async fn expiring(
         &self,
         before: DateTime<Utc>,
-    ) -> Result<Vec<(Account, StoredCredentials)>, StoreError>;
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError>;
 
     /// Takes the right to refresh an account, in one atomic step.
     async fn begin_refresh(
@@ -143,6 +178,10 @@ pub(crate) fn unknown_account(id: &str) -> StoreError {
     StoreError::InvalidInput(format!("account {id:?} does not exist"))
 }
 
+pub(crate) fn deleted_account(id: &str) -> StoreError {
+    StoreError::Conflict(format!("account {id:?} was deleted since it was read"))
+}
+
 pub(crate) fn shared_login() -> StoreError {
     StoreError::Conflict("another account has the same refresh token".to_string())
 }
@@ -156,7 +195,10 @@ pub(crate) fn check_tokens(tokens: i64) -> Result<(), StoreError> {
     Ok(())
 }
 
-pub(crate) fn check_kind(account: &Account, sealed: &SealedCredentials) -> Result<(), StoreError> {
+pub(crate) fn check_kind(
+    account: &AccountRef,
+    sealed: &SealedCredentials,
+) -> Result<(), StoreError> {
     if account.auth_class != sealed.kind {
         return Err(StoreError::InvalidInput(format!(
             "account {:?} signs in with {}, not with {}",

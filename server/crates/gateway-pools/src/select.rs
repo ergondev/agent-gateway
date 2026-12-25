@@ -76,6 +76,8 @@ pub enum SkipReason {
     CoolingDown,
     /// Only the reserve of the quota is left.
     Reserved,
+    /// This version of the gateway cannot read the account. See [`PoolState::unreadable`].
+    Unreadable,
 }
 
 /// An account that cannot serve a request.
@@ -118,7 +120,16 @@ pub(crate) fn candidates<'a>(
     rules: Rules,
     now: DateTime<Utc>,
 ) -> (Vec<Candidate<'a>>, Vec<Skipped>) {
-    let (mut open, mut resting, mut skipped) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut open, mut resting) = (Vec::new(), Vec::new());
+    let mut skipped: Vec<_> = pool
+        .unreadable
+        .iter()
+        .map(|id| Skipped {
+            account_id: id.clone(),
+            reason: SkipReason::Unreadable,
+            until: None,
+        })
+        .collect();
     for state in &pool.accounts {
         let line_pct = line_pct(&pool.pool, state);
         let candidate = Candidate {
@@ -339,6 +350,7 @@ mod tests {
         PoolState {
             pool: Pool::new("p", ProviderKind::Anthropic, strategy),
             accounts,
+            unreadable: Vec::new(),
         }
     }
 

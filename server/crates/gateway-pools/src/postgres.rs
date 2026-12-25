@@ -1,48 +1,100 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{GenericClient, Object, Pool as ConnectionPool, PoolError, Transaction};
-use gateway_store::StoreError;
+use deadpool_postgres::Pool as ConnectionPool;
+use gateway_store::{create_pool, PostgresOptions, StoreError};
 use serde::de::DeserializeOwned;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::{IsolationLevel, Row};
+use tokio_postgres::types::FromSql;
+use tokio_postgres::Row;
 
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::SealedCredentials;
 use crate::model::{
-    from_name, model_from_key, model_key, Account, AccountState, LoginState, Pool, PoolState,
+    from_name, model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool,
+    PoolState,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow};
 use crate::refresh_lock::{
-    begin, finish, new_login, Attempt, BeginRefresh, Block, FinishRefresh, RefreshRecord,
-    RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
+    begin, check_new_token, finish, login_state, new_login, BeginRefresh, FinishRefresh,
+    RefreshRecord, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials, TokenState,
+    TokenUse,
 };
 use crate::store::{
-    check_kind, check_tokens, shared_login, unknown_account, CredentialStore, PoolStore,
-    POOLS_SCHEMA_SQL,
+    check_kind, check_tokens, deleted_account, shared_login, unknown_account, CredentialStore,
+    LoginPage, PoolStore, POOLS_SCHEMA_SQL,
 };
+use crate::transaction::{Connections, Params, PostgresLimits, Purpose, Tx};
 
-const ACCOUNT_COLUMNS: &str = "a.id, a.pool_name, a.provider, a.engine, a.auth_class, a.priority, \
-     a.weight, a.min_remaining_pct, a.enabled, a.tags";
+/// Most cooldowns that one failure reads, to find those that nothing depends on any more. Every
+/// failure adds at most one, so the table shrinks all the same.
+const FORGIVEN_BATCH: i64 = 100;
 
-const REFRESH_COLUMNS: &str = "r.attempt_id, r.holder, r.lease_expires_at, r.sent_fingerprint, \
-     r.blocked_fingerprint, r.blocked_reason, r.failures, r.retry_at, r.refreshed_at, \
-     r.last_error";
+const ACCOUNT_COLUMNS: &str = "a.id, a.uid, a.pool_name, a.provider, a.engine, a.auth_class, \
+     a.priority, a.weight, a.min_remaining_pct, a.enabled, a.tags";
 
-/// Shares pools, session bindings, and credentials between all replicas through Postgres.
+/// How the refreshes of a login went, and what is known about its refresh token.
+const REFRESH_COLUMNS: &str = "a.credentials_expires_at, a.refresh_fingerprint, \
+     a.refresh_failures, a.refresh_retry_at, a.refresh_error, a.refreshed_at, a.refreshed_by, \
+     t.attempt_id, t.holder, t.lease_expires_at, t.reusable, t.state, t.reported";
+
+const LOGIN_TABLES: &str =
+    "accounts a LEFT JOIN refresh_token_uses t ON t.fingerprint = a.refresh_fingerprint";
+
+/// Shares pools, session bindings, and credentials between all replicas through PostgreSQL.
+///
+/// # Failover
+///
+/// Credentials and the refresh lock are written with `synchronous_commit = on`. This alone protects
+/// only against the restart of a server. If the database can fail over to a standby, that standby
+/// must be synchronous (`synchronous_standby_names`). Otherwise the new primary can miss the last
+/// transactions. It then does not know that a refresh token was sent, and another replica sends it
+/// again, which can end the login.
+///
+/// A restored backup does not know the tokens that were sent after it was made. So store new logins
+/// after a restore, before the gateway uses the old ones.
 #[derive(Clone)]
 pub struct PostgresPoolStore {
-    pool: ConnectionPool,
+    db: Connections,
 }
 
 impl PostgresPoolStore {
-    /// Set `tcp_user_timeout` for the connections of `pool`, for example with
-    /// `?tcp_user_timeout=10000` in the database URL. Otherwise a connection to a host that is gone
-    /// stays in the pool until the system gives up, which takes many minutes.
+    /// Connects with the default TLS policy and time limits of `gateway-store`.
+    pub fn from_url(database_url: &str) -> Result<Self, StoreError> {
+        Self::from_url_with_options(database_url, &PostgresOptions::default())
+    }
+
+    /// Connects with the TLS policy and time limits of `gateway-store`. See
+    /// [`gateway_store::create_pool`].
+    pub fn from_url_with_options(
+        database_url: &str,
+        options: &PostgresOptions,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::from_pool(create_pool(database_url, options)?))
+    }
+
+    /// Uses a pool that exists, for example to share it with other stores.
+    ///
+    /// Nothing checks this pool. Prefer [`PostgresPoolStore::from_url`], or set these:
+    ///
+    /// - TLS with a check of the certificate, unless the server runs on this host. Sealed
+    ///   credentials cross this connection, and so does the password of the database.
+    /// - Time limits to wait for, open, and check a connection.
+    /// - `tcp_user_timeout`, for example with `?tcp_user_timeout=10000` in the URL. Otherwise a
+    ///   connection to a host that is gone stays in the pool for many minutes.
+    /// - At least two connections, so that calls that write leave one for reads.
     pub fn from_pool(pool: ConnectionPool) -> Self {
-        Self { pool }
+        Self {
+            db: Connections::new(pool, PostgresLimits::default()),
+        }
+    }
+
+    pub fn with_limits(self, limits: PostgresLimits) -> Self {
+        Self {
+            db: self.db.with_limits(limits),
+        }
     }
 
     /// Creates the tables of this crate. Run `gateway_store::PostgresStore::run_migrations` first.
@@ -50,22 +102,68 @@ impl PostgresPoolStore {
     /// Replicas that start together wait for each other. `CREATE TABLE IF NOT EXISTS` alone fails
     /// when two of them run it at the same time.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
-        tx.batch_execute("SELECT pg_advisory_xact_lock(hashtext('agent-gateway:migrations'))")
-            .await
-            .map_err(|e| db_error("migration lock", &e))?;
-        tx.batch_execute(POOLS_SCHEMA_SQL)
-            .await
-            .map_err(|e| db_error("migration", &e))?;
-        commit(tx).await
+        const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext('agent-gateway:migrations'))";
+        let migrate = async {
+            let tx = self.db.begin(Purpose::Migration).await?;
+            tx.batch(LOCK).await?;
+            tx.batch(POOLS_SCHEMA_SQL).await?;
+            tx.commit().await
+        };
+        migrate.await.map_err(|e| e.during("migration"))
     }
 
-    async fn client(&self) -> Result<Object, StoreError> {
-        self.pool.get().await.map_err(|e| match e {
-            PoolError::Backend(e) => db_error("connect", &e),
-            other => StoreError::Unavailable(format!("no database connection: {other}")),
-        })
+    /// Runs one statement in a transaction of its own.
+    async fn one(
+        &self,
+        purpose: Purpose,
+        what: &str,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<Vec<Row>, StoreError> {
+        let [rows] = self
+            .db
+            .run(purpose, [(sql, params)])
+            .await
+            .map_err(|e| e.during(what))?;
+        Ok(rows)
+    }
+
+    async fn transaction(&self, purpose: Purpose) -> Result<Tx, StoreError> {
+        self.db.begin(purpose).await.map_err(|e| e.during("begin"))
+    }
+
+    /// Reads logins in the order of their account ids. In `condition`, `$1` is the last id of the page
+    /// before, `$2` is the size of a page, and `more` starts at `$3`.
+    async fn page(
+        &self,
+        what: &str,
+        condition: &str,
+        after: Option<&str>,
+        limit: usize,
+        more: Params<'_>,
+    ) -> Result<LoginPage, StoreError> {
+        // No account has an empty id.
+        let after = after.unwrap_or_default();
+        let size = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = vec![&after, &size];
+        params.extend(more);
+        let sql = login_sql(&format!(
+            "{condition} AND a.id COLLATE \"C\" > $1 ORDER BY a.id COLLATE \"C\" LIMIT $2"
+        ));
+        let rows = self.one(Purpose::Read, what, &sql, &params).await?;
+        let mut page = LoginPage::default();
+        for row in &rows {
+            let id: String = get(row, "id")?;
+            if rows.len() == limit {
+                page.next = Some(id.clone());
+            }
+            match login_from(row) {
+                Ok((account, Some(stored))) => page.logins.push((account, stored)),
+                Ok((_, None)) => {}
+                Err(_) => page.unreadable.push(id),
+            }
+        }
+        Ok(page)
     }
 }
 
@@ -73,35 +171,37 @@ impl PostgresPoolStore {
 impl PoolStore for PostgresPoolStore {
     async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError> {
         pool.validate()?;
-        self.client()
-            .await?
-            .execute(
-                "INSERT INTO pools (name, provider, strategy, reserve_threshold_pct, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $5) \
-                 ON CONFLICT (name) DO UPDATE SET provider = EXCLUDED.provider, \
-                     strategy = EXCLUDED.strategy, \
-                     reserve_threshold_pct = EXCLUDED.reserve_threshold_pct, \
-                     updated_at = EXCLUDED.updated_at",
-                &[
-                    &pool.name,
-                    &pool.provider.as_str(),
-                    &pool.strategy.as_str(),
-                    &pool.reserve_threshold_pct.map(i32::from),
-                    &now,
-                ],
-            )
-            .await
-            .map_err(|e| db_error("put_pool", &e))?;
+        self.one(
+            Purpose::Write,
+            "put_pool",
+            "INSERT INTO pools (name, provider, strategy, reserve_threshold_pct, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $5) \
+             ON CONFLICT (name) DO UPDATE SET provider = EXCLUDED.provider, \
+                 strategy = EXCLUDED.strategy, \
+                 reserve_threshold_pct = EXCLUDED.reserve_threshold_pct, \
+                 updated_at = EXCLUDED.updated_at",
+            &[
+                &pool.name,
+                &pool.provider.as_str(),
+                &pool.strategy.as_str(),
+                &pool.reserve_threshold_pct.map(i32::from),
+                &now,
+            ],
+        )
+        .await?;
         Ok(())
     }
 
-    async fn put_account(&self, account: &Account, now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn put_account(
+        &self,
+        account: &Account,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError> {
         account.validate()?;
         let tags: Vec<&str> = account.tags.iter().map(String::as_str).collect();
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
-        let row = tx
-            .query_one(
+        let tx = self.transaction(Purpose::Write).await?;
+        let rows = tx
+            .query(
                 &format!(
                     "INSERT INTO accounts AS a (id, pool_name, provider, engine, auth_class, \
                          priority, weight, min_remaining_pct, enabled, tags, created_at, updated_at) \
@@ -130,66 +230,80 @@ impl PoolStore for PostgresPoolStore {
             )
             .await
             .map_err(|e| {
-                if names_unknown_row(&e) {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
                     StoreError::InvalidInput(format!("pool {:?} does not exist", account.pool))
                 } else {
-                    db_error("put_account", &e)
+                    e.during("put_account")
                 }
             })?;
-        // Without the commit, nothing changes.
-        account.check_same_identity(&account_from(&row)?)?;
-        commit(tx).await
+        let stored = account_from(only(&rows, "put_account")?)?;
+        // Without the commit, nothing changes. A new account has a new uid, so this also finds an
+        // account that was deleted since it was read.
+        account.check_same_identity(&stored)?;
+        tx.commit().await.map_err(|e| e.during("put_account"))?;
+        Ok(stored)
+    }
+
+    async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError> {
+        let sql = format!("SELECT {ACCOUNT_COLUMNS} FROM accounts a WHERE a.id = $1");
+        let rows = self
+            .one(Purpose::Read, "account", &sql, &[&account_id])
+            .await?;
+        rows.first().map(account_from).transpose()
     }
 
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
+        let sql = "DELETE FROM accounts WHERE id = $1 RETURNING 1";
         let deleted = self
-            .client()
-            .await?
-            .execute("DELETE FROM accounts WHERE id = $1", &[&account_id])
-            .await
-            .map_err(|e| db_error("delete_account", &e))?;
-        Ok(deleted > 0)
+            .one(Purpose::Write, "delete_account", sql, &[&account_id])
+            .await?;
+        Ok(!deleted.is_empty())
     }
 
     async fn pool_state(
         &self,
         pool: &str,
+        model: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError> {
-        let client = self.client().await?;
+        // Nothing is stored for a name that no model can have.
+        let model = model_key(model).unwrap_or_default();
         let accounts_sql = format!(
             "SELECT p.name, p.provider AS pool_provider, p.strategy, p.reserve_threshold_pct, \
-                 {ACCOUNT_COLUMNS}, a.credentials IS NOT NULL AS stored, a.credentials_expires_at, \
-                 a.refresh_fingerprint, {REFRESH_COLUMNS} \
-             FROM pools p \
-             LEFT JOIN accounts a ON a.pool_name = p.name \
-             LEFT JOIN oauth_refresh_locks r ON r.account_id = a.id \
+                 {ACCOUNT_COLUMNS}, a.credentials IS NOT NULL AS stored, {REFRESH_COLUMNS} \
+             FROM pools p LEFT JOIN ({LOGIN_TABLES}) ON a.pool_name = p.name \
              WHERE p.name = $1"
         );
-        // The queries run at the same time on one connection. A change between them does no harm:
-        // the next request sees it.
-        let params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&pool];
-        let (accounts, cooldowns, windows) = tokio::try_join!(
-            client.query(&accounts_sql, params),
-            client.query(
-                "SELECT c.* FROM account_cooldowns c \
-                 JOIN accounts a ON a.id = c.account_id WHERE a.pool_name = $1",
-                params
-            ),
-            client.query(
-                "SELECT w.* FROM account_quota_windows w \
-                 JOIN accounts a ON a.id = w.account_id WHERE a.pool_name = $1",
-                params
-            ),
-        )
-        .map_err(|e| db_error("pool_state", &e))?;
+        // A change between the queries does no harm: the next request sees it.
+        let [accounts, cooldowns, windows] = self
+            .db
+            .run(
+                Purpose::Read,
+                [
+                    (&accounts_sql, &[&pool]),
+                    (
+                        "SELECT c.* FROM account_cooldowns c \
+                         JOIN accounts a ON a.id = c.account_id \
+                         WHERE a.pool_name = $1 AND c.model IN ('', $2)",
+                        &[&pool, &model],
+                    ),
+                    (
+                        "SELECT w.* FROM account_quota_windows w \
+                         JOIN accounts a ON a.id = w.account_id \
+                         WHERE a.pool_name = $1 AND w.model IN ('', $2)",
+                        &[&pool, &model],
+                    ),
+                ],
+            )
+            .await
+            .map_err(|e| e.during("pool_state"))?;
 
         let Some(first) = accounts.first() else {
             return Ok(None);
         };
-        let reserve: Option<i32> = first.get("reserve_threshold_pct");
+        let reserve: Option<i32> = get(first, "reserve_threshold_pct")?;
         let pool = Pool {
-            name: first.get("name"),
+            name: get(first, "name")?,
             provider: named(first, "pool_provider")?,
             strategy: named(first, "strategy")?,
             // An admin tool writes this table too. A percent outside 1 to 100 means the nearest one.
@@ -197,39 +311,47 @@ impl PoolStore for PostgresPoolStore {
         };
 
         let mut states = BTreeMap::new();
-        // A pool without accounts is one row without an account id.
-        for row in accounts
-            .iter()
-            .filter(|r| r.get::<_, Option<&str>>("id").is_some())
-        {
-            let account = account_from(row)?;
-            let fingerprint: Option<&str> = row.get("refresh_fingerprint");
-            let login = if row.get("stored") {
-                refresh_from(row)?.login_state(row.get("credentials_expires_at"), fingerprint, now)
-            } else {
-                LoginState::default()
+        // One account that this version cannot read must not close the pool.
+        let mut unreadable = BTreeSet::new();
+        for row in &accounts {
+            // A pool without accounts is one row without an account id.
+            let Some(id) = get::<Option<String>>(row, "id")? else {
+                continue;
             };
-            let state = AccountState {
-                account,
-                login,
-                cooldowns: Vec::new(),
-                windows: Vec::new(),
-            };
-            states.insert(state.account.id.clone(), state);
+            match account_state_from(row, now) {
+                Ok(state) => {
+                    states.insert(id, state);
+                }
+                Err(_) => {
+                    unreadable.insert(id);
+                }
+            }
         }
         for row in &cooldowns {
-            if let Some(state) = states.get_mut(row.get::<_, &str>("account_id")) {
-                state.cooldowns.push(cooldown_from(row)?);
+            let id: &str = get(row, "account_id")?;
+            match (states.get_mut(id), cooldown_from(row)) {
+                (Some(state), Ok(cooldown)) => state.cooldowns.push(cooldown),
+                (Some(_), Err(_)) => {
+                    unreadable.insert(id.to_string());
+                }
+                (None, _) => {}
             }
         }
         for row in &windows {
-            if let Some(state) = states.get_mut(row.get::<_, &str>("account_id")) {
-                state.windows.push(window_from(row)?);
+            let id: &str = get(row, "account_id")?;
+            match (states.get_mut(id), window_from(row)) {
+                (Some(state), Ok(window)) => state.windows.push(window),
+                (Some(_), Err(_)) => {
+                    unreadable.insert(id.to_string());
+                }
+                (None, _) => {}
             }
         }
+        states.retain(|id, _| !unreadable.contains(id));
         Ok(Some(PoolState {
             pool,
             accounts: states.into_values().collect(),
+            unreadable: unreadable.into_iter().collect(),
         }))
     }
 
@@ -239,33 +361,40 @@ impl PoolStore for PostgresPoolStore {
         policy: &CooldownPolicy,
         now: DateTime<Utc>,
     ) -> Result<Option<Cooldown>, StoreError> {
+        let what = "record_failure";
         let key = model_key(failure.model.as_deref())?;
         let id = &failure.account_id;
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
-        if !lock_account(&tx, id).await? {
-            return Ok(None);
-        }
-        let rows = tx
+        let tx = self.transaction(Purpose::Write).await?;
+        let accounts = tx
             .query(
-                "SELECT a.credentials_stored_at, c.* FROM accounts a \
-                 LEFT JOIN account_cooldowns c ON c.account_id = a.id WHERE a.id = $1",
+                "SELECT credentials_stored_at FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
                 &[id],
             )
             .await
-            .map_err(|e| db_error("record_failure", &e))?;
-        let stored_at = rows.first().and_then(|r| r.get("credentials_stored_at"));
-        if failure.is_about_old_credentials(stored_at) {
+            .map_err(|e| e.during(what))?;
+        let Some(account) = accounts.first() else {
+            return Ok(None);
+        };
+        if failure.is_about_old_credentials(get(account, "credentials_stored_at")?) {
             return Ok(None);
         }
+        // The cooldown of this failure, and those that ended first.
+        let rows = tx
+            .query(
+                "SELECT * FROM account_cooldowns WHERE account_id = $1 \
+                 ORDER BY model = $2 DESC, cooldown_until LIMIT $3",
+                &[id, &key, &(FORGIVEN_BATCH + 1)],
+            )
+            .await
+            .map_err(|e| e.during(what))?;
         let mut current = None;
-        let mut forgiven: Vec<&str> = Vec::new();
+        let mut forgiven = Vec::<String>::new();
         for row in &rows {
-            // An account without cooldowns is one row without a model.
-            let Some(model) = row.get("model") else {
+            // A newer version of the gateway can know more reasons. They are not for this one.
+            let Ok(cooldown) = cooldown_from(row) else {
                 continue;
             };
-            let cooldown = cooldown_from(row)?;
+            let model: String = get(row, "model")?;
             if model == key {
                 current = Some(cooldown);
             } else if cooldown.is_forgiven(now, policy) {
@@ -273,16 +402,16 @@ impl PoolStore for PostgresPoolStore {
             }
         }
         if !forgiven.is_empty() {
-            tx.execute(
+            tx.query(
                 "DELETE FROM account_cooldowns WHERE account_id = $1 AND model = ANY($2)",
                 &[id, &forgiven],
             )
             .await
-            .map_err(|e| db_error("record_failure", &e))?;
+            .map_err(|e| e.during(what))?;
         }
         let mut cooldown = policy.after_failure(current.as_ref(), failure, now);
         cooldown.model = model_from_key(key.clone());
-        tx.execute(
+        tx.query(
             "INSERT INTO account_cooldowns \
                  (account_id, model, reason, cooldown_until, failures, last_failure_at) \
              VALUES ($1, $2, $3, $4, $5, $6) \
@@ -299,8 +428,8 @@ impl PoolStore for PostgresPoolStore {
             ],
         )
         .await
-        .map_err(|e| db_error("record_failure", &e))?;
-        commit(tx).await?;
+        .map_err(|e| e.during(what))?;
+        tx.commit().await.map_err(|e| e.during(what))?;
         Ok(Some(cooldown))
     }
 
@@ -314,17 +443,16 @@ impl PoolStore for PostgresPoolStore {
         // A locked row belongs to a failure that is being recorded now. It is newer than this
         // success, so there is no reason to wait for it. Two calls that wait can also block each
         // other.
-        self.client()
-            .await?
-            .execute(
-                "DELETE FROM account_cooldowns WHERE account_id = $1 AND model IN ( \
-                     SELECT model FROM account_cooldowns \
-                     WHERE account_id = $1 AND model IN ('', $2) AND last_failure_at < $3 \
-                     FOR UPDATE SKIP LOCKED)",
-                &[&account_id, &key, &sent_at],
-            )
-            .await
-            .map_err(|e| db_error("record_success", &e))?;
+        self.one(
+            Purpose::Write,
+            "record_success",
+            "DELETE FROM account_cooldowns WHERE account_id = $1 AND model IN ( \
+                 SELECT model FROM account_cooldowns \
+                 WHERE account_id = $1 AND model IN ('', $2) AND last_failure_at < $3 \
+                 FOR UPDATE SKIP LOCKED)",
+            &[&account_id, &key, &sent_at],
+        )
+        .await?;
         Ok(())
     }
 
@@ -341,32 +469,35 @@ impl PoolStore for PostgresPoolStore {
                 model_key(reading.model.as_deref())
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
-        let client = self.client().await?;
-        // One statement for each reading, so no replica ever holds one row and waits for another.
+        // One transaction for each reading, so no replica ever holds one row and waits for another.
         for (reading, model) in readings.iter().zip(&models) {
-            let written = client
-                .execute(
-                    "INSERT INTO account_quota_windows AS w \
-                         (account_id, window_kind, model, source, resets_at, used_pct, read_at) \
-                     VALUES ($1, $2, $3, 'reported', $4, $5, $6) \
-                     ON CONFLICT (account_id, window_kind, model, source) DO UPDATE \
-                     SET resets_at = EXCLUDED.resets_at, used_pct = EXCLUDED.used_pct, \
-                         read_at = EXCLUDED.read_at \
-                     WHERE w.read_at <= EXCLUDED.read_at",
-                    &[
-                        &account_id,
-                        &reading.kind.as_str(),
-                        model,
-                        &reading.resets_at,
-                        &reading.used_pct,
-                        &read_at,
-                    ],
+            let written = self
+                .db
+                .run(
+                    Purpose::Write,
+                    [(
+                        "INSERT INTO account_quota_windows AS w \
+                             (account_id, window_kind, model, source, resets_at, used_pct, read_at) \
+                         VALUES ($1, $2, $3, 'reported', $4, $5, $6) \
+                         ON CONFLICT (account_id, window_kind, model, source) DO UPDATE \
+                         SET resets_at = EXCLUDED.resets_at, used_pct = EXCLUDED.used_pct, \
+                             read_at = EXCLUDED.read_at \
+                         WHERE w.read_at <= EXCLUDED.read_at",
+                        &[
+                            &account_id,
+                            &reading.kind.as_str(),
+                            model,
+                            &reading.resets_at,
+                            &reading.used_pct,
+                            &read_at,
+                        ],
+                    )],
                 )
                 .await;
             match written {
                 Ok(_) => {}
-                Err(e) if names_unknown_row(&e) => return Ok(()),
-                Err(e) => return Err(db_error("record_readings", &e)),
+                Err(e) if e.is(&SqlState::FOREIGN_KEY_VIOLATION) => return Ok(()),
+                Err(e) => return Err(e.during("record_readings")),
             }
         }
         Ok(())
@@ -376,14 +507,13 @@ impl PoolStore for PostgresPoolStore {
         limit.validate()?;
         let model = model_key(limit.model.as_deref())?;
         let kind = limit.kind.as_str();
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
+        let tx = self.transaction(Purpose::Write).await?;
         if !lock_account(&tx, account_id).await? {
             return Err(unknown_account(account_id));
         }
         match &limit.limit_tokens {
             Some(tokens) => {
-                tx.execute(
+                tx.query(
                     "INSERT INTO account_quota_windows \
                          (account_id, window_kind, model, source, used_tokens, limit_tokens) \
                      VALUES ($1, $2, $3, 'counted', 0, $4) \
@@ -394,7 +524,7 @@ impl PoolStore for PostgresPoolStore {
                 .await
             }
             None => {
-                tx.execute(
+                tx.query(
                     "DELETE FROM account_quota_windows \
                      WHERE account_id = $1 AND window_kind = $2 AND model = $3 \
                        AND source = 'counted'",
@@ -403,8 +533,8 @@ impl PoolStore for PostgresPoolStore {
                 .await
             }
         }
-        .map_err(|e| db_error("set_limit", &e))?;
-        commit(tx).await
+        .map_err(|e| e.during("set_limit"))?;
+        tx.commit().await.map_err(|e| e.during("set_limit"))
     }
 
     async fn add_tokens(
@@ -414,10 +544,10 @@ impl PoolStore for PostgresPoolStore {
         tokens: i64,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        let what = "add_tokens";
         check_tokens(tokens)?;
         let key = model_key(model)?;
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
+        let tx = self.transaction(Purpose::Write).await?;
         // The fixed order keeps two replicas from waiting for each other.
         let rows = tx
             .query(
@@ -427,35 +557,35 @@ impl PoolStore for PostgresPoolStore {
                 &[&account_id, &key],
             )
             .await
-            .map_err(|e| db_error("add_tokens", &e))?;
+            .map_err(|e| e.during(what))?;
         for row in &rows {
             let mut window = window_from(row)?;
             window.add_tokens(tokens, now);
             let QuotaUse::Counted { used_tokens, .. } = window.usage else {
                 continue;
             };
-            tx.execute(
+            tx.query(
                 "UPDATE account_quota_windows SET used_tokens = $4, resets_at = $5 \
                  WHERE account_id = $1 AND window_kind = $2 AND model = $3 AND source = 'counted'",
                 &[
                     &account_id,
                     &window.kind.as_str(),
-                    &row.get::<_, &str>("model"),
+                    &get::<&str>(row, "model")?,
                     &used_tokens,
                     &window.resets_at,
                 ],
             )
             .await
-            .map_err(|e| db_error("add_tokens", &e))?;
+            .map_err(|e| e.during(what))?;
         }
-        commit(tx).await
+        tx.commit().await.map_err(|e| e.during(what))
     }
 
     async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
-        let row = self
-            .client()
-            .await?
-            .query_opt(
+        let rows = self
+            .one(
+                Purpose::Choice,
+                "take_turn",
                 "UPDATE accounts SET last_turn = nextval('account_turns') \
                  WHERE id = (SELECT id FROM accounts WHERE id = ANY($1) \
                              ORDER BY last_turn, id COLLATE \"C\" LIMIT 1 \
@@ -463,9 +593,8 @@ impl PoolStore for PostgresPoolStore {
                  RETURNING id",
                 &[&account_ids],
             )
-            .await
-            .map_err(|e| db_error("take_turn", &e))?;
-        Ok(row.map(|r| r.get("id")))
+            .await?;
+        rows.first().map(|row| get(row, "id")).transpose()
     }
 }
 
@@ -476,17 +605,16 @@ impl AffinityStore for PostgresPoolStore {
         key: &SessionKey,
         now: DateTime<Utc>,
     ) -> Result<Option<Binding>, StoreError> {
-        let row = self
-            .client()
-            .await?
-            .query_opt(
+        let rows = self
+            .one(
+                Purpose::Choice,
+                "binding",
                 "SELECT account_id, expires_at FROM session_affinity \
                  WHERE session_key = $1 AND expires_at > $2",
                 &[&key.as_str(), &now],
             )
-            .await
-            .map_err(|e| db_error("binding", &e))?;
-        Ok(row.as_ref().map(binding_from))
+            .await?;
+        rows.first().map(binding_from).transpose()
     }
 
     async fn bind(
@@ -499,43 +627,37 @@ impl AffinityStore for PostgresPoolStore {
         // A binding that must stay is written back as it is. So the answer is always the binding
         // that holds now, in one atomic step.
         const FREE: &str = "s.expires_at <= $5 OR s.account_id = $2 OR s.account_id = $4";
-        let row = self
-            .client()
-            .await?
-            .query_one(
-                &format!(
-                    "INSERT INTO session_affinity AS s (session_key, account_id, expires_at) \
-                     VALUES ($1, $2, $3) \
-                     ON CONFLICT (session_key) DO UPDATE SET \
-                         account_id = CASE WHEN {FREE} THEN $2 ELSE s.account_id END, \
-                         expires_at = CASE WHEN {FREE} THEN $3 ELSE s.expires_at END \
-                     RETURNING account_id, expires_at"
-                ),
-                &[&key.as_str(), &to.account_id, &to.expires_at, &from, &now],
-            )
+        let sql = format!(
+            "INSERT INTO session_affinity AS s (session_key, account_id, expires_at) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (session_key) DO UPDATE SET \
+                 account_id = CASE WHEN {FREE} THEN $2 ELSE s.account_id END, \
+                 expires_at = CASE WHEN {FREE} THEN $3 ELSE s.expires_at END \
+             RETURNING account_id, expires_at"
+        );
+        let params: Params<'_> = &[&key.as_str(), &to.account_id, &to.expires_at, &from, &now];
+        let [rows] = self
+            .db
+            .run(Purpose::Choice, [(&sql, params)])
             .await
             .map_err(|e| {
-                if names_unknown_row(&e) {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
                     unknown_account(&to.account_id)
                 } else {
-                    db_error("bind", &e)
+                    e.during("bind")
                 }
             })?;
-        Ok(binding_from(&row))
+        binding_from(only(&rows, "bind")?)
     }
 
     async fn purge(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {
-        self.client()
-            .await?
-            .execute(
-                // All replicas purge from time to time. They must not wait for each other.
-                "DELETE FROM session_affinity WHERE session_key IN ( \
-                     SELECT session_key FROM session_affinity WHERE expires_at <= $1 \
-                     FOR UPDATE SKIP LOCKED)",
-                &[&now],
-            )
-            .await
-            .map_err(|e| db_error("purge", &e))
+        // All replicas purge from time to time. They must not wait for each other.
+        let sql = "DELETE FROM session_affinity WHERE session_key IN ( \
+                       SELECT session_key FROM session_affinity WHERE expires_at <= $1 \
+                       FOR UPDATE SKIP LOCKED) \
+                   RETURNING 1";
+        let deleted = self.one(Purpose::Write, "purge", sql, &[&now]).await?;
+        Ok(deleted.len() as u64)
     }
 }
 
@@ -543,56 +665,60 @@ impl AffinityStore for PostgresPoolStore {
 impl CredentialStore for PostgresPoolStore {
     async fn put_credentials(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         sealed: &SealedCredentials,
         now: DateTime<Utc>,
     ) -> Result<i64, StoreError> {
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
-        lock_account(&tx, account_id).await?;
-        // The login is read after the lock, so it is the latest one.
-        let (account, current) = login(&tx, account_id)
+        check_kind(account, sealed)?;
+        let tx = self.transaction(Purpose::Credentials).await?;
+        lock_account(&tx, &account.id).await?;
+        let (_, current) = login(&tx, account)
             .await?
-            .ok_or_else(|| unknown_account(account_id))?;
-        check_kind(&account, sealed)?;
-        let stored = new_login(current, sealed.clone(), now);
-        write_credentials(&tx, account_id, &stored).await?;
-        write_refresh(&tx, account_id, &stored.refresh, now).await?;
+            .ok_or_else(|| deleted_account(&account.id))?;
+        let stored = new_login(current.as_ref(), sealed.clone(), now);
+        // The unique index makes this wait for every account that gives the token away now. What is
+        // known about the token must be read after that. Without the commit, nothing changes.
+        write_credentials(&tx, &account.id, &stored).await?;
+        if let Some(fingerprint) = &sealed.refresh_fingerprint {
+            let token = lock_token(&tx, fingerprint).await?;
+            check_new_token(current.as_ref(), sealed, token.as_ref())?;
+        }
         commit(tx).await?;
         Ok(stored.version)
     }
 
     async fn credentials(
         &self,
-        account_id: &str,
-    ) -> Result<Option<(Account, StoredCredentials)>, StoreError> {
-        let client = self.client().await?;
-        let found = login(&client, account_id).await?;
-        Ok(found.and_then(|(account, stored)| Some((account, stored?))))
+        account: &AccountRef,
+    ) -> Result<Option<StoredCredentials>, StoreError> {
+        let rows = self
+            .one(
+                Purpose::Read,
+                "credentials",
+                &login_sql(SAME_ACCOUNT),
+                &[
+                    &account.id,
+                    &account.uid,
+                    &account.provider.as_str(),
+                    &account.auth_class.as_str(),
+                ],
+            )
+            .await?;
+        let found = rows.first().map(login_from).transpose()?;
+        Ok(found.and_then(|(_, stored)| stored))
     }
 
     async fn expiring(
         &self,
         before: DateTime<Utc>,
-    ) -> Result<Vec<(Account, StoredCredentials)>, StoreError> {
-        let rows = self
-            .client()
-            .await?
-            .query(
-                &login_sql(
-                    "a.enabled AND a.refresh_fingerprint IS NOT NULL \
-                     AND a.credentials_expires_at < $1 ORDER BY a.id COLLATE \"C\"",
-                ),
-                &[&before],
-            )
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        let condition = "a.enabled AND a.refresh_fingerprint IS NOT NULL \
+             AND a.credentials_expires_at < $3 \
+             AND (t.state IS NULL OR t.state IN ('sending', 'free'))";
+        self.page("expiring", condition, after, limit, &[&before])
             .await
-            .map_err(|e| db_error("expiring", &e))?;
-        rows.iter()
-            .filter_map(|row| match login_from(row) {
-                Ok((account, stored)) => stored.map(|s| Ok((account, s))),
-                Err(e) => Some(Err(e)),
-            })
-            .collect()
     }
 
     async fn begin_refresh(
@@ -600,17 +726,22 @@ impl CredentialStore for PostgresPoolStore {
         start: &RefreshStart,
         now: DateTime<Utc>,
     ) -> Result<BeginRefresh, StoreError> {
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
-        lock_account(&tx, &start.account_id).await?;
-        let Some((_, Some(mut stored))) = login(&tx, &start.account_id).await? else {
-            return Ok(BeginRefresh::NotRenewable);
+        let id = &start.account.id;
+        let tx = self.transaction(Purpose::Credentials).await?;
+        lock_account(&tx, id).await?;
+        lock_token(&tx, &start.fingerprint).await?;
+        // The login is read after the locks, so it is the latest one.
+        let Some((_, Some(mut stored))) = login(&tx, &start.account).await? else {
+            return Ok(BeginRefresh::Gone);
         };
         let answer = begin(&mut stored, start, now);
         if matches!(answer, BeginRefresh::Go(_) | BeginRefresh::CutOff { .. }) {
-            write_refresh(&tx, &start.account_id, &stored.refresh, now).await?;
+            if let Some(token) = &stored.token {
+                write_token(&tx, &start.fingerprint, token, now).await?;
+            }
+            write_refresh(&tx, id, &stored.refresh).await?;
+            commit(tx).await?;
         }
-        commit(tx).await?;
         Ok(answer)
     }
 
@@ -620,44 +751,38 @@ impl CredentialStore for PostgresPoolStore {
         result: &RefreshResult,
         now: DateTime<Utc>,
     ) -> Result<FinishRefresh, StoreError> {
-        let id = &ticket.account_id;
-        let mut client = self.client().await?;
-        let tx = transaction(&mut client).await?;
+        let id = &ticket.account.id;
+        let tx = self.transaction(Purpose::Credentials).await?;
         lock_account(&tx, id).await?;
-        let Some((_, Some(mut stored))) = login(&tx, id).await? else {
-            // The account was deleted during the refresh.
-            return Ok(FinishRefresh::Superseded);
-        };
-        let version = stored.version;
-        let outcome = finish(&mut stored, ticket, result, now);
-        if stored.version != version {
-            write_credentials(&tx, id, &stored).await?;
+        let mut token = lock_token(&tx, &ticket.fingerprint).await?;
+        // The account can be gone. What is known about the token changes all the same.
+        let mut stored = login(&tx, &ticket.account)
+            .await?
+            .and_then(|(_, stored)| stored);
+        let before = (stored.clone(), token.clone());
+        let outcome = finish(stored.as_mut(), token.as_mut(), ticket, result, now);
+        let (old, old_token) = &before;
+        if token != *old_token {
+            if let Some(token) = &token {
+                write_token(&tx, &ticket.fingerprint, token, now).await?;
+            }
         }
-        write_refresh(&tx, id, &stored.refresh, now).await?;
+        if stored != *old {
+            if let Some(new) = &stored {
+                if old.as_ref().is_none_or(|old| old.version != new.version) {
+                    write_credentials(&tx, id, new).await?;
+                } else {
+                    write_refresh(&tx, id, &new.refresh).await?;
+                }
+            }
+        }
         commit(tx).await?;
         Ok(outcome)
     }
 }
 
-/// Starts a transaction in which every statement sees what is committed before it.
-///
-/// A replica can lose its network in the middle of a transaction. The server then ends it, so that
-/// its locks do not stay. A healthy replica needs only milliseconds between two statements.
-async fn transaction(client: &mut Object) -> Result<Transaction<'_>, StoreError> {
-    let tx = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::ReadCommitted)
-        .start()
-        .await
-        .map_err(|e| db_error("begin", &e))?;
-    tx.batch_execute("SET LOCAL idle_in_transaction_session_timeout = '5s'")
-        .await
-        .map_err(|e| db_error("begin", &e))?;
-    Ok(tx)
-}
-
-async fn commit(tx: Transaction<'_>) -> Result<(), StoreError> {
-    tx.commit().await.map_err(|e| db_error("commit", &e))
+async fn commit(tx: Tx) -> Result<(), StoreError> {
+    tx.commit().await.map_err(|e| e.during("commit"))
 }
 
 /// Locks an account until the transaction ends, so a change that depends on the stored state never
@@ -665,45 +790,61 @@ async fn commit(tx: Transaction<'_>) -> Result<(), StoreError> {
 ///
 /// The lock must be a statement of its own. A statement that waits for a row lock still reads all
 /// other rows as they were before the wait.
-async fn lock_account(tx: &Transaction<'_>, id: &str) -> Result<bool, StoreError> {
-    let row = tx
-        .query_opt(
-            "SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
-            &[&id],
-        )
-        .await
-        .map_err(|e| db_error("lock_account", &e))?;
-    Ok(row.is_some())
+async fn lock_account(tx: &Tx, id: &str) -> Result<bool, StoreError> {
+    let sql = "SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE";
+    let rows = tx.query(sql, &[&id]).await;
+    Ok(!rows.map_err(|e| e.during("lock account"))?.is_empty())
 }
+
+/// Locks what is known about a refresh token until the transaction ends, and returns it. Always lock
+/// the account first.
+async fn lock_token(tx: &Tx, fingerprint: &str) -> Result<Option<TokenUse>, StoreError> {
+    let sql = "SELECT * FROM refresh_token_uses WHERE fingerprint = $1 FOR UPDATE";
+    let rows = tx.query(sql, &[&fingerprint]).await;
+    let rows = rows.map_err(|e| e.during("lock token"))?;
+    match rows.first() {
+        Some(row) => token_from(row),
+        None => Ok(None),
+    }
+}
+
+/// Finds exactly this account, and not another one that has the same id now.
+const SAME_ACCOUNT: &str = "a.id = $1 AND a.uid = $2 AND a.provider = $3 AND a.auth_class = $4";
 
 fn login_sql(condition: &str) -> String {
     format!(
         "SELECT {ACCOUNT_COLUMNS}, a.credentials, a.credentials_version, a.credentials_stored_at, \
-             a.credentials_expires_at, a.refresh_fingerprint, {REFRESH_COLUMNS} \
-         FROM accounts a LEFT JOIN oauth_refresh_locks r ON r.account_id = a.id \
-         WHERE {condition}"
+             {REFRESH_COLUMNS} \
+         FROM {LOGIN_TABLES} WHERE {condition}"
     )
 }
 
 async fn login(
-    client: &impl GenericClient,
-    id: &str,
+    tx: &Tx,
+    account: &AccountRef,
 ) -> Result<Option<(Account, Option<StoredCredentials>)>, StoreError> {
-    client
-        .query_opt(&login_sql("a.id = $1"), &[&id])
+    let rows = tx
+        .query(
+            &login_sql(SAME_ACCOUNT),
+            &[
+                &account.id,
+                &account.uid,
+                &account.provider.as_str(),
+                &account.auth_class.as_str(),
+            ],
+        )
         .await
-        .map_err(|e| db_error("credentials", &e))?
-        .as_ref()
-        .map(login_from)
-        .transpose()
+        .map_err(|e| e.during("credentials"))?;
+    rows.first().map(login_from).transpose()
 }
 
 async fn write_credentials(
-    tx: &Transaction<'_>,
+    tx: &Tx,
     id: &str,
     stored: &StoredCredentials,
 ) -> Result<(), StoreError> {
-    tx.execute(
+    let what = "write credentials";
+    tx.query(
         "UPDATE accounts SET credentials = $2, credentials_version = $3, \
              credentials_stored_at = $4, credentials_expires_at = $5, refresh_fingerprint = $6 \
          WHERE id = $1",
@@ -717,169 +858,213 @@ async fn write_credentials(
         ],
     )
     .await
-    .map_err(|e| match e.code() {
-        Some(&SqlState::UNIQUE_VIOLATION) => shared_login(),
-        _ => db_error("write credentials", &e),
+    .map_err(|e| {
+        if e.is(&SqlState::UNIQUE_VIOLATION) {
+            shared_login()
+        } else {
+            e.during(what)
+        }
     })?;
+    write_refresh(tx, id, &stored.refresh).await?;
     // The provider refused the old credentials, not these.
-    tx.execute(
+    tx.query(
         "DELETE FROM account_cooldowns WHERE account_id = $1 AND reason = 'unauthorized'",
         &[&id],
     )
     .await
-    .map_err(|e| db_error("write credentials", &e))?;
+    .map_err(|e| e.during(what))?;
     Ok(())
 }
 
-async fn write_refresh(
-    tx: &Transaction<'_>,
-    id: &str,
-    record: &RefreshRecord,
-    now: DateTime<Utc>,
-) -> Result<(), StoreError> {
-    let attempt = record.attempt.as_ref();
-    let block = record.block.as_ref();
-    tx.execute(
-        "INSERT INTO oauth_refresh_locks (account_id, attempt_id, holder, lease_expires_at, \
-             sent_fingerprint, blocked_fingerprint, blocked_reason, failures, retry_at, \
-             refreshed_at, last_error, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-         ON CONFLICT (account_id) DO UPDATE SET attempt_id = EXCLUDED.attempt_id, \
-             holder = EXCLUDED.holder, lease_expires_at = EXCLUDED.lease_expires_at, \
-             sent_fingerprint = EXCLUDED.sent_fingerprint, \
-             blocked_fingerprint = EXCLUDED.blocked_fingerprint, \
-             blocked_reason = EXCLUDED.blocked_reason, failures = EXCLUDED.failures, \
-             retry_at = EXCLUDED.retry_at, refreshed_at = EXCLUDED.refreshed_at, \
-             last_error = EXCLUDED.last_error, \
-             updated_at = EXCLUDED.updated_at",
+async fn write_refresh(tx: &Tx, id: &str, record: &RefreshRecord) -> Result<(), StoreError> {
+    tx.query(
+        "UPDATE accounts SET refresh_failures = $2, refresh_retry_at = $3, refresh_error = $4, \
+             refreshed_at = $5, refreshed_by = $6 \
+         WHERE id = $1",
         &[
             &id,
-            &attempt.map(|a| &a.id),
-            &attempt.map(|a| &a.holder),
-            &attempt.map(|a| a.lease_expires_at),
-            &attempt.and_then(|a| a.sent_fingerprint.as_ref()),
-            &block.map(|b| &b.fingerprint),
-            &block.map(|b| b.reason.as_str()),
             &count(record.failures),
             &record.retry_at,
-            &record.refreshed_at,
             &record.last_error,
+            &record.refreshed_at,
+            &record.refreshed_by,
+        ],
+    )
+    .await
+    .map_err(|e| e.during("write refresh state"))?;
+    Ok(())
+}
+
+async fn write_token(
+    tx: &Tx,
+    fingerprint: &str,
+    token: &TokenUse,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    tx.query(
+        "INSERT INTO refresh_token_uses (fingerprint, attempt_id, holder, lease_expires_at, \
+             reusable, state, reported, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         ON CONFLICT (fingerprint) DO UPDATE SET attempt_id = EXCLUDED.attempt_id, \
+             holder = EXCLUDED.holder, lease_expires_at = EXCLUDED.lease_expires_at, \
+             reusable = EXCLUDED.reusable, state = EXCLUDED.state, \
+             reported = EXCLUDED.reported, updated_at = EXCLUDED.updated_at",
+        &[
+            &fingerprint,
+            &token.attempt_id,
+            &token.holder,
+            &token.lease_expires_at,
+            &token.reusable,
+            &token.state.as_str(),
+            &token.reported,
             &now,
         ],
     )
     .await
-    .map_err(|e| db_error("write refresh state", &e))?;
+    .map_err(|e| e.during("write token"))?;
     Ok(())
 }
 
 fn account_from(row: &Row) -> Result<Account, StoreError> {
-    let weight: i32 = row.get("weight");
-    let min_remaining_pct: Option<i32> = row.get("min_remaining_pct");
+    let min_remaining_pct: Option<i32> = get(row, "min_remaining_pct")?;
     Ok(Account {
-        id: row.get("id"),
-        pool: row.get("pool_name"),
+        id: get(row, "id")?,
+        uid: Some(get(row, "uid")?),
+        pool: get(row, "pool_name")?,
         provider: named(row, "provider")?,
-        engine: row.get("engine"),
+        engine: get(row, "engine")?,
         auth_class: named(row, "auth_class")?,
-        priority: row.get("priority"),
-        weight: small(weight, "weight")?,
+        priority: get(row, "priority")?,
+        weight: small(get(row, "weight")?, "weight")?,
         min_remaining_pct: min_remaining_pct
             .map(|pct| small(pct, "min_remaining_pct"))
             .transpose()?,
-        enabled: row.get("enabled"),
-        tags: row.get::<_, Vec<String>>("tags").into_iter().collect(),
+        enabled: get(row, "enabled")?,
+        tags: get::<Vec<String>>(row, "tags")?.into_iter().collect(),
+    })
+}
+
+fn account_state_from(row: &Row, now: DateTime<Utc>) -> Result<AccountState, StoreError> {
+    let fingerprint: Option<&str> = get(row, "refresh_fingerprint")?;
+    Ok(AccountState {
+        account: account_from(row)?,
+        login: if get(row, "stored")? {
+            login_state(
+                get(row, "credentials_expires_at")?,
+                fingerprint.is_some(),
+                token_from(row)?.as_ref(),
+                &record_from(row)?,
+                now,
+            )
+        } else {
+            LoginState::default()
+        },
+        cooldowns: Vec::new(),
+        windows: Vec::new(),
     })
 }
 
 fn login_from(row: &Row) -> Result<(Account, Option<StoredCredentials>), StoreError> {
     let account = account_from(row)?;
-    let Some(envelope) = row.get("credentials") else {
+    let Some(envelope) = get(row, "credentials")? else {
         return Ok((account, None));
     };
     let stored = StoredCredentials {
         sealed: SealedCredentials {
             kind: account.auth_class,
             envelope,
-            expires_at: row.get("credentials_expires_at"),
-            refresh_fingerprint: row.get("refresh_fingerprint"),
+            expires_at: get(row, "credentials_expires_at")?,
+            refresh_fingerprint: get(row, "refresh_fingerprint")?,
         },
-        version: row.get("credentials_version"),
-        stored_at: row.get("credentials_stored_at"),
-        refresh: refresh_from(row)?,
+        version: get(row, "credentials_version")?,
+        stored_at: get(row, "credentials_stored_at")?,
+        refresh: record_from(row)?,
+        token: token_from(row)?,
     };
     Ok((account, Some(stored)))
 }
 
-/// All columns are NULL when the account has no refresh record yet.
-fn refresh_from(row: &Row) -> Result<RefreshRecord, StoreError> {
-    let attempt = row
-        .get::<_, Option<String>>("attempt_id")
-        .map(|id| Attempt {
-            id,
-            holder: row.get("holder"),
-            lease_expires_at: row.get("lease_expires_at"),
-            sent_fingerprint: row.get("sent_fingerprint"),
-        });
-    let block = match row.get("blocked_fingerprint") {
-        Some(fingerprint) => Some(Block {
-            fingerprint,
-            reason: named(row, "blocked_reason")?,
-        }),
-        None => None,
-    };
-    let failures: Option<i32> = row.get("failures");
+fn record_from(row: &Row) -> Result<RefreshRecord, StoreError> {
     Ok(RefreshRecord {
-        attempt,
-        block,
-        failures: small(failures.unwrap_or(0), "failures")?,
-        retry_at: row.get("retry_at"),
-        refreshed_at: row.get("refreshed_at"),
-        last_error: row.get("last_error"),
+        failures: small(get(row, "refresh_failures")?, "refresh_failures")?,
+        retry_at: get(row, "refresh_retry_at")?,
+        last_error: get(row, "refresh_error")?,
+        refreshed_at: get(row, "refreshed_at")?,
+        refreshed_by: get(row, "refreshed_by")?,
     })
 }
 
+/// All columns are NULL when the token was never sent.
+fn token_from(row: &Row) -> Result<Option<TokenUse>, StoreError> {
+    let Some(attempt_id) = get(row, "attempt_id")? else {
+        return Ok(None);
+    };
+    let state: &str = get(row, "state")?;
+    Ok(Some(TokenUse {
+        attempt_id,
+        holder: get(row, "holder")?,
+        lease_expires_at: get(row, "lease_expires_at")?,
+        reusable: get(row, "reusable")?,
+        state: TokenState::from_name(state).ok_or_else(|| unknown_name("state", state))?,
+        reported: get(row, "reported")?,
+    }))
+}
+
 fn cooldown_from(row: &Row) -> Result<Cooldown, StoreError> {
-    let failures: i32 = row.get("failures");
     Ok(Cooldown {
-        model: model_from_key(row.get("model")),
+        model: model_from_key(get(row, "model")?),
         reason: named(row, "reason")?,
-        until: row.get("cooldown_until"),
-        failures: small(failures, "failures")?,
-        last_failure_at: row.get("last_failure_at"),
+        until: get(row, "cooldown_until")?,
+        failures: small(get(row, "failures")?, "failures")?,
+        last_failure_at: get(row, "last_failure_at")?,
     })
 }
 
 fn window_from(row: &Row) -> Result<QuotaWindow, StoreError> {
-    let usage = match row.get("used_pct") {
+    let usage = match get(row, "used_pct")? {
         Some(used_pct) => QuotaUse::Reported {
             used_pct,
-            read_at: row.get("read_at"),
+            read_at: get(row, "read_at")?,
         },
         None => QuotaUse::Counted {
-            used_tokens: row.get("used_tokens"),
-            limit_tokens: row.get("limit_tokens"),
+            used_tokens: get(row, "used_tokens")?,
+            limit_tokens: get(row, "limit_tokens")?,
         },
     };
     Ok(QuotaWindow {
         kind: named(row, "window_kind")?,
-        model: model_from_key(row.get("model")),
-        resets_at: row.get("resets_at"),
+        model: model_from_key(get(row, "model")?),
+        resets_at: get(row, "resets_at")?,
         usage,
     })
 }
 
-fn binding_from(row: &Row) -> Binding {
-    Binding {
-        account_id: row.get("account_id"),
-        expires_at: row.get("expires_at"),
-    }
+fn binding_from(row: &Row) -> Result<Binding, StoreError> {
+    Ok(Binding {
+        account_id: get(row, "account_id")?,
+        expires_at: get(row, "expires_at")?,
+    })
+}
+
+/// The row of a statement that always returns one.
+fn only<'r>(rows: &'r [Row], what: &str) -> Result<&'r Row, StoreError> {
+    rows.first()
+        .ok_or_else(|| StoreError::Backend(format!("{what}: no row came back")))
+}
+
+fn get<'r, T: FromSql<'r>>(row: &'r Row, column: &str) -> Result<T, StoreError> {
+    row.try_get(column)
+        .map_err(|_| StoreError::Backend(format!("column {column} cannot be read")))
 }
 
 /// Reads a column that holds the name of an enum value.
 fn named<T: DeserializeOwned>(row: &Row, column: &str) -> Result<T, StoreError> {
-    let name: &str = row.get(column);
-    from_name(name)
-        .ok_or_else(|| StoreError::Backend(format!("column {column} holds unknown name {name:?}")))
+    let name: &str = get(row, column)?;
+    from_name(name).ok_or_else(|| unknown_name(column, name))
+}
+
+fn unknown_name(column: &str, name: &str) -> StoreError {
+    StoreError::Backend(format!("column {column} holds unknown name {name:?}"))
 }
 
 fn small<T: TryFrom<i32>>(value: i32, column: &str) -> Result<T, StoreError> {
@@ -889,28 +1074,4 @@ fn small<T: TryFrom<i32>>(value: i32, column: &str) -> Result<T, StoreError> {
 
 fn count(failures: u32) -> i32 {
     i32::try_from(failures).unwrap_or(i32::MAX)
-}
-
-/// True when a new row names a pool or an account that does not exist.
-fn names_unknown_row(error: &tokio_postgres::Error) -> bool {
-    error.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
-}
-
-/// The message holds no values of the row. Postgres puts them in the detail, which is left out.
-fn db_error(what: &str, error: &tokio_postgres::Error) -> StoreError {
-    let Some(db) = error.as_db_error() else {
-        return StoreError::Unavailable(format!("{what}: {error}"));
-    };
-    let code = db.code().code();
-    let message = format!("{what}: {} ({code})", db.message());
-    // Lost connection, a rollback by the server, too few resources, and shutdown or failover.
-    let transient_class = ["08", "40", "53", "57"]
-        .iter()
-        .any(|class| code.starts_with(class));
-    // A read-only standby, and a transaction that was idle for too long.
-    if transient_class || matches!(code, "25006" | "25P03") {
-        StoreError::Unavailable(message)
-    } else {
-        StoreError::Backend(message)
-    }
 }
