@@ -574,16 +574,7 @@ impl Inner {
         let max_line_bytes = self.config.max_line_bytes;
         let ending = tokio::select! {
             error = self.stop_reason(active, lease, login_path) => Ending::Stopped(error),
-            ending = read_turn(&mut lines, cli, &mut output, max_line_bytes) => ending,
-            () = process.wait_exit() => {
-                // Drain remaining buffered output briefly so a fast exit never loses the final
-                // event, while a helper holding stdout open cannot stall the turn.
-                timeout(PIPE_WAIT, read_turn(&mut lines, cli, &mut output, max_line_bytes))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Ending::Silent("the official CLI ended without a result".to_string())
-                    })
-            }
+            ending = read_turn(&mut lines, cli, &mut output, max_line_bytes, &mut process) => ending,
         };
         let reported = matches!(ending, Ending::Reported(_));
         // The CLI may have counted tokens that nobody has read yet, and it can write more until it is
@@ -840,9 +831,28 @@ async fn read_turn(
     cli: &mut dyn OfficialCli,
     output: &mut Output<'_>,
     max_line_bytes: usize,
+    process: &mut CliProcess,
 ) -> Ending {
+    let mut exit_deadline: Option<Instant> = None;
     loop {
-        let line = match lines.next(max_line_bytes).await {
+        let next_line = match exit_deadline {
+            None => tokio::select! {
+                res = lines.next(max_line_bytes) => res,
+                () = process.wait_exit() => {
+                    // Drain remaining buffered output briefly so a fast exit never loses a final
+                    // line, while a helper holding stdout open cannot stall the turn.
+                    exit_deadline = Some(Instant::now() + PIPE_WAIT);
+                    continue;
+                }
+            },
+            Some(deadline) => match timeout_at(deadline, lines.next(max_line_bytes)).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Ending::Silent("the official CLI ended without a result".to_string());
+                }
+            },
+        };
+        let line = match next_line {
             Ok(Some(line)) => line,
             Ok(None) => {
                 return Ending::Silent("the official CLI ended without a result".to_string())

@@ -34,7 +34,6 @@ impl HelloInspector {
         if bytes.len() >= MAX_HELLO_BYTES {
             return inspect(bytes);
         }
-        let mut advanced = false;
         while self.record_offset < bytes.len() {
             let rest = &bytes[self.record_offset..];
             if rest[0] != HANDSHAKE_RECORD {
@@ -54,13 +53,12 @@ impl HelloInspector {
                 break;
             }
             self.record_offset = end;
-            advanced = true;
+            match inspect(&bytes[..self.record_offset]) {
+                Hello::Partial => {}
+                result => return result,
+            }
         }
-        if advanced {
-            inspect(bytes)
-        } else {
-            Hello::Partial
-        }
+        Hello::Partial
     }
 }
 
@@ -272,6 +270,14 @@ mod tests {
         assert_eq!(
             empty.inspect(&[HANDSHAKE_RECORD, 3, 1, 0, 0]),
             Hello::Refused("empty TLS record")
+        );
+
+        let mut with_early_data = sample_hello(Some(HOST), false, 4096);
+        with_early_data.extend_from_slice(b"early data");
+        let mut early = HelloInspector::default();
+        assert_eq!(
+            early.inspect(&with_early_data),
+            Hello::ServerName(HOST.to_string())
         );
 
         // Large ClientHello fed one byte at a time stays linear and completes quickly.
