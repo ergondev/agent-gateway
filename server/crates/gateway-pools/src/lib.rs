@@ -11,6 +11,8 @@ mod model;
 mod postgres;
 mod quota;
 mod refresh_lock;
+mod scheduler;
+mod select;
 mod store;
 
 pub use affinity::{AffinityStore, Binding, SessionKey};
@@ -29,4 +31,6 @@ pub use refresh_lock::{
     Attempt, BeginRefresh, Block, BlockReason, FinishRefresh, RefreshRecord, RefreshResult,
     RefreshStart, RefreshTicket, StoredCredentials,
 };
+pub use scheduler::{PoolScheduler, SchedulerConfig, SelectError, Selection};
+pub use select::{SelectRequest, SkipReason, Skipped};
 pub use store::{CredentialStore, PoolStore, POOLS_SCHEMA_SQL};
