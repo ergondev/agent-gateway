@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::audio::{measure, AudioClock, FileFormat};
 use crate::budget::VoiceUsage;
 use crate::error::VoiceError;
-use crate::gateway::{to_the_end, Operation, VoiceGateway};
+use crate::gateway::{to_the_end, Caller, Operation, VoiceGateway};
 use crate::stream::{add_report, body_error, in_time, respond, served, EventScanner, Job, Scanner};
 use crate::upstream::{content_type, Upstream};
 use crate::usage::{self, millis, seconds, Kind};
@@ -115,16 +115,23 @@ impl Upload {
         }
     }
 
-    /// Measures the audio. The scan of a large file would block other requests.
-    async fn measure(&self) -> Result<(FileFormat, Duration), VoiceError> {
+    /// Measures the audio while holding `caller` (and its concurrency slot) until the blocking
+    /// scan actually finishes, even if the client disconnects.
+    async fn measure(&self, caller: Caller) -> Result<(Caller, FileFormat, Duration), VoiceError> {
         let audio = self.audio.clone();
-        let measured = tokio::task::spawn_blocking(move || measure(&audio)).await;
-        measured.unwrap_or_default().ok_or_else(|| {
+        let (caller, measured) = tokio::task::spawn_blocking(move || {
+            let result = measure(&audio);
+            (caller, result)
+        })
+        .await
+        .map_err(|_| VoiceError::Internal)?;
+        let (file_format, duration) = measured.ok_or_else(|| {
             VoiceError::invalid(
                 "the gateway cannot measure this audio file. \
                  Use WAV, MP3, FLAC, or a complete file with AAC (MP4) or Opus (Ogg, WebM)",
             )
-        })
+        })?;
+        Ok((caller, file_format, duration))
     }
 }
 
@@ -139,7 +146,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let upload = in_time(limit, Upload::read(request)).await?;
     let model = upload.model.clone();
     let upstream = gateway.route(Operation::Transcription, &model)?;
-    let (file_format, duration) = upload.measure().await?;
+    let (caller, file_format, duration) = upload.measure(caller).await?;
     let usage = VoiceUsage {
         audio_input_ms: millis(duration),
         input_bytes: upload.audio.len() as u64,
@@ -211,32 +218,64 @@ fn plain_transcript(body: &[u8]) -> Option<Response> {
     Some(respond(PLAIN_TEXT, format!("{text}\n")))
 }
 
-/// Replaces a JSON error body returned with HTTP 200 by a self-hosted upstream.
-/// Real SRT/VTT subtitle text is not JSON and passes through unchanged.
+/// Replaces error bodies returned with HTTP 200 by a self-hosted upstream.
+///
+/// Invalid UTF-8 is always hidden. Subtitle responses only pass through when they start with
+/// `WEBVTT` (after optional BOM/whitespace) or contain a `-->` timestamp line. JSON responses
+/// only pass through when they are valid JSON objects containing a string `"text"` field and no
+/// non-null `"error"` or `"detail"` field.
 fn hide_transcript_error(
     upstream: &Upstream,
     body: Vec<u8>,
     content_type: HeaderValue,
     format: Format,
 ) -> (Vec<u8>, HeaderValue) {
-    let text = match std::str::from_utf8(&body) {
-        Ok(text) => text,
-        Err(_) => return (body, content_type),
-    };
-    let hidden = match format {
-        Format::Json => upstream.hide_error(text),
-        Format::Subtitles if serde_json::from_str::<Value>(text).is_ok() => {
-            upstream.hide_error(text)
-        }
-        Format::Subtitles | Format::Text => None,
-    };
-    match hidden {
-        Some(error) => (
+    if !upstream.is_self_hosted() {
+        return (body, content_type);
+    }
+    let json_response = |error: String| {
+        (
             error.into_bytes(),
             HeaderValue::from_static("application/json"),
-        ),
+        )
+    };
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => {
+            return json_response(upstream.hide_raw_error(&String::from_utf8_lossy(&body)));
+        }
+    };
+    let hidden = match format {
+        Format::Json => match serde_json::from_str::<Value>(text) {
+            Ok(value) => upstream.hide_error(text).or_else(|| {
+                (!is_valid_json_transcript(&value)).then(|| upstream.hide_raw_error(text))
+            }),
+            Err(_) => Some(upstream.hide_raw_error(text)),
+        },
+        Format::Subtitles => (!is_valid_subtitles(text)).then(|| upstream.hide_raw_error(text)),
+        Format::Text => None,
+    };
+    match hidden {
+        Some(error) => json_response(error),
         None => (body, content_type),
     }
+}
+
+fn is_valid_subtitles(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("WEBVTT") || trimmed.lines().any(|line| line.contains("-->"))
+}
+
+fn is_valid_json_transcript(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("error").is_some_and(|value| !value.is_null())
+        || obj.get("detail").is_some_and(|value| !value.is_null())
+    {
+        return false;
+    }
+    obj.get("text").is_some_and(Value::is_string)
 }
 
 fn openai(
@@ -453,5 +492,132 @@ mod tests {
         );
         assert_eq!(body, transcript.as_bytes());
         assert_eq!(content_type, HeaderValue::from_static("application/json"));
+    }
+
+    #[test]
+    fn hide_transcript_error_covers_m5_sibling_gaps() {
+        let config = gateway_core::UpstreamConfig {
+            name: "local-stt".to_string(),
+            provider: ProviderKind::LocalLlm,
+            track: gateway_core::Track::DirectHttp,
+            credential_kind: gateway_core::CredentialKind::Local,
+            auth_mode: None,
+            api_key: None,
+            base_url: Some("http://10.0.0.7:8080".to_string()),
+            headers: Default::default(),
+            enabled: true,
+        };
+        let limits = crate::config::VoiceLimits {
+            max_request_bytes: 1,
+            max_upload_bytes: 1,
+            max_response_bytes: 1,
+            max_frame_bytes: 1,
+            max_message_bytes: 1,
+            max_concurrent: 1,
+            max_concurrent_per_app: 1,
+            connect_timeout_secs: 1,
+            response_timeout_secs: 1,
+            idle_timeout_secs: 1,
+            request_timeout_secs: 1,
+            max_session_secs: 1,
+            max_messages_per_second: 1,
+            budget_step_secs: 1,
+        };
+        let voice = crate::config::VoiceConfig {
+            limits,
+            routes: Vec::new(),
+            public_headers: Vec::new(),
+            allow_local_upstreams_for_tests: false,
+        };
+        let upstream = Upstream::new(&config, &voice).unwrap();
+        let host = "dial tcp 10.42.0.17:8000 (stt.voice.svc.cluster.local): refused";
+        let j = format!(r#"{{"error":{{"message":"{host}"}}}}"#);
+        let mut bad_utf8 = format!(r#"{{"error":{{"message":"{host} "#).into_bytes();
+        bad_utf8.extend([0xe9]);
+        bad_utf8.extend(br#""}}"#);
+        let mut bom_json = vec![0xef, 0xbb, 0xbf];
+        bom_json.extend(j.as_bytes());
+        let two_docs = format!("{j}\n{j}").into_bytes();
+
+        let assert_hidden = |name: &str, body: &[u8], format: Format| {
+            let (out, ct) = hide_transcript_error(
+                &upstream,
+                body.to_vec(),
+                HeaderValue::from_static("application/json"),
+                format,
+            );
+            let shown = String::from_utf8(out).expect("hidden error must be valid UTF-8");
+            assert!(
+                !shown.contains("10.42"),
+                "{name} ({format:?}): leaked {shown}"
+            );
+            assert!(
+                shown.contains("the log of the gateway has the details"),
+                "{name} ({format:?}): unexpected {shown}"
+            );
+            assert_eq!(ct, HeaderValue::from_static("application/json"));
+        };
+
+        // Invalid UTF-8 is always hidden.
+        for format in [Format::Json, Format::Subtitles] {
+            assert_hidden("bad_utf8", &bad_utf8, format);
+        }
+
+        // Subtitles must start with WEBVTT (after optional BOM/whitespace) or contain `-->`.
+        for (name, body) in [
+            ("plain", host.as_bytes()),
+            ("bom_json", bom_json.as_slice()),
+            ("two_docs", two_docs.as_slice()),
+            ("empty", b""),
+        ] {
+            assert_hidden(name, body, Format::Subtitles);
+        }
+
+        let bom_vtt = "\u{feff}  WEBVTT\n\n00:01.000 --> 00:02.000\nHello error\n";
+        let (out, ct) = hide_transcript_error(
+            &upstream,
+            bom_vtt.as_bytes().to_vec(),
+            HeaderValue::from_static("text/vtt"),
+            Format::Subtitles,
+        );
+        assert_eq!(out, bom_vtt.as_bytes());
+        assert_eq!(ct, HeaderValue::from_static("text/vtt"));
+
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let (out, ct) = hide_transcript_error(
+            &upstream,
+            srt.as_bytes().to_vec(),
+            HeaderValue::from_static("text/plain"),
+            Format::Subtitles,
+        );
+        assert_eq!(out, srt.as_bytes());
+        assert_eq!(ct, HeaderValue::from_static("text/plain"));
+
+        // JSON/verbose_json hides bare strings, arrays, detail/error objects, non-JSON, and missing text.
+        for (name, body) in [
+            ("json_string", format!(r#""{host}""#)),
+            ("json_array", format!(r#"[{{"msg":"{host}"}}]"#)),
+            (
+                "detail_list",
+                format!(r#"{{"detail":[{{"msg":"{host}"}}]}}"#),
+            ),
+            ("detail_str", format!(r#"{{"detail":"{host}"}}"#)),
+            ("message_only", format!(r#"{{"message":"{host}"}}"#)),
+            ("plain", host.to_string()),
+            ("bom_json", String::from_utf8(bom_json).unwrap()),
+            ("two_docs", String::from_utf8(two_docs).unwrap()),
+        ] {
+            assert_hidden(name, body.as_bytes(), Format::Json);
+        }
+
+        // Valid JSON transcript with `"error": null` passes through unchanged.
+        let ok = br#"{"text":"hello","error":null}"#;
+        let (out, _) = hide_transcript_error(
+            &upstream,
+            ok.to_vec(),
+            HeaderValue::from_static("application/json"),
+            Format::Json,
+        );
+        assert_eq!(out, ok);
     }
 }

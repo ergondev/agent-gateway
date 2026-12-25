@@ -348,6 +348,16 @@ impl Upstream {
         self.provider
     }
 
+    pub(crate) fn is_self_hosted(&self) -> bool {
+        self.self_hosted
+    }
+
+    /// Logs a raw error payload from a self-hosted upstream and returns a generic error JSON.
+    pub(crate) fn hide_raw_error(&self, text: &str) -> String {
+        self.log_error(text);
+        generic_error().to_string()
+    }
+
     /// Builds a request and checks its final URL and headers against the Track A guard.
     pub(crate) fn request(
         &self,
