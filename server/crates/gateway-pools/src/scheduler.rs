@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{add, Cooldown, CooldownPolicy, Failure};
-use crate::model::{Account, Strategy};
+use crate::model::{model_key, Account, AccountRef, Strategy};
 use crate::quota::QuotaReading;
 use crate::select::{candidates, pick, Candidate, Rules, SelectRequest, Skipped};
 use crate::store::{in_time, PoolStore};
@@ -95,6 +95,9 @@ impl PoolScheduler {
     ///
     /// A session stays on its account while that account can serve it. Then it moves, and stays on
     /// the new account. Problems of the affinity store never fail a request.
+    ///
+    /// Returns [`StoreError::InvalidInput`] for a model name that the stores cannot keep. Otherwise
+    /// nothing could be recorded about the request later, and no limit would count it.
     pub async fn select(
         &self,
         request: &SelectRequest,
@@ -105,6 +108,7 @@ impl PoolScheduler {
             .as_deref()
             .map(|session| SessionKey::new(&request.pool, &request.app, session));
         let model = request.model.as_deref();
+        model_key(model)?;
         let (state, known) = tokio::join!(
             self.in_time(self.pools.pool_state(&request.pool, model, now)),
             self.binding(key.as_ref(), now)
@@ -182,7 +186,7 @@ impl PoolScheduler {
         let cooldown = self.in_time(recorded).await?;
         if let Some(c) = &cooldown {
             tracing::warn!(
-                account = %failure.account_id,
+                account = %failure.account.id,
                 model = c.model.as_deref(),
                 reason = c.reason.as_str(),
                 failures = c.failures,
@@ -196,33 +200,27 @@ impl PoolScheduler {
     /// Ends the rest of an account. See [`PoolStore::record_success`].
     pub async fn report_success(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         model: Option<&str>,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let recorded = self.pools.record_success(account_id, model, sent_at);
+        let recorded = self.pools.record_success(account, model, sent_at);
         self.in_time(recorded).await
     }
 
     /// Records what a request used, whether it succeeded or not: `tokens` for the limits of the
-    /// operator, and `readings` that the provider sent.
+    /// operator, and `readings` that the provider sent. See [`PoolStore::record_usage`].
     pub async fn report_usage(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         model: Option<&str>,
         tokens: i64,
         readings: &[QuotaReading],
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        if tokens != 0 {
-            let counted = self.pools.add_tokens(account_id, model, tokens, now);
-            self.in_time(counted).await?;
-        }
-        if !readings.is_empty() {
-            let recorded = self.pools.record_readings(account_id, readings, now);
-            self.in_time(recorded).await?;
-        }
-        Ok(())
+        let pools = &self.pools;
+        let recorded = pools.record_usage(account, model, tokens, readings, now);
+        self.in_time(recorded).await
     }
 
     /// The outer `None` means unknown: there is no session, or the store did not answer.

@@ -7,7 +7,7 @@ use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::SealedCredentials;
-use crate::model::{Account, AccountRef, Pool, PoolState};
+use crate::model::{model_key, Account, AccountRef, Pool, PoolState};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
     BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
@@ -18,9 +18,10 @@ pub const POOLS_SCHEMA_SQL: &str = include_str!("../../../migrations/0002_pools_
 
 /// Shared state of pools and accounts.
 ///
-/// The `record_*` calls and `add_tokens` do nothing for an account that no longer exists. It may
-/// have been deleted while the request ran. All other calls return [`StoreError::InvalidInput`] for
-/// an unknown pool or account.
+/// The `record_*` calls name the account that served the request. They do nothing when it no longer
+/// exists, because it may have been deleted while the request ran. A new account with the same id is
+/// another account, and stays as it is. All other calls return [`StoreError::InvalidInput`] for an
+/// unknown pool or account.
 #[async_trait]
 pub trait PoolStore: Send + Sync {
     /// Creates or changes a pool.
@@ -71,31 +72,27 @@ pub trait PoolStore: Send + Sync {
     /// Later failures stay. A long request that ends well says nothing about them.
     async fn record_success(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         model: Option<&str>,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
-    /// Stores quota use that the provider reported at `read_at`. An older reading never replaces a
-    /// newer one.
-    async fn record_readings(
+    /// Records what a request used, all of it or nothing.
+    ///
+    /// Counts `tokens` in every window of the account that has a limit for `model`. Stores
+    /// `readings`, the quota use that the provider reported at `now`. An older reading never replaces
+    /// a newer one.
+    async fn record_usage(
         &self,
-        account_id: &str,
+        account: &AccountRef,
+        model: Option<&str>,
+        tokens: i64,
         readings: &[QuotaReading],
-        read_at: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError>;
 
     /// Sets or removes a token limit. Tokens that are already counted stay.
     async fn set_limit(&self, account_id: &str, limit: &QuotaLimit) -> Result<(), StoreError>;
-
-    /// Counts tokens in every window of the account that has a limit for `model`.
-    async fn add_tokens(
-        &self,
-        account_id: &str,
-        model: Option<&str>,
-        tokens: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError>;
 
     /// Gives the turn to the account that has waited longest. Returns `None` when other replicas
     /// give out turns for all of them right now.
@@ -203,13 +200,29 @@ pub(crate) fn shared_login() -> StoreError {
     StoreError::Conflict("another account has the same refresh token".to_string())
 }
 
-pub(crate) fn check_tokens(tokens: i64) -> Result<(), StoreError> {
+/// Quota readings, each with the storage key of its model.
+pub(crate) type KeyedReadings<'a> = Vec<(&'a QuotaReading, String)>;
+
+/// Checks a whole usage report before any part of it is stored. Returns the storage key of `model`,
+/// and every reading with the key of its own model.
+pub(crate) fn check_usage<'a>(
+    model: Option<&str>,
+    tokens: i64,
+    readings: &'a [QuotaReading],
+) -> Result<(String, KeyedReadings<'a>), StoreError> {
     if tokens < 0 {
         return Err(StoreError::InvalidInput(
             "tokens must be 0 or more".to_string(),
         ));
     }
-    Ok(())
+    let readings = readings.iter().map(|reading| {
+        reading.validate()?;
+        Ok((reading, model_key(reading.model.as_deref())?))
+    });
+    Ok((
+        model_key(model)?,
+        readings.collect::<Result<_, StoreError>>()?,
+    ))
 }
 
 pub(crate) fn check_kind(

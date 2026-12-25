@@ -17,7 +17,7 @@ use crate::refresh_lock::{
     RefreshStart, RefreshTicket, StoredCredentials, TokenUse,
 };
 use crate::store::{
-    check_kind, check_tokens, deleted_account, shared_login, unknown_account, CredentialStore,
+    check_kind, check_usage, deleted_account, shared_login, unknown_account, CredentialStore,
     LoginPage, PoolStore,
 };
 
@@ -64,6 +64,12 @@ impl Inner {
     /// The entry of exactly this account.
     fn entry_of(&self, account: &AccountRef) -> Option<&Entry> {
         let entry = self.accounts.get(&account.id)?;
+        (entry.account.reference().as_ref() == Some(account)).then_some(entry)
+    }
+
+    /// The same, to change it.
+    fn entry_of_mut(&mut self, account: &AccountRef) -> Option<&mut Entry> {
+        let entry = self.accounts.get_mut(&account.id)?;
         (entry.account.reference().as_ref() == Some(account)).then_some(entry)
     }
 
@@ -234,7 +240,7 @@ impl PoolStore for InMemoryPoolStore {
     ) -> Result<Option<Cooldown>, StoreError> {
         let key = model_key(failure.model.as_deref())?;
         let mut inner = self.write();
-        let Some(entry) = inner.accounts.get_mut(&failure.account_id) else {
+        let Some(entry) = inner.entry_of_mut(&failure.account) else {
             return Ok(None);
         };
         if failure.is_about_old_credentials(entry.credentials.as_ref().map(|c| c.stored_at)) {
@@ -252,12 +258,12 @@ impl PoolStore for InMemoryPoolStore {
 
     async fn record_success(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         model: Option<&str>,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = model_key(model)?;
-        if let Some(entry) = self.write().accounts.get_mut(account_id) {
+        if let Some(entry) = self.write().entry_of_mut(account) {
             entry.cooldowns.retain(|(own, _), c| {
                 !(own.is_empty() || *own == key) || c.last_failure_at >= sent_at
             });
@@ -265,37 +271,38 @@ impl PoolStore for InMemoryPoolStore {
         Ok(())
     }
 
-    async fn record_readings(
+    async fn record_usage(
         &self,
-        account_id: &str,
+        account: &AccountRef,
+        model: Option<&str>,
+        tokens: i64,
         readings: &[QuotaReading],
-        read_at: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let windows = readings
-            .iter()
-            .map(|reading| {
-                reading.validate()?;
-                let model = model_key(reading.model.as_deref())?;
-                let window = QuotaWindow {
-                    kind: reading.kind,
-                    model: model_from_key(model.clone()),
-                    resets_at: reading.resets_at,
-                    usage: QuotaUse::Reported {
-                        used_pct: reading.used_pct,
-                        read_at,
-                    },
-                };
-                Ok(((reading.kind, model, window.usage.source()), window))
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-
+        let (_, readings) = check_usage(model, tokens, readings)?;
         let mut inner = self.write();
-        let Some(entry) = inner.accounts.get_mut(account_id) else {
+        let Some(entry) = inner.entry_of_mut(account) else {
             return Ok(());
         };
-        for (key, window) in windows {
+        if tokens != 0 {
+            let windows = entry.windows.values_mut();
+            for window in windows.filter(|w| w.applies_to(model)) {
+                window.add_tokens(tokens, now);
+            }
+        }
+        for (reading, model) in readings {
+            let window = QuotaWindow {
+                kind: reading.kind,
+                model: model_from_key(model.clone()),
+                resets_at: reading.resets_at,
+                usage: QuotaUse::Reported {
+                    used_pct: reading.used_pct,
+                    read_at: now,
+                },
+            };
+            let key = (reading.kind, model, window.usage.source());
             let newer_exists = entry.windows.get(&key).is_some_and(
-                |old| matches!(old.usage, QuotaUse::Reported { read_at: at, .. } if at > read_at),
+                |old| matches!(old.usage, QuotaUse::Reported { read_at, .. } if read_at > now),
             );
             if !newer_exists {
                 entry.windows.insert(key, window);
@@ -328,24 +335,6 @@ impl PoolStore for InMemoryPoolStore {
                 if let QuotaUse::Counted { limit_tokens, .. } = &mut window.usage {
                     *limit_tokens = tokens;
                 }
-            }
-        }
-        Ok(())
-    }
-
-    async fn add_tokens(
-        &self,
-        account_id: &str,
-        model: Option<&str>,
-        tokens: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        check_tokens(tokens)?;
-        model_key(model)?;
-        if let Some(entry) = self.write().accounts.get_mut(account_id) {
-            let windows = entry.windows.values_mut();
-            for window in windows.filter(|w| w.applies_to(model)) {
-                window.add_tokens(tokens, now);
             }
         }
         Ok(())
@@ -395,8 +384,14 @@ impl AffinityStore for InMemoryPoolStore {
             return Ok(held.clone());
         }
         inner.entry(&to.account_id)?;
-        inner.bindings.insert(key.clone(), to.clone());
-        Ok(to.clone())
+        let mut new = to.clone();
+        if let Some(old) = inner.bindings.get(key) {
+            if old.account_id == new.account_id {
+                new.expires_at = new.expires_at.max(old.expires_at);
+            }
+        }
+        inner.bindings.insert(key.clone(), new.clone());
+        Ok(new)
     }
 
     async fn purge(&self, now: DateTime<Utc>) -> Result<u64, StoreError> {

@@ -3,7 +3,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::model::limit_applies;
+use crate::model::{limit_applies, AccountRef};
 
 /// Why an account rests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -33,7 +33,9 @@ impl FailureKind {
 /// A request that failed because of the account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
-    pub account_id: String,
+    /// The account that served the request. A report for an account that was deleted since never
+    /// touches a new one with the same id.
+    pub account: AccountRef,
     /// The only model that the failure is about. `None` rests the whole account.
     pub model: Option<String>,
     pub kind: FailureKind,
@@ -196,6 +198,8 @@ pub(crate) fn add(at: DateTime<Utc>, d: Duration) -> DateTime<Utc> {
 
 #[cfg(test)]
 mod tests {
+    use gateway_core::{CredentialKind, ProviderKind};
+
     use super::*;
 
     fn at(secs: i64) -> DateTime<Utc> {
@@ -204,7 +208,12 @@ mod tests {
 
     fn failure(kind: FailureKind, sent: i64, retry_at: Option<i64>) -> Failure {
         Failure {
-            account_id: "a".to_string(),
+            account: AccountRef {
+                id: "a".to_string(),
+                uid: "1".to_string(),
+                provider: ProviderKind::Anthropic,
+                auth_class: CredentialKind::OAuth,
+            },
             model: None,
             kind,
             retry_at: retry_at.map(at),

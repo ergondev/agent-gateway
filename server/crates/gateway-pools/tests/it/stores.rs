@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use gateway_core::{CredentialKind, ProviderKind};
 use gateway_pools::{
     Account, AccountRef, AccountState, BeginRefresh, Binding, BlockReason, Cooldown,
@@ -36,6 +37,10 @@ on_every_store!(
     parallel_binds_agree,
     a_deleted_account_leaves_nothing,
     reports_for_a_deleted_account_do_nothing,
+    a_late_report_does_not_reach_a_new_account,
+    a_usage_report_counts_whole_or_not_at_all,
+    parallel_usage_reports_do_not_block_each_other,
+    a_late_renewal_does_not_shorten_a_session,
     turns_go_around,
     credentials_have_versions,
     only_one_replica_refreshes,
@@ -71,9 +76,16 @@ async fn account_for(store: &TestStore, id: &str, model: Option<&str>) -> Accoun
     found.expect("account")
 }
 
-fn failure(id: &str, model: Option<&str>, kind: FailureKind, sent: i64) -> Failure {
+/// A failure of a request that the account with this id has served.
+async fn failure(
+    store: &TestStore,
+    id: &str,
+    model: Option<&str>,
+    kind: FailureKind,
+    sent: i64,
+) -> Failure {
     Failure {
-        account_id: id.to_string(),
+        account: owner(&**store, id).await,
         model: model.map(str::to_string),
         kind,
         retry_at: None,
@@ -85,13 +97,34 @@ fn failure(id: &str, model: Option<&str>, kind: FailureKind, sent: i64) -> Failu
 async fn fail(store: &TestStore, id: &str, model: Option<&str>, kind: FailureKind, now: i64) {
     let recorded = store
         .record_failure(
-            &failure(id, model, kind, now - 1),
+            &failure(store, id, model, kind, now - 1).await,
             &CooldownPolicy::default(),
             at(now),
         )
         .await
         .expect("failure");
     assert!(recorded.is_some());
+}
+
+async fn add_tokens(
+    store: &TestStore,
+    id: &str,
+    model: Option<&str>,
+    tokens: i64,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let account = owner(&**store, id).await;
+    store.record_usage(&account, model, tokens, &[], now).await
+}
+
+async fn record_readings(
+    store: &TestStore,
+    id: &str,
+    readings: &[QuotaReading],
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let account = owner(&**store, id).await;
+    store.record_usage(&account, None, 0, readings, now).await
 }
 
 /// Models that rest, in order. The whole account is `*`.
@@ -310,13 +343,17 @@ async fn wrong_input_changes_nothing(store: TestStore) {
         check_conflict(store.put_account(&changed, at(1)).await);
     }
 
-    let bad_model = failure("a", Some("two words"), FailureKind::RateLimited, 0);
+    let bad_model = failure(&store, "a", Some("two words"), FailureKind::RateLimited, 0).await;
     let policy = CooldownPolicy::default();
     assert!(is_invalid(
         store.record_failure(&bad_model, &policy, at(1)).await
     ));
-    assert!(is_invalid(store.record_success("a", Some(""), at(1)).await));
-    assert!(is_invalid(store.add_tokens("a", None, -1, at(1)).await));
+    assert!(is_invalid(
+        store
+            .record_success(&owner(&*store, "a").await, Some(""), at(1))
+            .await
+    ));
+    assert!(is_invalid(add_tokens(&store, "a", None, -1, at(1)).await));
     let reading = QuotaReading {
         kind: WindowKind::Daily,
         model: None,
@@ -324,7 +361,7 @@ async fn wrong_input_changes_nothing(store: TestStore) {
         resets_at: None,
     };
     assert!(is_invalid(
-        store.record_readings("a", &[reading], at(1)).await
+        record_readings(&store, "a", &[reading], at(1)).await
     ));
     let mut limit = QuotaLimit {
         kind: WindowKind::Daily,
@@ -406,8 +443,7 @@ async fn every_name_can_be_stored(store: TestStore) {
             used_pct: 1.5,
             resets_at: None,
         };
-        store
-            .record_readings("a", &[reading], at(0))
+        record_readings(&store, "a", &[reading], at(0))
             .await
             .expect("reading");
     }
@@ -421,7 +457,7 @@ async fn every_name_can_be_stored(store: TestStore) {
 async fn failures_rest_an_account_or_one_model(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
     let policy = CooldownPolicy::default();
-    let mut first = failure("a", Some("Opus"), FailureKind::RateLimited, 0);
+    let mut first = failure(&store, "a", Some("Opus"), FailureKind::RateLimited, 0).await;
     first.retry_at = Some(at(30));
     let recorded = store
         .record_failure(&first, &policy, at(1))
@@ -437,7 +473,7 @@ async fn failures_rest_an_account_or_one_model(store: TestStore) {
     assert_eq!(recorded, Some(opus.clone()));
     fail(&store, "a", None, FailureKind::ServerError, 2).await;
 
-    let again = failure("a", Some("OPUS"), FailureKind::RateLimited, 31);
+    let again = failure(&store, "a", Some("OPUS"), FailureKind::RateLimited, 31).await;
     let recorded = store
         .record_failure(&again, &policy, at(32))
         .await
@@ -461,12 +497,12 @@ async fn failures_rest_an_account_or_one_model(store: TestStore) {
 async fn every_reason_has_a_rest_of_its_own(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
     let policy = CooldownPolicy::default();
-    let mut limited = failure("a", None, FailureKind::RateLimited, 0);
+    let mut limited = failure(&store, "a", None, FailureKind::RateLimited, 0).await;
     limited.retry_at = Some(at(15));
     let recorded = store.record_failure(&limited, &policy, at(0)).await;
     assert_eq!(recorded.expect("failure").expect("a rest").until, at(15));
 
-    let error = failure("a", None, FailureKind::ServerError, 13);
+    let error = failure(&store, "a", None, FailureKind::ServerError, 13).await;
     let recorded = store.record_failure(&error, &policy, at(14)).await;
     let recorded = recorded.expect("failure").expect("a rest");
     assert_eq!(
@@ -521,9 +557,10 @@ async fn parallel_failures_are_one_incident(store: TestStore) {
     oauth_pool(&*store, Strategy::Priority, &["a"]).await;
     let policy = CooldownPolicy::default();
     for (now, expected) in [(5, 1), (9001, 2)] {
+        let limited = failure(&store, "a", None, FailureKind::RateLimited, now - 1).await;
         let results = together(30, |i| {
             let (store, policy) = (store.clone(), policy.clone());
-            let mut failure = failure("a", None, FailureKind::RateLimited, now - 1);
+            let mut failure = limited.clone();
             // One of them knows how long the limit lasts. The others must not cut that short.
             failure.retry_at = (i == 7).then(|| at(now + 8995));
             async move { store.record_failure(&failure, &policy, at(now)).await }
@@ -558,18 +595,18 @@ async fn a_success_forgets_only_older_failures(store: TestStore) {
     }
     // This request was sent before the failures.
     store
-        .record_success("a", Some("opus"), at(10))
+        .record_success(&owner(&*store, "a").await, Some("opus"), at(10))
         .await
         .expect("success");
     assert_eq!(resting(&store, "a").await, ["*", "haiku", "opus"]);
     // This one was sent after them. It says nothing about the other model.
     store
-        .record_success("a", Some("Opus"), at(11))
+        .record_success(&owner(&*store, "a").await, Some("Opus"), at(11))
         .await
         .expect("success");
     assert_eq!(resting(&store, "a").await, ["haiku"]);
     store
-        .record_success("a", None, at(11))
+        .record_success(&owner(&*store, "a").await, None, at(11))
         .await
         .expect("success");
     assert_eq!(resting(&store, "a").await, ["haiku"]);
@@ -588,7 +625,7 @@ async fn new_credentials_end_the_rest_of_the_old_ones(store: TestStore) {
     assert_eq!(resting(&store, "a").await, ["haiku"]);
 
     // This request still used the old access token.
-    let late = failure("a", None, FailureKind::Unauthorized, 9);
+    let late = failure(&store, "a", None, FailureKind::Unauthorized, 9).await;
     let policy = CooldownPolicy::default();
     let recorded = store
         .record_failure(&late, &policy, at(11))
@@ -596,7 +633,7 @@ async fn new_credentials_end_the_rest_of_the_old_ones(store: TestStore) {
         .expect("failure");
     assert_eq!(recorded, None);
     // Other failures say something about the account, whatever the credentials are.
-    let limited = failure("a", None, FailureKind::RateLimited, 9);
+    let limited = failure(&store, "a", None, FailureKind::RateLimited, 9).await;
     let recorded = store
         .record_failure(&limited, &policy, at(11))
         .await
@@ -620,18 +657,15 @@ async fn the_latest_reading_counts(store: TestStore) {
         reading(None, 40.0, Some(900)),
         reading(Some("Opus"), 101.5, None),
     ];
-    store
-        .record_readings("a", &both, at(10))
+    record_readings(&store, "a", &both, at(10))
         .await
         .expect("readings");
     // It arrives late.
     let old = [reading(None, 39.0, Some(900))];
-    store
-        .record_readings("a", &old, at(9))
+    record_readings(&store, "a", &old, at(9))
         .await
         .expect("readings");
-    store
-        .record_readings("a", &[], at(11))
+    record_readings(&store, "a", &[], at(11))
         .await
         .expect("no readings");
 
@@ -646,8 +680,7 @@ async fn the_latest_reading_counts(store: TestStore) {
     assert_eq!((opus.used_pct(at(11)), opus.resets_at), (101.5, None));
 
     let new = [reading(None, 1.0, None)];
-    store
-        .record_readings("a", &new, at(12))
+    record_readings(&store, "a", &new, at(12))
         .await
         .expect("readings");
     let state = account_for(&store, "a", Some("opus")).await;
@@ -680,15 +713,15 @@ async fn limits_count_tokens(store: TestStore) {
         }
     };
     assert_eq!(used(0).await, (Some(0.0), Some(0.0)));
-    store
-        .add_tokens("a", Some("opus"), 10, at(0))
+    add_tokens(&store, "a", Some("opus"), 10, at(0))
         .await
         .expect("tokens");
-    store
-        .add_tokens("a", Some("haiku"), 5, at(1))
+    add_tokens(&store, "a", Some("haiku"), 5, at(1))
         .await
         .expect("tokens");
-    store.add_tokens("a", None, 5, at(2)).await.expect("tokens");
+    add_tokens(&store, "a", None, 5, at(2))
+        .await
+        .expect("tokens");
     assert_eq!(used(3).await, (Some(20.0), Some(20.0)));
 
     // A new limit keeps the count, and a reading of the provider is kept beside it.
@@ -700,8 +733,7 @@ async fn limits_count_tokens(store: TestStore) {
         used_pct: 7.0,
         resets_at: None,
     };
-    store
-        .record_readings("a", &[reading], at(3))
+    record_readings(&store, "a", &[reading], at(3))
         .await
         .expect("reading");
     assert_eq!(used(4).await, (Some(40.0), Some(20.0)));
@@ -710,18 +742,15 @@ async fn limits_count_tokens(store: TestStore) {
     let (five_hours, midnight) = (5 * 3600, 9 * 3600);
     assert_eq!(used(five_hours - 1).await, (Some(40.0), Some(20.0)));
     assert_eq!(used(five_hours).await, (Some(40.0), Some(0.0)));
-    store
-        .add_tokens("a", Some("opus"), 1, at(five_hours))
+    add_tokens(&store, "a", Some("opus"), 1, at(five_hours))
         .await
         .expect("tokens");
     assert_eq!(used(five_hours).await, (Some(42.0), Some(2.0)));
     assert_eq!(used(midnight).await, (Some(0.0), Some(2.0)));
-    store
-        .add_tokens("a", None, i64::MAX, at(midnight))
+    add_tokens(&store, "a", None, i64::MAX, at(midnight))
         .await
         .expect("tokens");
-    store
-        .add_tokens("a", None, i64::MAX, at(midnight))
+    add_tokens(&store, "a", None, i64::MAX, at(midnight))
         .await
         .expect("no overflow");
     assert!(used(midnight).await.0.expect("window") > 100.0);
@@ -751,8 +780,7 @@ async fn parallel_counts_add_up(store: TestStore) {
         let store = store.clone();
         async move {
             let model = (i % 2 == 0).then_some("opus");
-            store
-                .add_tokens("a", model, 5, at(1))
+            add_tokens(&store, "a", model, 5, at(1))
                 .await
                 .expect("tokens");
         }
@@ -897,17 +925,16 @@ async fn reports_for_a_deleted_account_do_nothing(store: TestStore) {
     let a = Login::of(&store, "a").await;
     a.put("t1", 0).await.expect("login");
     let ticket = a.go("x", 0).await;
+    let failure = failure(&store, "a", None, FailureKind::RateLimited, 0).await;
     store.delete_account("a").await.expect("delete");
 
-    let failure = failure("a", None, FailureKind::RateLimited, 0);
     let policy = CooldownPolicy::default();
     let recorded = store.record_failure(&failure, &policy, at(1)).await;
     assert_eq!(recorded.expect("failure"), None);
     store
-        .record_success("a", None, at(1))
+        .record_success(&a.owner, None, at(1))
         .await
         .expect("success");
-    store.add_tokens("a", None, 5, at(1)).await.expect("tokens");
     let reading = QuotaReading {
         kind: WindowKind::Daily,
         model: None,
@@ -915,12 +942,185 @@ async fn reports_for_a_deleted_account_do_nothing(store: TestStore) {
         resets_at: None,
     };
     store
-        .record_readings("a", &[reading], at(1))
+        .record_usage(&a.owner, None, 5, &[reading], at(1))
         .await
-        .expect("reading");
+        .expect("usage");
     assert_eq!(a.begin("y", 1, "t1", 1).await, BeginRefresh::Gone);
     let finished = a.finish(&ticket, &renewed("t2"), 1).await;
     assert_eq!(finished, FinishRefresh::Superseded);
+}
+
+/// The account of a request is deleted while the request runs, and another one gets its id.
+async fn a_late_report_does_not_reach_a_new_account(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let old = owner(&*store, "a").await;
+    let limited = failure(&store, "a", None, FailureKind::RateLimited, 0).await;
+    let refused = failure(&store, "a", None, FailureKind::Unauthorized, 0).await;
+    store.delete_account("a").await.expect("delete");
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let new = owner(&*store, "a").await;
+    assert_ne!(new.uid, old.uid);
+    let limit = QuotaLimit {
+        kind: WindowKind::Daily,
+        model: None,
+        limit_tokens: Some(10),
+    };
+    store.set_limit("a", &limit).await.expect("limit");
+    fail(&store, "a", Some("opus"), FailureKind::RateLimited, 1).await;
+    let before = account_for(&store, "a", Some("opus")).await;
+
+    let full = [QuotaReading {
+        kind: WindowKind::Weekly,
+        model: None,
+        used_pct: 100.0,
+        resets_at: None,
+    }];
+    let policy = CooldownPolicy::default();
+    for late in [&limited, &refused] {
+        let recorded = store.record_failure(late, &policy, at(2)).await;
+        assert_eq!(recorded.expect("failure"), None);
+    }
+    let used = store.record_usage(&old, None, 10, &full, at(2)).await;
+    used.expect("usage");
+    let done = store.record_success(&old, Some("opus"), at(9)).await;
+    done.expect("success");
+    assert_eq!(account_for(&store, "a", Some("opus")).await, before);
+
+    // The same reports count when they are about the new account.
+    let limited = Failure {
+        account: new.clone(),
+        ..limited
+    };
+    let recorded = store.record_failure(&limited, &policy, at(2)).await;
+    assert!(recorded.expect("failure").is_some());
+    let used = store.record_usage(&new, None, 10, &full, at(2)).await;
+    used.expect("usage");
+    let state = account(&store, "a").await;
+    for counted in [true, false] {
+        let kind = [WindowKind::Weekly, WindowKind::Daily][usize::from(counted)];
+        let window = window(&state, kind, None, counted).expect("window");
+        assert_eq!(window.used_pct(at(3)), 100.0);
+    }
+    let done = store.record_success(&new, Some("opus"), at(9)).await;
+    done.expect("success");
+    assert!(resting(&store, "a").await.is_empty());
+}
+
+/// Whoever gets an error reports again. Nothing may count twice then.
+async fn a_usage_report_counts_whole_or_not_at_all(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let a = owner(&*store, "a").await;
+    let limit = QuotaLimit {
+        kind: WindowKind::Daily,
+        model: None,
+        limit_tokens: Some(100),
+    };
+    store.set_limit("a", &limit).await.expect("limit");
+    let before = account(&store, "a").await;
+    let reading = |used_pct, model: Option<&str>| QuotaReading {
+        kind: WindowKind::Weekly,
+        model: model.map(str::to_string),
+        used_pct,
+        resets_at: None,
+    };
+    let good = reading(30.0, None);
+    for bad in [
+        reading(f64::NAN, None),
+        reading(-1.0, None),
+        reading(30.0, Some("two words")),
+    ] {
+        let readings = [good.clone(), bad];
+        let refused = store.record_usage(&a, None, 10, &readings, at(1)).await;
+        assert!(is_invalid(refused));
+        assert_eq!(account(&store, "a").await, before);
+    }
+    let refused = store
+        .record_usage(
+            &a,
+            Some("two words"),
+            10,
+            std::slice::from_ref(&good),
+            at(1),
+        )
+        .await;
+    assert!(is_invalid(refused));
+    assert_eq!(account(&store, "a").await, before);
+
+    let used = store.record_usage(&a, None, 10, &[good], at(1)).await;
+    used.expect("usage");
+    let state = account(&store, "a").await;
+    let used = |kind, counted| window(&state, kind, None, counted).map(|w| w.used_pct(at(2)));
+    assert_eq!(used(WindowKind::Daily, true), Some(10.0));
+    assert_eq!(used(WindowKind::Weekly, false), Some(30.0));
+}
+
+/// Every report changes many rows in one transaction, and names them in another order.
+async fn parallel_usage_reports_do_not_block_each_other(store: TestStore) {
+    use WindowKind::{Daily, FiveHour, Monthly, Weekly};
+    oauth_pool(&*store, Strategy::Priority, &["a"]).await;
+    let a = owner(&*store, "a").await;
+    let kinds = [FiveHour, Daily, Weekly, Monthly];
+    for kind in kinds {
+        let limit = QuotaLimit {
+            kind,
+            model: None,
+            limit_tokens: Some(1000),
+        };
+        store.set_limit("a", &limit).await.expect("limit");
+    }
+    let results = together(40, |i| {
+        let (store, a) = (store.clone(), a.clone());
+        let mut readings: Vec<_> = kinds
+            .into_iter()
+            .flat_map(|kind| [None, Some("opus")].map(|model| (kind, model)))
+            .map(|(kind, model)| QuotaReading {
+                kind,
+                model: model.map(str::to_string),
+                used_pct: 50.0,
+                resets_at: None,
+            })
+            .collect();
+        readings.rotate_left(i % 8);
+        if i % 2 == 0 {
+            readings.reverse();
+        }
+        // Reports with tokens wait for each other at the first counted window. The others do not.
+        let tokens = if i % 4 == 0 { 20 } else { 0 };
+        async move {
+            store
+                .record_usage(&a, Some("opus"), tokens, &readings, at(1))
+                .await
+        }
+    })
+    .await;
+    for result in results {
+        result.expect("usage");
+    }
+    let state = account_for(&store, "a", Some("opus")).await;
+    assert_eq!(state.windows.len(), 12);
+    for kind in kinds {
+        let counted = window(&state, kind, None, true).expect("window");
+        assert_eq!(counted.used_pct(at(1)), 20.0);
+    }
+}
+
+/// Two requests of one session renew its binding, and the older one arrives last.
+async fn a_late_renewal_does_not_shorten_a_session(store: TestStore) {
+    oauth_pool(&*store, Strategy::Priority, &["a", "b"]).await;
+    let key = SessionKey::new("p", "app", "s");
+    for (from, new, held) in [
+        (None, to("a", 100), to("a", 100)),
+        (None, to("a", 200), to("a", 200)),
+        (None, to("a", 150), to("a", 200)),
+        (Some("a"), to("a", 150), to("a", 200)),
+        // Another account starts with a time of its own.
+        (Some("a"), to("b", 120), to("b", 120)),
+    ] {
+        let bound = store.bind(&key, from, &new, at(1)).await.expect("bind");
+        assert_eq!(bound, held);
+        let read = store.binding(&key, at(1)).await.expect("binding");
+        assert_eq!(read, Some(held));
+    }
 }
 
 async fn turns_go_around(store: TestStore) {
@@ -1619,7 +1819,8 @@ async fn a_success_and_a_purge_do_not_wait_for_other_replicas() {
     .expect("lock");
 
     let limit = Duration::from_secs(10);
-    let success = store.record_success("a", Some("opus"), at(5));
+    let a = owner(&*store, "a").await;
+    let success = store.record_success(&a, Some("opus"), at(5));
     let success = tokio::time::timeout(limit, success).await;
     success.expect("no wait").expect("success");
     assert_eq!(resting(&store, "a").await, ["*"]);
@@ -1649,8 +1850,8 @@ async fn a_lost_replica_does_not_keep_an_account_locked() {
         .expect("lock");
     let (lose, lost) = tokio::sync::watch::channel(false);
     let replica = db.store_until(lost).await;
+    let failure = failure(&store, "a", None, FailureKind::RateLimited, 1).await;
     let call = tokio::spawn(async move {
-        let failure = failure("a", None, FailureKind::RateLimited, 1);
         let policy = CooldownPolicy::default();
         gateway_pools::PoolStore::record_failure(&replica, &failure, &policy, at(2)).await
     });
@@ -1938,7 +2139,7 @@ async fn a_caller_that_leaves_frees_its_connection() {
         .expect("lock");
 
     let policy = CooldownPolicy::default();
-    let limited = failure("a", None, FailureKind::RateLimited, 0);
+    let limited = failure(&store, "a", None, FailureKind::RateLimited, 0).await;
     let call = || store.record_failure(&limited, &policy, at(1));
     let short = Duration::from_millis(50);
     let left = tokio::time::timeout(short, call()).await;
@@ -1995,7 +2196,7 @@ async fn a_locked_account_does_not_stop_the_other_calls() {
                     let login = Login { store, owner };
                     return login.put("t2", 1).await.map(|_| ());
                 }
-                let limited = failure("a", None, FailureKind::RateLimited, 0);
+                let limited = failure(&store, "a", None, FailureKind::RateLimited, 0).await;
                 let policy = CooldownPolicy::default();
                 let recorded = store.record_failure(&limited, &policy, at(1)).await;
                 recorded.map(|_| ())

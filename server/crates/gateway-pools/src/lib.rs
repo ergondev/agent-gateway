@@ -20,8 +20,10 @@
 //! let sent_at = chrono::Utc::now();
 //! let account = scheduler.select(&request, sent_at).await?.account;
 //! let access = logins.access(&account, sent_at).await?;
-//! // Send the request with `access.secret`. Then report how it went:
-//! scheduler.report_success(&account.id, None, sent_at).await?;
+//! // Send the request with `access.secret`. Then report how it went. The reference has the uid of
+//! // the account, so a late report never reaches a new account with the same id.
+//! let served_by = account.reference().ok_or("the account has no uid")?;
+//! scheduler.report_success(&served_by, None, sent_at).await?;
 //! # Ok(())
 //! # }
 //! ```

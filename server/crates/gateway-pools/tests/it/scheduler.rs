@@ -29,6 +29,9 @@ on_every_store!(
     a_server_error_does_not_end_the_limit_of_the_provider,
     tokens_count_for_the_limit_of_the_operator,
     a_login_that_has_ended_is_skipped,
+    a_late_report_leaves_a_new_account_open,
+    a_corrected_report_counts_once,
+    a_name_that_no_limit_can_count_gets_no_account,
 );
 
 type TestStore = Arc<dyn Store>;
@@ -66,9 +69,9 @@ async fn choose(scheduler: &PoolScheduler, session: &str, now: i64) -> Selection
     chosen.expect("an account")
 }
 
-fn limited(id: &str, sent: i64, retry: i64) -> Failure {
+async fn limited(store: &TestStore, id: &str, sent: i64, retry: i64) -> Failure {
     Failure {
-        account_id: id.to_string(),
+        account: owner(&**store, id).await,
         model: None,
         kind: FailureKind::RateLimited,
         retry_at: Some(at(retry)),
@@ -94,7 +97,7 @@ async fn a_session_stays_on_its_account(store: TestStore) {
     // Now every other account has more quota left. That is no reason to move.
     let report = scheduler(&store);
     let reported = report
-        .report_usage(id, None, 0, &[weekly(80.0)], at(1))
+        .report_usage(&owner(&*store, id).await, None, 0, &[weekly(80.0)], at(1))
         .await;
     reported.expect("usage");
     for _ in 0..3 {
@@ -111,7 +114,7 @@ async fn a_session_moves_when_its_account_rests(store: TestStore) {
     let scheduler = scheduler(&store);
     let first = choose(&scheduler, "s", 0).await.account.id;
     let rest = scheduler
-        .report_failure(&limited(&first, 0, 30), at(1))
+        .report_failure(&limited(&store, &first, 0, 30).await, at(1))
         .await;
     assert_eq!(rest.expect("failure").expect("a rest").until, at(30));
 
@@ -134,7 +137,7 @@ async fn a_session_moves_at_the_reserve(store: TestStore) {
     for (used_pct, stays) in [(89.9, true), (90.0, false)] {
         let readings = [weekly(used_pct)];
         let reported = scheduler
-            .report_usage(&first, None, 0, &readings, at(1))
+            .report_usage(&owner(&*store, &first).await, None, 0, &readings, at(1))
             .await;
         reported.expect("usage");
         let next = choose(&scheduler, "s", 2).await.account.id;
@@ -213,7 +216,7 @@ async fn a_pool_without_open_accounts_says_when(store: TestStore) {
     local_pool(&store, Strategy::Priority, &["a", "b"]).await;
     for (id, retry) in [("a", 50), ("b", 30)] {
         let rest = scheduler
-            .report_failure(&limited(id, 0, retry), at(1))
+            .report_failure(&limited(&store, id, 0, retry).await, at(1))
             .await;
         rest.expect("failure");
     }
@@ -227,7 +230,9 @@ async fn a_pool_without_open_accounts_says_when(store: TestStore) {
     assert_eq!(choose(&scheduler, "s", 30).await.account.id, "b");
 
     // A request that worked ends the rest early.
-    let done = scheduler.report_success("a", None, at(31)).await;
+    let done = scheduler
+        .report_success(&owner(&*store, "a").await, None, at(31))
+        .await;
     done.expect("success");
     let mut elsewhere = request(None);
     elsewhere.exclude.insert("b".to_string());
@@ -241,13 +246,15 @@ async fn a_pool_without_open_accounts_says_when(store: TestStore) {
 async fn a_server_error_does_not_end_the_limit_of_the_provider(store: TestStore) {
     local_pool(&store, Strategy::Priority, &["a"]).await;
     let scheduler = scheduler(&store);
-    let limit = scheduler.report_failure(&limited("a", 0, 15), at(0)).await;
+    let limit = scheduler
+        .report_failure(&limited(&store, "a", 0, 15).await, at(0))
+        .await;
     limit.expect("failure");
     // This request was sent before the limit, and it fails for another reason.
     let error = Failure {
         kind: FailureKind::ServerError,
         retry_at: None,
-        ..limited("a", 0, 0)
+        ..limited(&store, "a", 0, 0).await
     };
     let rest = scheduler.report_failure(&error, at(14)).await;
     let rest = rest.expect("failure").expect("a rest");
@@ -271,7 +278,7 @@ async fn tokens_count_for_the_limit_of_the_operator(store: TestStore) {
     let scheduler = scheduler(&store);
     for (tokens, open) in [(99, true), (1, false)] {
         let used = scheduler
-            .report_usage("a", Some("m"), tokens, &[], at(1))
+            .report_usage(&owner(&*store, "a").await, Some("m"), tokens, &[], at(1))
             .await;
         used.expect("usage");
         let chosen = scheduler.select(&request(None), at(2)).await;
@@ -320,6 +327,85 @@ async fn a_login_that_has_ended_is_skipped(store: TestStore) {
     assert!(skipped.iter().all(|s| s.reason == SkipReason::WrongTrack));
 }
 
+async fn a_late_report_leaves_a_new_account_open(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a"]).await;
+    let scheduler = scheduler(&store);
+    let chosen = scheduler.select(&request(None), at(0)).await;
+    let old = chosen.expect("an account").account;
+    let old = old.reference().expect("a stored account has a uid");
+    store.delete_account("a").await.expect("delete");
+    local_pool(&store, Strategy::Priority, &["a"]).await;
+
+    let limited = Failure {
+        account: old.clone(),
+        ..limited(&store, "a", 0, 900).await
+    };
+    let rest = scheduler.report_failure(&limited, at(1)).await;
+    assert_eq!(rest.expect("failure"), None);
+    let full = [weekly(100.0)];
+    let used = scheduler.report_usage(&old, None, 5, &full, at(1)).await;
+    used.expect("usage");
+    let chosen = scheduler.select(&request(None), at(2)).await;
+    assert_ne!(chosen.expect("an account").account.uid, Some(old.uid));
+}
+
+async fn a_corrected_report_counts_once(store: TestStore) {
+    local_pool(&store, Strategy::Priority, &["a"]).await;
+    let limit = QuotaLimit {
+        kind: WindowKind::Daily,
+        model: None,
+        limit_tokens: Some(100),
+    };
+    store.set_limit("a", &limit).await.expect("limit");
+    let a = owner(&*store, "a").await;
+    let scheduler = scheduler(&store);
+    for (used_pct, valid) in [(f64::NAN, false), (10.0, true)] {
+        let readings = [weekly(used_pct)];
+        let used = scheduler.report_usage(&a, None, 60, &readings, at(1)).await;
+        assert_eq!(used.is_ok(), valid);
+    }
+    // 120 tokens would be over the limit.
+    let chosen = scheduler.select(&request(None), at(2)).await;
+    assert_eq!(chosen.expect("an account").account.id, "a");
+}
+
+/// Nothing could be recorded about such a request, so no limit and no cooldown would hold it.
+async fn a_name_that_no_limit_can_count_gets_no_account(store: TestStore) {
+    local_pool(&store, Strategy::RoundRobin, &["a"]).await;
+    let scheduler = scheduler(&store);
+    let long = "m".repeat(gateway_pools::MAX_MODEL_LEN + 1);
+    for model in ["my model", "", "mod\u{e8}le", "a\nb", &long] {
+        let mut request = request(Some("s"));
+        request.model = Some(model.to_string());
+        let refused = scheduler.select(&request, at(0)).await;
+        assert!(
+            matches!(
+                refused,
+                Err(SelectError::Store(StoreError::InvalidInput(_)))
+            ),
+            "{model:?}"
+        );
+    }
+    let key = SessionKey::new("p", "app", "s");
+    assert_eq!(store.binding(&key, at(0)).await.expect("binding"), None);
+
+    // Whatever `select` accepts can be reported.
+    let a = owner(&*store, "a").await;
+    for model in ["claude-opus-5-6", "vendor/Model:v1@x"] {
+        let mut request = request(None);
+        request.model = Some(model.to_string());
+        scheduler.select(&request, at(0)).await.expect("an account");
+        let used = scheduler.report_usage(&a, Some(model), 1, &[], at(1)).await;
+        used.expect("usage");
+        let failure = Failure {
+            model: Some(model.to_string()),
+            ..limited(&store, "a", 0, 9).await
+        };
+        let rest = scheduler.report_failure(&failure, at(1)).await;
+        assert!(rest.expect("failure").is_some());
+    }
+}
+
 /// While a database fails over, a connection can stay open and never answer.
 #[tokio::test]
 async fn a_database_that_hangs_ends_with_an_error() {
@@ -330,6 +416,8 @@ async fn a_database_that_hangs_ends_with_an_error() {
     let replica: TestStore = Arc::new(db.store_until(lost).await);
     local_pool(&replica, Strategy::Priority, &["a"]).await;
     choose(&scheduler(&replica), "s", 0).await;
+    let a = owner(&*replica, "a").await;
+    let failure = limited(&replica, "a", 1, 9).await;
     lose.send_replace(true);
 
     let config = SchedulerConfig {
@@ -342,14 +430,13 @@ async fn a_database_that_hangs_ends_with_an_error() {
             Err(SelectError::Store(error)) => Err(error),
             other => panic!("expected an error of the store, got {other:?}"),
         };
-        let failure = limited("a", 1, 9);
         [
             chosen,
             scheduler.report_failure(&failure, at(2)).await.map(|_| ()),
-            scheduler.report_success("a", None, at(2)).await,
-            scheduler.report_usage("a", None, 5, &[], at(2)).await,
+            scheduler.report_success(&a, None, at(2)).await,
+            scheduler.report_usage(&a, None, 5, &[], at(2)).await,
             scheduler
-                .report_usage("a", None, 0, &[weekly(1.0)], at(2))
+                .report_usage(&a, None, 0, &[weekly(1.0)], at(2))
                 .await,
         ]
     };
@@ -494,7 +581,7 @@ async fn sessions_stay_without_the_affinity_store() {
                 // Now this account is no longer the one with the most quota left.
                 let readings = [weekly(1.0)];
                 let used = scheduler
-                    .report_usage(&first, None, 0, &readings, at(0))
+                    .report_usage(&owner(&*store, &first).await, None, 0, &readings, at(0))
                     .await;
                 used.expect("usage");
                 let again = choose(&scheduler, session, 1).await.account.id;

@@ -23,7 +23,7 @@ use crate::refresh_lock::{
     TokenUse,
 };
 use crate::store::{
-    check_kind, check_tokens, deleted_account, shared_login, unknown_account, CredentialStore,
+    check_kind, check_usage, deleted_account, shared_login, unknown_account, CredentialStore,
     LoginPage, PoolStore, POOLS_SCHEMA_SQL,
 };
 use crate::transaction::{Connections, Params, PostgresLimits, Purpose, Tx};
@@ -396,13 +396,22 @@ impl PoolStore for PostgresPoolStore {
     ) -> Result<Option<Cooldown>, StoreError> {
         let what = "record_failure";
         let key = model_key(failure.model.as_deref())?;
-        let id = &failure.account_id;
+        let account = &failure.account;
+        let id = &account.id;
         let reason = failure.kind.as_str();
         let tx = self.transaction(Purpose::Write).await?;
         let accounts = tx
             .query(
-                "SELECT credentials_stored_at FROM accounts WHERE id = $1 FOR NO KEY UPDATE",
-                &[id],
+                &format!(
+                    "SELECT a.credentials_stored_at FROM accounts a WHERE {SAME_ACCOUNT} \
+                     FOR NO KEY UPDATE"
+                ),
+                &[
+                    id,
+                    &account.uid,
+                    &account.provider.as_str(),
+                    &account.auth_class.as_str(),
+                ],
             )
             .await
             .map_err(|e| e.during(what))?;
@@ -471,72 +480,98 @@ impl PoolStore for PostgresPoolStore {
 
     async fn record_success(
         &self,
-        account_id: &str,
+        account: &AccountRef,
         model: Option<&str>,
         sent_at: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         let key = model_key(model)?;
         // A locked row belongs to a failure that is being recorded now. It is newer than this
         // success, so there is no reason to wait for it. Two calls that wait can also block each
-        // other.
+        // other. The cooldowns of a deleted account go away together with it. So one statement never
+        // sees the old account with the cooldowns of a new one.
+        let sql = format!(
+            "DELETE FROM account_cooldowns WHERE (account_id, model, reason) IN ( \
+                 SELECT account_id, model, reason FROM account_cooldowns \
+                 WHERE account_id = (SELECT a.id FROM accounts a WHERE {SAME_ACCOUNT}) \
+                   AND model IN ('', $5) AND last_failure_at < $6 \
+                 FOR UPDATE SKIP LOCKED)"
+        );
         self.one(
             Purpose::Write,
             "record_success",
-            "DELETE FROM account_cooldowns WHERE (account_id, model, reason) IN ( \
-                 SELECT account_id, model, reason FROM account_cooldowns \
-                 WHERE account_id = $1 AND model IN ('', $2) AND last_failure_at < $3 \
-                 FOR UPDATE SKIP LOCKED)",
-            &[&account_id, &key, &sent_at],
+            &sql,
+            &[
+                &account.id,
+                &account.uid,
+                &account.provider.as_str(),
+                &account.auth_class.as_str(),
+                &key,
+                &sent_at,
+            ],
         )
         .await?;
         Ok(())
     }
 
-    async fn record_readings(
+    async fn record_usage(
         &self,
-        account_id: &str,
+        account: &AccountRef,
+        model: Option<&str>,
+        tokens: i64,
         readings: &[QuotaReading],
-        read_at: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let models = readings
-            .iter()
-            .map(|reading| {
-                reading.validate()?;
-                model_key(reading.model.as_deref())
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        // One transaction for each reading, so no replica ever holds one row and waits for another.
-        for (reading, model) in readings.iter().zip(&models) {
-            let written = self
-                .db
-                .run(
-                    Purpose::Write,
-                    [(
-                        "INSERT INTO account_quota_windows AS w \
-                             (account_id, window_kind, model, source, resets_at, used_pct, read_at) \
-                         VALUES ($1, $2, $3, 'reported', $4, $5, $6) \
-                         ON CONFLICT (account_id, window_kind, model, source) DO UPDATE \
-                         SET resets_at = EXCLUDED.resets_at, used_pct = EXCLUDED.used_pct, \
-                             read_at = EXCLUDED.read_at \
-                         WHERE w.read_at <= EXCLUDED.read_at",
-                        &[
-                            &account_id,
-                            &reading.kind.as_str(),
-                            model,
-                            &reading.resets_at,
-                            &reading.used_pct,
-                            &read_at,
-                        ],
-                    )],
-                )
-                .await;
-            match written {
-                Ok(_) => {}
-                Err(e) if e.is(&SqlState::FOREIGN_KEY_VIOLATION) => return Ok(()),
-                Err(e) => return Err(e.during("record_readings")),
-            }
+        let what = "record_usage";
+        let (key, mut readings) = check_usage(model, tokens, readings)?;
+        if tokens == 0 && readings.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let id = &account.id;
+        let tx = self.transaction(Purpose::Write).await?;
+        // This lock only keeps the account from being deleted. Reports and turns go on beside it.
+        let accounts = tx
+            .query(
+                &format!("SELECT 1 FROM accounts a WHERE {SAME_ACCOUNT} FOR KEY SHARE"),
+                &[
+                    id,
+                    &account.uid,
+                    &account.provider.as_str(),
+                    &account.auth_class.as_str(),
+                ],
+            )
+            .await
+            .map_err(|e| e.during(what))?;
+        if accounts.is_empty() {
+            return Ok(());
+        }
+        // Every replica locks the counted windows first, then the reported ones, and both in a fixed
+        // order. So two of them never wait for each other.
+        if tokens != 0 {
+            count_tokens(&tx, id, &key, tokens, now).await?;
+        }
+        readings.sort_by(|(a, a_model), (b, b_model)| (a.kind, a_model).cmp(&(b.kind, b_model)));
+        for (reading, model) in &readings {
+            tx.query(
+                "INSERT INTO account_quota_windows AS w \
+                     (account_id, window_kind, model, source, resets_at, used_pct, read_at) \
+                 VALUES ($1, $2, $3, 'reported', $4, $5, $6) \
+                 ON CONFLICT (account_id, window_kind, model, source) DO UPDATE \
+                 SET resets_at = EXCLUDED.resets_at, used_pct = EXCLUDED.used_pct, \
+                     read_at = EXCLUDED.read_at \
+                 WHERE w.read_at <= EXCLUDED.read_at",
+                &[
+                    id,
+                    &reading.kind.as_str(),
+                    model,
+                    &reading.resets_at,
+                    &reading.used_pct,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|e| e.during(what))?;
+        }
+        tx.commit().await.map_err(|e| e.during(what))
     }
 
     async fn set_limit(&self, account_id: &str, limit: &QuotaLimit) -> Result<(), StoreError> {
@@ -571,50 +606,6 @@ impl PoolStore for PostgresPoolStore {
         }
         .map_err(|e| e.during("set_limit"))?;
         tx.commit().await.map_err(|e| e.during("set_limit"))
-    }
-
-    async fn add_tokens(
-        &self,
-        account_id: &str,
-        model: Option<&str>,
-        tokens: i64,
-        now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        let what = "add_tokens";
-        check_tokens(tokens)?;
-        let key = model_key(model)?;
-        let tx = self.transaction(Purpose::Write).await?;
-        // The fixed order keeps two replicas from waiting for each other.
-        let rows = tx
-            .query(
-                "SELECT * FROM account_quota_windows \
-                 WHERE account_id = $1 AND model IN ('', $2) AND source = 'counted' \
-                 ORDER BY window_kind, model FOR UPDATE",
-                &[&account_id, &key],
-            )
-            .await
-            .map_err(|e| e.during(what))?;
-        for row in &rows {
-            let mut window = window_from(row)?;
-            window.add_tokens(tokens, now);
-            let QuotaUse::Counted { used_tokens, .. } = window.usage else {
-                continue;
-            };
-            tx.query(
-                "UPDATE account_quota_windows SET used_tokens = $4, resets_at = $5 \
-                 WHERE account_id = $1 AND window_kind = $2 AND model = $3 AND source = 'counted'",
-                &[
-                    &account_id,
-                    &window.kind.as_str(),
-                    &get::<&str>(row, "model")?,
-                    &used_tokens,
-                    &window.resets_at,
-                ],
-            )
-            .await
-            .map_err(|e| e.during(what))?;
-        }
-        tx.commit().await.map_err(|e| e.during(what))
     }
 
     async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
@@ -661,14 +652,16 @@ impl AffinityStore for PostgresPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Binding, StoreError> {
         // A binding that must stay is written back as it is. So the answer is always the binding
-        // that holds now, in one atomic step.
+        // that holds now, in one atomic step. Renewals can arrive out of order, and an old one must
+        // not make the session end earlier.
         const FREE: &str = "s.expires_at <= $5 OR s.account_id = $2 OR s.account_id = $4";
         let sql = format!(
             "INSERT INTO session_affinity AS s (session_key, account_id, expires_at) \
              VALUES ($1, $2, $3) \
              ON CONFLICT (session_key) DO UPDATE SET \
                  account_id = CASE WHEN {FREE} THEN $2 ELSE s.account_id END, \
-                 expires_at = CASE WHEN {FREE} THEN $3 ELSE s.expires_at END \
+                 expires_at = CASE WHEN s.account_id = $2 THEN GREATEST(s.expires_at, $3) \
+                                   WHEN {FREE} THEN $3 ELSE s.expires_at END \
              RETURNING account_id, expires_at"
         );
         let params: Params<'_> = &[&key.as_str(), &to.account_id, &to.expires_at, &from, &now];
@@ -854,6 +847,47 @@ async fn lock_account(tx: &Tx, id: &str) -> Result<bool, StoreError> {
     let sql = "SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE";
     let rows = tx.query(sql, &[&id]).await;
     Ok(!rows.map_err(|e| e.during("lock account"))?.is_empty())
+}
+
+/// Adds tokens to every counted window of an account that limits the model with this key.
+async fn count_tokens(
+    tx: &Tx,
+    id: &str,
+    key: &str,
+    tokens: i64,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let what = "count tokens";
+    let rows = tx
+        .query(
+            "SELECT * FROM account_quota_windows \
+             WHERE account_id = $1 AND model IN ('', $2) AND source = 'counted' \
+             ORDER BY window_kind, model FOR UPDATE",
+            &[&id, &key],
+        )
+        .await
+        .map_err(|e| e.during(what))?;
+    for row in &rows {
+        let mut window = window_from(row)?;
+        window.add_tokens(tokens, now);
+        let QuotaUse::Counted { used_tokens, .. } = window.usage else {
+            continue;
+        };
+        tx.query(
+            "UPDATE account_quota_windows SET used_tokens = $4, resets_at = $5 \
+             WHERE account_id = $1 AND window_kind = $2 AND model = $3 AND source = 'counted'",
+            &[
+                &id,
+                &window.kind.as_str(),
+                &get::<&str>(row, "model")?,
+                &used_tokens,
+                &window.resets_at,
+            ],
+        )
+        .await
+        .map_err(|e| e.during(what))?;
+    }
+    Ok(())
 }
 
 /// Locks what is known about a refresh token until the transaction ends, and returns it. Always lock
