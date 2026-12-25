@@ -27,11 +27,10 @@ pub const OAUTH_TOKEN_PREFIXES: &[&str] = &[
 
 pub const PAID_API_KEY_PREFIXES: &[&str] = &[
     "sk-proj-",
-    "sk-ant-api",
-    "sk-ant-admin",
+    "sk-ant-",
     "sk-svcacct-",
     "sk-admin-",
-    "sk-or-v1-",
+    "sk-or-",
     "sk-live-",
     "sk-test-",
     "sk_live_",
@@ -532,12 +531,30 @@ pub fn looks_like_paid_api_key(raw_value: Option<&str>) -> bool {
     if lower.starts_with("sk-ant-oat") || lower.starts_with("sk-ant-ort") {
         return false;
     }
-    if lower.starts_with("sk-") || is_hex_api_key(token) {
+    if is_unnamed_sk_key(token) || is_hex_api_key(token) {
         return true;
     }
     PAID_API_KEY_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+}
+
+/// True for the forms of API keys that start with `sk-` and have no longer prefix that names them.
+///
+/// `sk-` alone proves nothing, for the same reason as `sk_` in [`is_hex_api_key`]. One of 65,536
+/// random tokens starts with it, in any letter case. These forms are keys, because a random token
+/// almost never has one of them:
+///
+/// - At least 16 lower-case letters and digits, and nothing else. DeepSeek uses 32 hex digits.
+/// - Exactly 48 letters and digits, which is the old form of OpenAI.
+/// - The mark `T3BlbkFJ`, which OpenAI puts into its keys.
+fn is_unnamed_sk_key(token: &str) -> bool {
+    token.strip_prefix("sk-").is_some_and(|rest| {
+        let lower_case = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        rest.len() >= 16 && rest.bytes().all(lower_case)
+            || rest.len() == 48 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+            || rest.contains("T3BlbkFJ")
+    })
 }
 
 /// True for `sk_` and at least 32 lower-case hex digits, which is the form of ElevenLabs keys.

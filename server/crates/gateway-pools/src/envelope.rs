@@ -611,6 +611,7 @@ mod tests {
             tokens("sk-ant-oat01-abc", "sk-ant-ort01-abc"),
             // Random strings that only start like a key.
             tokens("sk_Q9opaque", "sK_Q9opaque"),
+            tokens("sk-Q9opaque", "SK-vT7x2Lq9aBcDeFgHiJkLmNoPqRsTuVwXyZ-012_4"),
         ] {
             let sealed = keys.seal(&oauth("a"), &good).expect("seal");
             assert_eq!(keys.open(&oauth("a"), &sealed), Ok(good));

@@ -447,6 +447,57 @@ fn an_opaque_oauth_token_can_start_like_an_underscore_key() {
 }
 
 #[test]
+fn an_opaque_oauth_token_can_start_like_a_dash_key() {
+    let on_oauth_track = |key: &str| {
+        assert_oauth_track_allowed(&OAuthGuardInput {
+            provider: "anthropic".to_string(),
+            credential_type: Some("oauth".to_string()),
+            api_key: Some(key.to_string()),
+            ..Default::default()
+        })
+    };
+    // 32 random bytes in base64url, without the first characters.
+    let random = "vT7x2Lq9aBcDeFgHiJkLmNoPqRsTuVwXyZ-012_4";
+    let upper_hex = "0123456789ABCDEF".repeat(2);
+    for token in [
+        &format!("SK-{random}"),
+        &format!("Sk-{random}"),
+        &format!("sK-{random}"),
+        &format!("sk-{random}"),
+        &format!("Bearer SK-{random}"),
+        // Without any other sign, and in another letter case than the keys have.
+        &format!("sk-{}", random.replace(['-', '_'], "x")),
+        &format!("SK-{}", upper_hex.to_lowercase()),
+        &format!("sk-{upper_hex}"),
+    ] {
+        assert!(!looks_like_paid_api_key(Some(token)), "{token}");
+        assert!(on_oauth_track(token).is_ok(), "{token}");
+    }
+    let hex = "0123456789abcdef".repeat(2);
+    let mixed = "aB3".repeat(16);
+    // In two parts, so that no secret scanner takes this file for a leak.
+    let openai_mark = ["T3Blbk", "FJ"].concat();
+    for key in [
+        "sk-proj-aB_3-x",
+        "SK-PROJ-aB_3-x",
+        "sk-ant-api03-aB_3-x",
+        "sk-ant-admin01-aB_3-x",
+        "sk-ant-future-aB_3-x",
+        "sk-or-v1-0123",
+        "sk-or-v2-0123",
+        "sk-svcacct-aB_3-x",
+        "sk-admin-aB_3-x",
+        &format!("sk-{hex}"),
+        &format!("sk-{mixed}"),
+        &format!("Bearer sk-{mixed}"),
+        &format!("sk%2D{hex}"),
+        &format!("sk-my-team-aB3{openai_mark}aB3"),
+    ] {
+        assert!(on_oauth_track(key).is_err(), "{key}");
+    }
+}
+
+#[test]
 fn h2_oauth_track_blocks_paid_keys_modes_headers_and_url_leaks() {
     let paid_keys = [
         "sk-svcacct-1234567890abcdef",
