@@ -17,6 +17,9 @@ use crate::usage::{UsageRecord, UsageTotals};
 const IMPORT_SCHEMA_SQL: &str = include_str!("../migrations/0001_legacy_import.sql");
 /// Key of the advisory lock that keeps two imports apart: "agwmigr" in ASCII.
 const LOCK_KEY: i64 = 0x61_67_77_6d_69_67_72;
+/// Shared migration lock key matching `gateway-store`, `gateway-pools`, and `gateway-runner`.
+const MIGRATION_LOCK_SQL: &str =
+    "SELECT pg_advisory_xact_lock(hashtext('agent-gateway:migrations'))";
 
 const TABLES_SQL: &str = "\
     SELECT to_regclass('app_tokens') IS NOT NULL AND to_regclass('pools') IS NOT NULL \
@@ -129,6 +132,7 @@ impl<'a> PostgresTarget<'a> {
         let failed = |err| target_pg("cannot create the tables", &err);
         let (has_gateway_tables, has_import_tables) = existing_tables(&tx).await?;
         if !has_gateway_tables {
+            tx.batch_execute(MIGRATION_LOCK_SQL).await.map_err(failed)?;
             tx.batch_execute(INITIAL_SCHEMA_SQL).await.map_err(failed)?;
         }
         if !has_import_tables {
