@@ -164,9 +164,9 @@ impl PostgresMeteringStore {
     ///
     /// After that time the call fails and the store closes the connection. A report over many turns can need longer.
     ///
-    /// Keep it shorter than a third of [`RunawayLimits::lease_secs`] for the store of the breaker. The breaker gives up a
-    /// call after that time. The connection of the call then stays in use until the answer timeout is over, and the next
-    /// call takes another one.
+    /// Keep it shorter than a third of [`RunawayLimits::lease_secs`] for the store of the breaker. The background work of the
+    /// breaker gives up a call after that time. The connection of the call then stays in use until the answer timeout is
+    /// over, and the next call takes another one.
     pub fn with_answer_timeout(self, answer_timeout: Duration) -> Self {
         Self {
             answer_timeout,

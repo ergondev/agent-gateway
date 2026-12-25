@@ -18,19 +18,20 @@ use crate::lock;
 use crate::policy::Charge;
 use crate::refusal::{MeteringError, Refusal};
 use crate::runaway::{
-    session_circuit, stopped_by, Circuit, Event, Fingerprint, Outcome, RunawayLimits, RunawayStore,
-    Scope, ScopeFilter, ScopeStatus, TripReason,
+    session_circuit, stopped_by, Circuit, Event, Figures, Fingerprint, Outcome, RunawayLimits,
+    RunawayStore, Scope, ScopeFilter, ScopeStatus, TripReason,
 };
 
 /// How often a turn in the background tries again. The waits double from one second to about nine minutes.
 const RETRIES: u32 = 10;
 
-/// How many sessions the breaker asks for at once. A session can have thousands of agents, and a call that is too large
-/// can run into a time limit of the store.
+/// How many sessions one call adds up. A session can have thousands of agents, and a call that is too large can run into a
+/// time limit of the store.
 const SESSIONS_PER_CALL: usize = 20;
 
-/// How many apps have a call of their own at the same time. The turns of all apps wait behind these calls for a connection.
-const APPS_AT_ONCE: usize = 20;
+/// How many renewals run at the same time, and how many calls that repeat a failed sum. The turns of all apps wait behind
+/// these calls for a connection.
+const CALLS_AT_ONCE: usize = 20;
 
 /// Stops runaway sessions and agents on every replica.
 ///
@@ -50,6 +51,10 @@ struct Shared {
     running: Mutex<HashMap<u64, Arc<Running>>>,
     /// The apps with sessions that the breaker must add up, or adds up now.
     changed: Mutex<BTreeMap<String, Changed>>,
+    /// The places for the calls that repeat a failed sum.
+    retries: Semaphore,
+    /// The places for the calls that renew running turns.
+    renewals: Semaphore,
     next: AtomicU64,
     background: TaskTracker,
     runtime: Handle,
@@ -57,13 +62,12 @@ struct Shared {
 
 #[derive(Default)]
 struct Changed {
-    /// The sessions of which a turn reported something since the breaker last added them up.
-    sessions: BTreeSet<Scope>,
-    /// A [`SessionCheck`] works on this app. An app has only one at a time, so that a slow app does not start more and
-    /// more calls.
-    is_busy: bool,
-    /// The last check did not finish this app, so its next one must not hold back other apps.
-    is_slow: bool,
+    /// The sessions of which a turn reported something since the breaker last added them up, with the number of checks that
+    /// failed since then.
+    sessions: BTreeMap<Scope, u32>,
+    /// How many [`Batch`]es of this app exist. The app gets new ones only when it has none, so that a slow app does not start
+    /// more and more calls.
+    batches: usize,
 }
 
 struct Running {
@@ -93,6 +97,8 @@ impl CircuitBreaker {
                 limits,
                 running: Mutex::default(),
                 changed: Mutex::default(),
+                retries: Semaphore::new(CALLS_AT_ONCE),
+                renewals: Semaphore::new(CALLS_AT_ONCE),
                 next: AtomicU64::new(0),
                 background: TaskTracker::new(),
                 runtime: Handle::current(),
@@ -256,18 +262,14 @@ impl CircuitBreaker {
         );
     }
 
-    /// Adds up the changed sessions at each poll. The next poll does not wait for a check that takes long.
+    /// Adds up the changed sessions at each poll. The next poll does not wait for a call that takes long.
     async fn watch_sessions(&self, poll: Duration) {
         let mut checks = JoinSet::new();
         repeat(poll, || {
+            // The calls log their errors.
             while checks.try_join_next().is_some() {}
-            for check in self.start_checks() {
-                checks.spawn(async move {
-                    let apps: Vec<_> = check.apps.keys().cloned().collect();
-                    if let Err(error) = check.run(Utc::now()).await {
-                        tracing::warn!(?apps, %error, "cannot add up all sessions of these apps");
-                    }
-                });
+            for calls in self.take_changed() {
+                checks.spawn(self.clone().add_up(calls, Utc::now()));
             }
             ready(())
         })
@@ -317,47 +319,96 @@ impl CircuitBreaker {
     /// later call looks at the same sessions again. It needs no time limit, because it gives up each call to the store after
     /// a third of a lease.
     pub async fn check_sessions(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        // An app with very many sessions does not hold back the others.
-        let checks = self.start_checks().into_iter().map(|check| check.run(now));
-        let checks: JoinSet<_> = checks.collect();
+        let checks = self.take_changed().into_iter();
+        let checks: JoinSet<_> = checks
+            .map(|calls| self.clone().add_up(calls, now))
+            .collect();
         let results = checks.join_all().await;
         results.into_iter().fold(Ok(()), Result::and)
     }
 
-    /// Takes the changed sessions of each app that has no check yet.
+    /// Takes the changed sessions of each app that has no batch, and returns the calls that add them up. The calls of one
+    /// list run one after the other.
     ///
-    /// Apps with few sessions share a check, so that the turns do not have to wait behind one call for each app.
-    fn start_checks(&self) -> Vec<SessionCheck> {
+    /// Apps with few sessions share a call, so that the turns do not have to wait behind one call for each app. When a call
+    /// fails, nobody knows which session was the cause. So each of its sessions then has a call of its own, and until that
+    /// goes well, its app shares no call.
+    fn take_changed(&self) -> Vec<Vec<Call>> {
         let mut changed = lock(&self.shared.changed);
-        let mut groups: Vec<BTreeMap<_, _>> = Vec::new();
-        // After an outage every app is slow.
-        let (mut room, mut slow) = (0, 0);
-        for (app_id, app) in changed.iter_mut().filter(|(_, app)| !app.is_busy) {
-            app.is_busy = true;
-            let sessions = std::mem::take(&mut app.sessions);
-            slow += usize::from(app.is_slow);
-            let is_alone = app.is_slow && slow <= APPS_AT_ONCE;
-            let needed = if is_alone {
-                SESSIONS_PER_CALL
-            } else {
-                sessions.len()
-            };
-            match groups.last_mut() {
-                Some(group) if needed <= room => {
-                    group.insert(app_id.clone(), sessions);
+        let mut lists = Vec::new();
+        let mut shared = Call::new();
+        for (app_id, app) in changed.iter_mut().filter(|(_, app)| app.batches == 0) {
+            let mut batch = |sessions: &[Scope], failures| {
+                app.batches += 1;
+                Batch {
+                    breaker: self.clone(),
+                    app_id: app_id.clone(),
+                    sessions: sessions.to_vec(),
+                    failures,
                 }
-                _ => {
-                    groups.push(BTreeMap::from([(app_id.clone(), sessions)]));
-                    room = SESSIONS_PER_CALL;
+            };
+            let (mut new, mut retries) = (Vec::new(), Vec::new());
+            for (session, failures) in std::mem::take(&mut app.sessions) {
+                match failures {
+                    0 => new.push(session),
+                    _ => retries.push(vec![batch(&[session], failures)]),
                 }
             }
-            room = room.saturating_sub(needed);
+            if retries.is_empty() && new.len() <= SESSIONS_PER_CALL {
+                let used: usize = shared.iter().map(|batch| batch.sessions.len()).sum();
+                if used + new.len() > SESSIONS_PER_CALL {
+                    lists.push(vec![std::mem::take(&mut shared)]);
+                }
+                shared.push(batch(&new, 0));
+            } else {
+                // The retries come last, because each one can fail again after a long wait.
+                let calls = new.chunks(SESSIONS_PER_CALL);
+                let calls = calls.map(|sessions| vec![batch(sessions, 0)]);
+                lists.push(calls.chain(retries).collect());
+            }
         }
-        let check = |apps| SessionCheck {
-            breaker: self.clone(),
-            apps,
+        if !shared.is_empty() {
+            lists.push(vec![shared]);
+        }
+        lists
+    }
+
+    /// Makes one call after the other. One that fails does not hide the sessions after it.
+    async fn add_up(self, calls: Vec<Call>, now: DateTime<Utc>) -> Result<(), StoreError> {
+        // A later call must not count the time that the calls before it took as a part of the window.
+        let clock = Clock::start(now);
+        let mut result = Ok(());
+        for call in calls {
+            result = result.and(self.add_up_call(call, clock).await);
+        }
+        result
+    }
+
+    async fn add_up_call(&self, call: Call, clock: Clock) -> Result<(), StoreError> {
+        let sessions = call.iter().flat_map(|batch| &batch.sessions);
+        let sessions: Vec<Scope> = sessions.cloned().collect();
+        let failures = call.iter().map(|batch| batch.failures).max();
+        let failures = failures.unwrap_or_default();
+        let sums = async {
+            let _place = match failures {
+                0 => None,
+                _ => Some(self.shared.retries.acquire().await),
+            };
+            let store = &self.shared.store;
+            let sums = store.session_figures(&sessions, self.limits(), clock.now());
+            self.within(sums).await
         };
-        groups.into_iter().map(check).collect()
+        let sums = sums.await;
+        let mut sums = sums.inspect_err(|error| log_failure(&sessions, failures + 1, error))?;
+        // An app whose circuit does not open does not hold back the others.
+        let mut opens = JoinSet::new();
+        for batch in call {
+            let of_app = sums.extract_if(.., |(session, _)| session.app_id == batch.app_id);
+            let of_app: Vec<_> = of_app.collect();
+            opens.spawn(batch.open_circuits(of_app, clock));
+        }
+        let results = opens.join_all().await;
+        results.into_iter().fold(Ok(()), Result::and)
     }
 
     /// Tells the store which turns of this replica still run. [`CircuitBreaker::watch`] does it three times in each lease.
@@ -375,13 +426,13 @@ impl CircuitBreaker {
         }
         // An app with very many turns does not hold back the others.
         let mut renewals = JoinSet::new();
-        let places = Arc::new(Semaphore::new(APPS_AT_ONCE));
         for scopes in apps.into_values() {
-            let (breaker, places) = (self.clone(), Arc::clone(&places));
+            let breaker = self.clone();
             renewals.spawn(async move {
-                let _place = places.acquire_owned().await;
                 let mut result = Ok(());
                 for (scope, turn_ids) in scopes {
+                    // The app waits again after each call, so that apps whose calls take long do not keep all places.
+                    let _place = breaker.shared.renewals.acquire().await;
                     let alive = Event::Alive { turn_ids };
                     let renewed = breaker.report(&scope, &alive, now).await;
                     result = result.and(renewed.map(drop));
@@ -443,7 +494,7 @@ impl CircuitBreaker {
         if let Some(session) = scope.session() {
             let mut changed = lock(&self.shared.changed);
             let app = changed.entry(session.app_id.clone()).or_default();
-            app.sessions.insert(session);
+            app.sessions.entry(session).or_default();
         }
         result
     }
@@ -496,70 +547,64 @@ impl CircuitBreaker {
     }
 }
 
-/// Adds up the sessions of one app, or of some apps with few sessions.
+/// The sessions that one call to the store adds up, with one batch for each app.
+type Call = Vec<Batch>;
+
+/// Sessions of one app that one call adds up.
 ///
-/// When it is dropped, the sessions that it did not finish go back to the list, and its apps can have a new check.
-struct SessionCheck {
+/// When it is dropped, the sessions that are not finished go back to the list, and a later call looks at them again.
+struct Batch {
     breaker: CircuitBreaker,
-    /// The sessions of each app that it did not finish yet.
-    apps: BTreeMap<String, BTreeSet<Scope>>,
+    app_id: String,
+    sessions: Vec<Scope>,
+    /// How many checks of these sessions failed since the last good one.
+    failures: u32,
 }
 
-impl SessionCheck {
-    /// One session that takes too long does not hold back the ones after it for ever, so only each call has a time limit.
-    async fn run(mut self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        // A later call must not count the time that the calls before it took as a part of the window.
-        let clock = Clock::start(now);
-        let sessions: Vec<Scope> = self.apps.values().flatten().cloned().collect();
+impl Batch {
+    /// Opens the circuit of each session that is over a limit.
+    async fn open_circuits(
+        mut self,
+        sums: Vec<(Scope, Figures)>,
+        clock: Clock,
+    ) -> Result<(), StoreError> {
         let mut result = Ok(());
-        for sessions in sessions.chunks(SESSIONS_PER_CALL) {
-            result = result.and(self.check(sessions, clock).await);
-        }
-        result
-    }
-
-    async fn check(&mut self, sessions: &[Scope], clock: Clock) -> Result<(), StoreError> {
-        let (breaker, limits) = (&self.breaker, self.breaker.limits());
-        let store = &breaker.shared.store;
-        let figures = store.session_figures(sessions, limits, clock.now());
-        let is_shared = self.apps.len() > 1;
-        let mut result = Ok(());
-        let mut failed = BTreeSet::new();
-        for (session, sum) in breaker.within(figures).await? {
-            let now = clock.now();
-            let Some(circuit) = session_circuit(&sum, limits, now) else {
+        let mut not_opened = Vec::new();
+        for (session, sum) in sums {
+            let (breaker, now) = (&self.breaker, clock.now());
+            let Some(circuit) = session_circuit(&sum, breaker.limits(), now) else {
                 continue;
             };
             let open = Event::Open(circuit);
             if let Err(error) = breaker.within(breaker.apply(&session, &open, now)).await {
-                if is_shared {
-                    // The other apps do not wait for the rest of this one. The next check of each app is its own.
-                    return Err(error);
-                }
-                failed.insert(session);
+                log_failure(std::slice::from_ref(&session), self.failures + 1, &error);
+                not_opened.push(session);
                 result = Err(error);
             }
         }
-        for session in sessions.iter().filter(|session| !failed.contains(session)) {
-            if let Some(app) = self.apps.get_mut(&session.app_id) {
-                app.remove(session);
-            }
-        }
+        self.sessions = not_opened;
         result
     }
 }
 
-impl Drop for SessionCheck {
+/// An outage lasts for many polls, so only the failures 1, 2, 4, 8 and so on are in the log.
+fn log_failure(sessions: &[Scope], failures: u32, error: &StoreError) {
+    if failures.is_power_of_two() {
+        let sessions: Vec<String> = sessions.iter().map(Scope::key).collect();
+        tracing::warn!(?sessions, failures, %error, "cannot check the limits of these sessions");
+    }
+}
+
+impl Drop for Batch {
     fn drop(&mut self) {
         let mut changed = lock(&self.breaker.shared.changed);
-        for (app_id, sessions) in &mut self.apps {
-            if let Some(app) = changed.get_mut(app_id) {
-                app.is_busy = false;
-                app.is_slow = !sessions.is_empty();
-                app.sessions.append(sessions);
-                if app.sessions.is_empty() {
-                    changed.remove(app_id);
-                }
+        if let Some(app) = changed.get_mut(&self.app_id) {
+            app.batches -= 1;
+            for session in self.sessions.drain(..) {
+                app.sessions.insert(session, self.failures + 1);
+            }
+            if app.batches == 0 && app.sessions.is_empty() {
+                changed.remove(&self.app_id);
             }
         }
     }

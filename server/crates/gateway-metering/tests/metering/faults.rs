@@ -29,6 +29,8 @@ enum Fault {
     Late,
     /// The call never does its work, and it never answers.
     Stuck,
+    /// The call never does its work, and it fails after 30 seconds. The Postgres store does so when a row is locked.
+    TimeOut,
     /// Another turn holds the room under the cap for a moment.
     NoRoom,
 }
@@ -37,8 +39,8 @@ enum Fault {
 struct FaultyStore {
     inner: Arc<InMemoryMeteringStore>,
     faults: Mutex<Vec<(&'static str, Fault)>>,
-    /// Somebody holds a lock on this scope and the ones below it, so no change of them gets an answer.
-    locked: Mutex<Option<Scope>>,
+    /// Each call with this name for this scope, or for one below it, has the fault.
+    broken: Mutex<Vec<(&'static str, Scope, Fault)>>,
     calls: Mutex<Vec<&'static str>>,
 }
 
@@ -48,8 +50,23 @@ impl FaultyStore {
         faults.extend(vec![(call, fault); times]);
     }
 
-    fn lock(&self, key: &str) {
-        *self.locked.lock().unwrap() = Scope::from_key(key);
+    fn break_scope(&self, call: &'static str, key: &str, fault: Fault) {
+        let scope = Scope::from_key(key).unwrap();
+        self.broken.lock().unwrap().push((call, scope, fault));
+    }
+
+    fn next_fault(&self, call: &str, scopes: &[Scope]) -> Option<Fault> {
+        let covers = |broken: &Scope| scopes.iter().any(|scope| broken.covers(scope));
+        let broken = self.broken.lock().unwrap();
+        let broken = broken
+            .iter()
+            .find(|(name, scope, _)| *name == call && covers(scope));
+        if let Some((_, _, fault)) = broken {
+            return Some(*fault);
+        }
+        let mut faults = self.faults.lock().unwrap();
+        let next = faults.iter().position(|(name, _)| *name == call)?;
+        Some(faults.remove(next).1)
     }
 
     fn count(&self, call: &str) -> usize {
@@ -60,15 +77,12 @@ impl FaultyStore {
     async fn run<T: Send + 'static>(
         &self,
         call: &'static str,
+        scopes: &[Scope],
         work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
         no_room: Option<T>,
     ) -> Result<T, StoreError> {
         self.calls.lock().unwrap().push(call);
-        let fault = {
-            let mut faults = self.faults.lock().unwrap();
-            let next = faults.iter().position(|(name, _)| *name == call);
-            next.map(|next| faults.remove(next).1)
-        };
+        let fault = self.next_fault(call, scopes);
         let outage = || StoreError::Unavailable("a planned outage".into());
         match fault {
             None => work.await,
@@ -90,6 +104,10 @@ impl FaultyStore {
                 late.await.unwrap()
             }
             Some(Fault::Stuck) => std::future::pending().await,
+            Some(Fault::TimeOut) => {
+                sleep(Duration::from_secs(30)).await;
+                Err(outage())
+            }
             Some(Fault::NoRoom) => Ok(no_room.expect("the call can have no room")),
         }
     }
@@ -100,7 +118,7 @@ impl LedgerStore for FaultyStore {
     async fn reserve(&self, turn: &NewTurn, caps: &Caps) -> Result<Option<i64>, StoreError> {
         let (inner, turn, caps) = (self.inner.clone(), turn.clone(), *caps);
         let work = async move { inner.reserve(&turn, &caps).await };
-        self.run("reserve", work, Some(None)).await
+        self.run("reserve", &[], work, Some(None)).await
     }
 
     async fn raise(
@@ -112,13 +130,13 @@ impl LedgerStore for FaultyStore {
     ) -> Result<bool, StoreError> {
         let (inner, app_id, caps) = (self.inner.clone(), app_id.to_string(), *caps);
         let work = async move { inner.raise(&app_id, id, reserved, &caps).await };
-        self.run("raise", work, Some(false)).await
+        self.run("raise", &[], work, Some(false)).await
     }
 
     async fn settle(&self, app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
         let (inner, app_id, receipt) = (self.inner.clone(), app_id.to_string(), receipt.clone());
         let work = async move { inner.settle(&app_id, id, &receipt).await };
-        self.run("settle", work, None).await
+        self.run("settle", &[], work, None).await
     }
 
     async fn daily_usage(&self, app_id: &str, day: IctDay) -> Result<DailyUsage, StoreError> {
@@ -148,14 +166,11 @@ impl RunawayStore for FaultyStore {
         limits: &RunawayLimits,
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError> {
-        let locked = self.locked.lock().unwrap().clone();
-        if locked.is_some_and(|locked| locked.covers(scope)) {
-            std::future::pending::<()>().await;
-        }
         let inner = self.inner.clone();
-        let (scope, event, limits) = (scope.clone(), event.clone(), limits.clone());
-        let work = async move { inner.apply(&scope, &event, &limits, now).await };
-        self.run("apply", work, None).await
+        let (of, event, limits) = (scope.clone(), event.clone(), limits.clone());
+        let work = async move { inner.apply(&of, &event, &limits, now).await };
+        self.run("apply", std::slice::from_ref(scope), work, None)
+            .await
     }
 
     async fn covering(
@@ -165,7 +180,7 @@ impl RunawayStore for FaultyStore {
     ) -> Result<Vec<StoredScope>, StoreError> {
         let (inner, scope) = (self.inner.clone(), scope.clone());
         let work = async move { inner.covering(&scope, now).await };
-        self.run("covering", work, None).await
+        self.run("covering", &[], work, None).await
     }
 
     async fn session_figures(
@@ -174,9 +189,9 @@ impl RunawayStore for FaultyStore {
         limits: &RunawayLimits,
         now: DateTime<Utc>,
     ) -> Result<Vec<(Scope, Figures)>, StoreError> {
-        let (inner, sessions, limits) = (self.inner.clone(), sessions.to_vec(), limits.clone());
-        let work = async move { inner.session_figures(&sessions, &limits, now).await };
-        self.run("session_figures", work, None).await
+        let (inner, all, limits) = (self.inner.clone(), sessions.to_vec(), limits.clone());
+        let work = async move { inner.session_figures(&all, &limits, now).await };
+        self.run("session_figures", sessions, work, None).await
     }
 
     async fn stopped(
@@ -186,7 +201,7 @@ impl RunawayStore for FaultyStore {
     ) -> Result<Vec<StoredScope>, StoreError> {
         let (inner, keys) = (self.inner.clone(), keys.to_vec());
         let work = async move { inner.stopped(&keys, now).await };
-        self.run("stopped", work, None).await
+        self.run("stopped", &[], work, None).await
     }
 
     async fn reset(
@@ -210,8 +225,8 @@ impl RunawayStore for FaultyStore {
 
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let inner = self.inner.clone();
-        self.run("prune", async move { inner.prune(now).await }, None)
-            .await
+        let work = async move { inner.prune(now).await };
+        self.run("prune", &[], work, None).await
     }
 }
 
@@ -409,7 +424,7 @@ async fn the_breaker_adds_up_a_session_again_when_nobody_waited_for_the_sum() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_failed_sum_stops_only_a_part_of_a_large_app() {
+async fn a_broken_session_does_not_hide_the_others() {
     let (store, meter) = setup_one_turn_a_session();
     let (breaker, now) = (meter.breaker(), morning());
     let mut sessions = Vec::new();
@@ -417,11 +432,13 @@ async fn a_failed_sum_stops_only_a_part_of_a_large_app() {
         sessions.push(two_agents(&meter, "a", &session.to_string(), now).await);
     }
     let stopped = || sessions.iter().filter(|turns| are_stopped(turns)).count();
-    store.plan("session_figures", Fault::Fail, 1);
+    store.break_scope("session_figures", "a~7", Fault::Fail);
     breaker.check_sessions(now).await.unwrap_err();
-    assert!((1..50).contains(&stopped()), "{}", stopped());
-    breaker.check_sessions(now).await.unwrap();
-    assert_eq!(stopped(), 50);
+    assert!((1..49).contains(&stopped()), "{}", stopped());
+    // Each session of the failed sum now has a sum of its own.
+    breaker.check_sessions(now).await.unwrap_err();
+    assert_eq!(stopped(), 49);
+    assert!(!are_stopped(&sessions[7]));
 }
 
 #[tokio::test(start_paused = true)]
@@ -456,7 +473,7 @@ async fn a_locked_session_does_not_hide_the_ones_after_it() {
     let breaker = meter.breaker().clone();
     let locked = two_agents(&meter, "a", "1", Utc::now()).await;
     let next = two_agents(&meter, "a", "2", Utc::now()).await;
-    store.lock("a~1");
+    store.break_scope("apply", "a~1", Fault::Stuck);
     let watch = tokio::spawn(async move { breaker.watch().await });
     // The breaker gives up a call after a third of the lease, and goes on.
     sleep(Duration::from_secs(150)).await;
@@ -479,7 +496,7 @@ async fn calm_apps_share_the_calls_for_their_sums() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn an_outage_does_not_give_each_app_its_own_calls() {
+async fn an_outage_does_not_start_all_calls_at_once() {
     let (store, meter) = setup_one_turn_a_session();
     let (breaker, now) = (meter.breaker(), morning());
     let mut apps = Vec::new();
@@ -489,11 +506,71 @@ async fn an_outage_does_not_give_each_app_its_own_calls() {
     store.plan("session_figures", Fault::Fail, 5);
     breaker.check_sessions(now).await.unwrap_err();
     assert!(!apps.iter().any(are_stopped));
-    let during_outage = store.count("session_figures");
-    breaker.check_sessions(now).await.unwrap();
+
+    store.plan("session_figures", Fault::Slow, 100);
+    let check = tokio::spawn({
+        let breaker = breaker.clone();
+        async move { breaker.check_sessions(now).await }
+    });
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(store.count("session_figures"), 5 + 20);
+    check.await.unwrap().unwrap();
     assert!(apps.iter().all(are_stopped));
-    let after_outage = store.count("session_figures") - during_outage;
-    assert!(after_outage < 30, "{after_outage}");
+
+    // The apps share their calls again.
+    let before = store.count("session_figures");
+    let mut calm = Vec::new();
+    for app in 0..100 {
+        calm.push(agent(&meter, &app.to_string(), "calm", "1", now).await);
+    }
+    breaker.check_sessions(now).await.unwrap();
+    assert_eq!(store.count("session_figures") - before, 5);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_app_with_a_broken_session_shares_no_call() {
+    let (store, meter) = setup_one_turn_a_session();
+    let (breaker, now) = (meter.breaker(), morning());
+    store.break_scope("session_figures", "a", Fault::Fail);
+    let mut broken = vec![two_agents(&meter, "a", "1", now).await];
+    breaker.check_sessions(now).await.unwrap_err();
+    broken.push(two_agents(&meter, "a", "2", now).await);
+    let calm = two_agents(&meter, "b", "1", now).await;
+    breaker.check_sessions(now).await.unwrap_err();
+    assert!(are_stopped(&calm));
+    assert!(!broken.iter().any(are_stopped));
+}
+
+#[tokio::test(start_paused = true)]
+async fn broken_apps_do_not_hold_back_the_calm_ones() {
+    for (call, fault, secs) in [
+        // An app that cannot open a circuit holds back nobody.
+        ("apply", Fault::Fail, 1),
+        ("apply", Fault::Stuck, 1),
+        // A broken app holds back the sum that it shares, and then its call takes one of the 20 places.
+        ("session_figures", Fault::Fail, 2),
+        ("session_figures", Fault::Stuck, 202),
+    ] {
+        let (store, meter) = setup_one_turn_a_session();
+        let (mut calm, mut broken) = (Vec::new(), Vec::new());
+        for app in 0..100 {
+            let app_id = format!("{app:02}");
+            let turns = two_agents(&meter, &app_id, "s", Utc::now()).await;
+            if app % 3 == 0 {
+                store.break_scope(call, &app_id, fault);
+                broken.push(turns);
+            } else {
+                calm.push(turns);
+            }
+        }
+        let breaker = meter.breaker().clone();
+        let watch = tokio::spawn(async move { breaker.watch().await });
+        sleep(Duration::from_secs(secs)).await;
+        let running = calm.iter().filter(|turns| !are_stopped(turns)).count();
+        assert_eq!(running, 0, "{call} {fault:?}");
+        assert!(!broken.iter().any(are_stopped), "{call} {fault:?}");
+        watch.abort();
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -512,23 +589,19 @@ async fn a_slow_app_has_one_call_at_a_time() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_slow_app_holds_back_the_apps_of_its_check_only_once() {
+async fn an_app_has_its_next_check_while_another_one_is_stuck() {
     let (store, meter) = setup_one_turn_a_session();
+    let stuck = two_agents(&meter, "a", "1", Utc::now()).await;
+    let first = two_agents(&meter, "b", "1", Utc::now()).await;
+    store.break_scope("apply", "a", Fault::Stuck);
     let breaker = meter.breaker().clone();
-    let slow = [
-        two_agents(&meter, "a", "1", Utc::now()).await,
-        two_agents(&meter, "a", "2", Utc::now()).await,
-    ];
-    let other = two_agents(&meter, "b", "1", Utc::now()).await;
-    store.lock("a");
     let watch = tokio::spawn(async move { breaker.watch().await });
-    sleep(Duration::from_secs(50)).await;
+    sleep(Duration::from_millis(500)).await;
     let next = two_agents(&meter, "b", "2", Utc::now()).await;
-    // The breaker gives up the slow app after 100 seconds. Since then, that app has a check of its own.
-    sleep(Duration::from_secs(53)).await;
-    assert!(are_stopped(&other));
+    sleep(Duration::from_secs(1)).await;
+    assert!(are_stopped(&first));
     assert!(are_stopped(&next));
-    assert!(!slow.iter().any(are_stopped));
+    assert!(!are_stopped(&stuck));
     watch.abort();
 }
 
@@ -587,6 +660,30 @@ async fn the_breaker_does_not_renew_all_apps_at_once() {
     assert_eq!(store.count("apply") - before, 20);
     renewal.await.unwrap().unwrap();
     assert_eq!(store.count("apply") - before, 100);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stuck_apps_do_not_keep_all_places_of_the_renewals() {
+    let (store, meter) = setup();
+    let now = morning();
+    let mut turns = Vec::new();
+    for app in 0..30 {
+        let app_id = format!("stuck-{app}");
+        for session in ["1", "2", "3", "4"] {
+            turns.push(agent(&meter, &app_id, session, "1", now).await);
+        }
+        store.break_scope("apply", &app_id, Fault::TimeOut);
+    }
+    for app in 0..50 {
+        turns.push(agent(&meter, &format!("calm-{app}"), "s", "1", now).await);
+    }
+    let later = now + TimeDelta::seconds(60);
+    // The breaker gives up a pass after a third of a lease.
+    let pass = timeout(Duration::from_secs(100), meter.breaker().renew(later)).await;
+    assert!(pass.is_err());
+    let scopes = scopes(meter.breaker(), later).await;
+    let renewed = scopes.iter().filter(|scope| scope.updated_at == later);
+    assert_eq!(renewed.count(), 50);
 }
 
 #[tokio::test(start_paused = true)]

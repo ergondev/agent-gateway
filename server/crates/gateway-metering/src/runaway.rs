@@ -136,8 +136,13 @@ pub struct RunawayLimits {
     pub session_tokens: u64,
     pub session_usd_micros: u64,
     pub session_active_turns: u64,
-    /// How long a turn counts as active after the last sign of life from its replica. The breaker gives up a call to the
-    /// store after a third of this time.
+    /// How long a turn counts as active after the last sign of life from its replica.
+    ///
+    /// The background work of the breaker, which is [`CircuitBreaker::watch`] and [`CircuitBreaker::check_sessions`], gives
+    /// up a call to the store after a third of this time. The other calls end at the limits of the store.
+    ///
+    /// [`CircuitBreaker::watch`]: crate::CircuitBreaker::watch
+    /// [`CircuitBreaker::check_sessions`]: crate::CircuitBreaker::check_sessions
     pub lease_secs: NonZeroU32,
     /// How often a replica adds up its sessions, and looks for circuits that other replicas opened.
     pub poll_ms: NonZeroU32,
