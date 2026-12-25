@@ -1,0 +1,458 @@
+//! One pass over a JSON request body. It finds the model names and refuses OAuth credentials, and it
+//! does not build the document in memory.
+
+use std::fmt;
+
+use gateway_core::{contains_oauth_credential, is_oauth_token_value, GuardError};
+use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+
+use crate::error::ProxyError;
+
+const MAX_JSON_NESTING_DEPTH: usize = 64;
+const MAX_MODELS: usize = 64;
+const MAX_MODEL_NAME_BYTES: usize = 2048;
+/// Limit for all values below credential keys together. The search in them is slow, so a body with more
+/// is refused.
+const MAX_CREDENTIAL_BYTES: usize = 1024 * 1024;
+
+/// A longer key is not a credential key, also when most of it is separators.
+const MAX_CREDENTIAL_KEY_BYTES: usize = 64;
+
+/// JSON keys for credentials, in lowercase and without separators.
+const CREDENTIAL_KEYS: &[&str] = &[
+    "accesstoken",
+    "anthropicapikey",
+    "apikey",
+    "auth",
+    "authorization",
+    "authorizationtoken",
+    "authtoken",
+    "bearer",
+    "bearertoken",
+    "cfaigauthorization",
+    "clientsecret",
+    "cookie",
+    "credential",
+    "credentials",
+    "idtoken",
+    "oauthtoken",
+    "password",
+    "proxyauthorization",
+    "refreshtoken",
+    "secret",
+    "sessionkey",
+    "sessiontoken",
+    "setcookie",
+    "token",
+    "xapikey",
+    "xgoogapikey",
+];
+
+/// The models that a request body names.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RequestBodyInspection {
+    pub model: Option<String>,
+    pub models: Vec<String>,
+}
+
+/// Checks a JSON request body and returns its models.
+pub fn inspect_request_body_json(body: &[u8]) -> Result<RequestBodyInspection, ProxyError> {
+    if body.is_empty() {
+        return Ok(RequestBodyInspection::default());
+    }
+    if body.starts_with(b"\xEF\xBB\xBF") {
+        return Err(ProxyError::InvalidRequest(
+            "JSON request body must not start with a UTF-8 BOM".to_string(),
+        ));
+    }
+    let mut scan = Scan::default();
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let root = Element {
+        scan: &mut scan,
+        place: Place::Root,
+        depth: 0,
+    };
+    let result = root.deserialize(&mut json).and_then(|()| json.end());
+    if scan.has_credential {
+        return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
+            provider: "direct_http".to_string(),
+            message: "the JSON body contains an OAuth or aisg_ credential".to_string(),
+        }));
+    }
+    result.map_err(|e| ProxyError::InvalidRequest(format!("invalid JSON request body: {e}")))?;
+    Ok(scan.found)
+}
+
+/// An upper limit for the number of keys and values in a JSON text, without a parse.
+pub(crate) fn json_size_bound(body: &[u8]) -> usize {
+    let mut count = 1;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in body {
+        if in_string {
+            match byte {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match byte {
+                b'"' => in_string = true,
+                b',' | b':' | b'[' | b'{' => count += 1,
+                _ => {}
+            }
+        }
+    }
+    count
+}
+
+#[derive(Default)]
+struct Scan {
+    found: RequestBodyInspection,
+    has_model: bool,
+    has_models: bool,
+    has_credential: bool,
+    /// Length of the values below credential keys so far.
+    credential_bytes: usize,
+}
+
+/// Where a value is in the document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Root,
+    Model,
+    Models,
+    ModelsEntry,
+    /// Below a key such as `api_key`. An object does not pass it on, because a tool schema can describe
+    /// a parameter with such a name.
+    Credential,
+    Other,
+}
+
+struct Element<'a> {
+    scan: &'a mut Scan,
+    place: Place,
+    depth: usize,
+}
+
+impl Element<'_> {
+    fn check_type<E: Error>(&self) -> Result<(), E> {
+        match self.place {
+            Place::Root => Err(E::custom("the body must be an object")),
+            Place::Model => Err(E::custom("\"model\" must be a string")),
+            Place::Models | Place::ModelsEntry => {
+                Err(E::custom("\"models\" must be an array of strings"))
+            }
+            Place::Credential | Place::Other => Ok(()),
+        }
+    }
+
+    fn check_depth<E: Error>(&self) -> Result<usize, E> {
+        if self.depth == MAX_JSON_NESTING_DEPTH {
+            return Err(E::custom(format!(
+                "nesting depth is more than {MAX_JSON_NESTING_DEPTH}"
+            )));
+        }
+        Ok(self.depth + 1)
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Element<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Element<'_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<(), E> {
+        match self.place {
+            Place::Model => Ok(()),
+            _ => self.check_type(),
+        }
+    }
+
+    fn visit_bool<E: Error>(self, _: bool) -> Result<(), E> {
+        self.check_type()
+    }
+
+    fn visit_i64<E: Error>(self, _: i64) -> Result<(), E> {
+        self.check_type()
+    }
+
+    fn visit_u64<E: Error>(self, _: u64) -> Result<(), E> {
+        self.check_type()
+    }
+
+    fn visit_f64<E: Error>(self, _: f64) -> Result<(), E> {
+        self.check_type()
+    }
+
+    fn visit_str<E: Error>(self, value: &str) -> Result<(), E> {
+        let has_credential = match self.place {
+            Place::Credential => {
+                self.scan.credential_bytes += value.len();
+                self.scan.credential_bytes > MAX_CREDENTIAL_BYTES
+                    || contains_oauth_credential(value)
+            }
+            _ => is_oauth_token_value(value),
+        };
+        if has_credential {
+            self.scan.has_credential = true;
+            return Err(E::custom("credential"));
+        }
+        match self.place {
+            Place::Model | Place::ModelsEntry => {
+                let name = model_name(value)?;
+                if self.place == Place::Model {
+                    self.scan.found.model = name;
+                } else {
+                    self.scan.found.models.extend(name);
+                }
+                Ok(())
+            }
+            _ => self.check_type(),
+        }
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        let depth = self.check_depth()?;
+        let place = match self.place {
+            Place::Models => Place::ModelsEntry,
+            Place::Credential => Place::Credential,
+            Place::Other => Place::Other,
+            Place::Root | Place::Model | Place::ModelsEntry => return self.check_type(),
+        };
+        let mut count = 0;
+        while items
+            .next_element_seed(Element {
+                scan: &mut *self.scan,
+                place,
+                depth,
+            })?
+            .is_some()
+        {
+            count += 1;
+            if place == Place::ModelsEntry && count > MAX_MODELS {
+                return Err(A::Error::custom(format!(
+                    "\"models\" has more than {MAX_MODELS} entries"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        let depth = self.check_depth()?;
+        let is_root = self.place == Place::Root;
+        if !is_root {
+            self.check_type()?;
+        }
+        while let Some(place) = fields.next_key_seed(Key {
+            scan: &mut *self.scan,
+            is_root,
+        })? {
+            fields.next_value_seed(Element {
+                scan: &mut *self.scan,
+                place,
+                depth,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Reads a key and tells the place of its value.
+struct Key<'a> {
+    scan: &'a mut Scan,
+    is_root: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for Key<'_> {
+    type Value = Place;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Place, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for Key<'_> {
+    type Value = Place;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a key")
+    }
+
+    fn visit_str<E: Error>(self, key: &str) -> Result<Place, E> {
+        if is_oauth_token_value(key) {
+            self.scan.has_credential = true;
+            return Err(E::custom("credential"));
+        }
+        // An upstream can ignore the case of a key, and the last of two equal keys can win there. So a
+        // second `Model` could hide a model from the checks.
+        let (place, is_second) = if self.is_root && folded(key).eq("model".chars()) {
+            (
+                Place::Model,
+                std::mem::replace(&mut self.scan.has_model, true),
+            )
+        } else if self.is_root && folded(key).eq("models".chars()) {
+            (
+                Place::Models,
+                std::mem::replace(&mut self.scan.has_models, true),
+            )
+        } else if is_credential_key(key) {
+            (Place::Credential, false)
+        } else {
+            (Place::Other, false)
+        };
+        if is_second {
+            return Err(E::custom(format!("duplicate key {key:?}")));
+        }
+        Ok(place)
+    }
+}
+
+/// Folds case like the JSON decoder of Go, which also accepts `ſ` for `s` and the Kelvin sign for `k`.
+fn folded(key: &str) -> impl Iterator<Item = char> + '_ {
+    key.chars().map(|c| match c {
+        'ſ' => 's',
+        '\u{212A}' => 'k',
+        _ => c.to_ascii_lowercase(),
+    })
+}
+
+fn is_credential_key(key: &str) -> bool {
+    if key.len() > MAX_CREDENTIAL_KEY_BYTES {
+        return false;
+    }
+    let name: String = folded(key)
+        .filter(|c| !matches!(c, '-' | '_' | ' '))
+        .collect();
+    CREDENTIAL_KEYS.contains(&name.as_str())
+}
+
+fn model_name<E: Error>(raw: &str) -> Result<Option<String>, E> {
+    let name = raw.trim();
+    if name.len() > MAX_MODEL_NAME_BYTES {
+        return Err(E::custom(format!(
+            "a model name is longer than {MAX_MODEL_NAME_BYTES} bytes"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(E::custom("a model name has control characters"));
+    }
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inspect(body: &str) -> Result<RequestBodyInspection, ProxyError> {
+        inspect_request_body_json(body.as_bytes())
+    }
+
+    #[test]
+    fn finds_the_model_keys_in_any_case_and_refuses_a_second_one() {
+        for body in [
+            r#"{"model":"a","models":["b","c"]}"#,
+            r#"{"MODEL":" a ","Models":["b","c"],"x":{"model":7,"models":1}}"#,
+            r#"{"model":"a","modelſ":["b","c"]}"#,
+        ] {
+            let found = inspect(body).unwrap();
+            assert_eq!(found.model.as_deref(), Some("a"), "{body}");
+            assert_eq!(found.models, ["b", "c"], "{body}");
+        }
+        for body in [
+            r#"{"model":"llama3","Model":"kimi-k2"}"#,
+            r#"{"models":["a"],"MODELS":["kimi-k2"]}"#,
+            r#"{"model":["kimi-k2"]}"#,
+            r#"{"models":"kimi-k2"}"#,
+            r#"{"models":[{"id":"kimi-k2"}]}"#,
+            r#"{"model":"a\nb"}"#,
+            r#"["model"]"#,
+            r#"{"model":"a"} {}"#,
+            r#"{"x":"\ud800"}"#,
+        ] {
+            let error = inspect(body).unwrap_err();
+            assert!(matches!(error, ProxyError::InvalidRequest(_)), "{body}");
+        }
+    }
+
+    #[test]
+    fn limits_the_models_the_name_length_and_the_depth() {
+        let models = |count: usize| format!(r#"{{"models":[{}"m"]}}"#, r#""m","#.repeat(count - 1));
+        assert_eq!(inspect(&models(64)).unwrap().models.len(), 64);
+        assert!(inspect(&models(65)).is_err());
+        let named = |len: usize| format!(r#"{{"model":"{}"}}"#, "m".repeat(len));
+        assert!(inspect(&named(2048)).is_ok());
+        assert!(inspect(&named(2049)).is_err());
+        let nested = |depth: usize| {
+            format!(
+                r#"{{"x":{}{}}}"#,
+                "[".repeat(depth - 1),
+                "]".repeat(depth - 1)
+            )
+        };
+        assert!(inspect(&nested(64)).is_ok());
+        assert!(inspect(&nested(65)).is_err());
+    }
+
+    #[test]
+    fn refuses_oauth_credentials_anywhere_in_the_body() {
+        // {"alg":"none"} . {"scope":"openid"} . x
+        let jwt = "eyJhbGciOiJub25lIn0.eyJzY29wZSI6Im9wZW5pZCJ9.x";
+        // {"alg":"none"} . {"sub":"1"} . x
+        let plain_jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.x";
+        for body in [
+            r#"{"model":"x","api_key":"aisg_example"}"#.to_string(),
+            r#"{"metadata":[{"note":"aisg_example"}]}"#.to_string(),
+            r#"{"extra":{"X-Api-Key":["sk-ant-oat01-abc"]}}"#.to_string(),
+            r#"{"headers":{"Authorization":"Bearer ya29.abc"}}"#.to_string(),
+            r#"{"cookie":"a=1; session=aisg%255Fabc"}"#.to_string(),
+            r#"{"password":"key is sk-ant-ort01-abc"}"#.to_string(),
+            r#"{"x":"gho_abcdefghijklmnopqrstuvwxyz"}"#.to_string(),
+            r#"{"aisg_example":1}"#.to_string(),
+            format!(r#"{{"x":"{jwt}"}}"#),
+            format!(r#"{{"token":"{plain_jwt}"}}"#),
+            format!(r#"{{"token":"{}"}}"#, "a".repeat(MAX_CREDENTIAL_BYTES + 1)),
+            format!(
+                r#"{{"token":[{}"a"]}}"#,
+                r#""abcd","#.repeat(MAX_CREDENTIAL_BYTES / 4)
+            ),
+        ] {
+            let error = inspect(&body).unwrap_err();
+            assert!(
+                matches!(error, ProxyError::Guard(_)),
+                "{:.80}: {error}",
+                body
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_text_and_schemas_that_only_mention_tokens() {
+        for body in [
+            r#"{"messages":[{"content":"What does the prefix aisg_ or sk-ant-oat01-abc mean?"}]}"#,
+            r#"{"messages":[{"content":"Set AISG_TOKEN and compute 1//2, then ya29. is odd"}]}"#,
+            r#"{"tools":[{"name":"oauth_login","parameters":{"properties":{"token":{"type":"string","description":"an oauth_token"}}}}]}"#,
+            r#"{"api_key":"sk-proj-abcdef","token":"Hello","password":null,"auth":{"kind":"none"}}"#,
+        ] {
+            assert!(inspect(body).is_ok(), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_size_bound_counts_keys_and_values_outside_strings() {
+        assert_eq!(json_size_bound(br#"{"a,b":[1,2,"\",["]}"#), 6);
+        assert_eq!(json_size_bound(b"1"), 1);
+    }
+}

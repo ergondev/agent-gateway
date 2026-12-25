@@ -1,5 +1,10 @@
+//! The routes that forward requests to an upstream.
+
+use std::error::Error;
+
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Request, State};
+use axum::extract::{Extension, Path, Request, State};
+use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
@@ -7,14 +12,30 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use gateway_core::ProviderKind;
 use gateway_proxy::{
-    inspect_request_body_json, validate_gemini_model_path, ApiDialect, ProxyError, ProxyRequest,
-    ProxyResponseBody, DEFAULT_MAX_REQUEST_BODY_BYTES, HEADER_GATEWAY_TRANSLATE,
+    ApiDialect, Caller, ProxyError, ProxyRequest, ProxyResponseBody, HEADER_GATEWAY_TRANSLATE,
+    HEADER_GATEWAY_UPSTREAM,
 };
+use http_body_util::LengthLimitError;
 use serde_json::json;
 
-use crate::AppState;
+use crate::serve::BodyTimeout;
+use crate::{AppState, AuthenticatedApp};
 
-const MAX_BODY_LIMIT: usize = DEFAULT_MAX_REQUEST_BODY_BYTES;
+const OPENAI_CHAT_PROVIDERS: &[ProviderKind] = &[
+    ProviderKind::OpenAi,
+    ProviderKind::Xai,
+    ProviderKind::Zai,
+    ProviderKind::OpenCode,
+    ProviderKind::SubQ,
+    ProviderKind::LocalLlm,
+    ProviderKind::Basalt,
+];
+
+const OPENAI_RESPONSES_PROVIDERS: &[ProviderKind] = &[
+    ProviderKind::OpenAi,
+    ProviderKind::LocalLlm,
+    ProviderKind::Basalt,
+];
 
 pub fn proxy_router() -> Router<AppState> {
     Router::new()
@@ -22,210 +43,187 @@ pub fn proxy_router() -> Router<AppState> {
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/v1/responses", post(handle_responses))
         .route("/v1beta/models/{*path}", post(handle_gemini_models))
-        .layer(DefaultBodyLimit::max(MAX_BODY_LIMIT))
 }
 
 async fn handle_messages(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(app): Extension<AuthenticatedApp>,
     req: Request,
 ) -> Response {
-    let query = req.uri().query().map(str::to_string);
-    let body = match read_request_body(req).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let model_hint = match inspect_request_body_json(&body) {
-        Ok(info) => info.model,
-        Err(err) => return proxy_error_response(&state, err),
-    };
-    let translate_opt_in = parse_translate_opt_in(&headers);
-
-    let proxy_req = ProxyRequest {
-        method: axum::http::Method::POST,
+    let route = Route {
         path: "/v1/messages".to_string(),
-        query,
-        headers,
-        body,
-        source_dialect: Some(ApiDialect::AnthropicMessages),
-        preferred_providers: vec![ProviderKind::Anthropic],
-        translate_opt_in,
-        model_hint,
+        dialect: Some(ApiDialect::AnthropicMessages),
+        providers: &[ProviderKind::Anthropic],
     };
-    dispatch_proxy(&state, proxy_req).await
+    route.proxy(&state, &app, req).await
 }
 
 async fn handle_chat_completions(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(app): Extension<AuthenticatedApp>,
     req: Request,
 ) -> Response {
-    let query = req.uri().query().map(str::to_string);
-    let body = match read_request_body(req).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let model_hint = match inspect_request_body_json(&body) {
-        Ok(info) => info.model,
-        Err(err) => return proxy_error_response(&state, err),
-    };
-    let translate_opt_in = parse_translate_opt_in(&headers);
-
-    let proxy_req = ProxyRequest {
-        method: axum::http::Method::POST,
+    let route = Route {
         path: "/v1/chat/completions".to_string(),
-        query,
-        headers,
-        body,
-        source_dialect: Some(ApiDialect::OpenAiChat),
-        preferred_providers: vec![
-            ProviderKind::OpenAi,
-            ProviderKind::Xai,
-            ProviderKind::Zai,
-            ProviderKind::OpenCode,
-            ProviderKind::SubQ,
-            ProviderKind::LocalLlm,
-            ProviderKind::Basalt,
-        ],
-        translate_opt_in,
-        model_hint,
+        dialect: Some(ApiDialect::OpenAiChat),
+        providers: OPENAI_CHAT_PROVIDERS,
     };
-    dispatch_proxy(&state, proxy_req).await
+    route.proxy(&state, &app, req).await
 }
 
 async fn handle_responses(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Extension(app): Extension<AuthenticatedApp>,
     req: Request,
 ) -> Response {
-    let query = req.uri().query().map(str::to_string);
-    let body = match read_request_body(req).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
-    };
-    let model_hint = match inspect_request_body_json(&body) {
-        Ok(info) => info.model,
-        Err(err) => return proxy_error_response(&state, err),
-    };
-    let translate_opt_in = parse_translate_opt_in(&headers);
-
-    let proxy_req = ProxyRequest {
-        method: axum::http::Method::POST,
+    let route = Route {
         path: "/v1/responses".to_string(),
-        query,
-        headers,
-        body,
-        source_dialect: None,
-        preferred_providers: vec![
-            ProviderKind::OpenAi,
-            ProviderKind::LocalLlm,
-            ProviderKind::Basalt,
-        ],
-        translate_opt_in,
-        model_hint,
+        dialect: None,
+        providers: OPENAI_RESPONSES_PROVIDERS,
     };
-    dispatch_proxy(&state, proxy_req).await
+    route.proxy(&state, &app, req).await
 }
 
 async fn handle_gemini_models(
     State(state): State<AppState>,
+    Extension(app): Extension<AuthenticatedApp>,
     Path(model_path): Path<String>,
-    headers: HeaderMap,
     req: Request,
 ) -> Response {
-    let query = req.uri().query().map(str::to_string);
-    let body = match read_request_body(req).await {
-        Ok(b) => b,
-        Err(resp) => return resp,
+    let route = Route {
+        path: format!("/v1beta/models/{model_path}"),
+        dialect: Some(ApiDialect::GeminiGenerateContent),
+        providers: &[ProviderKind::Gemini],
     };
-    let (model_id, _action) = match validate_gemini_model_path(&model_path) {
-        Ok(pair) => pair,
-        Err(err) => return proxy_error_response(&state, err),
-    };
-    let model_hint = Some(model_id.to_string());
-    let translate_opt_in = parse_translate_opt_in(&headers);
-    let full_path = format!("/v1beta/models/{model_path}");
-
-    let proxy_req = ProxyRequest {
-        method: axum::http::Method::POST,
-        path: full_path,
-        query,
-        headers,
-        body,
-        source_dialect: Some(ApiDialect::GeminiGenerateContent),
-        preferred_providers: vec![ProviderKind::Gemini],
-        translate_opt_in,
-        model_hint,
-    };
-    dispatch_proxy(&state, proxy_req).await
+    route.proxy(&state, &app, req).await
 }
 
-async fn dispatch_proxy(state: &AppState, proxy_req: ProxyRequest) -> Response {
-    match state.proxy.forward(proxy_req).await {
-        Ok(proxy_resp) => {
-            let mut resp = match proxy_resp.body {
-                ProxyResponseBody::Buffered(bytes) => Response::new(Body::from(bytes)),
-                ProxyResponseBody::Streaming(stream) => {
-                    let body_stream = stream
-                        .map(|res| res.map_err(|e| std::io::Error::other(e.redacted_message(&[]))));
-                    Response::new(Body::from_stream(body_stream))
-                }
-            };
-            *resp.status_mut() = proxy_resp.status;
-            *resp.headers_mut() = proxy_resp.headers;
-            if let Ok(val) = HeaderValue::from_str(&proxy_resp.upstream_name) {
-                resp.headers_mut().insert("x-gateway-upstream", val);
-            }
-            resp
+struct Route {
+    path: String,
+    dialect: Option<ApiDialect>,
+    providers: &'static [ProviderKind],
+}
+
+impl Route {
+    async fn proxy(self, state: &AppState, app: &AuthenticatedApp, req: Request) -> Response {
+        if has_daily_cap(app) {
+            let code = "daily_cap_not_supported";
+            state.metrics.record_guard_rejection("direct_http", code);
+            return error_response(
+                StatusCode::FORBIDDEN,
+                code,
+                "this app has a daily cap, and the gateway cannot enforce daily caps yet",
+            );
         }
-        Err(err) => proxy_error_response(state, err),
+        // The permit comes before the body, so that requests in the queue use almost no memory.
+        let caller = Caller {
+            app: &app.app_name,
+            allowed_models: &app.allowed_models,
+        };
+        let permit = match state.proxy.admit(caller).await {
+            Ok(permit) => permit,
+            Err(error) => return proxy_error_response(state, &error),
+        };
+        let (parts, body) = req.into_parts();
+        let body = match read_body(body, state.config.limits.max_body_bytes).await {
+            Ok(body) => body,
+            Err(response) => return *response,
+        };
+
+        let request = ProxyRequest {
+            method: parts.method,
+            path: self.path,
+            query: parts.uri.query().map(str::to_string),
+            translate_opt_in: wants_translation(&parts.headers),
+            headers: parts.headers,
+            body,
+            source_dialect: self.dialect,
+            preferred_providers: self.providers.to_vec(),
+        };
+        let answer = match state.proxy.forward_admitted(permit, request).await {
+            Ok(answer) => answer,
+            Err(error) => return proxy_error_response(state, &error),
+        };
+
+        let body = match answer.body {
+            ProxyResponseBody::Buffered(bytes) => Body::from(bytes),
+            ProxyResponseBody::Streaming(stream) => Body::from_stream(stream.map(|part| {
+                part.map_err(|error| std::io::Error::other(error.redacted_message(&[])))
+            })),
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = answer.status;
+        *response.headers_mut() = answer.headers;
+        if let Ok(name) = HeaderValue::from_str(&answer.upstream_name) {
+            response.headers_mut().insert(HEADER_GATEWAY_UPSTREAM, name);
+        }
+        response
     }
 }
 
-fn proxy_error_response(state: &AppState, err: ProxyError) -> Response {
-    if matches!(
-        err,
-        ProxyError::Guard(_) | ProxyError::TranslationRejected { .. }
-    ) {
-        state
-            .metrics
-            .record_guard_rejection("direct_http", err.error_code());
-    }
-    let status = err.status_code();
-    let message = err.redacted_message(&[]);
-    (
-        status,
-        Json(json!({
-            "error": {
-                "code": err.error_code(),
-                "message": message,
-            }
-        })),
-    )
-        .into_response()
+/// Whether the app has a daily cap. The gateway refuses all requests of such an app, because nothing
+/// counts its tokens or costs yet. Without this check a configured cap would do nothing, in silence.
+///
+/// M3.1 (mo-54s419) adds the metering. It must replace this check with the real one.
+fn has_daily_cap(app: &AuthenticatedApp) -> bool {
+    app.daily_token_cap.is_some() || app.daily_usd_micros_cap.is_some()
 }
 
-async fn read_request_body(req: Request) -> Result<Bytes, Response> {
-    axum::body::to_bytes(req.into_body(), MAX_BODY_LIMIT)
+async fn read_body(body: Body, max_bytes: usize) -> Result<Bytes, Box<Response>> {
+    axum::body::to_bytes(body, max_bytes)
         .await
-        .map_err(|_| {
-            (
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Json(json!({
-                    "error": {
-                        "code": "payload_too_large",
-                        "message": format!("request body exceeds maximum allowed size of {MAX_BODY_LIMIT} bytes"),
-                    }
-                })),
-            )
-                .into_response()
+        .map_err(|error| {
+            let mut cause: Option<&(dyn Error + 'static)> = Some(&error);
+            while let Some(error) = cause {
+                if error.is::<LengthLimitError>() {
+                    return Box::new(error_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        &format!("the request body has more than {max_bytes} bytes"),
+                    ));
+                }
+                if error.is::<BodyTimeout>() {
+                    return Box::new(error_response(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "request_timeout",
+                        "the request body did not arrive in time",
+                    ));
+                }
+                cause = error.source();
+            }
+            Box::new(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "the request body is not complete",
+            ))
         })
 }
 
-fn parse_translate_opt_in(headers: &HeaderMap) -> bool {
+fn proxy_error_response(state: &AppState, error: &ProxyError) -> Response {
+    let status = error.status_code();
+    if status == StatusCode::FORBIDDEN {
+        state
+            .metrics
+            .record_guard_rejection("direct_http", error.error_code());
+    }
+    let mut response = error_response(status, error.error_code(), &error.redacted_message(&[]));
+    if let ProxyError::Overloaded { retry_after_secs } = error {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(*retry_after_secs));
+    }
+    response
+}
+
+fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = Json(json!({ "error": { "code": code, "message": message } }));
+    (status, body).into_response()
+}
+
+fn wants_translation(headers: &HeaderMap) -> bool {
     headers
         .get(HEADER_GATEWAY_TRANSLATE)
-        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.to_str().ok())
         .is_some_and(|raw| {
             matches!(
                 raw.trim().to_ascii_lowercase().as_str(),

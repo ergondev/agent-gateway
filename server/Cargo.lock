@@ -472,6 +472,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
+ "http",
  "regex",
  "serde",
  "serde_json",
@@ -494,7 +495,6 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
- "http-body-util",
  "reqwest",
  "serde",
  "serde_json",
@@ -510,7 +510,6 @@ name = "gateway-server"
 version = "0.1.0"
 dependencies = [
  "axum",
- "bytes",
  "chrono",
  "futures-util",
  "gateway-core",
@@ -518,8 +517,11 @@ dependencies = [
  "gateway-store",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "serde",
  "serde_json",
+ "thiserror",
  "tokio",
  "tower",
  "tracing",

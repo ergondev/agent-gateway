@@ -1,51 +1,51 @@
+//! The Track A engine. It checks a request, selects an upstream, and forwards the request over HTTP.
+
 use std::collections::BTreeMap;
-use std::fmt;
-use std::pin::Pin;
+use std::error::Error;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::Stream;
 use gateway_core::{
-    assert_direct_http_allowed, is_retired_provider, looks_like_oauth_credential, redact_secrets,
-    CredentialKind, GatewayConfig, GuardError, MetricsRegistry, OAuthGuardInput, ProviderKind,
-    Track, UpstreamConfig,
+    assert_direct_http_allowed, contains_oauth_credential, is_retired_provider,
+    percent_decode_fully, CredentialKind, GatewayConfig, GuardError, MetricsRegistry,
+    OAuthGuardInput, ProviderKind, Track, UpstreamConfig,
 };
-use http::header::{ACCEPT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use http::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER,
+    TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde::Deserializer;
-use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 use tracing::{debug, warn};
 use url::form_urlencoded;
 use url::Url;
 
-use crate::cloud_auth::{sign_bedrock_request, CloudAuthHook};
+use crate::admission::{Admission, Caller, ProxyPermit};
+use crate::cloud_auth::CloudAuthHook;
 use crate::error::ProxyError;
 use crate::failover::{should_failover_status, CooldownTracker};
-use crate::sse::{SseInspectingStream, SseStreamMetrics};
+use crate::inspect::{inspect_request_body_json, json_size_bound};
+use crate::pump::{relay, send_all, ByteStream, Filter, StreamReport};
+use crate::redact::Secrets;
+use crate::sse::{SseInspector, SseStreamMetrics};
 use crate::ssrf::{validate_upstream_url, SsrfDnsResolver};
 use crate::translate::{
     check_translation_allowed, translate_request, translate_response, ApiDialect,
 };
 
-pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Longer error bodies of an upstream are cut.
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
-/// Extra lookahead bytes read for error responses so redaction never splits a secret
-/// at the 64 KiB boundary (tail bytes beyond `MAX_ERROR_BODY_BYTES` are dropped after redaction).
-const ERROR_BODY_LOOKAHEAD_BYTES: usize = 4 * 1024;
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
-pub const DEFAULT_MAX_CONCURRENCY: usize = 256;
-pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-const MAX_JSON_NESTING_DEPTH: usize = 64;
+/// A translated document is parsed in memory, where each key and value costs much more than its text.
+const MAX_TRANSLATED_JSON_VALUES: usize = 64 * 1024;
+const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
+const GEMINI_MODELS_PATH: &str = "/v1beta/models/";
+const GEMINI_GENERATE: &str = "generateContent";
 
 pub const HEADER_GATEWAY_UPSTREAM: &str = "x-gateway-upstream";
 pub const HEADER_GATEWAY_TRANSLATE: &str = "x-gateway-translate";
 
-/// Strict outbound header allowlist. All caller auth headers, hop-by-hop headers,
-/// `accept-encoding`, `openai-organization`, and `openai-project` are excluded.
+/// The only headers of a caller that go to an upstream.
 pub const HEADER_ALLOWLIST: &[&str] = &[
     "content-type",
     "accept",
@@ -85,22 +85,19 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "client_secret",
 ];
 
+/// The only headers of an upstream that go to the caller. Account and organisation IDs belong to the
+/// operator, so they are not here.
 const RESPONSE_HEADER_ALLOWLIST: &[&str] = &[
     "content-type",
     "x-request-id",
-    "openai-organization",
     "openai-processing-ms",
     "openai-version",
-    "anthropic-organization-id",
     "request-id",
     "retry-after",
     "cache-control",
 ];
 
-const GEMINI_ALLOWED_ACTIONS: &[&str] =
-    &["generateContent", "streamGenerateContent", "countTokens"];
-
-pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProxyError>> + Send>>;
+const GEMINI_ALLOWED_ACTIONS: &[&str] = &[GEMINI_GENERATE, "streamGenerateContent", "countTokens"];
 
 pub enum ProxyResponseBody {
     Buffered(Bytes),
@@ -112,7 +109,6 @@ pub struct ProxyResponse {
     pub headers: HeaderMap,
     pub body: ProxyResponseBody,
     pub upstream_name: String,
-    pub translated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -125,14 +121,6 @@ pub struct ProxyRequest {
     pub source_dialect: Option<ApiDialect>,
     pub preferred_providers: Vec<ProviderKind>,
     pub translate_opt_in: bool,
-    pub model_hint: Option<String>,
-}
-
-/// Extracted metadata from a streaming JSON scan of the request body.
-#[derive(Debug, Default, Clone)]
-pub struct RequestBodyInspection {
-    pub model: Option<String>,
-    pub models: Vec<String>,
 }
 
 /// Validates a Gemini model identifier against `[A-Za-z0-9._-]+`, rejecting
@@ -188,275 +176,63 @@ pub fn validate_gemini_model_path(model_path: &str) -> Result<(&str, &str), Prox
 
 /// Returns the allowed query parameter names for a given route path.
 fn allowed_query_params_for_path(path: &str) -> &'static [&'static str] {
-    if path.starts_with("/v1beta/models/") {
+    if path.starts_with(GEMINI_MODELS_PATH) {
         &["alt"]
     } else {
         &[]
     }
 }
 
-/// Parses, validates, allowlists, and cleanly re-encodes a query string.
-/// Rejects any OAuth/API-key-like parameter names or values on decoded keys/values,
-/// and rejects retired provider identifiers (`kimi`/`moonshot`).
+/// Keeps the allowed parameters of a query string. Refuses credentials and retired providers in all of
+/// them.
 fn sanitize_query_string(path: &str, raw_query: &str) -> Result<Option<String>, ProxyError> {
-    let allowlist = allowed_query_params_for_path(path);
-    let mut serializer = form_urlencoded::Serializer::new(String::new());
-    let mut count = 0usize;
-
+    let allowed = allowed_query_params_for_path(path);
+    let mut out = form_urlencoded::Serializer::new(String::new());
+    let mut is_empty = true;
     for (key, value) in form_urlencoded::parse(raw_query.as_bytes()) {
-        let lower_key = key.trim().to_ascii_lowercase();
-        let lower_val = value.trim().to_ascii_lowercase();
-
-        if SENSITIVE_QUERY_PARAMS.contains(&lower_key.as_str())
-            || contains_oauth_or_aisg(&key)
-            || contains_oauth_or_aisg(&value)
-        {
+        // A server behind the upstream can decode the text again, so look below each encoding.
+        let decoded = percent_decode_fully(&key).zip(percent_decode_fully(&value));
+        let Some((name, text)) = decoded.filter(|(name, text)| {
+            !SENSITIVE_QUERY_PARAMS.contains(&name.trim().to_ascii_lowercase().as_str())
+                && !contains_oauth_credential(name)
+                && !contains_oauth_credential(text)
+        }) else {
             return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
                 provider: "direct_http".to_string(),
-                message: format!(
-                    "query parameter \"{}\" contains a forbidden OAuth, aisg_, or API-key credential",
-                    redact_secrets(&key, &[])
-                ),
+                message: "a query parameter contains an OAuth, aisg_ or API-key credential"
+                    .to_string(),
             }));
-        }
-
-        if is_retired_provider(&lower_key) || is_retired_provider(&lower_val) {
-            return Err(ProxyError::Guard(GuardError::RetiredProvider {
-                provider: "direct_http".to_string(),
-                message: "Kimi and Moonshot are retired and rejected by policy.".to_string(),
-            }));
-        }
-
-        if allowlist.contains(&lower_key.as_str()) {
-            serializer.append_pair(&key, &value);
-            count += 1;
+        };
+        check_retired_identifier(&name, "models")?;
+        check_retired_identifier(&text, "models")?;
+        if allowed.contains(&key.to_ascii_lowercase().as_str()) {
+            out.append_pair(&key, &value);
+            is_empty = false;
         }
     }
-
-    if count == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(serializer.finish()))
-    }
+    Ok((!is_empty).then(|| out.finish()))
 }
 
-/// Performs a streaming serde scan of a JSON request body without allocating a full
-/// `serde_json::Value` tree. Rejects invalid JSON (including UTF-8 BOM, excess nesting,
-/// lone surrogates) and duplicate top-level `model` keys.
-pub fn inspect_request_body_json(body: &[u8]) -> Result<RequestBodyInspection, ProxyError> {
-    if body.is_empty() {
-        return Ok(RequestBodyInspection::default());
-    }
-    if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        return Err(ProxyError::InvalidRequest(
-            "JSON request body must not start with a UTF-8 BOM".to_string(),
-        ));
-    }
-    // Check brace/bracket nesting depth cheaply before deserializing.
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in body {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_JSON_NESTING_DEPTH {
-                    return Err(ProxyError::InvalidRequest(format!(
-                        "JSON nesting depth exceeds maximum of {MAX_JSON_NESTING_DEPTH}"
-                    )));
-                }
-            }
-            b'}' | b']' => {
-                depth = depth.saturating_sub(1);
-            }
-            _ => {}
-        }
-    }
-
-    let mut deserializer = serde_json::Deserializer::from_slice(body);
-    let inspection = deserializer
-        .deserialize_any(RequestBodyVisitor)
-        .map_err(|e| ProxyError::InvalidRequest(format!("invalid JSON request body: {e}")))?;
-    deserializer
-        .end()
-        .map_err(|e| ProxyError::InvalidRequest(format!("trailing data in JSON body: {e}")))?;
-    Ok(inspection)
-}
-
-struct ModelsVecVisitor;
-
-impl<'de> Visitor<'de> for ModelsVecVisitor {
-    type Value = Vec<String>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("an array of model identifiers")
-    }
-
-    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-    where
-        A: SeqAccess<'de>,
-    {
-        let mut out = Vec::new();
-        while let Some(item) = seq.next_element::<ModelEntry>()? {
-            if let Some(s) = item.0 {
-                out.push(s);
-            }
-        }
-        Ok(out)
-    }
-}
-
-struct ModelEntry(Option<String>);
-
-impl<'de> de::Deserialize<'de> for ModelEntry {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        struct EntryVisitor;
-        impl<'de> Visitor<'de> for EntryVisitor {
-            type Value = ModelEntry;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a string or any JSON value")
-            }
-            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(ModelEntry(Some(v.to_string())))
-            }
-            fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
-                Ok(ModelEntry(Some(v)))
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(ModelEntry(None))
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(ModelEntry(None))
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(ModelEntry(None))
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(ModelEntry(None))
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(ModelEntry(None))
-            }
-            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(ModelEntry(None))
-            }
-            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-            where
-                A: MapAccess<'de>,
-            {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(ModelEntry(None))
-            }
-        }
-        deserializer.deserialize_any(EntryVisitor)
-    }
-}
-
-struct ModelsField(Vec<String>);
-
-impl<'de> de::Deserialize<'de> for ModelsField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer
-            .deserialize_seq(ModelsVecVisitor)
-            .map(ModelsField)
-    }
-}
-
-struct RequestBodyVisitor;
-
-impl<'de> Visitor<'de> for RequestBodyVisitor {
-    type Value = RequestBodyInspection;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a JSON object")
-    }
-
-    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
-    where
-        A: MapAccess<'de>,
-    {
-        let mut model: Option<String> = None;
-        let mut saw_model = false;
-        let mut models: Vec<String> = Vec::new();
-
-        while let Some(key) = map.next_key::<String>()? {
-            if key == "model" {
-                if saw_model {
-                    return Err(de::Error::custom("duplicate \"model\" key in JSON body"));
-                }
-                saw_model = true;
-                let entry: ModelEntry = map.next_value()?;
-                model = entry
-                    .0
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-            } else if key == "models" {
-                let list: ModelsField = map.next_value()?;
-                models.extend(list.0);
-            } else {
-                let _ = map.next_value::<IgnoredAny>()?;
-            }
-        }
-
-        Ok(RequestBodyInspection { model, models })
-    }
-}
-
-/// Checks caller-supplied authentication headers and hard-blocks OAuth / `aisg_` tokens
-/// on Track A direct HTTP routes.
+/// Refuses OAuth and `aisg_` tokens in the headers that carry credentials, and in all headers that go to
+/// an upstream.
 pub fn check_caller_auth_headers(
     headers: &HeaderMap,
     provider_label: &str,
 ) -> Result<(), ProxyError> {
-    for &header_name in CALLER_AUTH_HEADER_NAMES {
-        for value in headers.get_all(header_name) {
-            let Ok(raw) = value.to_str() else {
-                continue;
-            };
-            if contains_oauth_or_aisg(raw) {
+    for &name in CALLER_AUTH_HEADER_NAMES.iter().chain(HEADER_ALLOWLIST) {
+        for value in headers.get_all(name) {
+            // A value can have bytes that are not UTF-8. They must not hide a token.
+            if contains_oauth_credential(&String::from_utf8_lossy(value.as_bytes())) {
                 return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
                     provider: provider_label.to_string(),
                     message: format!(
-                        "caller header \"{header_name}\" contains an OAuth or aisg_ credential, which is forbidden on direct HTTP routes"
+                        "caller header \"{name}\" contains an OAuth or aisg_ credential, which is forbidden on direct HTTP routes"
                     ),
                 }));
             }
         }
     }
     Ok(())
-}
-
-fn contains_oauth_or_aisg(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("aisg_") || lower.contains("sk-ant-oat") || lower.contains("sk-ant-ort") {
-        return true;
-    }
-    looks_like_oauth_credential(Some(trimmed))
 }
 
 fn default_base_url_for_provider(provider: ProviderKind) -> Option<&'static str> {
@@ -470,10 +246,8 @@ fn default_base_url_for_provider(provider: ProviderKind) -> Option<&'static str>
     }
 }
 
-fn provider_target_dialect(
-    provider: ProviderKind,
-    source: Option<ApiDialect>,
-) -> Option<ApiDialect> {
+/// The dialect in which a provider expects a chat request.
+fn target_dialect(provider: ProviderKind, source: ApiDialect) -> Option<ApiDialect> {
     match provider {
         ProviderKind::Anthropic => Some(ApiDialect::AnthropicMessages),
         ProviderKind::Gemini => Some(ApiDialect::GeminiGenerateContent),
@@ -485,41 +259,39 @@ fn provider_target_dialect(
         | ProviderKind::LocalLlm
         | ProviderKind::Basalt => Some(ApiDialect::OpenAiChat),
         ProviderKind::Bedrock | ProviderKind::VertexAi | ProviderKind::CloudflareAiGateway => {
-            source
+            Some(source)
         }
         ProviderKind::Deepgram | ProviderKind::ElevenLabs => None,
     }
 }
 
-fn target_path_for_dialect(
-    dialect: ApiDialect,
-    source_path: &str,
-    model: Option<&str>,
-) -> Result<String, ProxyError> {
+fn target_path(dialect: ApiDialect, model: Option<&str>) -> Result<String, ProxyError> {
     match dialect {
         ApiDialect::OpenAiChat => Ok("/v1/chat/completions".to_string()),
         ApiDialect::AnthropicMessages => Ok("/v1/messages".to_string()),
         ApiDialect::GeminiGenerateContent => {
-            if let Some(rest) = source_path.strip_prefix("/v1beta/models/") {
-                validate_gemini_model_path(rest)?;
-                Ok(format!("/v1beta/models/{rest}"))
-            } else {
-                let m = model.unwrap_or("gemini-2.0-flash");
-                validate_gemini_model_id(m)?;
-                Ok(format!("/v1beta/models/{m}:generateContent"))
-            }
+            let model = validate_gemini_model_id(model.unwrap_or_default())?;
+            Ok(format!("{GEMINI_MODELS_PATH}{model}:{GEMINI_GENERATE}"))
         }
     }
 }
 
-/// Builds a validated upstream URL from `base_url`, request path, and sanitized query string.
-/// Uses `url.path_segments_mut()` rather than raw string concatenation and asserts that the
-/// resulting path still starts with the configured upstream base path.
+/// Builds the URL of an upstream request. Refuses an address that the provider must not use.
 pub fn build_upstream_url(
     upstream: &UpstreamConfig,
     path: &str,
     query: Option<&str>,
 ) -> Result<Url, ProxyError> {
+    upstream_url(upstream, path, query, upstream.is_local())
+}
+
+fn upstream_url(
+    upstream: &UpstreamConfig,
+    path: &str,
+    query: Option<&str>,
+    allow_local: bool,
+) -> Result<Url, ProxyError> {
+    let invalid = |reason: &str| ProxyError::InvalidUrl(reason.to_string());
     let base = upstream
         .base_url
         .as_deref()
@@ -530,180 +302,107 @@ pub fn build_upstream_url(
                 upstream.name
             ))
         })?;
-
-    if !path.starts_with('/') {
-        return Err(ProxyError::InvalidUrl(
-            "request path must start with '/'".into(),
-        ));
+    if let Some(tail) = path.strip_prefix(GEMINI_MODELS_PATH) {
+        validate_gemini_model_path(tail)?;
     }
+    let segments = path
+        .strip_prefix('/')
+        .ok_or_else(|| invalid("request path must start with '/'"))?;
     if path.contains(['?', '#', '\\']) || path.contains("..") {
-        return Err(ProxyError::InvalidUrl(
-            "path traversal or URL delimiter is not allowed".into(),
-        ));
+        return Err(invalid("path traversal or URL delimiter is not allowed"));
     }
 
-    if let Some(gemini_tail) = path.strip_prefix("/v1beta/models/") {
-        validate_gemini_model_path(gemini_tail)?;
-    }
-
-    let allow_http_local = matches!(
-        upstream.provider,
-        ProviderKind::LocalLlm | ProviderKind::Basalt
-    );
-
-    let mut url = validate_upstream_url(base, allow_http_local)?;
-    let base_path = url.path().trim_end_matches('/').to_string();
-
-    // Append request path segments safely via `path_segments_mut()`.
+    let mut url = validate_upstream_url(base, allow_local)?;
     {
-        let mut segs = url
+        let mut url_segments = url
             .path_segments_mut()
-            .map_err(|_| ProxyError::InvalidUrl("upstream base URL cannot be a base".into()))?;
-        segs.pop_if_empty();
-        for segment in path.trim_start_matches('/').split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                return Err(ProxyError::InvalidUrl(
-                    "invalid or traversal path segment".into(),
-                ));
+            .map_err(|()| invalid("upstream base URL cannot be a base"))?;
+        url_segments.pop_if_empty();
+        for segment in segments.split('/') {
+            if matches!(segment, "" | ".") {
+                return Err(invalid("invalid or traversal path segment"));
             }
-            segs.push(segment);
+            url_segments.push(segment);
         }
     }
-
-    // Re-encode only allowlisted query params after running OAuth/retired checks on decoded keys/values.
-    url.set_query(None);
-    if let Some(raw_q) = query {
-        if let Some(sanitized) = sanitize_query_string(path, raw_q)? {
-            url.set_query(Some(&sanitized));
-        }
-    }
-
-    // Assert the resulting path still starts with the configured upstream base path.
-    if !base_path.is_empty() && !url.path().starts_with(&base_path) {
-        return Err(ProxyError::InvalidUrl(
-            "resolved upstream path escaped configured base path".into(),
-        ));
-    }
-
-    validate_upstream_url(url.as_str(), allow_http_local)
+    let query = query
+        .map(|raw| sanitize_query_string(path, raw))
+        .transpose()?;
+    url.set_query(query.flatten().as_deref());
+    url.set_fragment(None);
+    Ok(url)
 }
 
-fn make_sensitive_header_value(raw: &str, label: &str) -> Result<HeaderValue, ProxyError> {
-    let mut val = HeaderValue::from_str(raw).map_err(|_| {
-        ProxyError::InvalidRequest(format!("{label} contains invalid HTTP header characters"))
+fn secret_header_value(raw: &str) -> Result<HeaderValue, ProxyError> {
+    let mut value = HeaderValue::from_str(raw).map_err(|_| {
+        ProxyError::InvalidRequest(
+            "a header or key of the upstream has characters that HTTP does not allow".to_string(),
+        )
     })?;
-    val.set_sensitive(true);
-    Ok(val)
+    value.set_sensitive(true);
+    Ok(value)
 }
 
-/// Strips all caller auth & hop-by-hop headers via strict allowlist and injects
-/// only the gateway-held upstream credential header(s).
-/// Returns `(headers, secret_values_to_redact)`.
+/// Builds the headers of an upstream request: the allowed headers of the caller, the headers that the
+/// operator configured, and the key of the gateway.
 pub fn build_upstream_headers(
     caller_headers: &HeaderMap,
     upstream: &UpstreamConfig,
-) -> Result<(HeaderMap, Vec<String>), ProxyError> {
+) -> Result<HeaderMap, ProxyError> {
     let mut out = HeaderMap::new();
-    let mut secrets = Vec::new();
-
     for &name in HEADER_ALLOWLIST {
-        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-            for value in caller_headers.get_all(&header_name) {
-                out.append(header_name.clone(), value.clone());
-            }
+        for value in caller_headers.get_all(name) {
+            out.append(HeaderName::from_static(name), value.clone());
         }
     }
-
-    // Force uncompressed responses so SSE inspection, redaction, and translation stay consistent.
+    // A compressed body would pass the inspection and the redaction unread.
     out.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
 
-    // Apply static headers configured on the upstream.
-    for (k, v) in &upstream.headers {
-        let lower = k.trim().to_ascii_lowercase();
-        if lower == "host"
-            || lower == "content-length"
-            || lower == "transfer-encoding"
-            || lower == "accept-encoding"
-        {
-            continue;
-        }
-        let name = HeaderName::from_bytes(lower.as_bytes()).map_err(|_| {
+    for (name, value) in &upstream.headers {
+        let name = HeaderName::try_from(name.trim()).map_err(|_| {
             ProxyError::InvalidRequest(format!(
-                "upstream \"{}\" has invalid header name \"{lower}\"",
+                "upstream \"{}\" has the invalid header name {name:?}",
                 upstream.name
             ))
         })?;
-        let is_auth = CALLER_AUTH_HEADER_NAMES.contains(&lower.as_str());
-        let val = if is_auth {
-            secrets.push(v.clone());
-            make_sensitive_header_value(v, &format!("upstream header \"{lower}\""))?
-        } else {
-            HeaderValue::from_str(v).map_err(|_| {
-                ProxyError::InvalidRequest(format!(
-                    "upstream \"{}\" header \"{lower}\" has invalid value",
-                    upstream.name
-                ))
-            })?
-        };
-        out.insert(name, val);
-    }
-
-    // Inject gateway-held API key according to upstream provider conventions.
-    if let Some(ref api_key) = upstream.api_key {
-        if !api_key.trim().is_empty() {
-            secrets.push(api_key.clone());
-            match upstream.provider {
-                ProviderKind::Anthropic => {
-                    let val = make_sensitive_header_value(api_key, "upstream Anthropic API key")?;
-                    out.insert(HeaderName::from_static("x-api-key"), val);
-                    if !out.contains_key("anthropic-version") {
-                        out.insert(
-                            HeaderName::from_static("anthropic-version"),
-                            HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION),
-                        );
-                    }
-                }
-                ProviderKind::Gemini => {
-                    let val = make_sensitive_header_value(api_key, "upstream Gemini API key")?;
-                    out.insert(HeaderName::from_static("x-goog-api-key"), val);
-                }
-                ProviderKind::Bedrock
-                | ProviderKind::VertexAi
-                | ProviderKind::CloudflareAiGateway => {
-                    let val = make_sensitive_header_value(
-                        &format!("Bearer {api_key}"),
-                        "upstream cloud API key",
-                    )?;
-                    out.insert(http::header::AUTHORIZATION, val);
-                }
-                _ => {
-                    let val = make_sensitive_header_value(
-                        &format!("Bearer {api_key}"),
-                        "upstream API key",
-                    )?;
-                    out.insert(http::header::AUTHORIZATION, val);
-                }
-            }
+        if ![HOST, CONTENT_LENGTH, TRANSFER_ENCODING, ACCEPT_ENCODING].contains(&name) {
+            out.insert(name, secret_header_value(value)?);
         }
     }
 
-    if !out.contains_key(CONTENT_TYPE) {
-        out.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(key) = upstream.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
+        let (name, value) = match upstream.provider {
+            ProviderKind::Anthropic => (HeaderName::from_static("x-api-key"), key.to_string()),
+            ProviderKind::Gemini => (HeaderName::from_static("x-goog-api-key"), key.to_string()),
+            _ => (AUTHORIZATION, format!("Bearer {key}")),
+        };
+        out.insert(name, secret_header_value(&value)?);
     }
 
-    Ok((out, secrets))
+    if upstream.provider == ProviderKind::Anthropic {
+        out.entry("anthropic-version")
+            .or_insert(HeaderValue::from_static(DEFAULT_ANTHROPIC_VERSION));
+    }
+    out.entry(CONTENT_TYPE)
+        .or_insert(HeaderValue::from_static("application/json"));
+    Ok(out)
 }
 
 fn filter_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     for &name in RESPONSE_HEADER_ALLOWLIST {
-        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
-            for val in upstream_headers.get_all(&header_name) {
-                out.append(header_name.clone(), val.clone());
-            }
+        for value in upstream_headers.get_all(name) {
+            out.append(HeaderName::from_static(name), value.clone());
         }
     }
     out
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
 }
 
 fn assert_upstream_track_a(
@@ -754,63 +453,106 @@ fn check_retired_identifier(id: &str, context: &str) -> Result<(), ProxyError> {
     Ok(())
 }
 
-/// Core Track A direct HTTP proxy engine with defense-in-depth guards, SSRF checks,
-/// DNS rebinding protection, pre-stream failover/cooldowns, zero-delay SSE error inspection,
-/// cloud auth hooks, concurrency limits, and opt-in cross-dialect translation.
+/// Logs a failed exchange with an upstream, and names it for the client without any address.
+pub(crate) fn transport_error(upstream: &str, error: reqwest::Error) -> ProxyError {
+    let error = error.without_url();
+    let mut reason = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        reason.push_str(": ");
+        reason.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    warn!(upstream, reason, "upstream transport failure");
+    if error.is_connect() {
+        ProxyError::UpstreamUnreachable
+    } else if error.is_timeout() {
+        ProxyError::UpstreamTimeout
+    } else {
+        ProxyError::UpstreamTransport("the connection to the upstream failed".to_string())
+    }
+}
+
+/// Reads a body into `out` until it has `max_bytes`. Returns whether that was the whole body.
+async fn read_capped(
+    response: &mut reqwest::Response,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<bool, reqwest::Error> {
+    while let Some(part) = response.chunk().await? {
+        let room = max_bytes - out.len();
+        if part.len() > room {
+            out.extend_from_slice(&part[..room]);
+            return Ok(false);
+        }
+        out.extend_from_slice(&part);
+    }
+    Ok(true)
+}
+
+/// A request in the form that the upstreams expect. All candidates have the same provider, so there is
+/// one form for all of them.
+struct Outbound {
+    path: String,
+    query: Option<String>,
+    body: Bytes,
+    translation: Option<Translation>,
+}
+
+#[derive(Clone, Copy)]
+struct Translation {
+    caller: ApiDialect,
+    upstream: ApiDialect,
+}
+
+/// Forwards requests to the configured upstreams.
 #[derive(Clone)]
 pub struct DirectHttpProxy {
-    client: reqwest::Client,
+    /// Connects only to public addresses, and only with TLS.
+    remote_client: reqwest::Client,
+    /// Can also connect to this host and to private networks.
+    local_client: reqwest::Client,
     config: Arc<GatewayConfig>,
     cooldowns: CooldownTracker,
     sse_metrics: Arc<SseStreamMetrics>,
     registry: Option<Arc<MetricsRegistry>>,
     cloud_auth: Arc<BTreeMap<String, CloudAuthHook>>,
-    concurrency: Arc<Semaphore>,
+    admission: Arc<Admission>,
 }
 
 impl DirectHttpProxy {
+    /// Fails when an upstream in the configuration is not valid.
     pub fn new(
         config: Arc<GatewayConfig>,
         registry: Option<Arc<MetricsRegistry>>,
     ) -> Result<Self, ProxyError> {
-        Self::with_timeouts_and_concurrency(
-            config,
-            registry,
-            DEFAULT_CONNECT_TIMEOUT,
-            DEFAULT_READ_TIMEOUT,
-            DEFAULT_MAX_CONCURRENCY,
-        )
-    }
-
-    pub fn with_timeouts_and_concurrency(
-        config: Arc<GatewayConfig>,
-        registry: Option<Arc<MetricsRegistry>>,
-        connect_timeout: Duration,
-        read_timeout: Duration,
-        max_concurrency: usize,
-    ) -> Result<Self, ProxyError> {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .dns_resolver(Arc::new(SsrfDnsResolver))
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(connect_timeout)
-            .read_timeout(read_timeout)
-            .build()
-            .map_err(|e| {
-                ProxyError::UpstreamTransport(format!(
-                    "failed to build HTTP client: {}",
-                    e.without_url()
+        config.validate_upstreams()?;
+        let client = |allow_local: bool| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .https_only(!allow_local)
+                .dns_resolver(Arc::new(SsrfDnsResolver::new(allow_local)))
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(
+                    config.limits.upstream_connect_timeout_secs.into(),
                 ))
-            })?;
-
+                .read_timeout(Duration::from_secs(
+                    config.limits.upstream_read_timeout_secs.into(),
+                ))
+                .build()
+                .map_err(|e| {
+                    ProxyError::UpstreamTransport(format!("failed to build HTTP client: {e}"))
+                })
+        };
         Ok(Self {
-            client,
+            remote_client: client(false)?,
+            local_client: client(true)?,
+            admission: Arc::new(Admission::new(&config.limits)),
             config,
             cooldowns: CooldownTracker::default(),
-            sse_metrics: Arc::new(SseStreamMetrics::new()),
+            sse_metrics: Arc::default(),
             registry,
-            cloud_auth: Arc::new(BTreeMap::new()),
-            concurrency: Arc::new(Semaphore::new(max_concurrency.max(1))),
+            cloud_auth: Arc::default(),
         })
     }
 
@@ -832,504 +574,390 @@ impl DirectHttpProxy {
         &self.sse_metrics
     }
 
-    /// Selects enabled upstreams matching the request.
-    /// Fails over strictly within a single provider (`upstream.provider`) unless an
-    /// explicit `x-gateway-upstream` header or opt-in translation fallback is requested.
-    fn select_upstreams<'a>(
-        &'a self,
-        req: &ProxyRequest,
-    ) -> Result<Vec<&'a UpstreamConfig>, ProxyError> {
-        if let Some(requested_name) = req
-            .headers
-            .get(HEADER_GATEWAY_UPSTREAM)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            check_retired_identifier(requested_name, "providers")?;
-            let upstream = self
-                .config
-                .upstreams
-                .iter()
-                .find(|u| u.name == requested_name && u.enabled)
-                .ok_or_else(|| ProxyError::NoMatchingUpstream {
-                    route: format!("{} (upstream={requested_name})", req.path),
-                })?;
-            return Ok(vec![upstream]);
-        }
-
-        // Collect Track A upstreams strictly from the FIRST matching preferred provider
-        // so failover never silently crosses vendor boundaries without consent.
-        let mut matches = Vec::new();
-        for &provider in &req.preferred_providers {
-            let provider_matches: Vec<&UpstreamConfig> = self
-                .config
-                .upstreams
-                .iter()
-                .filter(|u| u.enabled && u.track == Track::DirectHttp && u.provider == provider)
-                .collect();
-            if !provider_matches.is_empty() {
-                matches = provider_matches;
-                break;
-            }
-        }
-
-        // If opt-in translation is requested and no native provider matched, allow enabled
-        // Track A ApiKey/Local upstreams from the first matching provider as a target.
-        if matches.is_empty() && req.translate_opt_in {
-            if let Some(first_provider) = self
-                .config
-                .upstreams
-                .iter()
-                .find(|u| {
-                    u.enabled
-                        && u.track == Track::DirectHttp
-                        && matches!(
-                            u.credential_kind,
-                            CredentialKind::ApiKey | CredentialKind::Local
-                        )
-                })
-                .map(|u| u.provider)
-            {
-                matches = self
-                    .config
-                    .upstreams
-                    .iter()
-                    .filter(|u| {
-                        u.enabled
-                            && u.track == Track::DirectHttp
-                            && u.provider == first_provider
-                            && matches!(
-                                u.credential_kind,
-                                CredentialKind::ApiKey | CredentialKind::Local
-                            )
-                    })
-                    .collect();
-            }
-        }
-
-        if matches.is_empty() {
-            for &provider in &req.preferred_providers {
-                if let Some(u) =
-                    self.config.upstreams.iter().find(|u| {
-                        u.enabled && u.provider == provider && u.track != Track::DirectHttp
-                    })
-                {
-                    return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
-                        provider: u.provider.as_str().to_string(),
-                        message: format!(
-                            "upstream \"{}\" uses oauth_official_sdk_cli and cannot serve direct HTTP routes",
-                            u.name
-                        ),
-                    }));
-                }
-            }
-            return Err(ProxyError::NoMatchingUpstream {
-                route: req.path.clone(),
-            });
-        }
-
-        Ok(matches)
+    fn is_local(&self, upstream: &UpstreamConfig) -> bool {
+        self.config.allow_local_upstreams_for_tests || upstream.is_local()
     }
 
-    pub async fn forward(&self, req: ProxyRequest) -> Result<ProxyResponse, ProxyError> {
-        let _permit = self
-            .concurrency
-            .clone()
-            .acquire_owned()
+    /// Waits for a free slot. Do this before you read the body, so that a waiting request stays small.
+    pub async fn admit(&self, caller: Caller<'_>) -> Result<ProxyPermit, ProxyError> {
+        self.admission
+            .admit(caller)
             .await
-            .map_err(|_| ProxyError::UpstreamTransport("proxy concurrency closed".into()))?;
+            .ok_or(ProxyError::Overloaded {
+                retry_after_secs: self.config.retry_after_secs,
+            })
+    }
 
-        // Validate path strictly for Gemini routes and check decoded path for retired providers.
-        if let Some(gemini_tail) = req.path.strip_prefix("/v1beta/models/") {
-            validate_gemini_model_path(gemini_tail)?;
+    /// Forwards a request that belongs to no app.
+    pub async fn forward(&self, req: ProxyRequest) -> Result<ProxyResponse, ProxyError> {
+        let permit = self.admit(Caller::default()).await?;
+        self.forward_admitted(permit, req).await
+    }
+
+    /// Forwards a request. The response keeps the permit until its body ends.
+    pub async fn forward_admitted(
+        &self,
+        permit: ProxyPermit,
+        req: ProxyRequest,
+    ) -> Result<ProxyResponse, ProxyError> {
+        let limits = &self.config.limits;
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(limits.upstream_total_timeout_secs.into());
+
+        let model = check_request(&permit, &req)?;
+        let model = model.as_deref();
+        let candidates = self.select_upstreams(&req)?;
+        for candidate in &candidates {
+            assert_upstream_track_a(candidate, model)?;
         }
-        check_retired_identifier(&req.path, "models/paths")?;
+        let outbound = prepare_outbound(&req, &candidates, model, limits.max_body_bytes)?;
 
-        // Streaming JSON scan: rejects invalid JSON (BOM, nesting, duplicate `model` keys)
-        // and extracts `model` + `models[]` without allocating a full Value tree.
-        let body_info = inspect_request_body_json(&req.body)?;
-
-        let effective_model = req.model_hint.as_deref().or(body_info.model.as_deref());
-
-        if let Some(model) = req.model_hint.as_deref() {
-            check_retired_identifier(model, "models")?;
-        }
-        if let Some(model) = body_info.model.as_deref() {
-            check_retired_identifier(model, "models")?;
-        }
-        for model in &body_info.models {
-            check_retired_identifier(model, "models")?;
-        }
-
-        // Hard-block caller-supplied OAuth / aisg_ tokens on direct HTTP routes.
-        check_caller_auth_headers(&req.headers, "direct_http")?;
-
-        // Validate query string upfront (allowlist + decoded OAuth/API-key/retired checks).
-        if let Some(ref q) = req.query {
-            let _ = sanitize_query_string(&req.path, q)?;
-        }
-
-        let all_candidates = self.select_upstreams(&req)?;
-
-        // Defense in depth: re-check guard on every candidate upstream BEFORE cooldown selection.
-        for candidate in &all_candidates {
-            assert_upstream_track_a(candidate, effective_model)?;
-        }
-
-        let now = Instant::now();
-        let healthy =
-            self.cooldowns
-                .select_candidates_for_model(&all_candidates, effective_model, now);
-        if healthy.is_empty() {
-            let provider = all_candidates
-                .first()
-                .map(|u| u.provider.as_str())
-                .unwrap_or("unknown")
-                .to_string();
-            return Err(ProxyError::NoHealthyUpstream { provider });
-        }
-
-        let mut last_status: Option<u16> = None;
-        let mut last_error_body: Option<(StatusCode, HeaderMap, Bytes, String)> = None;
-        let mut attempts = 0usize;
-
-        for (idx, upstream) in healthy.iter().enumerate() {
-            attempts += 1;
-            let has_more = idx + 1 < healthy.len();
-
-            // Determine whether cross-dialect translation is needed for this upstream.
-            let target_dialect = provider_target_dialect(upstream.provider, req.source_dialect);
-            let needs_translation = match (req.source_dialect, target_dialect) {
-                (Some(src), Some(dst)) => src != dst,
-                _ => false,
-            };
-
-            let (outbound_path, outbound_body, translated) = if needs_translation {
-                let src = req.source_dialect.expect("source dialect present");
-                let dst = target_dialect.expect("target dialect present");
-                check_translation_allowed(upstream, req.translate_opt_in)?;
-                let parsed: Value = serde_json::from_slice(&req.body).map_err(|e| {
-                    ProxyError::TranslationFailed(format!("invalid JSON request body: {e}"))
-                })?;
-                let converted = translate_request(src, dst, &parsed, effective_model)?;
-                let encoded = serde_json::to_vec(&converted).map_err(|e| {
-                    ProxyError::TranslationFailed(format!(
-                        "failed to encode translated request: {e}"
-                    ))
-                })?;
-                let path = target_path_for_dialect(dst, &req.path, effective_model)?;
-                (path, Bytes::from(encoded), true)
-            } else {
-                (req.path.clone(), req.body.clone(), false)
-            };
-
-            let url = build_upstream_url(upstream, &outbound_path, req.query.as_deref())?;
-            let (mut headers, mut secrets) = build_upstream_headers(&req.headers, upstream)?;
-
-            // Apply AI-scoped cloud auth hook only when both provider AND credential_kind match.
-            if let Some(hook) = self.cloud_auth.get(&upstream.name) {
-                if upstream.credential_kind != CredentialKind::AiCloudSso {
-                    return Err(ProxyError::CloudAuth(format!(
-                        "CloudAuthHook for upstream \"{}\" requires credential_kind = \"ai_cloud_sso\"",
-                        upstream.name
-                    )));
-                }
-                match hook {
-                    CloudAuthHook::Bedrock(creds) => {
-                        if upstream.provider != ProviderKind::Bedrock {
-                            return Err(ProxyError::CloudAuth(format!(
-                                "Bedrock CloudAuthHook does not match provider \"{}\"",
-                                upstream.provider.as_str()
-                            )));
-                        }
-                        for s in creds.secrets() {
-                            secrets.push(s.to_string());
-                        }
-                        let mut extra = BTreeMap::new();
-                        if let Some(ct) = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()) {
-                            extra.insert("content-type".to_string(), ct.to_string());
-                        }
-                        let signed = sign_bedrock_request(
-                            creds,
-                            req.method.as_str(),
-                            &url,
-                            &extra,
-                            &outbound_body,
-                            SystemTime::now(),
-                        )?;
-                        for (k, v) in signed {
-                            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
-                                ProxyError::CloudAuth(format!(
-                                    "invalid Bedrock header name \"{k}\""
-                                ))
-                            })?;
-                            let is_auth = k.eq_ignore_ascii_case("authorization")
-                                || k.eq_ignore_ascii_case("x-amz-security-token");
-                            let val = if is_auth {
-                                make_sensitive_header_value(&v, &format!("Bedrock header \"{k}\""))?
-                            } else {
-                                HeaderValue::from_str(&v).map_err(|_| {
-                                    ProxyError::CloudAuth(format!(
-                                        "invalid Bedrock header value for \"{k}\""
-                                    ))
-                                })?
-                            };
-                            headers.insert(name, val);
-                        }
-                    }
-                    CloudAuthHook::VertexAi(provider) => {
-                        if upstream.provider != ProviderKind::VertexAi {
-                            return Err(ProxyError::CloudAuth(format!(
-                                "VertexAi CloudAuthHook does not match provider \"{}\"",
-                                upstream.provider.as_str()
-                            )));
-                        }
-                        let token = provider.access_token().await?;
-                        secrets.push(token.clone());
-                        let val = make_sensitive_header_value(
-                            &format!("Bearer {token}"),
-                            "Vertex AI access token",
-                        )?;
-                        headers.insert(http::header::AUTHORIZATION, val);
-                    }
-                    CloudAuthHook::CloudflareAiGateway(cf_auth) => {
-                        if upstream.provider != ProviderKind::CloudflareAiGateway {
-                            return Err(ProxyError::CloudAuth(format!(
-                                "CloudflareAiGateway CloudAuthHook does not match provider \"{}\"",
-                                upstream.provider.as_str()
-                            )));
-                        }
-                        let (cf_headers, cf_secrets) = cf_auth.build_headers()?;
-                        secrets.extend(cf_secrets);
-                        for (k, v) in cf_headers {
-                            let name = HeaderName::from_bytes(k.as_bytes()).map_err(|_| {
-                                ProxyError::CloudAuth(format!(
-                                    "invalid Cloudflare header name \"{k}\""
-                                ))
-                            })?;
-                            let val = make_sensitive_header_value(
-                                &v,
-                                &format!("Cloudflare header \"{k}\""),
-                            )?;
-                            headers.insert(name, val);
-                        }
-                    }
-                }
-            }
-
-            let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-
-            let resp = match self
-                .client
-                .request(req.method.clone(), url)
-                .headers(headers)
-                .body(outbound_body)
-                .send()
+        let app = permit.app().to_string();
+        let cooldowns = self.cooldowns.for_app(&app);
+        let healthy = cooldowns.select(&candidates, model, Instant::now());
+        let mut last_status = None;
+        for (index, upstream) in healthy.iter().enumerate() {
+            let attempts = index + 1;
+            let has_more = attempts < healthy.len();
+            let sent = timeout_at(deadline, self.send(upstream, &req, &outbound))
                 .await
-            {
-                Ok(r) => r,
-                Err(err) => {
-                    let msg = redact_secrets(&err.without_url().to_string(), &secret_refs);
-                    warn!(upstream = %upstream.name, error = %msg, "upstream transport failure");
-                    self.cooldowns.record_failure_for_model(
-                        &upstream.name,
-                        effective_model,
-                        502,
-                        None,
-                        Instant::now(),
-                    );
+                .unwrap_or(Err(ProxyError::UpstreamTimeout));
+            let (response, secrets) = match sent {
+                Ok(sent) => sent,
+                Err(error @ ProxyError::UpstreamUnreachable) => {
+                    cooldowns.record_connect_failure(&upstream.name, Instant::now());
                     if has_more {
                         continue;
                     }
                     return Err(ProxyError::AllUpstreamsFailed {
                         attempts,
                         last_status,
-                        message: msg,
+                        message: error.to_string(),
                     });
+                }
+                // The upstream can have the request already. Another attempt could pay a second time for
+                // the same answer, so the caller must decide.
+                Err(error) => {
+                    if matches!(
+                        error,
+                        ProxyError::UpstreamTimeout | ProxyError::UpstreamTransport(_)
+                    ) {
+                        let status = error.status_code().as_u16();
+                        cooldowns.record_status(
+                            &upstream.name,
+                            model,
+                            status,
+                            None,
+                            Instant::now(),
+                        );
+                    }
+                    return Err(error);
                 }
             };
 
-            let status = resp.status();
-            let status_u16 = status.as_u16();
-            let resp_headers = filter_response_headers(resp.headers());
-
-            if should_failover_status(status_u16) {
-                let retry_after = resp
+            let status = response.status();
+            if should_failover_status(status.as_u16()) {
+                let retry_after = response
                     .headers()
                     .get(RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok());
-                let cooldown = self.cooldowns.record_failure_for_model(
+                    .and_then(|value| value.to_str().ok());
+                let cooldown = cooldowns.record_status(
                     &upstream.name,
-                    effective_model,
-                    status_u16,
+                    model,
+                    status.as_u16(),
                     retry_after,
                     Instant::now(),
                 );
                 debug!(
                     upstream = %upstream.name,
-                    status = status_u16,
+                    status = status.as_u16(),
                     cooldown_secs = cooldown.as_secs(),
                     has_more,
-                    "upstream returned failover status; applying cooldown"
+                    "upstream returned failover status"
                 );
-                last_status = Some(status_u16);
                 if has_more {
+                    last_status = Some(status.as_u16());
                     continue;
                 }
-                let redacted =
-                    read_and_redact_error_body(resp, MAX_ERROR_BODY_BYTES, &secret_refs).await;
-                last_error_body = Some((status, resp_headers, redacted, upstream.name.clone()));
-                break;
+            } else if status.is_success() {
+                cooldowns.record_success(&upstream.name, model);
             }
 
-            if !status.is_success() {
-                let redacted =
-                    read_and_redact_error_body(resp, MAX_ERROR_BODY_BYTES, &secret_refs).await;
-                return Ok(ProxyResponse {
-                    status,
-                    headers: resp_headers,
-                    body: ProxyResponseBody::Buffered(redacted),
-                    upstream_name: upstream.name.clone(),
-                    translated,
-                });
-            }
-
-            self.cooldowns
-                .record_success_for_model(&upstream.name, effective_model);
-
-            let is_sse = resp
-                .headers()
-                .get(CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
-
-            if is_sse {
-                let provider_label = upstream.provider.as_str().to_string();
-                let upstream_label = upstream.name.clone();
-                let mapped_stream = SseInspectingStream::new(
-                    resp.bytes_stream(),
-                    Arc::clone(&self.sse_metrics),
-                    self.registry.clone(),
-                    provider_label,
-                    upstream_label.clone(),
-                );
-                let byte_stream: ByteStream =
-                    Box::pin(futures_util::StreamExt::map(mapped_stream, |res| {
-                        res.map_err(|e| {
-                            ProxyError::UpstreamTransport(redact_secrets(
-                                &e.without_url().to_string(),
-                                &[],
-                            ))
-                        })
-                    }));
-                return Ok(ProxyResponse {
-                    status,
-                    headers: resp_headers,
-                    body: ProxyResponseBody::Streaming(byte_stream),
-                    upstream_name: upstream_label,
-                    translated,
-                });
-            }
-
-            if translated {
-                let body_bytes = resp.bytes().await.map_err(|e| {
-                    ProxyError::UpstreamTransport(redact_secrets(
-                        &e.without_url().to_string(),
-                        &secret_refs,
-                    ))
-                })?;
-                let src = req.source_dialect.expect("source dialect present");
-                let dst = target_dialect.expect("target dialect present");
-                let parsed: Value = serde_json::from_slice(&body_bytes).map_err(|e| {
-                    ProxyError::TranslationFailed(format!("invalid JSON upstream response: {e}"))
-                })?;
-                let converted = translate_response(dst, src, &parsed, effective_model)?;
-                let encoded = serde_json::to_vec(&converted).map_err(|e| {
-                    ProxyError::TranslationFailed(format!(
-                        "failed to encode translated response: {e}"
-                    ))
-                })?;
-                return Ok(ProxyResponse {
-                    status,
-                    headers: resp_headers,
-                    body: ProxyResponseBody::Buffered(Bytes::from(encoded)),
-                    upstream_name: upstream.name.clone(),
-                    translated: true,
-                });
-            }
-
-            // Stream non-translated success responses directly to avoid unbounded buffering.
-            let byte_stream: ByteStream =
-                Box::pin(futures_util::StreamExt::map(resp.bytes_stream(), |res| {
-                    res.map_err(|e| {
-                        ProxyError::UpstreamTransport(redact_secrets(
-                            &e.without_url().to_string(),
-                            &[],
-                        ))
-                    })
-                }));
             return Ok(ProxyResponse {
                 status,
-                headers: resp_headers,
-                body: ProxyResponseBody::Streaming(byte_stream),
+                headers: filter_response_headers(response.headers()),
                 upstream_name: upstream.name.clone(),
-                translated: false,
+                body: self
+                    .answer(
+                        upstream, response, secrets, &outbound, model, permit, deadline,
+                    )
+                    .await?,
             });
         }
+        Err(ProxyError::NoMatchingUpstream { route: req.path })
+    }
 
-        if let Some((status, headers, body, upstream_name)) = last_error_body {
-            return Ok(ProxyResponse {
-                status,
-                headers,
-                body: ProxyResponseBody::Buffered(body),
-                upstream_name,
-                translated: false,
-            });
+    /// Selects the enabled upstreams of one provider, so that a request never goes to another vendor
+    /// without the consent of the caller.
+    fn select_upstreams(&self, req: &ProxyRequest) -> Result<Vec<&UpstreamConfig>, ProxyError> {
+        let no_match = || ProxyError::NoMatchingUpstream {
+            route: req.path.clone(),
+        };
+        let enabled = || self.config.upstreams.iter().filter(|u| u.enabled);
+
+        if let Some(name) = req.headers.get(HEADER_GATEWAY_UPSTREAM) {
+            if !self.config.allow_upstream_pinning {
+                return Err(ProxyError::UpstreamPinningDisabled);
+            }
+            let name = name.to_str().map_err(|_| no_match())?.trim();
+            check_retired_identifier(name, "providers")?;
+            let upstream = enabled().find(|u| u.name == name).ok_or_else(no_match)?;
+            return Ok(vec![upstream]);
         }
 
-        Err(ProxyError::AllUpstreamsFailed {
-            attempts,
-            last_status,
-            message: "no upstream succeeded".to_string(),
-        })
+        let direct = || enabled().filter(|u| u.track == Track::DirectHttp);
+        let is_target = |upstream: &&UpstreamConfig| {
+            matches!(
+                upstream.credential_kind,
+                CredentialKind::ApiKey | CredentialKind::Local
+            ) && req
+                .source_dialect
+                .is_some_and(|source| target_dialect(upstream.provider, source).is_some())
+        };
+        let native = req
+            .preferred_providers
+            .iter()
+            .copied()
+            .find(|provider| direct().any(|u| u.provider == *provider));
+        if let Some(provider) = native {
+            return Ok(direct().filter(|u| u.provider == provider).collect());
+        }
+        if req.translate_opt_in {
+            if let Some(first) = direct().find(is_target) {
+                return Ok(direct()
+                    .filter(|u| u.provider == first.provider)
+                    .filter(is_target)
+                    .collect());
+            }
+        }
+
+        match enabled().find(|u| req.preferred_providers.contains(&u.provider)) {
+            Some(oauth) => Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
+                provider: oauth.provider.as_str().to_string(),
+                message: format!(
+                    "upstream \"{}\" uses oauth_official_sdk_cli and cannot serve direct HTTP routes",
+                    oauth.name
+                ),
+            })),
+            None => Err(no_match()),
+        }
+    }
+
+    /// Sends the request to one upstream, and waits for the head of the response.
+    async fn send(
+        &self,
+        upstream: &UpstreamConfig,
+        req: &ProxyRequest,
+        outbound: &Outbound,
+    ) -> Result<(reqwest::Response, Secrets), ProxyError> {
+        if outbound.translation.is_some() {
+            check_translation_allowed(upstream, req.translate_opt_in)?;
+        }
+        let is_local = self.is_local(upstream);
+        let url = upstream_url(
+            upstream,
+            &outbound.path,
+            outbound.query.as_deref(),
+            is_local,
+        )?;
+        let mut headers = build_upstream_headers(&req.headers, upstream)?;
+        let sign_in = match self.cloud_auth.get(&upstream.name) {
+            Some(hook) => {
+                hook.authorize(upstream, &req.method, &url, &mut headers, &outbound.body)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let client = if is_local {
+            &self.local_client
+        } else {
+            &self.remote_client
+        };
+        let response = client
+            .request(req.method.clone(), url)
+            .headers(headers)
+            .body(outbound.body.clone())
+            .send()
+            .await
+            .map_err(|error| transport_error(&upstream.name, error))?;
+        Ok((response, Secrets::new(upstream, &sign_in)))
+    }
+
+    /// Turns the body of an upstream response into the body for the caller.
+    #[allow(clippy::too_many_arguments)]
+    async fn answer(
+        &self,
+        upstream: &UpstreamConfig,
+        mut response: reqwest::Response,
+        secrets: Secrets,
+        outbound: &Outbound,
+        model: Option<&str>,
+        permit: ProxyPermit,
+        deadline: tokio::time::Instant,
+    ) -> Result<ProxyResponseBody, ProxyError> {
+        if !response.status().is_success() {
+            let mut body = Vec::new();
+            let read = read_capped(&mut response, &mut body, MAX_ERROR_BODY_BYTES);
+            let is_complete = matches!(timeout_at(deadline, read).await, Ok(Ok(true)));
+            return Ok(ProxyResponseBody::Buffered(secrets.redact_error_body(
+                body,
+                is_complete,
+                MAX_ERROR_BODY_BYTES,
+            )));
+        }
+
+        let is_event_stream = is_event_stream(response.headers());
+        let Some(translation) = outbound.translation else {
+            let filter = if is_event_stream {
+                let report = StreamReport {
+                    metrics: Arc::clone(&self.sse_metrics),
+                    registry: self.registry.clone(),
+                    provider: upstream.provider.as_str(),
+                };
+                Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
+            } else {
+                Filter::Plain(Box::new(secrets.filter()))
+            };
+            return Ok(ProxyResponseBody::Streaming(relay(
+                upstream.name.clone(),
+                response,
+                filter,
+                permit,
+                deadline,
+            )));
+        };
+
+        let unusable = |reason: String| Err(ProxyError::UpstreamResponse(reason));
+        if is_event_stream {
+            return unusable("an event stream cannot be translated".to_string());
+        }
+        let max_bytes = self.config.limits.max_body_bytes;
+        let mut body = Vec::new();
+        let is_complete = timeout_at(deadline, read_capped(&mut response, &mut body, max_bytes))
+            .await
+            .map_err(|_| ProxyError::UpstreamTimeout)?
+            .map_err(|error| transport_error(&upstream.name, error))?;
+        if !is_complete {
+            return unusable(format!("the body has more than {max_bytes} bytes"));
+        }
+        if json_size_bound(&body) > MAX_TRANSLATED_JSON_VALUES {
+            return unusable("the body has too many values".to_string());
+        }
+        let Ok(json) = serde_json::from_slice(&body) else {
+            return unusable("the body is not valid JSON".to_string());
+        };
+        drop(body);
+        let translated = translate_response(translation.upstream, translation.caller, &json, model)
+            .map_err(|error| match error {
+                ProxyError::UpstreamResponse(reason) => {
+                    ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
+                }
+                other => other,
+            })?;
+        let clean = secrets.filter().clean(translated.to_string().as_bytes());
+        Ok(ProxyResponseBody::Streaming(send_all(
+            clean.into(),
+            permit,
+            deadline,
+        )))
     }
 }
 
-/// Reads an error response body up to `max_bytes + ERROR_BODY_LOOKAHEAD_BYTES`,
-/// redacts secrets across the full buffer (so a secret straddling the `max_bytes`
-/// boundary is still caught), and truncates back to `max_bytes` on a UTF-8 boundary.
-async fn read_and_redact_error_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-    extra_secrets: &[&str],
-) -> Bytes {
-    let limit = max_bytes.saturating_add(ERROR_BODY_LOOKAHEAD_BYTES);
-    let mut out = Vec::new();
-    let mut truncated = false;
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = limit.saturating_sub(out.len());
-        if remaining == 0 {
-            truncated = true;
-            break;
-        }
-        let take = remaining.min(chunk.len());
-        out.extend_from_slice(&chunk[..take]);
-        if take < chunk.len() {
-            truncated = true;
-            break;
-        }
+/// Applies the policy to a request. Returns the model that it is for.
+fn check_request(permit: &ProxyPermit, req: &ProxyRequest) -> Result<Option<String>, ProxyError> {
+    check_retired_identifier(&req.path, "models/paths")?;
+    let path_model = match req.path.strip_prefix(GEMINI_MODELS_PATH) {
+        Some(tail) => Some(validate_gemini_model_path(tail)?.0),
+        None => None,
+    };
+    check_caller_auth_headers(&req.headers, "direct_http")?;
+    if let Some(query) = &req.query {
+        sanitize_query_string(&req.path, query)?;
     }
 
-    let text = String::from_utf8_lossy(&out);
-    let redacted = redact_secrets(&text, extra_secrets);
-    if redacted.len() > max_bytes || truncated {
-        let mut end = max_bytes.min(redacted.len());
-        while end > 0 && !redacted.is_char_boundary(end) {
-            end -= 1;
-        }
-        Bytes::from(redacted[..end].to_string())
-    } else {
-        Bytes::from(redacted)
+    let body = inspect_request_body_json(&req.body)?;
+    let models: Vec<&str> = path_model
+        .into_iter()
+        .chain(body.model.as_deref())
+        .chain(body.models.iter().map(String::as_str))
+        .collect();
+    for model in &models {
+        check_retired_identifier(model, "models")?;
     }
+    permit.check_models(models.iter().copied())?;
+    Ok(path_model.or(body.model.as_deref()).map(str::to_string))
+}
+
+/// Translates the request when the candidates use another dialect than the caller.
+fn prepare_outbound(
+    req: &ProxyRequest,
+    candidates: &[&UpstreamConfig],
+    model: Option<&str>,
+    max_body_bytes: usize,
+) -> Result<Outbound, ProxyError> {
+    let translation = req
+        .source_dialect
+        .zip(candidates.first())
+        .and_then(|(caller, first)| {
+            let upstream = target_dialect(first.provider, caller)?;
+            (upstream != caller).then_some(Translation { caller, upstream })
+        });
+    let Some(translation) = translation else {
+        return Ok(Outbound {
+            path: req.path.clone(),
+            query: req.query.clone(),
+            body: req.body.clone(),
+            translation: None,
+        });
+    };
+
+    for candidate in candidates {
+        check_translation_allowed(candidate, req.translate_opt_in)?;
+    }
+    let failed = |reason: String| ProxyError::TranslationFailed(reason);
+    if let Some(tail) = req.path.strip_prefix(GEMINI_MODELS_PATH) {
+        // The other actions stream, or count tokens for free. They must not become a paid request.
+        let (_, action) = validate_gemini_model_path(tail)?;
+        if action != GEMINI_GENERATE {
+            return Err(failed(format!("the action \"{action}\" is not supported")));
+        }
+    }
+    if let Some(query) = &req.query {
+        if !matches!(
+            sanitize_query_string(&req.path, query)?.as_deref(),
+            None | Some("alt=json")
+        ) {
+            return Err(failed("query parameters are not supported".to_string()));
+        }
+    }
+    if json_size_bound(&req.body) > MAX_TRANSLATED_JSON_VALUES {
+        return Err(failed(format!(
+            "the body has more than {MAX_TRANSLATED_JSON_VALUES} keys and values"
+        )));
+    }
+    let json = serde_json::from_slice(&req.body)
+        .map_err(|e| failed(format!("invalid JSON request body: {e}")))?;
+    let body =
+        translate_request(translation.caller, translation.upstream, &json, model)?.to_string();
+    if body.len() > max_body_bytes {
+        return Err(failed(format!(
+            "the translated body has more than {max_body_bytes} bytes"
+        )));
+    }
+    Ok(Outbound {
+        path: target_path(translation.upstream, model)?,
+        query: None,
+        body: body.into(),
+        translation: Some(translation),
+    })
 }

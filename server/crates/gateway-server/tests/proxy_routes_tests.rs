@@ -211,6 +211,7 @@ async fn native_passthrough_strips_caller_auth_injects_gateway_key_and_redacts_e
                 format!("http://{gem_addr}"),
             ),
         ],
+        allow_local_upstreams_for_tests: true,
         ..Default::default()
     };
 
@@ -470,6 +471,7 @@ async fn sse_streaming_passes_through_and_counts_http_200_mid_stream_errors() {
             "sk-proj-sse-key",
             format!("http://{addr}"),
         )],
+        allow_local_upstreams_for_tests: true,
         ..Default::default()
     };
     let state = AppState::new(cfg);
@@ -528,8 +530,8 @@ async fn sse_streaming_passes_through_and_counts_http_200_mid_stream_errors() {
         .await
         .unwrap();
     let metrics_text = read_body_string(metrics_resp).await;
-    assert!(metrics_text
-        .contains("agent_gateway_stream_errors_total{provider=\"openai\",upstream=\"oai-sse\"} 1"));
+    assert!(metrics_text.contains("agent_gateway_stream_errors_total{provider=\"openai\"} 1"));
+    assert!(!metrics_text.contains("oai-sse"));
 
     handle.abort();
 }
@@ -586,6 +588,7 @@ async fn pre_stream_failover_from_429_primary_to_healthy_secondary() {
                 format!("http://{secondary_addr}"),
             ),
         ],
+        allow_local_upstreams_for_tests: true,
         ..Default::default()
     });
 
@@ -695,6 +698,7 @@ async fn opt_in_cross_dialect_translation_route_works_and_rejects_oauth_target()
                 enabled: true,
             },
         ],
+        allow_local_upstreams_for_tests: true,
         ..Default::default()
     };
     let state = AppState::new(cfg);

@@ -66,12 +66,6 @@ struct GuardRejectionKey {
     reason: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct StreamErrorKey {
-    provider: String,
-    upstream: String,
-}
-
 struct HistogramState {
     buckets: Vec<u64>,
     count: u64,
@@ -105,7 +99,7 @@ struct MetricsInner {
     requests_total: BTreeMap<RequestKey, u64>,
     request_duration: BTreeMap<RouteKey, HistogramState>,
     guard_rejections: BTreeMap<GuardRejectionKey, u64>,
-    stream_errors: BTreeMap<StreamErrorKey, u64>,
+    stream_errors: BTreeMap<String, u64>,
 }
 
 pub struct MetricsRegistry {
@@ -168,16 +162,14 @@ impl MetricsRegistry {
         *inner.guard_rejections.entry(key).or_insert(0) += 1;
     }
 
-    pub fn record_stream_error(&self, provider: &str, upstream: &str) {
+    /// Counts errors inside a response stream. `/metrics` has no login, so the label is the provider
+    /// and never the upstream name that the operator chose.
+    pub fn record_stream_errors(&self, provider: &str, count: u64) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let key = StreamErrorKey {
-            provider: provider.to_string(),
-            upstream: upstream.to_string(),
-        };
-        *inner.stream_errors.entry(key).or_insert(0) += 1;
+        *inner.stream_errors.entry(provider.to_string()).or_insert(0) += count;
     }
 
     pub fn render_prometheus(&self, drain: &DrainController) -> String {
@@ -281,12 +273,11 @@ impl MetricsRegistry {
             "# HELP {METRIC_STREAM_ERRORS_TOTAL} Total mid-stream error events observed inside HTTP 200 SSE responses."
         );
         let _ = writeln!(out, "# TYPE {METRIC_STREAM_ERRORS_TOTAL} counter");
-        for (key, count) in &inner.stream_errors {
+        for (provider, count) in &inner.stream_errors {
             let _ = writeln!(
                 out,
-                "{METRIC_STREAM_ERRORS_TOTAL}{{provider=\"{}\",upstream=\"{}\"}} {count}",
-                escape_label(&key.provider),
-                escape_label(&key.upstream),
+                "{METRIC_STREAM_ERRORS_TOTAL}{{provider=\"{}\"}} {count}",
+                escape_label(provider),
             );
         }
 

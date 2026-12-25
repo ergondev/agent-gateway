@@ -5,8 +5,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use gateway_core::{looks_like_oauth_credential, GuardError};
+use gateway_core::{
+    contains_foreign_oauth_credential, contains_oauth_credential, is_oauth_token_value,
+    CredentialKind, GuardError, ProviderKind, UpstreamConfig,
+};
 use hmac::{Hmac, Mac};
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -297,26 +302,29 @@ impl VertexTokenProvider for StaticVertexTokenProvider {
                     "Vertex AI access token must not be empty".to_string(),
                 ));
             }
-            let lower = token.trim().to_ascii_lowercase();
-            // Never allow non-Google OAuth tokens (e.g. Anthropic sk-ant-oat01-, GitHub gho_, aisg_)
-            // on Vertex AI upstreams.
-            if lower.starts_with("sk-ant-oat")
-                || lower.starts_with("sk-ant-ort")
-                || lower.starts_with("aisg_")
-                || lower.starts_with("gho_")
-                || lower.starts_with("ghu_")
-                || lower.starts_with("ghs_")
-                || lower.starts_with("ghr_")
-            {
-                return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
-                    provider: "vertex_ai".to_string(),
-                    message: "non-Google OAuth credential rejected for Vertex AI upstream"
-                        .to_string(),
-                }));
-            }
+            check_vertex_token(&token)?;
             Ok(token)
         })
     }
+}
+
+/// Vertex AI takes Google access tokens. A login of another vendor must never go there.
+fn check_vertex_token(token: &str) -> Result<(), ProxyError> {
+    refuse_if(
+        contains_foreign_oauth_credential(token),
+        ProviderKind::VertexAi,
+        "the access token is an OAuth credential of another vendor",
+    )
+}
+
+fn refuse_if(is_forbidden: bool, provider: ProviderKind, reason: &str) -> Result<(), ProxyError> {
+    if is_forbidden {
+        return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
+            provider: provider.as_str().to_string(),
+            message: reason.to_string(),
+        }));
+    }
+    Ok(())
 }
 
 /// Selects which header carries the upstream provider API key behind Cloudflare AI Gateway.
@@ -362,6 +370,12 @@ impl CloudflareAiGatewayAuth {
             ));
         }
 
+        refuse_if(
+            contains_oauth_credential(&self.gateway_token),
+            ProviderKind::CloudflareAiGateway,
+            "the gateway token is an OAuth or aisg_ credential",
+        )?;
+
         let mut headers = vec![(
             "cf-aig-authorization".to_string(),
             format!("Bearer {}", self.gateway_token),
@@ -370,17 +384,11 @@ impl CloudflareAiGatewayAuth {
 
         if let Some(ref key) = self.provider_api_key {
             if !key.trim().is_empty() {
-                let lower = key.trim().to_ascii_lowercase();
-                if lower.contains("aisg_")
-                    || lower.contains("sk-ant-oat")
-                    || lower.contains("sk-ant-ort")
-                    || looks_like_oauth_credential(Some(key))
-                {
-                    return Err(ProxyError::Guard(GuardError::OAuthOnDirectHttp {
-                        provider: "cloudflare_ai_gateway".to_string(),
-                        message: "OAuth or aisg_ credential is forbidden as a Cloudflare AI Gateway provider key".to_string(),
-                    }));
-                }
+                refuse_if(
+                    contains_oauth_credential(key),
+                    ProviderKind::CloudflareAiGateway,
+                    "the provider key is an OAuth or aisg_ credential",
+                )?;
                 let (name, value) = match self.provider_auth_header {
                     CloudflareProviderAuthHeader::AuthorizationBearer => {
                         ("authorization".to_string(), format!("Bearer {key}"))
@@ -418,6 +426,85 @@ pub enum CloudAuthHook {
     Bedrock(BedrockCredentials),
     VertexAi(Arc<dyn VertexTokenProvider>),
     CloudflareAiGateway(CloudflareAiGatewayAuth),
+}
+
+impl CloudAuthHook {
+    fn provider(&self) -> ProviderKind {
+        match self {
+            Self::Bedrock(_) => ProviderKind::Bedrock,
+            Self::VertexAi(_) => ProviderKind::VertexAi,
+            Self::CloudflareAiGateway(_) => ProviderKind::CloudflareAiGateway,
+        }
+    }
+
+    /// Adds the sign-in headers to an upstream request. Returns the credentials in them.
+    pub(crate) async fn authorize(
+        &self,
+        upstream: &UpstreamConfig,
+        method: &Method,
+        url: &Url,
+        headers: &mut HeaderMap,
+        body: &[u8],
+    ) -> Result<Vec<String>, ProxyError> {
+        if upstream.credential_kind != CredentialKind::AiCloudSso
+            || upstream.provider != self.provider()
+        {
+            return Err(ProxyError::CloudAuth(format!(
+                "the {} hook needs an upstream of this provider with credential_kind \"ai_cloud_sso\", but \"{}\" is not one",
+                self.provider().as_str(),
+                upstream.name
+            )));
+        }
+        let (pairs, secrets) = match self {
+            Self::Bedrock(credentials) => {
+                let secrets: Vec<String> = credentials
+                    .secrets()
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                // AWS secrets are random text, so only a complete token counts here.
+                refuse_if(
+                    secrets.iter().any(|secret| is_oauth_token_value(secret)),
+                    ProviderKind::Bedrock,
+                    "an AWS credential is an OAuth or aisg_ credential",
+                )?;
+                let signed_too = headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(|value| (CONTENT_TYPE.to_string(), value.to_string()))
+                    .into_iter()
+                    .collect();
+                let pairs = sign_bedrock_request(
+                    credentials,
+                    method.as_str(),
+                    url,
+                    &signed_too,
+                    body,
+                    SystemTime::now(),
+                )?;
+                (pairs, secrets)
+            }
+            Self::VertexAi(provider) => {
+                let token = provider.access_token().await?;
+                check_vertex_token(&token)?;
+                let header = ("authorization".to_string(), format!("Bearer {token}"));
+                (vec![header], vec![token])
+            }
+            Self::CloudflareAiGateway(auth) => auth.build_headers()?,
+        };
+        for (name, value) in pairs {
+            let (Ok(header), Ok(mut value)) =
+                (HeaderName::try_from(&name), HeaderValue::try_from(value))
+            else {
+                return Err(ProxyError::CloudAuth(format!(
+                    "the header \"{name}\" is not valid"
+                )));
+            };
+            value.set_sensitive(true);
+            headers.insert(header, value);
+        }
+        Ok(secrets)
+    }
 }
 
 impl fmt::Debug for CloudAuthHook {

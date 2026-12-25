@@ -2,6 +2,7 @@
 
 pub mod auth_routes;
 pub mod proxy_routes;
+pub mod serve;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -123,6 +124,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/meta", get(meta))
         .merge(admin)
         .merge(proxy)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            serve::limit_body_time,
+        ))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             track_inflight_and_metrics,

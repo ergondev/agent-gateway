@@ -1,14 +1,17 @@
-use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::task::{Context, Poll};
+//! Reads a server-sent event stream while it passes. It counts the errors inside an HTTP 200 stream,
+//! reads the token usage, and removes secrets.
 
-use bytes::Bytes;
-use futures_util::Stream;
-use gateway_core::MetricsRegistry;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde_json::Value;
 
-const MAX_EVENT_BUFFER_BYTES: usize = 64 * 1024;
+use crate::redact::{SecretFilter, Secrets};
+
+/// A larger event passes in parts while it arrives.
+const MAX_HELD_EVENT_BYTES: usize = 64 * 1024;
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+/// Event names, and values of the `type` field, that announce a failure.
+const ERROR_NAMES: &[&str] = &["error", "response.failed"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -19,15 +22,9 @@ pub struct TokenUsage {
 
 impl TokenUsage {
     fn merge(&mut self, other: &TokenUsage) {
-        if other.input_tokens.is_some() {
-            self.input_tokens = other.input_tokens;
-        }
-        if other.output_tokens.is_some() {
-            self.output_tokens = other.output_tokens;
-        }
-        if other.total_tokens.is_some() {
-            self.total_tokens = other.total_tokens;
-        }
+        self.input_tokens = other.input_tokens.or(self.input_tokens);
+        self.output_tokens = other.output_tokens.or(self.output_tokens);
+        self.total_tokens = other.total_tokens.or(self.total_tokens);
     }
 }
 
@@ -47,40 +44,36 @@ pub struct SseStreamMetrics {
 }
 
 impl SseStreamMetrics {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn record_error(&self) {
-        self.stream_errors_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_usage(&self, usage: &TokenUsage) {
-        if let Some(input) = usage.input_tokens {
-            self.input_tokens_total.fetch_add(input, Ordering::Relaxed);
-        }
-        if let Some(output) = usage.output_tokens {
-            self.output_tokens_total
-                .fetch_add(output, Ordering::Relaxed);
-        }
-        if let Some(total) = usage.total_tokens {
-            self.total_tokens_total.fetch_add(total, Ordering::Relaxed);
+    pub fn record(&self, errors: u64, usage: &TokenUsage) {
+        for (counter, count) in [
+            (&self.stream_errors_total, Some(errors)),
+            (&self.input_tokens_total, usage.input_tokens),
+            (&self.output_tokens_total, usage.output_tokens),
+            (&self.total_tokens_total, usage.total_tokens),
+        ] {
+            counter.fetch_add(count.unwrap_or(0), Ordering::Relaxed);
         }
     }
 }
 
-/// Incremental SSE event inspector that detects mid-stream errors inside HTTP 200
-/// responses and extracts OpenAI / Anthropic / Gemini token usage without buffering
-/// the forwarded byte stream.
-#[derive(Debug, Default)]
+/// Inspects and cleans an event stream that arrives in parts of any size.
 pub struct SseInspector {
-    line_buf: Vec<u8>,
-    saw_cr: bool,
-    current_event: Option<String>,
-    current_data: String,
-    data_overflowed: bool,
+    secrets: Secrets,
+    filter: SecretFilter,
+    /// The bytes of the current event.
+    held: Vec<u8>,
+    /// Set while the current event is too large to hold.
+    large: Option<LargeEvent>,
+    line_has_text: bool,
+    after_cr: bool,
+    is_started: bool,
     stats: SseInspectionStats,
-    last_reported_usage: TokenUsage,
+}
+
+impl Default for SseInspector {
+    fn default() -> Self {
+        Self::with_secrets(Secrets::default())
+    }
 }
 
 impl SseInspector {
@@ -88,337 +81,523 @@ impl SseInspector {
         Self::default()
     }
 
+    pub(crate) fn with_secrets(secrets: Secrets) -> Self {
+        Self {
+            filter: secrets.filter(),
+            secrets,
+            held: Vec::new(),
+            large: None,
+            line_has_text: false,
+            after_cr: false,
+            is_started: false,
+            stats: SseInspectionStats::default(),
+        }
+    }
+
     pub fn stats(&self) -> &SseInspectionStats {
         &self.stats
     }
 
-    /// Processes a raw byte chunk from the SSE stream and returns `(new_errors, usage_update)`.
-    /// Handles LF (`\n`), CRLF (`\r\n`), and CR-only (`\r`) line terminators per the SSE spec.
+    /// Reads a part of the stream. Returns the number of new errors, and the usage if it changed.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> (u64, Option<TokenUsage>) {
-        let prev_errors = self.stats.error_events;
-        let prev_usage = self.stats.usage.clone();
-
-        for &byte in chunk {
-            if self.saw_cr {
-                self.saw_cr = false;
-                if byte == b'\n' {
-                    continue;
-                }
-            }
-            if byte == b'\r' {
-                self.saw_cr = true;
-                self.process_line();
-            } else if byte == b'\n' {
-                self.process_line();
-            } else if self.line_buf.len() < MAX_EVENT_BUFFER_BYTES {
-                self.line_buf.push(byte);
-            } else {
-                // Track overflow when a single line exceeds 64 KiB so error events
-                // with huge payloads are still detected via prefix inspection.
-                self.data_overflowed = true;
-            }
-        }
-
-        let new_errors = self.stats.error_events - prev_errors;
-        let usage_update = if self.stats.usage != prev_usage {
-            Some(self.stats.usage.clone())
-        } else {
-            None
-        };
-        (new_errors, usage_update)
+        let before = self.stats.clone();
+        self.push(chunk);
+        self.changes_since(&before)
     }
 
-    /// Flushes any trailing buffered line/event at end-of-stream.
+    /// Reads an event that the end of the stream cut off.
     pub fn finish(&mut self) -> (u64, Option<TokenUsage>) {
-        let prev_errors = self.stats.error_events;
-        let prev_usage = self.stats.usage.clone();
-
-        if !self.line_buf.is_empty() {
-            self.process_line();
-        }
-        self.flush_event();
-
-        let new_errors = self.stats.error_events - prev_errors;
-        let usage_update = if self.stats.usage != prev_usage {
-            Some(self.stats.usage.clone())
-        } else {
-            None
-        };
-        (new_errors, usage_update)
+        let before = self.stats.clone();
+        self.release_rest();
+        self.changes_since(&before)
     }
 
-    pub fn take_final_usage_delta(&mut self) -> Option<TokenUsage> {
-        let delta = TokenUsage {
-            input_tokens: self
-                .stats
-                .usage
-                .input_tokens
-                .filter(|v| Some(*v) != self.last_reported_usage.input_tokens),
-            output_tokens: self
-                .stats
-                .usage
-                .output_tokens
-                .filter(|v| Some(*v) != self.last_reported_usage.output_tokens),
-            total_tokens: self
-                .stats
-                .usage
-                .total_tokens
-                .filter(|v| Some(*v) != self.last_reported_usage.total_tokens),
-        };
-        if delta.input_tokens.is_some()
-            || delta.output_tokens.is_some()
-            || delta.total_tokens.is_some()
-        {
-            self.last_reported_usage = self.stats.usage.clone();
-            Some(delta)
-        } else {
-            None
-        }
+    fn changes_since(&self, before: &SseInspectionStats) -> (u64, Option<TokenUsage>) {
+        (
+            self.stats.error_events - before.error_events,
+            (self.stats.usage != before.usage).then(|| self.stats.usage.clone()),
+        )
     }
 
-    fn process_line(&mut self) {
-        let line = String::from_utf8_lossy(&self.line_buf).into_owned();
-        self.line_buf.clear();
-
-        if line.is_empty() {
-            self.flush_event();
-            return;
-        }
-        if line.starts_with(':') {
-            return;
-        }
-        if let Some(event_name) = line.strip_prefix("event:") {
-            self.current_event = Some(event_name.trim().to_ascii_lowercase());
-        } else if let Some(data_val) = line.strip_prefix("data:") {
-            let piece = data_val.strip_prefix(' ').unwrap_or(data_val);
-            let remaining = MAX_EVENT_BUFFER_BYTES.saturating_sub(self.current_data.len());
-            if remaining > 0 {
-                if !self.current_data.is_empty() && remaining > 1 {
-                    self.current_data.push('\n');
-                }
-                let room = MAX_EVENT_BUFFER_BYTES.saturating_sub(self.current_data.len());
-                if piece.len() <= room {
-                    self.current_data.push_str(piece);
+    /// Takes the next part of the stream and returns the bytes for the client. An event goes out when
+    /// it is complete. A client cannot use it earlier.
+    pub(crate) fn push(&mut self, part: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(part.len());
+        let mut rest = part;
+        while let Some(&first) = rest.first() {
+            if std::mem::take(&mut self.after_cr) && first == b'\n' {
+                // The second half of a CRLF. The event before it can be gone already.
+                if self.held.is_empty() && self.large.is_none() {
+                    out.push(b'\n');
                 } else {
-                    let mut end = room;
-                    while end > 0 && !piece.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    self.current_data.push_str(&piece[..end]);
-                    self.data_overflowed = true;
+                    self.hold(b"\n", &mut out);
                 }
-            } else {
-                self.data_overflowed = true;
+                rest = &rest[1..];
+                continue;
             }
+            let newline = rest.iter().position(|b| matches!(b, b'\n' | b'\r'));
+            let (line, after) = rest.split_at(newline.map_or(rest.len(), |at| at + 1));
+            self.hold(line, &mut out);
+            rest = after;
+            let Some(text_len) = newline else {
+                self.line_has_text = true;
+                break;
+            };
+            self.after_cr = line[text_len] == b'\r';
+            let had_text = std::mem::take(&mut self.line_has_text) || text_len > 0;
+            if !had_text {
+                self.end_event(&mut out);
+            } else if self.held.first() == Some(&b':') {
+                // A comment keeps the connection alive, so it does not wait for an event.
+                let comment = std::mem::take(&mut self.held);
+                out.extend(self.filter.clean(&comment));
+            }
+        }
+        out
+    }
+
+    /// Returns the bytes that are left at the end of the stream.
+    pub(crate) fn release_rest(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.end_event(&mut out);
+        out
+    }
+
+    fn hold(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if self.large.is_none() && self.held.len() + bytes.len() <= MAX_HELD_EVENT_BYTES {
+            self.held.extend_from_slice(bytes);
+            return;
+        }
+        let large = self.large.get_or_insert_default();
+        for bytes in [std::mem::take(&mut self.held).as_slice(), bytes] {
+            large.read(bytes);
+            out.extend(self.filter.push(bytes));
         }
     }
 
-    fn flush_event(&mut self) {
-        let event_name = self.current_event.take();
-        let data = std::mem::take(&mut self.current_data);
-        let overflowed = self.data_overflowed;
-        self.data_overflowed = false;
-
-        if matches!(event_name.as_deref(), Some("error" | "response.failed")) {
+    fn end_event(&mut self, out: &mut Vec<u8>) {
+        let is_first = !std::mem::replace(&mut self.is_started, true);
+        if let Some(large) = self.large.take() {
+            self.stats.error_events += u64::from(large.has_error);
+            out.extend(self.filter.finish());
+            return;
+        }
+        let raw = std::mem::take(&mut self.held);
+        let text = match raw.strip_prefix(UTF8_BOM) {
+            Some(text) if is_first => text,
+            _ => &raw,
+        };
+        let text = String::from_utf8_lossy(text);
+        let event = Event::parse(&text);
+        if event.is_error() {
             self.stats.error_events += 1;
-            return;
-        }
-
-        if overflowed {
-            // Even when a payload exceeds 64 KiB, detect error events from its prefix.
-            if looks_like_error_data_prefix(&data) {
-                self.stats.error_events += 1;
-            }
-            return;
-        }
-
-        if data.is_empty() || data.trim() == "[DONE]" {
-            return;
-        }
-
-        if let Ok(val) = serde_json::from_str::<Value>(&data) {
-            if is_sse_error_payload(&val) {
-                self.stats.error_events += 1;
-            }
-            if let Some(usage) = extract_usage(&val) {
+            out.extend(event.redacted(&text, &self.secrets).into_bytes());
+        } else {
+            if let Some(usage) = event.json.as_ref().and_then(extract_usage) {
                 self.stats.usage.merge(&usage);
             }
+            out.extend(self.filter.clean(&raw));
         }
     }
 }
 
-fn looks_like_error_data_prefix(data: &str) -> bool {
-    let sample = &data[..data.len().min(4096)];
-    let compact: String = sample.chars().filter(|c| !c.is_whitespace()).collect();
-    let lower = compact.to_ascii_lowercase();
-    lower.contains("\"type\":\"error\"")
-        || lower.contains("\"type\":\"response.failed\"")
-        || lower.contains("\"error\":{")
-        || lower.contains("\"error\":\"")
+/// The fields of one complete event.
+struct Event<'a> {
+    name: Option<&'a str>,
+    data: Option<String>,
+    json: Option<Value>,
 }
 
-fn is_sse_error_payload(val: &Value) -> bool {
-    if val.get("type").and_then(Value::as_str).is_some_and(|t| {
-        t.eq_ignore_ascii_case("error") || t.eq_ignore_ascii_case("response.failed")
-    }) {
-        return true;
+impl<'a> Event<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut name = None;
+        let mut data: Option<String> = None;
+        for line in text.split(['\r', '\n']) {
+            match split_field(line) {
+                ("event", value) => name = Some(value.trim()),
+                ("data", value) => match &mut data {
+                    Some(data) => {
+                        data.push('\n');
+                        data.push_str(value);
+                    }
+                    None => data = Some(value.to_string()),
+                },
+                _ => {}
+            }
+        }
+        let json = data
+            .as_deref()
+            .and_then(|data| serde_json::from_str(data).ok());
+        Self { name, data, json }
     }
-    if let Some(err) = val.get("error") {
-        if err.is_object() || (err.is_string() && !err.as_str().unwrap_or("").is_empty()) {
-            return true;
+
+    fn is_error(&self) -> bool {
+        self.name.is_some_and(is_error_name) || self.json.as_ref().is_some_and(is_error_payload)
+    }
+
+    /// Writes the event again without secrets. `text` is the event as it arrived.
+    fn redacted(&self, text: &str, secrets: &Secrets) -> String {
+        let newline = match text {
+            _ if text.contains("\r\n") => "\r\n",
+            _ if text.contains('\r') => "\r",
+            _ => "\n",
+        };
+        let mut out = String::new();
+        for line in text.split(['\r', '\n']) {
+            if !line.is_empty() && split_field(line).0 != "data" {
+                out.push_str(&secrets.redact_error_text(line));
+                out.push_str(newline);
+            }
+        }
+        if let Some(data) = &self.data {
+            for line in secrets.redact_error_text(data).split('\n') {
+                out.push_str("data: ");
+                out.push_str(line);
+                out.push_str(newline);
+            }
+        }
+        // The blank line. After a `\r`, the `\n` of a CRLF comes with the next bytes of the stream.
+        out.push_str(match text.chars().last() {
+            Some('\r') => "\r",
+            Some('\n') => "\n",
+            _ => newline,
+        });
+        out
+    }
+}
+
+/// Splits a line into its field name and value. A comment has an empty name.
+fn split_field(line: &str) -> (&str, &str) {
+    let (name, value) = line.split_once(':').unwrap_or((line, ""));
+    (name, value.strip_prefix(' ').unwrap_or(value))
+}
+
+fn is_error_name(name: &str) -> bool {
+    ERROR_NAMES
+        .iter()
+        .any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// Whether a JSON payload reports a failure, although the HTTP status was 200.
+pub(crate) fn is_error_payload(json: &Value) -> bool {
+    let has_error_type = json
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(is_error_name);
+    has_error_type
+        || match json.get("error") {
+            None | Some(Value::Null | Value::Bool(false)) => false,
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(_) => true,
+        }
+}
+
+/// Looks for an error in an event that is too large to hold.
+#[derive(Default)]
+struct LargeEvent {
+    /// The current line up to its colon, or up to the length of the longest field name.
+    field: Vec<u8>,
+    /// The value of the current `event:` line.
+    name: Vec<u8>,
+    data: ErrorScanner,
+    has_error: bool,
+}
+
+impl LargeEvent {
+    const MAX_FIELD_BYTES: usize = b"event:".len();
+    const MAX_NAME_BYTES: usize = 64;
+
+    fn read(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if matches!(byte, b'\r' | b'\n') {
+                let name = String::from_utf8_lossy(&self.name);
+                self.has_error |= is_error_name(name.trim());
+                self.name.clear();
+                self.field.clear();
+                continue;
+            }
+            match self.field.as_slice() {
+                b"data:" => self.has_error |= self.data.read(byte),
+                b"event:" if self.name.len() < Self::MAX_NAME_BYTES => self.name.push(byte),
+                // A BOM can come before the first field name.
+                _ if UTF8_BOM.contains(&byte) => {}
+                field if field.len() < Self::MAX_FIELD_BYTES => self.field.push(byte),
+                _ => {}
+            }
         }
     }
-    false
 }
 
-fn extract_usage(val: &Value) -> Option<TokenUsage> {
+/// Finds an error at the top level of a JSON object of any length, one byte at a time.
+#[derive(Default)]
+struct ErrorScanner {
+    depth: usize,
+    in_string: bool,
+    is_escaped: bool,
+    /// The start of the last string at the top level.
+    text: Vec<u8>,
+    /// The key of the value that comes next, or that is read now.
+    key: Option<ScannedKey>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScannedKey {
+    Type,
+    Error,
+    Other,
+}
+
+impl ErrorScanner {
+    const MAX_TEXT_BYTES: usize = 32;
+
+    /// Returns whether this byte completes an error.
+    fn read(&mut self, byte: u8) -> bool {
+        if self.in_string {
+            return self.read_string(byte);
+        }
+        let is_top = self.depth == 1;
+        let is_error_value = is_top && self.key == Some(ScannedKey::Error);
+        match byte {
+            b'"' => {
+                self.in_string = true;
+                self.text.clear();
+            }
+            b':' if is_top => {
+                self.key = Some(match self.text.as_slice() {
+                    b"type" => ScannedKey::Type,
+                    b"error" => ScannedKey::Error,
+                    _ => ScannedKey::Other,
+                });
+            }
+            b',' if is_top => self.key = None,
+            b'{' | b'[' => {
+                self.depth += 1;
+                return is_error_value;
+            }
+            b'}' | b']' => self.depth = self.depth.saturating_sub(1),
+            // `true` or a number. `null` and `false` mean that there is no error.
+            b't' | b'-' | b'0'..=b'9' => return is_error_value,
+            _ => {}
+        }
+        false
+    }
+
+    fn read_string(&mut self, byte: u8) -> bool {
+        let is_end = byte == b'"' && !self.is_escaped;
+        self.is_escaped = byte == b'\\' && !self.is_escaped;
+        if is_end {
+            self.in_string = false;
+        } else if self.depth == 1 && self.text.len() < Self::MAX_TEXT_BYTES {
+            self.text.push(byte);
+        }
+        is_end
+            && self.depth == 1
+            && match self.key {
+                Some(ScannedKey::Type) => is_error_name(&String::from_utf8_lossy(&self.text)),
+                Some(ScannedKey::Error) => !self.text.is_empty(),
+                Some(ScannedKey::Other) | None => false,
+            }
+    }
+}
+
+fn extract_usage(json: &Value) -> Option<TokenUsage> {
+    let read = |object: Option<&Value>, names: [&str; 2]| {
+        let object = object?;
+        names
+            .iter()
+            .find_map(|name| object.get(name).and_then(Value::as_u64))
+    };
     let mut usage = TokenUsage::default();
-    let mut found = false;
-
-    // OpenAI Chat/Responses & Anthropic top-level `usage`
-    if let Some(u) = val.get("usage").and_then(Value::as_object) {
-        if let Some(v) = u
-            .get("prompt_tokens")
-            .or_else(|| u.get("input_tokens"))
-            .and_then(Value::as_u64)
-        {
-            usage.input_tokens = Some(v);
-            found = true;
-        }
-        if let Some(v) = u
-            .get("completion_tokens")
-            .or_else(|| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-        {
-            usage.output_tokens = Some(v);
-            found = true;
-        }
-        if let Some(v) = u.get("total_tokens").and_then(Value::as_u64) {
-            usage.total_tokens = Some(v);
-            found = true;
-        }
+    // OpenAI, and the last events of Anthropic. The first event of Anthropic has it in `message`.
+    for object in [
+        json.get("usage"),
+        json.get("message").and_then(|message| message.get("usage")),
+    ] {
+        usage.merge(&TokenUsage {
+            input_tokens: read(object, ["prompt_tokens", "input_tokens"]),
+            output_tokens: read(object, ["completion_tokens", "output_tokens"]),
+            total_tokens: read(object, ["total_tokens", "total_tokens"]),
+        });
     }
-
-    // Anthropic `message_start` wraps usage inside `message.usage`
-    if let Some(u) = val
-        .get("message")
-        .and_then(|m| m.get("usage"))
-        .and_then(Value::as_object)
-    {
-        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-            usage.input_tokens = Some(v);
-            found = true;
-        }
-        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-            usage.output_tokens = Some(v);
-            found = true;
-        }
-    }
-
-    // Gemini `usageMetadata`
-    if let Some(u) = val.get("usageMetadata").and_then(Value::as_object) {
-        if let Some(v) = u.get("promptTokenCount").and_then(Value::as_u64) {
-            usage.input_tokens = Some(v);
-            found = true;
-        }
-        if let Some(v) = u.get("candidatesTokenCount").and_then(Value::as_u64) {
-            usage.output_tokens = Some(v);
-            found = true;
-        }
-        if let Some(v) = u.get("totalTokenCount").and_then(Value::as_u64) {
-            usage.total_tokens = Some(v);
-            found = true;
-        }
-    }
-
-    found.then_some(usage)
+    let gemini = json.get("usageMetadata");
+    usage.merge(&TokenUsage {
+        input_tokens: read(gemini, ["promptTokenCount", "promptTokenCount"]),
+        output_tokens: read(gemini, ["candidatesTokenCount", "candidatesTokenCount"]),
+        total_tokens: read(gemini, ["totalTokenCount", "totalTokenCount"]),
+    });
+    (usage != TokenUsage::default()).then_some(usage)
 }
 
-/// Zero-delay pass-through stream wrapper that inspects SSE frames inline.
-pub struct SseInspectingStream<S> {
-    inner: Pin<Box<S>>,
-    inspector: SseInspector,
-    sse_metrics: Arc<SseStreamMetrics>,
-    registry: Option<Arc<MetricsRegistry>>,
-    provider: String,
-    upstream: String,
-    finished: bool,
-}
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
 
-impl<S> SseInspectingStream<S> {
-    pub fn new(
-        inner: S,
-        sse_metrics: Arc<SseStreamMetrics>,
-        registry: Option<Arc<MetricsRegistry>>,
-        provider: String,
-        upstream: String,
-    ) -> Self {
-        Self {
-            inner: Box::pin(inner),
-            inspector: SseInspector::new(),
-            sse_metrics,
-            registry,
-            provider,
-            upstream,
-            finished: false,
+    use gateway_core::{CredentialKind, ProviderKind, Track, UpstreamConfig};
+
+    use super::*;
+
+    const KEY: &str = "opaque-gateway-key-1234567890";
+
+    fn inspector() -> SseInspector {
+        let upstream = UpstreamConfig {
+            name: "u".to_string(),
+            provider: ProviderKind::LocalLlm,
+            track: Track::DirectHttp,
+            credential_kind: CredentialKind::ApiKey,
+            auth_mode: None,
+            api_key: Some(KEY.to_string()),
+            base_url: Some("http://10.1.2.3:8000".to_string()),
+            headers: BTreeMap::from([("x-tenant-key".to_string(), "Bearer short-1".to_string())]),
+            enabled: true,
+        };
+        SseInspector::with_secrets(Secrets::new(&upstream, &[]))
+    }
+
+    /// Sends the stream in parts of `size` bytes. Returns the output and the statistics.
+    fn run(stream: &[u8], size: usize) -> (String, SseInspectionStats) {
+        let mut inspector = inspector();
+        let mut out = Vec::new();
+        for part in stream.chunks(size) {
+            out.extend(inspector.push(part));
+        }
+        out.extend(inspector.release_rest());
+        (String::from_utf8(out).unwrap(), inspector.stats().clone())
+    }
+
+    #[test]
+    fn a_clean_stream_passes_unchanged_in_parts_of_any_size() {
+        let stream = "\u{feff}: hello\n\nid: 1\r\nevent: message\r\ndata: {\"t\":\"é😀\"}\r\n\r\n\
+             data: a\rdata: b\r\r:keep-alive\ndata: [DONE]\n\n\n\ndata: {\"usage\":{\"input_tokens\":7}}";
+        for size in 1..=stream.len() {
+            let (out, stats) = run(stream.as_bytes(), size);
+            assert_eq!(out, stream, "part size {size}");
+            assert_eq!(stats.error_events, 0, "part size {size}");
+            assert_eq!(stats.usage.input_tokens, Some(7), "part size {size}");
         }
     }
 
-    fn record_errors(&self, count: u64) {
-        for _ in 0..count {
-            self.sse_metrics.record_error();
-            if let Some(ref reg) = self.registry {
-                reg.record_stream_error(&self.provider, &self.upstream);
+    #[test]
+    fn events_and_comments_go_out_as_soon_as_they_are_complete() {
+        let mut inspector = inspector();
+        assert_eq!(inspector.push(b"data: {\"a\""), b"");
+        assert_eq!(inspector.push(b":1}\n"), b"");
+        assert_eq!(inspector.push(b"\n"), b"data: {\"a\":1}\n\n");
+        assert_eq!(inspector.push(b": ping\n"), b": ping\n");
+        assert_eq!(inspector.push(b"data: b\r\n\r"), b"data: b\r\n\r");
+        assert_eq!(inspector.push(b"\n"), b"\n");
+    }
+
+    #[test]
+    fn a_large_event_with_wide_characters_passes_unchanged() {
+        for pad in 0..4 {
+            for wide in ["é", "漢", "😀"] {
+                let stream = format!(
+                    "data: {{\"t\":\"{}{}\"}}\n\ndata: [DONE]\n\n",
+                    "a".repeat(pad),
+                    wide.repeat(40_000)
+                );
+                for size in [4096, 4097, stream.len()] {
+                    let (out, stats) = run(stream.as_bytes(), size);
+                    assert!(out == stream, "{wide} pad {pad} size {size}");
+                    assert_eq!(stats.error_events, 0);
+                }
             }
         }
     }
-}
 
-impl<S, E> Stream for SseInspectingStream<S>
-where
-    S: Stream<Item = Result<Bytes, E>>,
-{
-    type Item = Result<Bytes, E>;
+    #[test]
+    fn finds_an_error_at_any_place_of_a_large_event() {
+        let long = "é".repeat(70_000);
+        for (stream, errors) in [
+            (
+                format!("data: {{\"t\":\"{long}\",\"error\":{{\"m\":1}}}}\n\n"),
+                1,
+            ),
+            (
+                format!("data: {{\"t\":\"{long}\",\"error\":\"broken\"}}\n\n"),
+                1,
+            ),
+            (
+                format!("data: {{\"t\":[{{\"x\":\"{long}\"}}],\"type\":\"error\"}}\n\n"),
+                1,
+            ),
+            (format!("data: {{\"t\":\"{long}\"}}\nevent: error\n\n"), 1),
+            (format!("\u{feff}event: error\ndata: {long}\n\n"), 1),
+            (format!("event: response.failed\r\ndata: {long}\r\n\r\n"), 1),
+            (
+                format!("data: {{\"t\":\"{long}\",\ndata: \"error\":true}}\n\n"),
+                1,
+            ),
+            // Text about errors, and an empty error field, are not errors.
+            (
+                format!("data: {{\"t\":\"{long} \\\"error\\\":{{\",\"error\":null}}\n\n"),
+                0,
+            ),
+            (
+                format!("data: {{\"t\":{{\"error\":{{}},\"x\":\"{long}\"}},\"error\":\"\"}}\n\n"),
+                0,
+            ),
+            (
+                format!("data: {{\"error_count\":1,\"t\":\"{long}\"}}\n\n"),
+                0,
+            ),
+        ] {
+            for size in [1000, 65_536, stream.len()] {
+                let (out, stats) = run(stream.as_bytes(), size);
+                assert!(out == stream, "{:?}", &stream[..20]);
+                assert_eq!(stats.error_events, errors, "{:?} {size}", &stream[..20]);
+            }
+        }
+    }
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let this = self.get_mut();
-        match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(bytes))) => {
-                let (new_errors, _usage) = this.inspector.push_chunk(&bytes);
-                if new_errors > 0 {
-                    this.record_errors(new_errors);
-                }
-                Poll::Ready(Some(Ok(bytes)))
+    #[test]
+    fn finds_an_error_in_each_form_of_a_small_event() {
+        for stream in [
+            "event: error\ndata: {}\n\n",
+            "event: error\rdata: {}\r\r",
+            "event: error\r\ndata: {}\r\n\r\n",
+            "\u{feff}event: error\ndata: {}\n\n",
+            "data: {\"error\":{\"message\":\"x\"}}\n\n",
+            "data: {\"type\":\"response.failed\"}\n\n",
+            "data: {\"type\":\"error\"}",
+        ] {
+            for size in 1..=stream.len() {
+                let (out, stats) = run(stream.as_bytes(), size);
+                assert_eq!(stats.error_events, 1, "{stream:?} {size}");
+                assert!(out.contains("data: {"), "{stream:?} {size}");
             }
-            Poll::Ready(Some(Err(err))) => {
-                if !this.finished {
-                    this.finished = true;
-                    let (new_errors, _) = this.inspector.finish();
-                    if new_errors > 0 {
-                        this.record_errors(new_errors);
-                    }
-                    // Always count mid-stream transport errors in stream_errors_total.
-                    this.record_errors(1);
-                    if let Some(usage) = this.inspector.take_final_usage_delta() {
-                        this.sse_metrics.record_usage(&usage);
-                    }
+        }
+    }
+
+    #[test]
+    fn removes_secrets_from_errors_and_from_normal_events() {
+        let large = "x".repeat(70_000);
+        for stream in [
+            format!(
+                "event: error\ndata: {{\"error\":\"bad key {KEY} at 10.1.2.3:8000, short-1\"}}\n\n"
+            ),
+            format!("event: error\r\ndata: Bearer {KEY}\r\ndata: short-1\r\n\r\n"),
+            format!(
+                "data: {{\"error\":\"{}\"}}\n\n",
+                KEY.replace('-', "\\u002d")
+            ),
+            format!("data: {{\"echo\":\"{KEY}\"}}\n\n"),
+            format!(": {KEY}\n\n"),
+            format!("data: {{\"echo\":\"{large}{KEY}\",\"error\":1}}\n\n"),
+        ] {
+            for size in [1, 7, stream.len()] {
+                let (out, _) = run(stream.as_bytes(), size);
+                assert!(out.contains("[REDACTED]"), "{size}");
+                for secret in ["opaque", "u002d", "10.1.2.3", "short-1"] {
+                    assert!(!out.contains(secret), "{secret} {size}");
                 }
-                Poll::Ready(Some(Err(err)))
+                let ending = if stream.contains('\r') {
+                    "\r\n\r\n"
+                } else {
+                    "\n\n"
+                };
+                assert!(out.ends_with(ending), "{size}");
             }
-            Poll::Ready(None) => {
-                if !this.finished {
-                    this.finished = true;
-                    let (new_errors, _) = this.inspector.finish();
-                    if new_errors > 0 {
-                        this.record_errors(new_errors);
-                    }
-                    if let Some(usage) = this.inspector.take_final_usage_delta() {
-                        this.sse_metrics.record_usage(&usage);
-                    }
-                }
-                Poll::Ready(None)
-            }
-            Poll::Pending => Poll::Pending,
         }
     }
 }

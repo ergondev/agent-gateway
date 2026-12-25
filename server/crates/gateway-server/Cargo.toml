@@ -12,19 +12,21 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
-bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 gateway-core = { path = "../gateway-core" }
 gateway-proxy = { path = "../gateway-proxy" }
 gateway-store = { path = "../gateway-store" }
 http-body.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

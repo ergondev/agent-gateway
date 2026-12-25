@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::{AdminToken, GatewayConfig};
+use gateway_server::serve::serve;
 use gateway_server::{build_router, AppState};
 use gateway_store::{InMemoryStore, PostgresStore};
 use tokio::net::TcpListener;
@@ -32,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin_ui_enabled = config.admin_ui_enabled;
     let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+    let limits = config.limits.clone();
 
     let admin_token = AdminToken::from_env();
     if admin_token.is_none() {
@@ -83,23 +84,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
-    let mut serve = std::pin::pin!(axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(drain, shutdown_started_tx))
-        .into_future());
+    let mut serve = std::pin::pin!(serve(
+        listener,
+        app,
+        &limits,
+        shutdown_signal(drain, shutdown_started_tx),
+    ));
 
     tokio::select! {
-        res = &mut serve => {
-            res?;
-        }
+        () = &mut serve => {}
         _ = shutdown_started_rx => {
-            match tokio::time::timeout(shutdown_grace, &mut serve).await {
-                Ok(res) => res?,
-                Err(_) => {
-                    warn!(
-                        shutdown_grace_secs = shutdown_grace.as_secs(),
-                        "shutdown grace period exceeded with open connections; forcing exit"
-                    );
-                }
+            if tokio::time::timeout(shutdown_grace, &mut serve).await.is_err() {
+                warn!(
+                    shutdown_grace_secs = shutdown_grace.as_secs(),
+                    "shutdown grace period exceeded with open connections; forcing exit"
+                );
             }
         }
     }

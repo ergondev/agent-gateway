@@ -79,11 +79,15 @@ fn ssrf_blocks_metadata_hosts_ips_and_obfuscated_ipv4() {
         .expect_err("expected retired host rejection");
     assert!(matches!(err, ProxyError::Guard(_)));
 
-    // Valid remote HTTPS and loopback HTTP allowed.
+    // Remote upstreams use HTTPS. Only local upstreams can use a loopback address, with HTTP or HTTPS.
     assert!(validate_upstream_url("https://api.openai.com/v1/chat/completions", false).is_ok());
-    assert!(validate_upstream_url("http://127.0.0.1:8081/v1/chat/completions", false).is_ok());
-    assert!(validate_upstream_url("http://[::1]:8081/v1/messages", false).is_ok());
-    assert!(validate_upstream_url("http://localhost:11434/v1/chat/completions", false).is_ok());
+    for loopback in ["127.0.0.1:8081", "[::1]:8081", "localhost:11434"] {
+        for scheme in ["http", "https"] {
+            let url = format!("{scheme}://{loopback}/v1/chat/completions");
+            assert!(validate_upstream_url(&url, true).is_ok(), "{url}");
+            assert!(validate_upstream_url(&url, false).is_err(), "{url}");
+        }
+    }
 }
 
 #[test]
@@ -424,6 +428,7 @@ async fn proxy_disables_http_redirects() {
             headers: BTreeMap::new(),
             enabled: true,
         }],
+        allow_local_upstreams_for_tests: true,
         ..Default::default()
     };
 
@@ -438,7 +443,6 @@ async fn proxy_disables_http_redirects() {
             source_dialect: Some(ApiDialect::OpenAiChat),
             preferred_providers: vec![ProviderKind::OpenAi],
             translate_opt_in: false,
-            model_hint: Some("gpt-4o-mini".to_string()),
         })
         .await
         .unwrap();
@@ -552,8 +556,18 @@ fn m1_body_inspection_rejects_bom_duplicates_nesting_and_extracts_models_array()
 
 #[tokio::test]
 async fn m2_cloud_auth_rejects_non_google_vertex_tokens_and_oauth_cf_keys() {
-    let bad_vertex = StaticVertexTokenProvider::new("sk-ant-oat01-wrong-vendor");
-    assert!(bad_vertex.access_token().await.is_err());
+    for token in [
+        "sk-ant-oat01-wrong-vendor",
+        "x sk-ant-oat01-abc",
+        "Bearer aisg_pool_token",
+    ] {
+        let bad_vertex = StaticVertexTokenProvider::new(token);
+        assert!(bad_vertex.access_token().await.is_err(), "{token}");
+    }
+    for token in ["aisg_pool_token", "Bearer ya29.abc", "aisg%5Fpool"] {
+        let bad_cf = CloudflareAiGatewayAuth::new(token);
+        assert!(bad_cf.build_headers().is_err(), "{token}");
+    }
 
     let bad_cf = CloudflareAiGatewayAuth::new("cf-gw-token").with_provider_key(
         "aisg_should_be_rejected",
@@ -646,7 +660,7 @@ fn m7_l3_l5_headers_force_identity_strip_org_project_and_mark_auth_sensitive() {
         Track::DirectHttp,
         CredentialKind::ApiKey,
     );
-    let (headers, _) = build_upstream_headers(&caller, &upstream).unwrap();
+    let headers = build_upstream_headers(&caller, &upstream).unwrap();
     assert_eq!(headers.get("accept-encoding").unwrap(), "identity");
     assert!(headers.get("openai-organization").is_none());
     assert!(headers.get("openai-project").is_none());
@@ -694,4 +708,141 @@ fn l2_translation_rejects_stream_tools_images_and_safety_settings() {
         .expect_err("expected unsupported translation field rejection");
         assert!(matches!(err, ProxyError::TranslationFailed(_)));
     }
+}
+
+#[tokio::test]
+async fn r2_cloud_sign_in_reaches_the_upstream_but_not_the_client() {
+    use std::sync::Mutex;
+
+    use axum::http::{HeaderMap, Method};
+    use futures_util::StreamExt;
+    use gateway_proxy::{CloudAuthHook, ProxyResponseBody, HEADER_GATEWAY_UPSTREAM};
+
+    const BODY: &str = r#"{"model":"m"}"#;
+
+    // The upstream repeats all headers that it gets.
+    let seen = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
+    let log = Arc::clone(&seen);
+    let app = Router::new().fallback(move |headers: HeaderMap| {
+        log.lock().unwrap().push(headers.clone());
+        async move { format!("{headers:?}") }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let aws = BedrockCredentials::new("AKIAIOSFODNN7EXAMPLE", "aws-secret-key", "us-east-1")
+        .with_session_token("session-token-0123456789");
+    let cloudflare = CloudflareAiGatewayAuth::new("cf-gateway-token-0123456789").with_provider_key(
+        "provider-key-0123456789",
+        CloudflareProviderAuthHeader::XApiKey,
+    );
+    let vertex = Arc::new(StaticVertexTokenProvider::new(
+        "ya29.vertex-token-0123456789",
+    ));
+    let hooks = BTreeMap::from([
+        ("aws".to_string(), CloudAuthHook::Bedrock(aws.clone())),
+        ("vertex".to_string(), CloudAuthHook::VertexAi(vertex)),
+        (
+            "cf".to_string(),
+            CloudAuthHook::CloudflareAiGateway(cloudflare.clone()),
+        ),
+        // This hook is for another provider than its upstream.
+        (
+            "wrong".to_string(),
+            CloudAuthHook::CloudflareAiGateway(cloudflare),
+        ),
+    ]);
+    let upstreams = [
+        ("aws", ProviderKind::Bedrock),
+        ("vertex", ProviderKind::VertexAi),
+        ("cf", ProviderKind::CloudflareAiGateway),
+        ("wrong", ProviderKind::VertexAi),
+    ]
+    .map(|(name, provider)| UpstreamConfig {
+        api_key: None,
+        base_url: Some(base_url.clone()),
+        ..sample_upstream(
+            name,
+            provider,
+            Track::DirectHttp,
+            CredentialKind::AiCloudSso,
+        )
+    });
+    let config = GatewayConfig {
+        upstreams: upstreams.to_vec(),
+        allow_upstream_pinning: true,
+        allow_local_upstreams_for_tests: true,
+        ..GatewayConfig::default()
+    };
+    let proxy = DirectHttpProxy::new(Arc::new(config), None)
+        .unwrap()
+        .with_cloud_auth(hooks);
+    let send = |name: &'static str| {
+        proxy.forward(ProxyRequest {
+            method: Method::POST,
+            path: "/v1/chat/completions".to_string(),
+            query: None,
+            headers: HeaderMap::from_iter([(
+                HEADER_GATEWAY_UPSTREAM.parse().unwrap(),
+                name.parse().unwrap(),
+            )]),
+            body: Bytes::from(BODY),
+            source_dialect: Some(ApiDialect::OpenAiChat),
+            preferred_providers: vec![ProviderKind::OpenAi],
+            translate_opt_in: false,
+        })
+    };
+
+    let start = SystemTime::now();
+    for (name, header, secrets) in [
+        (
+            "aws",
+            "x-amz-security-token",
+            &["AKIAIOSFODNN7EXAMPLE", "session-token-0123456789"][..],
+        ),
+        ("vertex", "authorization", &["ya29.vertex-token-0123456789"]),
+        (
+            "cf",
+            "cf-aig-authorization",
+            &["cf-gateway-token-0123456789", "provider-key-0123456789"],
+        ),
+    ] {
+        let response = send(name).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK, "{name}");
+        let ProxyResponseBody::Streaming(mut stream) = response.body else {
+            panic!("{name} must stream");
+        };
+        let mut body = Vec::new();
+        while let Some(part) = stream.next().await {
+            body.extend_from_slice(&part.unwrap());
+        }
+        let body = String::from_utf8(body).unwrap();
+        let sent = format!("{:?}", seen.lock().unwrap().last().unwrap());
+        assert!(sent.contains(header), "{name}: {sent}");
+        assert!(body.contains("[REDACTED]"), "{name}: {body}");
+        for secret in secrets {
+            assert!(sent.contains(secret), "{name}: {sent}");
+            assert!(!body.contains(secret), "{name}: {body}");
+        }
+    }
+
+    // The signature covers the request as the upstream got it.
+    let got = seen.lock().unwrap()[0]["authorization"].clone();
+    let url = url::Url::parse(&format!("{base_url}/v1/chat/completions")).unwrap();
+    let content_type =
+        BTreeMap::from([("content-type".to_string(), "application/json".to_string())]);
+    let is_valid = (0..60).any(|seconds| {
+        let time = start + Duration::from_secs(seconds);
+        sign_bedrock_request(&aws, "POST", &url, &content_type, BODY.as_bytes(), time)
+            .unwrap()
+            .iter()
+            .any(|(name, value)| name == "authorization" && got == value.as_str())
+    });
+    assert!(is_valid, "{got:?}");
+
+    let error = send("wrong").await.err().unwrap();
+    assert!(matches!(error, ProxyError::CloudAuth(_)), "{error}");
+    assert_eq!(error.status_code(), StatusCode::BAD_GATEWAY);
+    assert_eq!(seen.lock().unwrap().len(), 3);
 }

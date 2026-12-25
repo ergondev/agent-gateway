@@ -7,6 +7,7 @@ pub mod drain;
 pub mod error;
 pub mod guard;
 pub mod metrics;
+pub mod net;
 
 pub use attribution::{
     sanitize_attribution_value, validate_app_name, AttributionError, RequestAttribution,
@@ -21,20 +22,25 @@ pub use auth::{
 };
 
 pub use config::{
-    CredentialKind, GatewayConfig, ProviderKind, Track, UpstreamConfig, DEFAULT_ADMIN_UI_ENABLED,
-    DEFAULT_BIND_ADDR, DEFAULT_DRAIN_DELAY_SECS, DEFAULT_DRAIN_INFLIGHT_SECS,
-    DEFAULT_RETRY_AFTER_SECS, DEFAULT_SHUTDOWN_GRACE_SECS,
+    CredentialKind, GatewayConfig, LimitsConfig, ProviderKind, Track, UpstreamConfig,
+    DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR, DEFAULT_DRAIN_DELAY_SECS,
+    DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS, DEFAULT_SHUTDOWN_GRACE_SECS,
 };
 pub use drain::{DrainController, DrainPhase, InflightGuard};
 pub use error::{ConfigError, GuardError};
 pub use guard::{
-    assert_direct_http_allowed, assert_oauth_track_allowed, is_retired_provider,
-    looks_like_oauth_credential, looks_like_paid_api_key, redact_secrets, OAuthGuardInput,
-    OAUTH_TOKEN_PREFIXES, PAID_API_KEY_PREFIXES, RETIRED_PROVIDERS,
+    assert_direct_http_allowed, assert_oauth_track_allowed, contains_foreign_oauth_credential,
+    contains_oauth_credential, is_oauth_host, is_oauth_token_value, is_retired_provider,
+    looks_like_oauth_credential, looks_like_paid_api_key, percent_decode_fully, redact_secrets,
+    OAuthGuardInput, OAUTH_TOKEN_PREFIXES, PAID_API_KEY_PREFIXES, RETIRED_PROVIDERS,
 };
 pub use metrics::{
     normalize_http_method, MetricsRegistry, METRIC_DRAIN_PHASE, METRIC_GUARD_REJECTIONS_TOTAL,
     METRIC_INFLIGHT_REQUESTS, METRIC_NAMES, METRIC_READY, METRIC_REQUESTS_TOTAL,
     METRIC_REQUEST_DURATION_SECONDS, METRIC_STREAM_ERRORS_TOTAL, METRIC_UPSTREAMS_CONFIGURED,
     PROMETHEUS_CONTENT_TYPE,
+};
+pub use net::{
+    address_scope, check_upstream_url, is_localhost_name, is_metadata_hostname, AddressScope,
+    UpstreamUrlError,
 };
