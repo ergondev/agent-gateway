@@ -20,6 +20,8 @@ const REDACTED: &str = "[REDACTED]";
 const MIN_SECRET_BYTES: usize = 4;
 /// A shorter value, such as the key `EMPTY` of a local server, can be a normal word in an answer.
 const MIN_OPAQUE_BYTES: usize = 16;
+/// More text of an error goes out in parts.
+const MAX_HELD_ERROR_BYTES: usize = 64 * 1024;
 /// A longer word is neither an address nor a token.
 const MAX_WORD_BYTES: usize = 8 * 1024;
 
@@ -273,6 +275,46 @@ impl Secrets {
     /// The filter for answers.
     pub fn filter(&self) -> SecretFilter {
         SecretFilter::new(&self.opaque)
+    }
+
+    pub fn part_cleaner(&self) -> PartCleaner {
+        PartCleaner {
+            filter: self.filter(),
+            error_text: Vec::new(),
+        }
+    }
+}
+
+/// Cleans a payload that passes in parts. Only an error gets the full redaction. An answer can contain
+/// a short value or a local address by chance, so it loses only the opaque values.
+pub(crate) struct PartCleaner {
+    pub filter: SecretFilter,
+    /// The end of an error that did not go out yet.
+    error_text: Vec<u8>,
+}
+
+impl PartCleaner {
+    pub fn push(&mut self, secrets: &Secrets, part: &[u8], is_error: bool) -> Vec<u8> {
+        if !is_error {
+            return self.filter.push(part);
+        }
+        self.error_text.append(&mut self.filter.take_held());
+        self.error_text.extend_from_slice(part);
+        if self.error_text.len() <= MAX_HELD_ERROR_BYTES {
+            return Vec::new();
+        }
+        secrets.redact_start(&mut self.error_text).into_bytes()
+    }
+
+    /// Returns the bytes that are still held at the end of the payload.
+    pub fn finish(&mut self, secrets: &Secrets, is_error: bool) -> Vec<u8> {
+        if !is_error {
+            return self.filter.finish();
+        }
+        let text = std::mem::take(&mut self.error_text);
+        secrets
+            .redact_text(&String::from_utf8_lossy(&text))
+            .into_bytes()
     }
 }
 

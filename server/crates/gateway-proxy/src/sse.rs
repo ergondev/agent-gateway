@@ -5,13 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::Value;
 
-use crate::redact::{SecretFilter, Secrets};
+use crate::payload::{
+    extract_usage, is_error_name, is_error_payload, PayloadScanner, MAX_HELD_BYTES,
+};
+use crate::redact::{PartCleaner, Secrets};
 
-/// A larger event passes in parts while it arrives.
-const MAX_HELD_EVENT_BYTES: usize = 64 * 1024;
 const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
-/// Event names, and values of the `type` field, that announce a failure.
-const ERROR_NAMES: &[&str] = &["error", "response.failed"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenUsage {
@@ -21,7 +20,7 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    fn merge(&mut self, other: &TokenUsage) {
+    pub(crate) fn merge(&mut self, other: &TokenUsage) {
         self.input_tokens = other.input_tokens.or(self.input_tokens);
         self.output_tokens = other.output_tokens.or(self.output_tokens);
         self.total_tokens = other.total_tokens.or(self.total_tokens);
@@ -59,7 +58,7 @@ impl SseStreamMetrics {
 /// Inspects and cleans an event stream that arrives in parts of any size.
 pub struct SseInspector {
     secrets: Secrets,
-    filter: SecretFilter,
+    cleaner: PartCleaner,
     /// The bytes of the current event.
     held: Vec<u8>,
     /// Set while the current event is too large to hold.
@@ -83,7 +82,7 @@ impl SseInspector {
 
     pub(crate) fn with_secrets(secrets: Secrets) -> Self {
         Self {
-            filter: secrets.filter(),
+            cleaner: secrets.part_cleaner(),
             secrets,
             held: Vec::new(),
             large: None,
@@ -150,7 +149,7 @@ impl SseInspector {
             } else if self.held.first() == Some(&b':') {
                 // A comment keeps the connection alive, so it does not wait for an event.
                 let comment = std::mem::take(&mut self.held);
-                out.extend(self.filter.clean(&comment));
+                out.extend(self.cleaner.filter.clean(&comment));
             }
         }
         out
@@ -164,20 +163,23 @@ impl SseInspector {
     }
 
     fn hold(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
-        if self.large.is_none() && self.held.len() + bytes.len() <= MAX_HELD_EVENT_BYTES {
+        if self.large.is_none() {
             self.held.extend_from_slice(bytes);
-            return;
-        }
-        let large = self.large.get_or_insert_default();
-        for bytes in [std::mem::take(&mut self.held).as_slice(), bytes] {
-            large.read(bytes);
-            // Oversized events get full configured-secret and internal-address redaction even before
-            // an error field is seen, so short credentials or private addresses cannot leak.
-            large.error_text.extend_from_slice(bytes);
-            if large.error_text.len() > MAX_HELD_EVENT_BYTES {
-                let clean = self.secrets.redact_start(&mut large.error_text);
-                out.extend(clean.into_bytes());
+            if self.held.len() > MAX_HELD_BYTES {
+                self.large = Some(LargeEvent::default());
+                let held = std::mem::take(&mut self.held);
+                self.pass(&held, out);
             }
+        } else {
+            self.pass(bytes, out);
+        }
+    }
+
+    /// Sends a part of a large event. Until the event turns out to be an error, it is an answer.
+    fn pass(&mut self, bytes: &[u8], out: &mut Vec<u8>) {
+        if let Some(large) = &mut self.large {
+            large.read(bytes);
+            out.extend(self.cleaner.push(&self.secrets, bytes, large.has_error));
         }
     }
 
@@ -186,9 +188,10 @@ impl SseInspector {
         if let Some(large) = self.large.take() {
             if large.has_error {
                 self.stats.error_events += 1;
+            } else {
+                self.stats.usage.merge(large.data.usage());
             }
-            let rest = String::from_utf8_lossy(&large.error_text);
-            out.extend(self.secrets.redact_text(&rest).into_bytes());
+            out.extend(self.cleaner.finish(&self.secrets, large.has_error));
             return;
         }
         let raw = std::mem::take(&mut self.held);
@@ -205,7 +208,7 @@ impl SseInspector {
             if let Some(usage) = event.json.as_ref().and_then(extract_usage) {
                 self.stats.usage.merge(&usage);
             }
-            out.extend(self.filter.clean(&raw));
+            out.extend(self.cleaner.filter.clean(&raw));
         }
     }
 }
@@ -281,37 +284,15 @@ fn split_field(line: &str) -> (&str, &str) {
     (name, value.strip_prefix(' ').unwrap_or(value))
 }
 
-fn is_error_name(name: &str) -> bool {
-    ERROR_NAMES
-        .iter()
-        .any(|known| name.eq_ignore_ascii_case(known))
-}
-
-/// Whether a JSON payload reports a failure, although the HTTP status was 200.
-pub(crate) fn is_error_payload(json: &Value) -> bool {
-    let has_error_type = json
-        .get("type")
-        .and_then(Value::as_str)
-        .is_some_and(is_error_name);
-    has_error_type
-        || match json.get("error") {
-            None | Some(Value::Null | Value::Bool(false)) => false,
-            Some(Value::String(text)) => !text.is_empty(),
-            Some(_) => true,
-        }
-}
-
-/// Looks for an error in an event that is too large to hold.
+/// Looks for an error and for the usage in an event that is too large to hold.
 #[derive(Default)]
 struct LargeEvent {
     /// The current line up to its colon, or up to the length of the longest field name.
     field: Vec<u8>,
     /// The value of the current `event:` line.
     name: Vec<u8>,
-    data: ErrorScanner,
+    data: PayloadScanner,
     has_error: bool,
-    /// The part of an error that did not go to the client yet.
-    error_text: Vec<u8>,
 }
 
 impl LargeEvent {
@@ -337,112 +318,6 @@ impl LargeEvent {
             }
         }
     }
-}
-
-/// Finds an error at the top level of a JSON object of any length, one byte at a time.
-#[derive(Default)]
-struct ErrorScanner {
-    depth: usize,
-    in_string: bool,
-    is_escaped: bool,
-    /// The start of the last string at the top level.
-    text: Vec<u8>,
-    /// The key of the value that comes next, or that is read now.
-    key: Option<ScannedKey>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScannedKey {
-    Type,
-    Error,
-    Other,
-}
-
-impl ErrorScanner {
-    const MAX_TEXT_BYTES: usize = 32;
-
-    /// Returns whether this byte completes an error.
-    fn read(&mut self, byte: u8) -> bool {
-        if self.in_string {
-            return self.read_string(byte);
-        }
-        let is_top = self.depth == 1;
-        let is_error_value = is_top && self.key == Some(ScannedKey::Error);
-        match byte {
-            b'"' => {
-                self.in_string = true;
-                self.text.clear();
-            }
-            b':' if is_top => {
-                self.key = Some(match self.text.as_slice() {
-                    b"type" => ScannedKey::Type,
-                    b"error" => ScannedKey::Error,
-                    _ => ScannedKey::Other,
-                });
-            }
-            b',' if is_top => self.key = None,
-            b'{' | b'[' => {
-                self.depth += 1;
-                return is_error_value;
-            }
-            b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-            // `true` or a number. `null` and `false` mean that there is no error.
-            b't' | b'-' | b'0'..=b'9' => return is_error_value,
-            _ => {}
-        }
-        false
-    }
-
-    fn read_string(&mut self, byte: u8) -> bool {
-        let is_end = byte == b'"' && !self.is_escaped;
-        self.is_escaped = byte == b'\\' && !self.is_escaped;
-        let is_top = self.depth == 1;
-        if is_end {
-            self.in_string = false;
-        } else if is_top && self.text.len() < Self::MAX_TEXT_BYTES {
-            self.text.push(byte);
-        }
-        is_top
-            && match self.key {
-                Some(ScannedKey::Type) => {
-                    is_end && is_error_name(&String::from_utf8_lossy(&self.text))
-                }
-                // The first byte tells it, so that the redaction covers the whole text.
-                Some(ScannedKey::Error) => !is_end,
-                Some(ScannedKey::Other) | None => false,
-            }
-    }
-}
-
-fn extract_usage(json: &Value) -> Option<TokenUsage> {
-    let read = |object: Option<&Value>, names: [&str; 2]| {
-        let object = object?;
-        names
-            .iter()
-            .find_map(|name| object.get(name).and_then(Value::as_u64))
-    };
-    let mut usage = TokenUsage::default();
-    // OpenAI, and the last events of Anthropic. The first event of Anthropic has it in `message`.
-    // Responses API puts it in `response.usage` on `response.completed`.
-    for object in [
-        json.get("usage"),
-        json.get("message").and_then(|message| message.get("usage")),
-        json.get("response")
-            .and_then(|response| response.get("usage")),
-    ] {
-        usage.merge(&TokenUsage {
-            input_tokens: read(object, ["prompt_tokens", "input_tokens"]),
-            output_tokens: read(object, ["completion_tokens", "output_tokens"]),
-            total_tokens: read(object, ["total_tokens", "total_tokens"]),
-        });
-    }
-    let gemini = json.get("usageMetadata");
-    usage.merge(&TokenUsage {
-        input_tokens: read(gemini, ["promptTokenCount", "promptTokenCount"]),
-        output_tokens: read(gemini, ["candidatesTokenCount", "candidatesTokenCount"]),
-        total_tokens: read(gemini, ["totalTokenCount", "totalTokenCount"]),
-    });
-    (usage != TokenUsage::default()).then_some(usage)
 }
 
 #[cfg(test)]
@@ -511,7 +386,7 @@ mod tests {
                 let stream = format!(
                     "data: {{\"t\":\"{}{}\"}}\n\ndata: [DONE]\n\n",
                     "a".repeat(pad),
-                    wide.repeat(40_000)
+                    wide.repeat(140_000)
                 );
                 for size in [4096, 4097, stream.len()] {
                     let (out, stats) = run(stream.as_bytes(), size);
@@ -524,7 +399,7 @@ mod tests {
 
     #[test]
     fn finds_an_error_at_any_place_of_a_large_event() {
-        let long = "é".repeat(70_000);
+        let long = "é".repeat(140_000);
         for (stream, errors) in [
             (
                 format!("data: {{\"t\":\"{long}\",\"error\":{{\"m\":1}}}}\n\n"),
@@ -588,7 +463,7 @@ mod tests {
 
     #[test]
     fn cleans_a_large_error_event_like_a_small_one() {
-        let long = "é".repeat(80_000);
+        let long = "é".repeat(140_000);
         let leak = format!("Bearer {KEY}, short-1 at http://10.1.2.3:8000/v1");
         let clean = "Bearer [REDACTED], [REDACTED] at http://[REDACTED]/v1";
         for stream in [

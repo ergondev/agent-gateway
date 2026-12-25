@@ -6,6 +6,7 @@ pub mod error;
 pub mod failover;
 mod inspect;
 pub mod passthrough;
+mod payload;
 mod pump;
 mod redact;
 pub mod sse;

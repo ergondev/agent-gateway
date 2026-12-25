@@ -16,6 +16,7 @@ use tokio::time::{timeout_at, Instant};
 use crate::admission::ProxyPermit;
 use crate::error::ProxyError;
 use crate::passthrough::transport_error;
+use crate::payload::JsonInspector;
 use crate::redact::SecretFilter;
 use crate::sse::{SseInspector, SseStreamMetrics};
 
@@ -27,6 +28,7 @@ const QUEUED_PARTS: usize = 4;
 /// What the gateway does with a body while it passes.
 pub(crate) enum Filter {
     Events(Box<SseInspector>, StreamReport),
+    Json(Box<JsonInspector>),
     Plain(Box<SecretFilter>),
 }
 
@@ -34,6 +36,7 @@ impl Filter {
     fn push(&mut self, part: &[u8]) -> Vec<u8> {
         match self {
             Self::Events(inspector, _) => inspector.push(part),
+            Self::Json(inspector) => inspector.push(part),
             Self::Plain(filter) => filter.push(part),
         }
     }
@@ -41,6 +44,7 @@ impl Filter {
     fn release_rest(&mut self) -> Vec<u8> {
         match self {
             Self::Events(inspector, _) => inspector.release_rest(),
+            Self::Json(inspector) => inspector.release_rest(),
             Self::Plain(filter) => filter.finish(),
         }
     }

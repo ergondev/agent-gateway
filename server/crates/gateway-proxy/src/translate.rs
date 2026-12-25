@@ -10,7 +10,7 @@ use gateway_core::{
 use serde_json::{json, Map, Value};
 
 use crate::error::ProxyError;
-use crate::sse::is_error_payload;
+use crate::payload::is_error_payload;
 
 const MAX_MESSAGES: usize = 2048;
 const MAX_ERROR_MESSAGE_CHARS: usize = 2048;

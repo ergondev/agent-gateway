@@ -26,11 +26,12 @@ use crate::cloud_auth::CloudAuthHook;
 use crate::error::ProxyError;
 use crate::failover::{should_failover_status, CooldownTracker};
 use crate::inspect::{inspect_request_body_json, json_size_bound};
+use crate::payload::{is_error_payload, JsonInspector, MAX_HELD_BYTES};
 use crate::pump::{
     relay, relay_with_prefix, send_all, send_prefix_and_fail, ByteStream, Filter, StreamReport,
 };
 use crate::redact::Secrets;
-use crate::sse::{is_error_payload, SseInspector, SseStreamMetrics};
+use crate::sse::{SseInspector, SseStreamMetrics};
 use crate::ssrf::{validate_upstream_url, SsrfDnsResolver};
 use crate::translate::{
     check_translation_allowed, translate_request, translate_response_with_redactor, ApiDialect,
@@ -43,6 +44,7 @@ const MAX_TRANSLATED_JSON_VALUES: usize = 64 * 1024;
 const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 const GEMINI_MODELS_PATH: &str = "/v1beta/models/";
 const GEMINI_GENERATE: &str = "generateContent";
+const GEMINI_STREAM: &str = "streamGenerateContent";
 
 pub const HEADER_GATEWAY_UPSTREAM: &str = "x-gateway-upstream";
 pub const HEADER_GATEWAY_TRANSLATE: &str = "x-gateway-translate";
@@ -99,7 +101,7 @@ const RESPONSE_HEADER_ALLOWLIST: &[&str] = &[
     "cache-control",
 ];
 
-const GEMINI_ALLOWED_ACTIONS: &[&str] = &[GEMINI_GENERATE, "streamGenerateContent", "countTokens"];
+const GEMINI_ALLOWED_ACTIONS: &[&str] = &[GEMINI_GENERATE, GEMINI_STREAM, "countTokens"];
 
 pub enum ProxyResponseBody {
     Buffered(Bytes),
@@ -400,11 +402,43 @@ fn filter_response_headers(upstream_headers: &HeaderMap) -> HeaderMap {
     out
 }
 
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+/// How the body of an answer arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyKind {
+    Events,
+    /// One JSON document. A client cannot use a part of it.
+    JsonDocument,
+    /// JSON values that a client reads one by one, so they must not wait for the end of the body.
+    JsonStream,
+    Other,
+}
+
+impl BodyKind {
+    /// `path` is the path of the upstream request. Without `alt=sse`, Gemini streams a JSON array and
+    /// gives it the content type of a document.
+    fn new(headers: &HeaderMap, path: &str) -> Self {
+        let content_type = headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let media_type = content_type.split(';').next().unwrap_or_default().trim();
+        let is_gemini_stream = path
+            .strip_prefix(GEMINI_MODELS_PATH)
+            .and_then(|tail| tail.split_once(':'))
+            .is_some_and(|(_, action)| action == GEMINI_STREAM);
+        let is_document = media_type.ends_with("/json")
+            || (media_type.ends_with("+json") && media_type != "application/stream+json");
+        if media_type == "text/event-stream" {
+            Self::Events
+        } else if is_document && !is_gemini_stream {
+            Self::JsonDocument
+        } else if media_type.contains("json") {
+            Self::JsonStream
+        } else {
+            Self::Other
+        }
+    }
 }
 
 fn assert_upstream_track_a(
@@ -475,19 +509,18 @@ pub(crate) fn transport_error(upstream: &str, error: reqwest::Error) -> ProxyErr
     }
 }
 
-/// Reads a body into `out` until it has `max_bytes`. Returns whether that was the whole body.
+/// Reads a body into `out` until it has more than `max_bytes`. Returns whether that was the whole body.
+/// The last part stays complete, so `out` and the rest of `response` together are always the whole body.
 async fn read_capped(
     response: &mut reqwest::Response,
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<bool, reqwest::Error> {
     while let Some(part) = response.chunk().await? {
-        let room = max_bytes - out.len();
-        if part.len() > room {
-            out.extend_from_slice(&part[..room]);
+        out.extend_from_slice(&part);
+        if out.len() > max_bytes {
             return Ok(false);
         }
-        out.extend_from_slice(&part);
     }
     Ok(true)
 }
@@ -842,67 +875,24 @@ impl DirectHttpProxy {
             return Ok(ProxyResponseBody::Buffered(clean.await));
         }
 
-        let is_event_stream = is_event_stream(response.headers());
-        let is_json = response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.to_ascii_lowercase().contains("json"));
+        let kind = BodyKind::new(response.headers(), &outbound.path);
         let Some(translation) = outbound.translation else {
-            let filter = if is_event_stream {
-                let report = StreamReport {
-                    metrics: Arc::clone(&self.sse_metrics),
-                    registry: self.registry.clone(),
-                    provider: upstream.provider.as_str(),
-                };
-                Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
-            } else if is_json {
-                let mut body = Vec::new();
-                let is_complete = match timeout_at(
-                    deadline,
-                    read_capped(&mut response, &mut body, MAX_ERROR_BODY_BYTES),
-                )
-                .await
-                {
-                    Ok(Ok(complete)) => complete,
-                    Ok(Err(error)) => {
-                        let prefix = secrets.filter().push(&body);
-                        return Ok(ProxyResponseBody::Streaming(send_prefix_and_fail(
-                            prefix.into(),
-                            transport_error(&upstream.name, error),
-                            permit,
-                            deadline,
-                        )));
-                    }
-                    Err(_) => return Err(ProxyError::UpstreamTimeout),
-                };
-                let is_error = is_complete
-                    && serde_json::from_slice::<serde_json::Value>(&body)
-                        .ok()
-                        .is_some_and(|json| is_error_payload(&json));
-                if is_error {
-                    let clean = run_blocking(&permit, move |_| {
-                        secrets.redact_error_body(body, true, MAX_ERROR_BODY_BYTES)
-                    });
-                    return Ok(ProxyResponseBody::Buffered(clean.await));
+            let filter = match kind {
+                BodyKind::JsonDocument => {
+                    return self
+                        .answer_document(upstream, response, secrets, permit, deadline)
+                        .await;
                 }
-                if is_complete {
-                    let clean =
-                        run_blocking(&permit, move |_| Bytes::from(secrets.filter().clean(&body)));
-                    return Ok(ProxyResponseBody::Buffered(clean.await));
+                BodyKind::Events => {
+                    let report = StreamReport {
+                        metrics: Arc::clone(&self.sse_metrics),
+                        registry: self.registry.clone(),
+                        provider: upstream.provider.as_str(),
+                    };
+                    Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
                 }
-                let mut filter = secrets.filter();
-                let prefix = filter.push(&body);
-                return Ok(ProxyResponseBody::Streaming(relay_with_prefix(
-                    upstream.name.clone(),
-                    response,
-                    prefix.into(),
-                    Filter::Plain(Box::new(filter)),
-                    permit,
-                    deadline,
-                )));
-            } else {
-                Filter::Plain(Box::new(secrets.filter()))
+                BodyKind::JsonStream => Filter::Json(Box::new(JsonInspector::new(secrets))),
+                BodyKind::Other => Filter::Plain(Box::new(secrets.filter())),
             };
             return Ok(ProxyResponseBody::Streaming(relay(
                 upstream.name.clone(),
@@ -914,7 +904,7 @@ impl DirectHttpProxy {
         };
 
         let unusable = |reason: String| Err(ProxyError::UpstreamResponse(reason));
-        if is_event_stream {
+        if kind == BodyKind::Events {
             return unusable("an event stream cannot be translated".to_string());
         }
         let max_bytes = self.config.limits.max_body_bytes;
@@ -934,6 +924,57 @@ impl DirectHttpProxy {
         Ok(ProxyResponseBody::Streaming(send_all(
             answer, permit, deadline,
         )))
+    }
+
+    /// Holds a JSON document until it is clear whether it is an error. The start of a larger document
+    /// goes through the inspector, and the rest follows while it arrives.
+    async fn answer_document(
+        &self,
+        upstream: &UpstreamConfig,
+        mut response: reqwest::Response,
+        secrets: Secrets,
+        permit: Arc<ProxyPermit>,
+        deadline: tokio::time::Instant,
+    ) -> Result<ProxyResponseBody, ProxyError> {
+        let mut body = Vec::new();
+        let read = read_capped(&mut response, &mut body, MAX_HELD_BYTES);
+        let read = timeout_at(deadline, read)
+            .await
+            .map_err(|_| ProxyError::UpstreamTimeout)?;
+        if matches!(read, Ok(true)) {
+            let clean = run_blocking(&permit, move |_| {
+                let is_error =
+                    serde_json::from_slice(&body).is_ok_and(|json| is_error_payload(&json));
+                if is_error {
+                    let text = String::from_utf8_lossy(&body);
+                    secrets.redact_error_text(&text).into_bytes()
+                } else {
+                    secrets.filter().clean(&body)
+                }
+            });
+            return Ok(ProxyResponseBody::Buffered(clean.await.into()));
+        }
+        let (prefix, inspector) = run_blocking(&permit, move |_| {
+            let mut inspector = JsonInspector::new(secrets);
+            (inspector.push(&body), inspector)
+        })
+        .await;
+        Ok(ProxyResponseBody::Streaming(match read {
+            Ok(_) => relay_with_prefix(
+                upstream.name.clone(),
+                response,
+                prefix.into(),
+                Filter::Json(Box::new(inspector)),
+                permit,
+                deadline,
+            ),
+            Err(error) => send_prefix_and_fail(
+                prefix.into(),
+                transport_error(&upstream.name, error),
+                permit,
+                deadline,
+            ),
+        }))
     }
 }
 
