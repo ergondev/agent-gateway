@@ -185,6 +185,7 @@ fn postgres_bin() -> Option<PathBuf> {
 }
 
 /// An input token costs 2 micros, an output token 10, and a character of speech 80. Local models are free.
+/// An input token of claude-haiku-5-5 costs 1 micro, or 5 when the prompt has more than 100 tokens.
 pub fn prices() -> PriceCatalog {
     PriceCatalog::empty()
         .overlay_toml(
@@ -196,6 +197,17 @@ pub fn prices() -> PriceCatalog {
                 { unit = "input_token", usd_micros = 2, per = 1 },
                 { unit = "output_token", usd_micros = 10, per = 1 },
             ]
+
+            [[prices]]
+            provider = "anthropic"
+            models = ["claude-haiku-5-5"]
+            rates = [{ unit = "input_token", usd_micros = 1, per = 1 }]
+
+            [[prices]]
+            provider = "anthropic"
+            models = ["claude-haiku-5-5"]
+            min_prompt_tokens = 101
+            rates = [{ unit = "input_token", usd_micros = 5, per = 1 }]
 
             [[prices]]
             provider = "elevenlabs"

@@ -35,11 +35,11 @@ pub struct TurnRequest {
     pub fingerprint: Option<Fingerprint>,
 }
 
-/// What the provider bills for a turn.
+/// What the provider bills for the last request of a turn. Most turns have only one request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Bill {
     Usage(Usage),
-    /// The provider refused the turn, or never got it.
+    /// The provider refused the request or never got it, or [`Turn::add_request`] has it already.
     Nothing,
     /// The answer stopped before the provider reported its use. The turn pays its reservation.
     Unknown,
@@ -68,7 +68,7 @@ impl TurnReport {
     /// The provider refused the turn and bills nothing.
     pub fn refused(status_code: u16) -> Self {
         // These depend on the provider account or its load, not on the request.
-        let not_the_client = matches!(status_code, 401 | 403 | 408 | 429);
+        let not_the_client = matches!(status_code, 401 | 402 | 403 | 408 | 429);
         let failed = (400..500).contains(&status_code) && !not_the_client;
         Self {
             bill: Bill::Nothing,
@@ -134,7 +134,7 @@ impl Meter {
             daily: policy.daily,
             request: policy.request,
         };
-        let needed = self.needed(&attribution, &limits, &request.estimate)?;
+        let needed = self.needed(&attribution, &limits, &Ended::default(), &request.estimate)?;
         // A turn that needs more than a whole day allows can never pass, so its client must not wait for the next day.
         if let Some(reached) = limits.daily.refuse_turn(Charge::default(), needed) {
             return Err(Refusal::RequestCapReached(reached).into());
@@ -148,19 +148,22 @@ impl Meter {
             attribution,
         };
         // A task of its own runs to its end when the client goes away. The turn that nobody takes then closes itself.
-        let start = self.clone().start(turn, limits, scope, request.fingerprint);
+        let start = self
+            .clone()
+            .start(turn, needed, limits, scope, request.fingerprint);
         let start = self.breaker.background().spawn(start.in_current_span());
         let mut turn = start.await.map_err(|error| {
             StoreError::Unavailable(format!("the admission did not finish: {error}"))
         })??;
         turn.reservation.started = true;
-        turn.running.assume(turn.reservation.held);
+        turn.running.assume(needed);
         Ok(turn)
     }
 
     async fn start(
         self,
         turn: NewTurn,
+        expected: Charge,
         limits: TurnLimits,
         scope: Scope,
         fingerprint: Option<Fingerprint>,
@@ -181,10 +184,12 @@ impl Meter {
             ledger: Arc::clone(&self.ledger),
             breaker: self.breaker.clone(),
             id: id.ok_or_else(busy_caps)?,
-            admitted_at: now,
-            held: turn.reserved,
-            spend_capped: limits.daily.usd_micros.is_some(),
             attribution: turn.attribution,
+            admitted_at: now,
+            limits,
+            held: turn.reserved,
+            expected,
+            ended: Ended::default(),
             started: false,
             receipt: None,
             open: true,
@@ -195,35 +200,33 @@ impl Meter {
             running,
             reservation,
             meter: self,
-            limits,
         })
     }
 
-    /// Prices the use of one turn and compares it with the limits for one request.
+    /// What a turn needs with its next request. Refuses when that is more than one turn may use.
     fn needed(
         &self,
         turn: &Attribution,
         limits: &TurnLimits,
-        usage: &Usage,
+        ended: &Ended,
+        next: &Usage,
     ) -> Result<Charge, Refusal> {
-        let usd_micros = match self.prices.cost(turn.provider, &turn.model, usage) {
-            Ok(cost) => cost,
-            Err(PriceError::Overflow) => i64::MAX,
-            Err(source) if limits.limits_spend() => {
+        let mut total = ended.clone();
+        total.add(&self.prices, turn, next);
+        match total.unpriced {
+            // No cap has room for it.
+            Some(PriceError::Overflow) => total.charge.usd_micros = i64::MAX,
+            Some(source) if limits.limits_spend() => {
                 return Err(Refusal::ModelNotPriced {
                     app_id: turn.app_id.clone(),
                     source,
                 });
             }
-            Err(_) => 0,
-        };
-        let needed = Charge {
-            usd_micros,
-            tokens: usage.capped_tokens_i64(),
-        };
-        match limits.request.refuse_turn(Charge::default(), needed) {
+            _ => {}
+        }
+        match limits.request.refuse_turn(Charge::default(), total.charge) {
             Some(reached) => Err(Refusal::RequestCapReached(reached)),
-            None => Ok(needed),
+            None => Ok(total.charge),
         }
     }
 
@@ -268,6 +271,31 @@ impl TurnLimits {
     }
 }
 
+/// The requests of a turn that ended.
+#[derive(Debug, Clone, Default)]
+struct Ended {
+    usage: Usage,
+    charge: Charge,
+    /// Why the cost of one of them is not known. That cost is not in `charge`.
+    unpriced: Option<PriceError>,
+}
+
+impl Ended {
+    /// Adds one request. The size of its prompt selects the price, so two requests never share one price.
+    fn add(&mut self, prices: &PriceCatalog, turn: &Attribution, usage: &Usage) {
+        let cost = prices.cost(turn.provider, &turn.model, usage);
+        let usd_micros = cost.unwrap_or_else(|error| {
+            self.unpriced.get_or_insert(error);
+            0
+        });
+        self.usage = self.usage.plus(*usage);
+        self.charge = self.charge.plus(Charge {
+            usd_micros,
+            tokens: usage.capped_tokens_i64(),
+        });
+    }
+}
+
 /// A turn that may run. Call [`Turn::settle`] when it ends.
 ///
 /// A turn that is dropped without it, for example because its client went away, pays its reservation.
@@ -275,7 +303,6 @@ pub struct Turn {
     running: RunningTurn,
     reservation: Reservation,
     meter: Meter,
-    limits: TurnLimits,
 }
 
 impl Turn {
@@ -307,23 +334,39 @@ impl Turn {
         attribution.model = model.into();
     }
 
-    /// Makes sure that the turn may use this much in total, counted from its start.
+    /// Adds a provider request that ended, for a turn that makes more than one, such as an agent run.
+    ///
+    /// Each request has a price of its own. After this, [`Turn::cover`] and [`Turn::settle`] take the use of the next
+    /// request only.
+    pub fn add_request(&mut self, usage: &Usage) {
+        let turn = &mut self.reservation;
+        turn.ended.add(&self.meter.prices, &turn.attribution, usage);
+        turn.expected = turn.expected.max(turn.ended.charge);
+        self.running.assume(turn.expected);
+    }
+
+    /// Makes sure that the turn may use this much for the request that runs, or that comes next.
     ///
     /// Call it for a stream or a voice session before each next part, with the use so far and the use of that part.
+    /// Call it for an agent run before each provider request, with the estimate of that request.
     /// Stop the turn when this returns an error. It writes to the store each time, so use parts of some seconds.
     pub async fn cover(&mut self, usage: &Usage, now: DateTime<Utc>) -> Result<(), MeteringError> {
         let Reservation {
             id,
             attribution,
             admitted_at,
+            limits,
             held,
+            expected,
+            ended,
             ..
         } = &mut self.reservation;
-        let needed = self.meter.needed(attribution, &self.limits, usage)?;
-        let more = self.limits.daily.hold(needed).above(*held);
+        let needed = self.meter.needed(attribution, limits, ended, usage)?;
+        let daily = &limits.daily;
+        let total = expected.max(needed);
+        let reserved = daily.hold(total);
+        let more = reserved.above(*held);
         if more != Charge::default() {
-            let reserved = held.plus(more);
-            let daily = &self.limits.daily;
             let mut raised = self.meter.ledger.raise(*id, reserved, daily).await?;
             for _ in 0..CAP_RACES {
                 if raised {
@@ -340,8 +383,9 @@ impl Turn {
                 return Err(busy_caps().into());
             }
             *held = reserved;
-            self.running.assume(reserved);
         }
+        *expected = total;
+        self.running.assume(total);
         self.running.progress(needed, now).await
     }
 
@@ -357,7 +401,11 @@ impl Turn {
             ..
         } = self;
         let receipt = reservation.receipt(&report, &meter.prices, now);
-        let used = receipt.charge;
+        let used = match report.bill {
+            // The receipt estimates only the measures that have a cap.
+            Bill::Unknown => reservation.expected,
+            Bill::Usage(_) | Bill::Nothing => receipt.charge,
+        };
         // When this future is dropped, the background writes the same receipt.
         reservation.receipt = Some(receipt);
         let (settled, ended) =
@@ -373,8 +421,12 @@ struct Reservation {
     id: i64,
     attribution: Attribution,
     admitted_at: DateTime<Utc>,
+    limits: TurnLimits,
+    /// What the ledger holds for the turn: the measures of `expected` that have a daily cap.
     held: Charge,
-    spend_capped: bool,
+    /// The most that the turn is likely to use. It is never less than the requests that ended.
+    expected: Charge,
+    ended: Ended,
     /// The turn can have reached the provider.
     started: bool,
     /// The end of the turn, when it is known.
@@ -392,36 +444,41 @@ impl Reservation {
     }
 
     fn receipt(&self, report: &TurnReport, prices: &PriceCatalog, now: DateTime<Utc>) -> Receipt {
-        let Attribution {
-            provider, model, ..
-        } = &self.attribution;
-        // The part of the reservation that stands in for an unknown cost.
-        let held_cost = self.spend_capped.then_some(self.held.usd_micros);
-        let (usage, tokens, cost_usd_micros, estimated) = match report.bill {
-            Bill::Nothing => (Usage::default(), 0, Some(0), false),
-            Bill::Unknown => (Usage::default(), self.held.tokens, held_cost, true),
-            Bill::Usage(usage) => {
-                let tokens = usage.capped_tokens_i64();
-                match prices.cost(*provider, model, &usage) {
-                    Ok(cost) => (usage, tokens, Some(cost), false),
-                    Err(error) => {
-                        tracing::warn!(turn = self.id, %error, "the cost of a turn is not known");
-                        (usage, tokens, held_cost, self.spend_capped)
-                    }
-                }
-            }
+        let turn = &self.attribution;
+        let mut total = self.ended.clone();
+        if let Bill::Usage(last) = &report.bill {
+            total.add(prices, turn, last);
+        }
+        if let Some(error) = &total.unpriced {
+            tracing::warn!(turn = self.id, %error, "the cost of a turn is not known");
+        }
+        let known = total.charge;
+        // The reservation stands in for what is not known, but the requests that ended can have used more.
+        let daily = &self.limits.daily;
+        let estimate = daily.hold(self.expected).max(known);
+        let unknown_use = report.bill == Bill::Unknown;
+        let (cost_usd_micros, estimated) = if unknown_use || total.unpriced.is_some() {
+            let has_estimate = daily.usd_micros.is_some() || known.usd_micros > 0;
+            let cost = has_estimate.then_some(estimate.usd_micros);
+            (cost, unknown_use || has_estimate)
+        } else {
+            (Some(known.usd_micros), false)
         };
         Receipt {
             settled_at: now,
-            provider: *provider,
-            account_id: self.attribution.account_id.clone(),
-            model: model.clone(),
-            usage,
+            provider: turn.provider,
+            account_id: turn.account_id.clone(),
+            model: turn.model.clone(),
+            usage: total.usage,
             cost_usd_micros,
             estimated,
             charge: Charge {
                 usd_micros: cost_usd_micros.unwrap_or(0),
-                tokens,
+                tokens: if unknown_use {
+                    estimate.tokens
+                } else {
+                    known.tokens
+                },
             },
             status_code: report.status_code,
         }

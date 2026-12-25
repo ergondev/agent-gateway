@@ -393,7 +393,11 @@ impl ScopeState {
             self.circuit = None;
             self.window.clear();
         }
-        self.exempt_until = self.exempt_until.filter(|until| *until > now);
+        if self.exempt_until.is_some_and(|until| until <= now) {
+            // The turns that the exemption allowed must not open the circuit after it.
+            self.exempt_until = None;
+            self.window.clear();
+        }
         self.window.retain(|s| s.start + limits.window() > now);
         self.running
             .retain(|_, last| last.at + limits.lease() > now);
@@ -872,11 +876,12 @@ mod tests {
         assert_eq!(state.apply(&start(20), &limits, at(22)), None);
         assert!(state.apply(&start(21), &limits, at(23)).is_some());
 
-        // The limits apply again when an exemption ends.
+        // The limits apply again when an exemption ends, but not to the turns that it allowed.
         assert_eq!(state.apply(&exempt, &limits, at(24)), None);
         state.apply(&start(22), &limits, at(48));
         assert_eq!(state.apply(&start(23), &limits, at(49)), None);
-        assert!(state.apply(&start(24), &limits, at(50)).is_some());
+        assert_eq!(state.apply(&start(24), &limits, at(50)), None);
+        assert!(state.apply(&start(25), &limits, at(51)).is_some());
     }
 
     #[test]

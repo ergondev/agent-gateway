@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{Object, Pool, PoolError};
 use gateway_store::StoreError;
 use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Row;
 
@@ -29,6 +30,10 @@ const MIGRATION_LOCK: i64 = 0x6167_775f_6d65_7465;
 /// How often a change of a runaway state starts again because another replica was first.
 const STATE_RACES: u64 = 100;
 
+/// How long a turn waits for the other turns of its scope in this process. While Postgres does not answer, each of them
+/// can need all of its time limit.
+const SCOPE_WAIT: Duration = Duration::from_secs(1);
+
 type Param<'a> = &'a (dyn ToSql + Sync);
 
 /// Keeps the ledger and the runaway state in Postgres, which all replicas share.
@@ -36,6 +41,7 @@ type Param<'a> = &'a (dyn ToSql + Sync);
 pub struct PostgresMeteringStore {
     pool: Pool,
     /// The turns of one scope wait here for each other, so that only replicas race in Postgres. Scopes share the locks.
+    /// Without a lock, a turn is still correct, but it can need more attempts.
     scope_locks: Arc<[Mutex<()>; 64]>,
 }
 
@@ -451,11 +457,11 @@ impl RunawayStore for PostgresMeteringStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError> {
         let key = scope.key();
-        let _turn = self.scope_lock(&key).lock().await;
+        let _turn = timeout(SCOPE_WAIT, self.scope_lock(&key).lock()).await;
         for race in 0..STATE_RACES {
             // No connection waits for another replica, so one busy scope cannot use all connections of the pool.
             if race > 0 {
-                tokio::time::sleep(Duration::from_millis(race.min(20))).await;
+                sleep(Duration::from_millis(race.min(20))).await;
             }
             let rows = self
                 .query(
@@ -465,8 +471,7 @@ impl RunawayStore for PostgresMeteringStore {
                 .await?;
             let (old, version) = match rows.first() {
                 Some(row) => (read_state(row)?, row.get("version")),
-                // A new row must not get a version that a deleted row had before.
-                None => (ScopeState::default(), now.timestamp_micros()),
+                None => (ScopeState::default(), None::<i64>),
             };
             let mut state = old.clone();
             let circuit = state.apply(event, limits, now);
@@ -481,11 +486,12 @@ impl RunawayStore for PostgresMeteringStore {
                 &now,
                 &version,
             ];
+            // No version is equal to null, so a new row never replaces the row of another replica.
             let written = self
                 .query(
                     "INSERT INTO runaway_circuit_states AS s \
-                         (scope_key, state, open_until, expires_at, updated_at, version) \
-                     VALUES ($1, $2, $3, $4, $5, $6::BIGINT + 1) \
+                         (scope_key, state, open_until, expires_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5) \
                      ON CONFLICT (scope_key) DO UPDATE \
                      SET state = EXCLUDED.state, open_until = EXCLUDED.open_until, \
                          expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at, \

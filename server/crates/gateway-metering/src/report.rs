@@ -119,7 +119,7 @@ pub struct UsageRollup {
     pub open_turns: i64,
     /// Settled turns whose cost is not known. Without them, `cost_usd_micros` is too low.
     pub unpriced_turns: i64,
-    /// Settled turns that paid their reservation, because their use or price is not known.
+    /// Settled turns that paid an estimate, because their use or price is not known.
     pub estimated_turns: i64,
     pub usage: Usage,
     pub cost_usd_micros: i64,
@@ -164,11 +164,10 @@ pub struct LedgerRow {
     pub model: String,
     pub modality: String,
     pub track: String,
-    #[serde(flatten)]
     pub usage: Usage,
     /// Null when the turn has not settled, or when its cost is not known.
     pub cost_usd_micros: Option<i64>,
-    /// The use or the price is not known, so the turn paid its reservation.
+    /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
     pub estimated: bool,
     pub reserved_usd_micros: i64,
     pub reserved_tokens: i64,

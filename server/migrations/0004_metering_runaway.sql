@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger_v2 (
 
     -- NULL when the turn has not settled, or when its cost is not known.
     cost_usd_micros BIGINT CHECK (cost_usd_micros >= 0),
-    -- The use or the price is not known, so the turn paid its reservation.
+    -- The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
     estimated BOOLEAN NOT NULL DEFAULT FALSE,
     reserved_usd_micros BIGINT NOT NULL DEFAULT 0 CHECK (reserved_usd_micros >= 0),
     reserved_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),
@@ -79,8 +79,8 @@ CREATE TABLE IF NOT EXISTS runaway_circuit_states (
     -- The row holds nothing that counts after this time.
     expires_at TIMESTAMPTZ NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL,
-    -- Goes up with each change, so that two replicas cannot overwrite each other.
-    version BIGINT NOT NULL
+    -- Each change gets a new number, so that two replicas cannot overwrite each other.
+    version BIGSERIAL NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_open

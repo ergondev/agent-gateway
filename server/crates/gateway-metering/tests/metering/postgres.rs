@@ -1,12 +1,19 @@
-//! What only a real Postgres can show.
+//! What only Postgres can show.
 
+use std::net::{Ipv4Addr, TcpListener};
+use std::time::Duration;
+
+use deadpool_postgres::{Manager, Pool, Runtime};
 use gateway_metering::{
-    Caps, Charge, IctDay, LedgerStore, NewTurn, PostgresMeteringStore, UsageFilter,
+    Caps, Charge, Event, IctDay, LedgerStore, NewTurn, PostgresMeteringStore, RunawayStore, Scope,
+    UsageFilter,
 };
-use gateway_store::INITIAL_SCHEMA_SQL;
+use gateway_store::{StoreError, INITIAL_SCHEMA_SQL};
 use tokio::task::JoinSet;
+use tokio::time::Instant;
+use tokio_postgres::NoTls;
 
-use crate::support::{morning, new_database, text};
+use crate::support::{morning, new_database, no_limits, text};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_migration_is_safe_to_run_again_and_on_all_replicas_at_once() {
@@ -78,4 +85,48 @@ async fn a_day_in_postgres_is_the_day_of_the_caps() {
     };
     let rollups = store.rollup(&query).await.unwrap();
     assert_eq!(rollups[0].bucket_start, Some(day.start()));
+}
+
+/// The clock of this test is paused, so it does not wait for real.
+#[tokio::test(start_paused = true)]
+async fn turns_do_not_wait_for_each_other_when_postgres_is_silent() {
+    // It accepts connections and never answers.
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(Ipv4Addr::LOCALHOST.to_string())
+        .port(silent.local_addr().unwrap().port())
+        .user("postgres");
+    let limit = Some(Duration::from_secs(5));
+    let pool = Pool::builder(Manager::new(config, NoTls))
+        .max_size(100)
+        .runtime(Runtime::Tokio1)
+        .wait_timeout(limit)
+        .create_timeout(limit)
+        .build()
+        .unwrap();
+    let store = PostgresMeteringStore::from_pool(pool);
+
+    let begin = Instant::now();
+    let mut ends = JoinSet::new();
+    for turn in 0..50 {
+        let store = store.clone();
+        ends.spawn(async move {
+            let end = Event::End {
+                turn_id: turn.to_string(),
+                used: Charge::default(),
+                failed: None,
+            };
+            let scope = Scope::from_key("billing~s").unwrap();
+            store.apply(&scope, &end, &no_limits(), morning()).await
+        });
+    }
+    for end in ends.join_all().await {
+        assert!(matches!(end, Err(StoreError::Unavailable(_))), "{end:?}");
+    }
+    assert!(
+        begin.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        begin.elapsed()
+    );
 }

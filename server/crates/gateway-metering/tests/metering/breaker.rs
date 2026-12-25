@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
 use gateway_metering::{
-    AppPolicy, Caps, Charge, Figures, Fingerprint, Meter, MeteringError, Refusal, RunawayLimits,
-    Scope, TripReason, Turn, TurnReport, UsageFilter,
+    AppPolicy, Caps, Charge, Event, Figures, Fingerprint, Meter, MeteringError, Refusal,
+    RunawayLimits, Scope, TripReason, Turn, TurnReport, UsageFilter,
 };
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -16,6 +16,7 @@ use crate::support::{
 on_each_store!(
     a_loop_is_refused_on_every_replica,
     the_turns_of_all_replicas_count_together,
+    replicas_that_meet_on_a_new_scope_both_count,
     a_circuit_stops_the_running_turns_of_every_replica,
     a_replica_watches_the_circuits_of_the_others,
     a_session_that_repeats_itself_is_stopped,
@@ -115,6 +116,32 @@ async fn the_turns_of_all_replicas_count_together(replicas: Replicas) {
     }
 }
 
+async fn replicas_that_meet_on_a_new_scope_both_count(replicas: Replicas) {
+    let mut starts = JoinSet::new();
+    for number in 0..200 {
+        let store = replicas[number % 2].clone();
+        let scope = Scope {
+            session_id: Some(format!("s{}", number / 2)),
+            ..Scope::app("billing")
+        };
+        let start = Event::Start {
+            turn_id: number.to_string(),
+            fingerprint: None,
+        };
+        // The clocks of two replicas are never exactly the same.
+        let now = morning() + TimeDelta::microseconds(number as i64 % 2);
+        starts.spawn(async move { store.apply(&scope, &start, &no_limits(), now).await });
+    }
+    for start in starts.join_all().await {
+        start.unwrap();
+    }
+    let scopes = replicas[0].scopes(&no_limits(), morning()).await.unwrap();
+    assert_eq!(scopes.len(), 100);
+    for scope in scopes {
+        assert_eq!(scope.figures.turns, 2, "{}", scope.scope_key);
+    }
+}
+
 async fn a_circuit_stops_the_running_turns_of_every_replica(replicas: Replicas) {
     let limits = RunawayLimits {
         turns: 2,
@@ -204,7 +231,7 @@ async fn a_session_that_only_fails_is_stopped(replicas: Replicas) {
     };
     let [first, second] = meters(&replicas, &limits);
     // An outage or a rate limit of the provider is not a loop of the client.
-    for status in [401, 403, 429, 500, 503, 529] {
+    for status in [401, 402, 403, 429, 500, 503, 529] {
         run(&first, "s", TurnReport::refused(status)).await;
     }
     for meter in [&first, &second, &first] {
@@ -255,36 +282,39 @@ async fn a_client_that_always_hangs_up_is_stopped(replicas: Replicas) {
         usd_micros: 1_000,
         ..no_limits()
     };
-    let policy = AppPolicy {
-        daily: Caps {
-            usd_micros: Some(1_000_000),
-            tokens: None,
-        },
-        ..AppPolicy::default()
-    };
     let [first, second] = meters(&replicas, &limits);
-    // A dropped turn reports with the real clock, so this scenario uses it too.
-    // Each turn reserves 200 micros, and one of them grows to 210. The breaker counts what the ledger charges.
-    for (number, meter) in [&first, &second, &first, &second, &first]
-        .iter()
-        .enumerate()
-    {
-        let turn = meter.admit(text("s", 100), &policy, Utc::now()).await;
-        let mut turn = turn.unwrap();
-        if number == 0 {
-            turn.cover(&input(105), Utc::now()).await.unwrap();
+    // The breaker counts the estimate, also for an app that has no caps and reserves nothing.
+    for (session, usd_micros) in [("capped", Some(1_000_000)), ("not-capped", None)] {
+        let policy = AppPolicy {
+            daily: Caps {
+                usd_micros,
+                tokens: None,
+            },
+            ..AppPolicy::default()
+        };
+        // A dropped turn reports with the real clock, so this scenario uses it too.
+        // Each turn expects to use 200 micros, and one of them grows to 210.
+        for (number, meter) in [&first, &second, &first, &second, &first]
+            .iter()
+            .enumerate()
+        {
+            let turn = meter.admit(text(session, 100), &policy, Utc::now()).await;
+            let mut turn = turn.unwrap();
+            if number == 0 {
+                turn.cover(&input(105), Utc::now()).await.unwrap();
+            }
+            drop(turn);
+            meter.breaker().drain().await;
         }
-        drop(turn);
-        meter.breaker().drain().await;
+        let refused = refusal(first.admit(text(session, 100), &policy, Utc::now()).await);
+        let Refusal::RunawayCircuitOpen { circuit, .. } = refused else {
+            panic!("another refusal");
+        };
+        assert_eq!(
+            (circuit.reason, circuit.observed),
+            (TripReason::SpendRate, 1_010)
+        );
     }
-    let refused = refusal(first.admit(text("s", 100), &policy, Utc::now()).await);
-    let Refusal::RunawayCircuitOpen { circuit, .. } = refused else {
-        panic!("another refusal");
-    };
-    assert_eq!(
-        (circuit.reason, circuit.observed),
-        (TripReason::SpendRate, 1_010)
-    );
 }
 
 async fn a_worker_lease_follows_the_same_rules(replicas: Replicas) {

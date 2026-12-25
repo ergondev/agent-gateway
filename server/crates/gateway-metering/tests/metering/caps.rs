@@ -1,7 +1,7 @@
 use chrono::TimeDelta;
 use gateway_core::ProviderKind;
 use gateway_metering::{
-    AppPolicy, Caps, Charge, DailyUsage, IctDay, LedgerRow, Measure, Refusal, TurnReport,
+    AppPolicy, Caps, Charge, DailyUsage, IctDay, LedgerRow, Measure, NewTurn, Refusal, TurnReport,
     UsageFilter, UsageQuery, UsageRollup,
 };
 use tokio::task::JoinSet;
@@ -11,6 +11,7 @@ use crate::support::{
 };
 
 on_each_store!(
+    a_store_refuses_exactly_what_the_caps_refuse,
     concurrent_turns_never_pass_a_cap,
     concurrent_streams_never_pass_a_cap,
     the_daily_totals_match_the_ledger,
@@ -23,6 +24,8 @@ on_each_store!(
     only_allowed_models_reach_the_ledger,
     a_capped_app_cannot_use_a_model_without_a_price,
     a_failover_changes_what_the_turn_pays,
+    each_request_of_an_agent_run_has_its_own_price,
+    an_agent_run_that_stops_pays_for_the_requests_that_ended,
     text_and_voice_share_one_spend_cap,
 );
 
@@ -49,6 +52,55 @@ async fn rows(store: &dyn Store) -> Vec<LedgerRow> {
 async fn total(store: &dyn Store) -> UsageRollup {
     let mut totals = store.rollup(&UsageQuery::default()).await.unwrap();
     totals.pop().unwrap_or_default()
+}
+
+/// Postgres has the rules of the caps in SQL, so each edge must give the same answer as the Rust code.
+async fn a_store_refuses_exactly_what_the_caps_refuse(replicas: Replicas) {
+    let store = &replicas[0];
+    let mut apps = 0;
+    let mut new_app = |reserved| {
+        apps += 1;
+        let mut attribution = text("s", 0).attribution;
+        attribution.app_id = format!("app-{apps}");
+        NewTurn {
+            attribution,
+            admitted_at: morning(),
+            reserved,
+        }
+    };
+    for (cap, used) in [0, 1, 5]
+        .map(|cap| [0, 1, 4, 5, 6].map(|used| (cap, used)))
+        .concat()
+    {
+        for more in [0, 1, 2, 5] {
+            let money = |amount| charge(amount, 0);
+            let tokens = |amount| charge(0, amount);
+            let cases = [
+                (
+                    daily(Some(cap), None).daily,
+                    [used, more, used + more].map(money),
+                ),
+                (
+                    daily(None, Some(cap)).daily,
+                    [used, more, used + more].map(tokens),
+                ),
+            ];
+            for (caps, [used, more, sum]) in cases {
+                let mut turn = new_app(used);
+                store.reserve(&turn, &Caps::default()).await.unwrap();
+                turn.reserved = more;
+                let admitted = store.reserve(&turn, &caps).await.unwrap().is_some();
+                let expected = caps.refuse_turn(used, more).is_none();
+                assert_eq!(admitted, expected, "new turn: {caps:?} {used:?} {more:?}");
+
+                let turn = new_app(used);
+                let id = store.reserve(&turn, &Caps::default()).await.unwrap();
+                let raised = store.raise(id.unwrap(), sum, &caps).await.unwrap();
+                let expected = caps.refuse_more(used, more).is_none();
+                assert_eq!(raised, expected, "running turn: {caps:?} {used:?} {more:?}");
+            }
+        }
+    }
 }
 
 async fn concurrent_turns_never_pass_a_cap(replicas: Replicas) {
@@ -493,6 +545,82 @@ async fn a_failover_changes_what_the_turn_pays(replicas: Replicas) {
     let row = &rows(&*replicas[0]).await[0];
     assert_eq!((row.provider.as_str(), row.usage), ("openai", input(4)));
     assert_eq!((row.cost_usd_micros, row.estimated), (Some(20), true));
+}
+
+async fn each_request_of_an_agent_run_has_its_own_price(replicas: Replicas) {
+    let store = replicas[0].as_ref();
+    let now = morning();
+    let meter = meter(&replicas[0], &no_limits());
+    let policy = daily(Some(1_000), None);
+    let mut turn = meter.admit(text("s", 1), &policy, now).await.unwrap();
+
+    // Together these prompts are long, but each one of them has the price of a short prompt.
+    turn.served_by(ProviderKind::Anthropic, None, "claude-haiku-5-5");
+    for _ in 0..3 {
+        turn.cover(&input(100), now).await.unwrap();
+        turn.add_request(&input(100));
+    }
+    // A request of the same run can use another model.
+    turn.served_by(ProviderKind::Anthropic, None, "claude-opus-5-6");
+    turn.add_request(&input(50));
+
+    // The run has used 400 micros, so its next request can use 600.
+    turn.cover(&input(300), now).await.unwrap();
+    let Refusal::DailyCapReached { reached, .. } = refusal(turn.cover(&input(301), now).await)
+    else {
+        panic!("another refusal");
+    };
+    assert_eq!((reached.used, reached.needed), (1_000, 2));
+
+    let last = TurnReport::answered(input(10));
+    turn.settle(last, now).await.unwrap();
+    let day = used(store, IctDay::of(now)).await;
+    assert_eq!(
+        (day.settled, day.reserved),
+        (charge(420, 360), charge(0, 0))
+    );
+    let row = &rows(store).await[0];
+    assert_eq!((row.cost_usd_micros, row.usage), (Some(420), input(360)));
+    assert!(!row.estimated);
+}
+
+async fn an_agent_run_that_stops_pays_for_the_requests_that_ended(replicas: Replicas) {
+    let store = replicas[0].as_ref();
+    let now = morning();
+    let meter = meter(&replicas[0], &no_limits());
+    let policy = daily(Some(10_000), None);
+    let run = || async { meter.admit(text("s", 50), &policy, now).await.unwrap() };
+
+    // The provider refused the last request, so only the requests before it cost something.
+    let mut turn = run().await;
+    turn.add_request(&input(30));
+    turn.settle(TurnReport::refused(500), now).await.unwrap();
+    let row = &rows(store).await[0];
+    assert_eq!((row.cost_usd_micros, row.usage), (Some(60), input(30)));
+
+    // Nobody knows what the last request used. The run pays what it expected to use, or more when it used more.
+    for (ended, cost) in [(30, 100), (80, 160)] {
+        let mut turn = run().await;
+        turn.add_request(&input(ended));
+        turn.settle(TurnReport::interrupted(), now).await.unwrap();
+        let row = &rows(store).await[0];
+        assert_eq!((row.cost_usd_micros, row.usage), (Some(cost), input(ended)));
+        assert!(row.estimated);
+    }
+
+    // One request without a price makes the cost of the whole run unknown.
+    let mut turn = run().await;
+    turn.served_by(ProviderKind::Anthropic, None, "no-price");
+    turn.add_request(&input(30));
+    turn.served_by(ProviderKind::Anthropic, None, "claude-opus-5-6");
+    let refused = refusal(turn.cover(&input(1), now).await);
+    assert!(matches!(refused, Refusal::ModelNotPriced { .. }));
+    turn.settle(TurnReport::answered(input(1)), now)
+        .await
+        .unwrap();
+    let row = &rows(store).await[0];
+    assert_eq!((row.cost_usd_micros, row.usage), (Some(100), input(31)));
+    assert!(row.estimated);
 }
 
 async fn text_and_voice_share_one_spend_cap(replicas: Replicas) {

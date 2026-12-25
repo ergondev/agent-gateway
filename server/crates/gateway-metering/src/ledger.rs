@@ -83,7 +83,7 @@ pub struct Receipt {
     pub usage: Usage,
     /// `None` when the cost is not known.
     pub cost_usd_micros: Option<i64>,
-    /// The use or the price is not known, so the turn paid its reservation.
+    /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
     pub estimated: bool,
     /// What the turn adds to the settled totals of its day.
     pub charge: Charge,

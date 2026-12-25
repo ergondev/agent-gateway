@@ -89,6 +89,14 @@ impl Charge {
         }
     }
 
+    /// The larger amount of each measure.
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            usd_micros: self.usd_micros.max(other.usd_micros),
+            tokens: self.tokens.max(other.tokens),
+        }
+    }
+
     /// The part of `self` that is more than `other`. It is never negative.
     pub(crate) fn above(self, other: Self) -> Self {
         Self {
