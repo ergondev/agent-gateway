@@ -383,6 +383,14 @@ async fn an_account_lives_through_its_changes() {
             "not_found"
         );
     }
+
+    let (status, body) = gateway
+        .call("GET", "/accounts/marker-zzz", Value::Null)
+        .await;
+    assert_eq!(status, gone);
+    assert_eq!(body["error"], "not_found");
+    assert_eq!(body["message"], "account not found");
+    assert!(!body.to_string().contains("marker-zzz"));
 }
 
 #[tokio::test]
