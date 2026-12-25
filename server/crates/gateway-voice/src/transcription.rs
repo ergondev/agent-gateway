@@ -385,13 +385,35 @@ mod tests {
         let config = gateway_core::UpstreamConfig {
             name: "local-stt".to_string(),
             provider: ProviderKind::LocalLlm,
+            track: gateway_core::Track::DirectHttp,
             credential_kind: gateway_core::CredentialKind::Local,
-            base_url: Some("http://127.0.0.1:8080".to_string()),
-            ..gateway_core::UpstreamConfig::default()
+            auth_mode: None,
+            api_key: None,
+            base_url: Some("http://10.0.0.7:8080".to_string()),
+            headers: Default::default(),
+            enabled: true,
+        };
+        let limits = crate::config::VoiceLimits {
+            max_request_bytes: 1,
+            max_upload_bytes: 1,
+            max_response_bytes: 1,
+            max_frame_bytes: 1,
+            max_message_bytes: 1,
+            max_concurrent: 1,
+            max_concurrent_per_app: 1,
+            connect_timeout_secs: 1,
+            response_timeout_secs: 1,
+            idle_timeout_secs: 1,
+            request_timeout_secs: 1,
+            max_session_secs: 1,
+            max_messages_per_second: 1,
+            budget_step_secs: 1,
         };
         let voice = crate::config::VoiceConfig {
-            allow_local_upstreams_for_tests: true,
-            ..crate::config::VoiceConfig::default()
+            limits,
+            routes: Vec::new(),
+            public_headers: Vec::new(),
+            allow_local_upstreams_for_tests: false,
         };
         let upstream = Upstream::new(&config, &voice).unwrap();
         let internal = r#"{"error":{"message":"dial tcp 10.0.0.5:9000: refused"}}"#;

@@ -445,8 +445,7 @@ mod tests {
             .max()
             .unwrap_or(0)
             .max(mdat_prefix.len())
-            .max(500)
-            .min(500_000);
+            .clamp(500, 500_000);
         let mut mdat_body = vec![7u8; needed];
         let copy_len = mdat_prefix.len().min(mdat_body.len());
         mdat_body[..copy_len].copy_from_slice(&mdat_prefix[..copy_len]);
