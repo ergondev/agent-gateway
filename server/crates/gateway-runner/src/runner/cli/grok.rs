@@ -55,9 +55,17 @@ impl OfficialCli for Grok {
     }
 
     fn input(&self, prompt: &str) -> Vec<u8> {
-        // Grok runs prompts that start with `/` (even after whitespace or in upper case) as local
-        // commands such as `/compact`, despite `--verbatim`. A word joiner keeps them plain text.
-        if prompt.trim_start().starts_with('/') {
+        // Grok runs prompts that start with `/` (even after whitespace, BOM, zero-width chars, or
+        // in upper case) as local commands such as `/compact`, despite `--verbatim`. A word joiner
+        // keeps them plain text.
+        let stripped = prompt.trim_start_matches(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '\u{feff}' | '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{2060}'
+                )
+        });
+        if stripped.starts_with('/') {
             format!("\u{2060}{prompt}").into_bytes()
         } else {
             prompt.as_bytes().to_vec()
@@ -228,7 +236,18 @@ mod tests {
     #[test]
     fn slash_prompts_get_a_word_joiner() {
         let cli = Grok::default();
-        for prompt in ["/compact", "  /compact", "\n/COMPACT", "\u{00a0}/compact"] {
+        for prompt in [
+            "/compact",
+            "  /compact",
+            "\n/COMPACT",
+            "\u{00a0}/compact",
+            "\u{feff}/compact",
+            "\u{200b}/compact",
+            "\u{200c}/compact",
+            "\u{200d}/compact",
+            "\u{2060}/compact",
+            " \u{feff}\u{200b}/compact",
+        ] {
             let expected = format!("\u{2060}{prompt}");
             assert_eq!(cli.input(prompt), expected.as_bytes(), "{prompt:?}");
         }

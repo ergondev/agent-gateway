@@ -368,6 +368,19 @@ struct HeldLease {
     asked: Instant,
 }
 
+impl HeldLease {
+    fn clone_for_retry(&self) -> Self {
+        Self {
+            engine: self.engine,
+            id: self.id.clone(),
+            account_id: self.account_id.clone(),
+            holder: self.holder.clone(),
+            login: self.login.clone(),
+            asked: self.asked,
+        }
+    }
+}
+
 impl Inner {
     async fn run(self: &Arc<Self>, active: &ActiveTurn) -> Outcome {
         let turn = &active.turn;
@@ -427,6 +440,9 @@ impl Inner {
                 account_id = %lease.account_id,
                 "keeping lease held until expiry because a CLI process survived kill"
             );
+            if let Some(refreshed) = refreshed.as_ref() {
+                self.persist_refreshed_with_retry(&lease, refreshed).await;
+            }
         }
         let end = match &outcome.result {
             Ok(_) => SessionEnd::Completed,
@@ -731,33 +747,127 @@ impl Inner {
         }
     }
 
-    /// Returns the login now, or retries in the background for as long as the process lives.
+    /// Returns the login now, or retries in the background while the runner stays alive.
+    ///
+    /// When `refreshed` is `None`, retries stop once `default_ttl` has passed because the lease
+    /// expires on its own. When `refreshed` is `Some`, retries continue across longer outages so
+    /// a rotated refresh token is not lost. In both cases, cancellation of `stop_all` ends the loop
+    /// after one final attempt so [`Runner::shutdown`] never hangs during a store outage.
     async fn return_login_with_retry(
         self: &Arc<Self>,
         lease: &HeldLease,
         refreshed: Option<&ValidatedLogin>,
     ) {
-        if !self.return_login(lease, refreshed).await {
-            let inner = Arc::clone(self);
-            let lease = HeldLease {
-                engine: lease.engine,
-                id: lease.id.clone(),
-                account_id: lease.account_id.clone(),
-                holder: lease.holder.clone(),
-                login: lease.login.clone(),
-                asked: lease.asked,
-            };
-            let refreshed = refreshed.cloned();
-            // Retry as long as the process lives. The store refuses a late login if another holder
-            // already leased the account.
-            self.turns.spawn(async move {
-                loop {
-                    sleep(STORE_RETRY).await;
-                    if inner.return_login(&lease, refreshed.as_ref()).await {
+        if self.return_login(lease, refreshed).await || self.stop_all.is_cancelled() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let lease = lease.clone_for_retry();
+        let refreshed = refreshed.cloned();
+        let deadline = refreshed
+            .is_none()
+            .then(|| lease.asked + self.custody.config().default_ttl);
+        // Retry while the runner lives (or until the lease expires when nothing was refreshed).
+        // The store refuses a late login if another holder already leased the account.
+        self.turns.spawn(async move {
+            loop {
+                let wait = async {
+                    match deadline {
+                        Some(deadline) => {
+                            let target = (Instant::now() + STORE_RETRY).min(deadline);
+                            sleep_until(target).await;
+                            Instant::now() >= deadline
+                        }
+                        None => {
+                            sleep(STORE_RETRY).await;
+                            false
+                        }
+                    }
+                };
+                let expired = tokio::select! {
+                    expired = wait => expired,
+                    () = inner.stop_all.cancelled() => {
+                        let _ = inner.return_login(&lease, refreshed.as_ref()).await;
+                        return;
+                    }
+                };
+                if expired {
+                    tracing::warn!(
+                        lease_id = %lease.id,
+                        account_id = %lease.account_id,
+                        "stopping lease return retries because the lease expired"
+                    );
+                    return;
+                }
+                if inner.return_login(&lease, refreshed.as_ref()).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Saves a refreshed login via lease renewal without releasing the lease.
+    ///
+    /// Retries across store outages while the runner stays alive, and exits after one final
+    /// attempt when `stop_all` is cancelled so [`Runner::shutdown`] never hangs.
+    async fn persist_refreshed_with_retry(
+        self: &Arc<Self>,
+        lease: &HeldLease,
+        refreshed: &ValidatedLogin,
+    ) {
+        if self.persist_refreshed(lease, refreshed).await || self.stop_all.is_cancelled() {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let lease = lease.clone_for_retry();
+        let refreshed = refreshed.clone();
+        self.turns.spawn(async move {
+            loop {
+                tokio::select! {
+                    () = sleep(STORE_RETRY) => {}
+                    () = inner.stop_all.cancelled() => {
+                        let _ = inner.persist_refreshed(&lease, &refreshed).await;
                         return;
                     }
                 }
-            });
+                if inner.persist_refreshed(&lease, &refreshed).await {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Persists a refreshed login while keeping the lease held. Returns false when retrying may help.
+    async fn persist_refreshed(&self, lease: &HeldLease, refreshed: &ValidatedLogin) -> bool {
+        let result = self
+            .custody
+            .renew_lease(
+                lease.engine,
+                &lease.id,
+                &lease.holder,
+                None,
+                Some(refreshed),
+            )
+            .await;
+        match result {
+            Ok(_) => true,
+            Err(err) if err.is_lease_lost() => {
+                tracing::warn!(
+                    lease_id = %lease.id,
+                    account_id = %lease.account_id,
+                    "a refreshed login came too late"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::error!(
+                    lease_id = %lease.id,
+                    account_id = %lease.account_id,
+                    error = %err,
+                    "cannot persist a refreshed login"
+                );
+                !matches!(err, ClassBError::Store(_))
+            }
         }
     }
 
@@ -845,12 +955,19 @@ async fn read_turn(
                     continue;
                 }
             },
-            Some(deadline) => match timeout_at(deadline, lines.next(max_line_bytes)).await {
-                Ok(res) => res,
-                Err(_) => {
+            Some(deadline) => {
+                if Instant::now() >= deadline {
                     return Ending::Silent("the official CLI ended without a result".to_string());
                 }
-            },
+                match timeout_at(deadline, lines.next(max_line_bytes)).await {
+                    Ok(res) => res,
+                    Err(_) => {
+                        return Ending::Silent(
+                            "the official CLI ended without a result".to_string(),
+                        );
+                    }
+                }
+            }
         };
         let line = match next_line {
             Ok(Some(line)) => line,
@@ -1042,5 +1159,96 @@ fn lease_error(err: ClassBError) -> TurnError {
             tracing::error!(error = %other, "cannot lease a login");
             unavailable("the login cannot be leased")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::crypto::{MasterKey, MasterKeyring};
+    use crate::custody::CustodyConfig;
+    use crate::store::InMemoryClassBStore;
+
+    #[tokio::test]
+    async fn persist_refreshed_keeps_lease_held_and_stores_rotated_login() {
+        let store = Arc::new(InMemoryClassBStore::new());
+        let key: Vec<u8> = (1..=32u8).collect();
+        let master = MasterKey::from_bytes("k1", &key).expect("master key");
+        let keyring = Arc::new(MasterKeyring::new(master, Vec::new()).expect("keyring"));
+        let custody = Custody::new(
+            store,
+            keyring,
+            CustodyConfig {
+                default_ttl: Duration::from_secs(60),
+                ..CustodyConfig::default()
+            },
+        )
+        .expect("custody");
+        let old = ValidatedLogin::parse(
+            Engine::Claude,
+            br#"{"claudeAiOauth":{"accessToken":"old-access","refreshToken":"old-refresh"}}"#,
+        )
+        .expect("old login");
+        let rotated = ValidatedLogin::parse(
+            Engine::Claude,
+            br#"{"claudeAiOauth":{"accessToken":"new-access","refreshToken":"new-refresh"}}"#,
+        )
+        .expect("rotated login");
+        custody
+            .enrol("acct-1", &old, false)
+            .await
+            .expect("enrolled");
+
+        let holder = format!("{RUNNER_HOLDER_PREFIX}test-app");
+        let issued = custody
+            .issue_lease(Engine::Claude, Some("acct-1"), &holder, None)
+            .await
+            .expect("issued");
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let scratch_dir = base.join(format!(
+            "gateway-runner-persist-test-{}",
+            random_id("t").expect("id")
+        ));
+        let runner = Runner::new(
+            custody.clone(),
+            RunnerConfig::new(scratch_dir.clone(), BTreeMap::new()),
+        )
+        .expect("runner");
+        let lease = HeldLease {
+            engine: Engine::Claude,
+            id: issued.lease.lease_id.clone(),
+            account_id: issued.lease.account_id.clone(),
+            holder: holder.clone(),
+            login: issued.login,
+            asked: Instant::now(),
+        };
+
+        runner
+            .0
+            .persist_refreshed_with_retry(&lease, &rotated)
+            .await;
+
+        // Lease must stay held so no other caller can acquire it while the surviving process lives.
+        let busy = custody
+            .issue_lease(Engine::Claude, Some("acct-1"), "other-holder", None)
+            .await;
+        assert!(matches!(busy, Err(ClassBError::NoLoginAvailable)));
+
+        // Once the lease is later released, the rotated login must be persisted in the store.
+        custody
+            .revoke_lease(Engine::Claude, &lease.id, &Revoker::Holder(holder), None)
+            .await
+            .expect("revoked");
+        let next = custody
+            .issue_lease(Engine::Claude, Some("acct-1"), "next-holder", None)
+            .await
+            .expect("re-issued");
+        assert_eq!(next.login.expose(), rotated.expose());
+        let _ = std::fs::remove_dir_all(scratch_dir);
     }
 }

@@ -206,6 +206,9 @@ async fn database_now(tx: &Transaction<'_>) -> Result<DateTime<Utc>, ClassBError
     Ok(row.get("now"))
 }
 
+/// Keeps named-account `FOR UPDATE` waits below `CustodyConfig::default().store_timeout` (10s).
+const NAMED_ACCOUNT_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
+
 /// Leases a login in one transaction.
 async fn issue_on(
     client: &mut Client,
@@ -214,6 +217,9 @@ async fn issue_on(
     let tx = client.transaction().await.map_err(pg_error)?;
     let engine = request.engine.as_str();
     let lock = if request.account_id.is_some() {
+        tx.batch_execute(NAMED_ACCOUNT_LOCK_TIMEOUT_SQL)
+            .await
+            .map_err(pg_error)?;
         "FOR UPDATE"
     } else {
         "FOR UPDATE SKIP LOCKED"

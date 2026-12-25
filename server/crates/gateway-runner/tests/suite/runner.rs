@@ -1153,7 +1153,7 @@ mod probes {
     #[tokio::test]
     async fn p13_a_turn_cancelled_during_the_lease_call_starts_no_cli() {
         let scratch = Scratch::new("p13");
-        let (store, _custody, runner) = Outage::new(&scratch, Duration::from_secs(60)).await;
+        let (store, custody, runner) = Outage::new(&scratch, Duration::from_secs(60)).await;
         let mut started = 0;
         for _ in 0..10 {
             store.set(Health::Slow);
@@ -1167,7 +1167,44 @@ mod probes {
                     .iter()
                     .any(|e| matches!(e, TurnEventKind::Start { .. })),
             );
+            let leased = custody
+                .issue_lease(Engine::Claude, None, "probe", None)
+                .await
+                .expect("the cancelled turn released its lease");
+            custody
+                .revoke_lease(
+                    Engine::Claude,
+                    &leased.lease.lease_id,
+                    &Revoker::Holder("probe".to_string()),
+                    None,
+                )
+                .await
+                .expect("probe lease released");
         }
         assert_eq!(started, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_completes_promptly_when_store_is_down() {
+        for scenario in ["refresh-and-hang", "hang"] {
+            let scratch = Scratch::new(&format!("shutdown-down-{scenario}"));
+            let (store, _custody, runner) = Outage::new(&scratch, Duration::from_secs(60)).await;
+            let mut handle = runner
+                .start(turn(Engine::Claude, scenario))
+                .expect("starts");
+            scratch.report("child").await;
+            store.set(Health::Down);
+            handle.cancel_token().cancel();
+            let _events = rest(&mut handle).await;
+            let start = Instant::now();
+            timeout(Duration::from_secs(5), runner.shutdown())
+                .await
+                .expect("shutdown completes promptly even while the store is down");
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{scenario}: shutdown took {:?}",
+                start.elapsed()
+            );
+        }
     }
 }
