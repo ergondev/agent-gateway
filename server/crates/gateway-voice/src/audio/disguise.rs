@@ -39,87 +39,72 @@ pub(super) fn in_frames(file: &[u8]) -> bool {
     anywhere(file, &OTHERS) || has_mpeg_ts(file) || has_mpeg_ps(file)
 }
 
-/// Returns `true` when `file` contains an MPEG-TS packet stream (`0x47` with `AFC != 0` and valid
-/// adaptation-field length `<= 183` at a consistent 188, 192, or 204 byte stride, even with gaps,
-/// TEI set, or constant 4-byte headers).
-///
-/// Uses per-phase sliding-window density (`>= 6` of 10 or `>= 8` of 20 consecutive slots) with
-/// packet-content variation scoped strictly to the qualifying window so long normal MP3/AAC files
-/// and periodic signals never false-positive.
+/// Returns `true` when `file` contains an MPEG-TS stream that can deliver playable audio:
+/// 1. Density: at least 6 of 10 or 8 of 20 consecutive slots at a 188, 192, or 204 byte stride
+///    have `0x47` and `AFC != 0` (any adaptation length, TEI ignored, no variation requirement).
+/// 2. PES start: anywhere in the file, a TS packet with `PUSI == 1` and a payload (`AFC & 0x10`)
+///    begins with the PES start-code prefix `00 00 01` (or a shorter payload that is a prefix of
+///    `00 00 01`).
 fn has_mpeg_ts(file: &[u8]) -> bool {
-    const WIN10: usize = 10;
-    const WIN20: usize = 20;
-    const MIN_IN_10: usize = 6;
-    const MIN_IN_20: usize = 8;
+    has_mpeg_ts_density(file) && has_mpeg_ts_pes_start(file)
+}
+
+fn has_mpeg_ts_density(file: &[u8]) -> bool {
+    const WIN10_MASK: u32 = (1u32 << 10) - 1;
+    const WIN20_MASK: u32 = (1u32 << 20) - 1;
+    const MIN_IN_10: u32 = 6;
+    const MIN_IN_20: u32 = 8;
     if file.len() < 4 {
         return false;
     }
     let last = file.len() - 4;
     for stride in [188usize, 192, 204] {
-        if file.len() < stride * (MIN_IN_10 - 1) + 4 {
+        if file.len() < stride * (MIN_IN_10 as usize - 1) + 4 {
             continue;
         }
-        for phase in 0..stride {
-            let mut ring = [None::<u64>; WIN20];
-            let mut idx = 0usize;
-            let mut pos = phase;
-            while pos <= last {
-                let b3 = file[pos + 3];
-                // Ignore TEI (bit 7 of byte 1) because FFmpeg still probes and decodes TEI=1 packets.
-                let is_ts = file[pos] == 0x47
-                    && (b3 & 0x30) != 0
-                    && ((b3 & 0x20) == 0 || file.get(pos + 4).is_some_and(|&len| len <= 183));
-                ring[idx % WIN20] = if is_ts {
-                    let end = (pos + stride).min(file.len());
-                    Some(fnv1a64(&file[pos..end]))
-                } else {
-                    None
-                };
-                if is_ts
-                    && (window_has_varied_hits(&ring, idx, WIN10, MIN_IN_10)
-                        || window_has_varied_hits(&ring, idx, WIN20, MIN_IN_20))
-                {
-                    return true;
-                }
-                idx += 1;
-                pos += stride;
+        let mut window = [0u32; 204];
+        for i in 0..=last {
+            let slot = i % stride;
+            let is_ts = file[i] == 0x47 && (file[i + 3] & 0x30) != 0;
+            window[slot] = (window[slot] << 1) | u32::from(is_ts);
+            if is_ts
+                && ((window[slot] & WIN10_MASK).count_ones() >= MIN_IN_10
+                    || (window[slot] & WIN20_MASK).count_ones() >= MIN_IN_20)
+            {
+                return true;
             }
         }
     }
     false
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
+fn has_mpeg_ts_pes_start(file: &[u8]) -> bool {
+    if file.len() < 5 {
+        return false;
     }
-    h
-}
-
-fn window_has_varied_hits(
-    ring: &[Option<u64>; 20],
-    head: usize,
-    win: usize,
-    min_hits: usize,
-) -> bool {
-    let mut count = 0usize;
-    let mut first = None;
-    let mut varied = false;
-    let steps = win.min(head + 1);
-    for k in 0..steps {
-        let slot = (head - k) % ring.len();
-        if let Some(fp) = ring[slot] {
-            count += 1;
-            match first {
-                None => first = Some(fp),
-                Some(f) if f != fp => varied = true,
-                _ => {}
-            }
-            if count >= min_hits && varied {
-                return true;
-            }
+    let last = file.len() - 5;
+    for i in 0..=last {
+        if file[i] != 0x47 {
+            continue;
+        }
+        let b1 = file[i + 1];
+        let b3 = file[i + 3];
+        // Require PUSI=1 and payload present (AFC bit 4 set).
+        if (b1 & 0x40) == 0 || (b3 & 0x10) == 0 {
+            continue;
+        }
+        let payload_off = if (b3 & 0x20) != 0 {
+            5 + usize::from(file[i + 4])
+        } else {
+            4
+        };
+        if payload_off >= 188 {
+            continue;
+        }
+        let start = i + payload_off;
+        let end = (i + 188).min(start + 3).min(file.len());
+        if start < end && [0x00, 0x00, 0x01].starts_with(&file[start..end]) {
+            return true;
         }
     }
     false
@@ -321,66 +306,89 @@ mod tests {
     #[test]
     fn mpeg_ts_and_ps_in_frames_are_refused() {
         let adts = frame(&[0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC], 100);
-        // MPEG-TS packets at 188, 192, and 204 byte strides (both TEI=0 and TEI=1).
+        // MPEG-TS packets at 188, 192, and 204 byte strides (both TEI=0 and TEI=1) with PES start.
         for tei_bit in [0x00u8, 0x80u8] {
             for stride in [188usize, 192, 204] {
                 let mut ts_stream = Vec::new();
                 for cc in 0u8..12 {
                     let mut ts_pkt = vec![0x11u8; stride];
                     ts_pkt[0] = 0x47;
-                    ts_pkt[1] = tei_bit | 0x01;
+                    ts_pkt[1] = tei_bit | if cc == 0 { 0x41 } else { 0x01 }; // PUSI=1 on first packet
                     ts_pkt[2] = 0x00;
-                    ts_pkt[3] = 0x10 | (cc & 0x0F); // AFC=01 (payload), varying CC
+                    ts_pkt[3] = 0x10 | (cc & 0x0F); // AFC=01 (payload)
+                    if cc == 0 {
+                        ts_pkt[4] = 0x00;
+                        ts_pkt[5] = 0x00;
+                        ts_pkt[6] = 0x01; // PES start code prefix
+                    }
                     ts_stream.extend_from_slice(&ts_pkt);
                 }
                 assert!(in_frames(&[adts.repeat(5), ts_stream].concat()));
             }
         }
-        // Constant-header MPEG-TS (e.g. 47 41 00 30 on every packet, varying payload) must be refused.
+        // Constant-header MPEG-TS with adaptation field and PES start must be refused.
         let mut const_hdr_ts = Vec::new();
-        for seq in 0u8..8 {
-            let mut pkt = vec![seq; 188];
+        for _ in 0u8..8 {
+            let mut pkt = vec![0x11u8; 188];
             pkt[0] = 0x47;
-            pkt[1] = 0x41;
+            pkt[1] = 0x41; // PUSI=1
             pkt[2] = 0x00;
             pkt[3] = 0x30; // AFC=11 (adaptation + payload)
-            pkt[4] = 0x07; // valid adaptation_field_length <= 183
+            pkt[4] = 0x07; // adaptation_field_length = 7
+            pkt[12] = 0x00;
+            pkt[13] = 0x00;
+            pkt[14] = 0x01;
             const_hdr_ts.extend_from_slice(&pkt);
         }
         assert!(has_mpeg_ts(&const_hdr_ts));
 
-        // Invalid adaptation_field_length (> 183) must not be counted as MPEG-TS.
-        let mut bad_afl = Vec::new();
-        for seq in 0u8..12 {
-            let mut pkt = vec![seq; 188];
-            pkt[0] = 0x47;
-            pkt[1] = 0x41;
-            pkt[2] = 0x00;
-            pkt[3] = 0x30;
-            pkt[4] = 204; // > 183
-            bad_afl.extend_from_slice(&pkt);
+        // Identical-packet preamble + AFC=0 gap + sparse PES packet must be refused.
+        let mut preamble_ts = Vec::new();
+        let mut null_pkt = vec![0xFFu8; 188];
+        null_pkt[0] = 0x47;
+        null_pkt[1] = 0x1F;
+        null_pkt[2] = 0xFF;
+        null_pkt[3] = 0x10;
+        for _ in 0..10 {
+            preamble_ts.extend_from_slice(&null_pkt);
         }
-        assert!(!has_mpeg_ts(&bad_afl));
+        preamble_ts.resize(preamble_ts.len() + 22 * 188, 0x00);
+        let mut pes_pkt = vec![0x22u8; 188];
+        pes_pkt[0] = 0x47;
+        pes_pkt[1] = 0x41;
+        pes_pkt[2] = 0x00;
+        pes_pkt[3] = 0x10;
+        pes_pkt[4] = 0x00;
+        pes_pkt[5] = 0x00;
+        pes_pkt[6] = 0x01;
+        preamble_ts.extend_from_slice(&pes_pkt);
+        assert!(has_mpeg_ts(&preamble_ts));
 
-        // Distinct packet at slot 0 followed by 6 identical packets at slots 9..=14 must NOT
-        // trigger variation in the 10-slot window (slot 0 is outside slots 5..=14).
-        for stride in [188usize, 192, 204] {
-            let mut expired = vec![0x22u8; stride * 15];
-            // Slot 0: distinct valid TS packet
-            expired[0] = 0x47;
-            expired[1] = 0x01;
-            expired[2] = 0x00;
-            expired[3] = 0x10;
-            // Slots 9..=14: 6 identical packets
-            for s in 9..15 {
-                let off = s * stride;
-                expired[off] = 0x47;
-                expired[off + 1] = 0x02;
-                expired[off + 2] = 0x00;
-                expired[off + 3] = 0x11;
-            }
-            assert!(!has_mpeg_ts(&expired), "stride {stride}");
+        // Dense 0x47 + AFC!=0 filler with adaptation length > 183 plus a PES packet must be refused.
+        let mut afl184_ts = Vec::new();
+        for _ in 0..8 {
+            let mut pkt = vec![0x11u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = 0x1F;
+            pkt[2] = 0xFF;
+            pkt[3] = 0x30;
+            pkt[4] = 184;
+            afl184_ts.extend_from_slice(&pkt);
         }
+        afl184_ts.extend_from_slice(&pes_pkt);
+        assert!(has_mpeg_ts(&afl184_ts));
+
+        // Dense 0x47 + AFC!=0 WITHOUT any PES start (e.g. periodic tones) must NOT be refused.
+        let mut no_pes = Vec::new();
+        for cc in 0u8..12 {
+            let mut pkt = vec![0x22u8; 188];
+            pkt[0] = 0x47;
+            pkt[1] = 0x01;
+            pkt[2] = 0x00;
+            pkt[3] = 0x10 | (cc & 0x0F);
+            no_pes.extend_from_slice(&pkt);
+        }
+        assert!(!has_mpeg_ts(&no_pes));
 
         // Long normal MP3 (~60 s of pseudo-random frames) must not trigger MPEG-TS false positive.
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
