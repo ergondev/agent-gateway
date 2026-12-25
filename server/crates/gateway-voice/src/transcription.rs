@@ -191,6 +191,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             deepgram_transcript(&body, format, usage)
         } else {
             let usage = openai_usage(&body, format, usage);
+            let (body, content_type) = hide_transcript_error(&upstream, body, content_type, format);
             let response = match format {
                 Format::Text => plain_transcript(&body),
                 Format::Json | Format::Subtitles => Some(respond(content_type, body)),
@@ -208,6 +209,34 @@ fn plain_transcript(body: &[u8]) -> Option<Response> {
     let transcript: Value = serde_json::from_slice(body).ok()?;
     let text = transcript["text"].as_str()?;
     Some(respond(PLAIN_TEXT, format!("{text}\n")))
+}
+
+/// Replaces a JSON error body returned with HTTP 200 by a self-hosted upstream.
+/// Real SRT/VTT subtitle text is not JSON and passes through unchanged.
+fn hide_transcript_error(
+    upstream: &Upstream,
+    body: Vec<u8>,
+    content_type: HeaderValue,
+    format: Format,
+) -> (Vec<u8>, HeaderValue) {
+    let text = match std::str::from_utf8(&body) {
+        Ok(text) => text,
+        Err(_) => return (body, content_type),
+    };
+    let hidden = match format {
+        Format::Json => upstream.hide_error(text),
+        Format::Subtitles if serde_json::from_str::<Value>(text).is_ok() => {
+            upstream.hide_error(text)
+        }
+        Format::Subtitles | Format::Text => None,
+    };
+    match hidden {
+        Some(error) => (
+            error.into_bytes(),
+            HeaderValue::from_static("application/json"),
+        ),
+        None => (body, content_type),
+    }
 }
 
 fn openai(
@@ -349,5 +378,58 @@ mod tests {
             let end = last_subtitle(subtitles.as_bytes());
             assert_eq!(millis(end), milliseconds, "{subtitles}");
         }
+    }
+
+    #[test]
+    fn self_hosted_http_200_json_error_is_hidden() {
+        let config = gateway_core::UpstreamConfig {
+            name: "local-stt".to_string(),
+            provider: ProviderKind::LocalLlm,
+            credential_kind: gateway_core::CredentialKind::Local,
+            base_url: Some("http://127.0.0.1:8080".to_string()),
+            ..gateway_core::UpstreamConfig::default()
+        };
+        let voice = crate::config::VoiceConfig {
+            allow_local_upstreams_for_tests: true,
+            ..crate::config::VoiceConfig::default()
+        };
+        let upstream = Upstream::new(&config, &voice).unwrap();
+        let internal = r#"{"error":{"message":"dial tcp 10.0.0.5:9000: refused"}}"#;
+
+        for format in [Format::Json, Format::Subtitles] {
+            let (body, content_type) = hide_transcript_error(
+                &upstream,
+                internal.as_bytes().to_vec(),
+                HeaderValue::from_static("text/vtt"),
+                format,
+            );
+            let shown = String::from_utf8(body).unwrap();
+            assert!(!shown.contains("10.0.0.5"), "{format:?}: {shown}");
+            assert!(
+                shown.contains("the log of the gateway has the details"),
+                "{format:?}: {shown}"
+            );
+            assert_eq!(content_type, HeaderValue::from_static("application/json"));
+        }
+
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello world\n";
+        let (body, content_type) = hide_transcript_error(
+            &upstream,
+            vtt.as_bytes().to_vec(),
+            HeaderValue::from_static("text/vtt"),
+            Format::Subtitles,
+        );
+        assert_eq!(body, vtt.as_bytes());
+        assert_eq!(content_type, HeaderValue::from_static("text/vtt"));
+
+        let transcript = r#"{"text":"Hello world","duration":2.0}"#;
+        let (body, content_type) = hide_transcript_error(
+            &upstream,
+            transcript.as_bytes().to_vec(),
+            HeaderValue::from_static("application/json"),
+            Format::Json,
+        );
+        assert_eq!(body, transcript.as_bytes());
+        assert_eq!(content_type, HeaderValue::from_static("application/json"));
     }
 }

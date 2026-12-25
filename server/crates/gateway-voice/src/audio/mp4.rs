@@ -39,7 +39,7 @@ pub(super) fn duration(file: &[u8]) -> Option<Duration> {
         if let (b"trak", body) = part? {
             tracks += 1;
             if !is_other_media(body) {
-                longest = longest.max(Some(track(body)?));
+                longest = longest.max(Some(track(file, body)?));
             }
         }
     }
@@ -113,7 +113,7 @@ fn number(bytes: &[u8], at: usize) -> Option<u64> {
     bytes.get(at..at.checked_add(4)?).map(big_endian)
 }
 
-fn track(track: &[u8]) -> Option<Duration> {
+fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
     let description = only(track, "stsd")?;
     if number(description, 4)? != 1 || description.get(12..16)? != b"mp4a" {
         return None;
@@ -126,6 +126,9 @@ fn track(track: &[u8]) -> Option<Duration> {
         return None;
     }
     if has(track, "stz2") || !plays_once(track) {
+        return None;
+    }
+    if !samples_lack_adts(file, track, sizes, frames)? {
         return None;
     }
 
@@ -160,6 +163,100 @@ fn largest_frame(sizes: &[u8]) -> Option<u64> {
     let len = usize::try_from(count).ok()?.checked_mul(4)?;
     let entries = sizes.get(12..12usize.checked_add(len)?)?;
     Some(entries.chunks(4).map(big_endian).max().unwrap_or_default())
+}
+
+/// Checks every sample payload using `stsc`, `stco`/`co64`, and `stsz`.
+///
+/// A raw AAC access unit in MP4 cannot start with the ADTS sync word (`0xFFF`), because `0b111`
+/// is the END element. If a sample starts with `0xFFF`, FFmpeg switches to the sample rate in the
+/// ADTS header instead of `esds`, which can bypass the duration cap.
+fn samples_lack_adts(file: &[u8], track: &[u8], sizes: &[u8], frames: u64) -> Option<bool> {
+    if frames == 0 {
+        return Some(true);
+    }
+    let frame_count = usize::try_from(frames).ok()?;
+    let size_of_all = number(sizes, 4)?;
+    let sample_size = |index: usize| -> Option<usize> {
+        if size_of_all != 0 {
+            usize::try_from(size_of_all).ok()
+        } else {
+            let at = 12usize.checked_add(index.checked_mul(4)?)?;
+            usize::try_from(number(sizes, at)?).ok()
+        }
+    };
+
+    let has_stco = has(track, "stco");
+    let has_co64 = has(track, "co64");
+    if has_stco == has_co64 {
+        return None;
+    }
+    let (chunks_box, offset_width) = if has_stco {
+        (only(track, "stco")?, 4usize)
+    } else {
+        (only(track, "co64")?, 8usize)
+    };
+    let chunk_count = usize::try_from(number(chunks_box, 4)?).ok()?;
+    if chunk_count == 0 {
+        return None;
+    }
+    let chunks_len = chunk_count.checked_mul(offset_width)?;
+    let chunk_entries = chunks_box.get(8..8usize.checked_add(chunks_len)?)?;
+    let chunk_offset = |index: usize| -> Option<usize> {
+        let start = index.checked_mul(offset_width)?;
+        let raw = big_endian(chunk_entries.get(start..start.checked_add(offset_width)?)?);
+        usize::try_from(raw).ok()
+    };
+
+    let stsc = only(track, "stsc")?;
+    let sc_count = usize::try_from(number(stsc, 4)?).ok()?;
+    if sc_count == 0 {
+        return None;
+    }
+    let sc_len = sc_count.checked_mul(12)?;
+    let sc_entries = stsc.get(8..8usize.checked_add(sc_len)?)?;
+    let sc_entry = |index: usize| -> Option<(usize, usize)> {
+        let start = index.checked_mul(12)?;
+        let first_chunk = usize::try_from(number(sc_entries, start)?).ok()?;
+        let per_chunk = usize::try_from(number(sc_entries, start.checked_add(4)?)?).ok()?;
+        Some((first_chunk, per_chunk))
+    };
+
+    let mut prev_first = 0usize;
+    for index in 0..sc_count {
+        let (first_chunk, per_chunk) = sc_entry(index)?;
+        if first_chunk <= prev_first || first_chunk > chunk_count || per_chunk == 0 {
+            return None;
+        }
+        if index == 0 && first_chunk != 1 {
+            return None;
+        }
+        prev_first = first_chunk;
+    }
+
+    let mut sample_index = 0usize;
+    let mut sc_index = 0usize;
+    for chunk_index in 0..chunk_count {
+        let chunk_number = chunk_index.checked_add(1)?;
+        if sc_index + 1 < sc_count && sc_entry(sc_index + 1)?.0 == chunk_number {
+            sc_index += 1;
+        }
+        let (_, per_chunk) = sc_entry(sc_index)?;
+        let mut offset = chunk_offset(chunk_index)?;
+        for _ in 0..per_chunk {
+            if sample_index == frame_count {
+                break;
+            }
+            let len = sample_size(sample_index)?;
+            let end = offset.checked_add(len)?;
+            let sample = file.get(offset..end)?;
+            if sample.len() >= 2 && sample[0] == 0xFF && (sample[1] & 0xF0) == 0xF0 {
+                return Some(false);
+            }
+            offset = end;
+            sample_index += 1;
+        }
+    }
+    (sample_index == frame_count).then_some(true)
 }
 
 /// An edit list can play the same audio again and again.
@@ -298,7 +395,17 @@ mod tests {
             [words(&[0, all, self.frames]), words(each)].concat()
         }
 
-        fn build(&self) -> Vec<u8> {
+        fn sample_bytes_len(&self) -> usize {
+            match self.sizes[..] {
+                [size] => (self.frames as usize).saturating_mul(size as usize),
+                _ => self.sizes[1..]
+                    .iter()
+                    .map(|&size| size as usize)
+                    .sum::<usize>(),
+            }
+        }
+
+        fn build_with_offset(&self, offset: u32) -> Vec<u8> {
             let config = [&[5, self.config.len() as u8][..], &self.config].concat();
             let decoder = [&[4, 13 + config.len() as u8, 0x40][..], &[0; 12], &config].concat();
             let stream = [&[3, 0x80, 3 + decoder.len() as u8, 0, 1, 0][..], &decoder].concat();
@@ -307,7 +414,9 @@ mod tests {
             let table = [
                 boxed("stsd", &[words(&[0, 1]), entry].concat()),
                 boxed("stts", &words(&self.times)),
+                boxed("stsc", &words(&[0, 1, 1, self.frames.max(1), 1])),
                 boxed("stsz", &self.size_table()),
+                boxed("stco", &words(&[0, 1, offset])),
             ];
             let name = [&[0; 8][..], self.handler.as_bytes(), &[0; 13]].concat();
             let media = [
@@ -325,14 +434,29 @@ mod tests {
     }
 
     fn file(tracks: &[Track]) -> Vec<u8> {
+        file_with_mdat(tracks, &[])
+    }
+
+    fn file_with_mdat(tracks: &[Track], mdat_prefix: &[u8]) -> Vec<u8> {
+        let ftyp = boxed("ftyp", b"M4A \0\0\0\0");
+        let needed = tracks
+            .iter()
+            .map(Track::sample_bytes_len)
+            .max()
+            .unwrap_or(0)
+            .max(mdat_prefix.len())
+            .max(500)
+            .min(500_000);
+        let mut mdat_body = vec![7u8; needed];
+        let copy_len = mdat_prefix.len().min(mdat_body.len());
+        mdat_body[..copy_len].copy_from_slice(&mdat_prefix[..copy_len]);
+        let mdat_offset = (ftyp.len() + 8) as u32;
         // The movie header claims one tick.
         let mut movie = boxed("mvhd", &words(&[0, 0, 0, 1_000, 1]));
-        tracks.iter().for_each(|track| movie.extend(track.build()));
-        let parts = [
-            boxed("ftyp", b"M4A \0\0\0\0"),
-            boxed("mdat", &[7; 500]),
-            boxed("moov", &movie),
-        ];
+        tracks
+            .iter()
+            .for_each(|track| movie.extend(track.build_with_offset(mdat_offset)));
+        let parts = [ftyp, boxed("mdat", &mdat_body), boxed("moov", &movie)];
         parts.concat()
     }
 
@@ -451,7 +575,7 @@ mod tests {
                 ..good()
             },
             Track {
-                extra: boxed("udta", &good().build()),
+                extra: boxed("udta", &good().build_with_offset(0)),
                 ..good()
             },
             Track {
@@ -471,5 +595,48 @@ mod tests {
             assert_refused(&[file.as_slice(), &extra].concat());
         }
         assert_refused(&file[..file.len() - 1]);
+    }
+
+    #[test]
+    fn samples_with_adts_headers_are_refused() {
+        let track = Track::default();
+        // Clean raw samples pass.
+        assert_duration(&file(&[Track::default()]), Duration::from_secs(8));
+
+        // Only the first sample starts with an ADTS sync word (0xFFF1).
+        let mut first_adts = vec![7u8; track.sample_bytes_len()];
+        first_adts[0] = 0xFF;
+        first_adts[1] = 0xF1;
+        assert_refused(&file_with_mdat(&[Track::default()], &first_adts));
+
+        // Only a later sample (index 10) starts with an ADTS sync word (0xFFF9).
+        let mut later_adts = vec![7u8; track.sample_bytes_len()];
+        let at = 10 * 100;
+        later_adts[at] = 0xFF;
+        later_adts[at + 1] = 0xF9;
+        assert_refused(&file_with_mdat(&[Track::default()], &later_adts));
+    }
+
+    #[test]
+    fn malformed_chunk_tables_are_refused() {
+        let ftyp = boxed("ftyp", b"M4A \0\0\0\0");
+        let mdat = boxed("mdat", &[7u8; 12_500]);
+        let mdat_offset = (ftyp.len() + 8) as u32;
+        let build_with_extra_box = |name: &str, body: &[u8]| {
+            let track = Track {
+                extra: boxed(name, body),
+                ..Track::default()
+            };
+            let mut movie = boxed("mvhd", &words(&[0, 0, 0, 1_000, 1]));
+            movie.extend(track.build_with_offset(mdat_offset));
+            [ftyp.clone(), mdat.clone(), boxed("moov", &movie)].concat()
+        };
+        // Both stco and co64 present.
+        assert_refused(&build_with_extra_box(
+            "co64",
+            &[words(&[0, 1]), (mdat_offset as u64).to_be_bytes().to_vec()].concat(),
+        ));
+        // Duplicate stsc.
+        assert_refused(&build_with_extra_box("stsc", &words(&[0, 1, 1, 1, 1])));
     }
 }
