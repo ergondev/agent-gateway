@@ -1,4 +1,33 @@
 //! Account pools that all replicas of the gateway share.
+//!
+//! - [`PoolScheduler`] chooses the account for a request. It keeps sessions on one account, rests
+//!   accounts after failures, and keeps a reserve of their quota.
+//! - [`OAuthRefreshManager`] keeps OAuth logins fresh, and sends every refresh token at most once.
+//! - [`InMemoryPoolStore`] and [`PostgresPoolStore`] hold the shared state.
+//!
+//! ```
+//! # use std::sync::Arc;
+//! # use gateway_core::Track;
+//! # use gateway_pools::*;
+//! # async fn example(
+//! #     store: Arc<PostgresPoolStore>, provider: Arc<dyn TokenRefresher>, keys: EnvelopeKeys,
+//! # ) -> Result<(), Box<dyn std::error::Error>> {
+//! let scheduler = PoolScheduler::new(store.clone(), store.clone(), SchedulerConfig::default());
+//! let logins = OAuthRefreshManager::new(store, provider, keys, RefreshConfig::default());
+//!
+//! let mut request = SelectRequest::new("team", "my-app", Track::OAuthOfficialSdkCli, "request-1");
+//! request.session = Some("conversation-7".to_string());
+//! let sent_at = chrono::Utc::now();
+//! let account = scheduler.select(&request, sent_at).await?.account;
+//! let access = logins.access(&account.id, sent_at).await?;
+//! // Send the request with `access.secret`. Then report how it went:
+//! scheduler.report_success(&account.id, None, sent_at).await?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A server also calls [`OAuthRefreshManager::refresh_due`] and [`AffinityStore::purge`] about once
+//! a minute, and [`OAuthRefreshManager::drain`] before it stops.
 
 #![forbid(unsafe_code)]
 
@@ -10,6 +39,7 @@ mod memory;
 mod model;
 mod postgres;
 mod quota;
+mod refresh;
 mod refresh_lock;
 mod scheduler;
 mod select;
@@ -27,6 +57,10 @@ pub use model::{
 };
 pub use postgres::PostgresPoolStore;
 pub use quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
+pub use refresh::{
+    Access, OAuthRefreshManager, RefreshConfig, RefreshError, RefreshFailure, TokenFate,
+    TokenRefresher,
+};
 pub use refresh_lock::{
     Attempt, BeginRefresh, Block, BlockReason, FinishRefresh, RefreshRecord, RefreshResult,
     RefreshStart, RefreshTicket, StoredCredentials,
