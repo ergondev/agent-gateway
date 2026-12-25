@@ -284,10 +284,10 @@ async fn compare(legacy: &str, candidate: &str) -> ParityReport {
         .unwrap()
 }
 
-/// The result of the auth gate against the router of this build, with one extra route.
-async fn real_router_auth(admin: Option<AdminToken>, extra: Router) -> (Outcome, Vec<String>) {
+/// The result of the auth gate against the router of this build.
+async fn real_router_auth(admin: Option<AdminToken>) -> (Outcome, Vec<String>) {
     let state = AppState::new(GatewayConfig::default()).with_admin_token(admin);
-    let candidate = serve(build_router(state).merge(extra)).await;
+    let candidate = serve(build_router(state)).await;
     let report = compare(&Stub::new(true).serve().await, &candidate).await;
     for name in ["live_probes", "live_metrics", "live_version"] {
         assert_eq!(gate(&report, name).outcome, Outcome::Pass, "{report}");
@@ -301,21 +301,23 @@ async fn real_router_auth(admin: Option<AdminToken>, extra: Router) -> (Outcome,
 async fn the_router_of_this_build_is_probed_on_the_routes_that_it_has() {
     let admin = || AdminToken::new("an-admin-token-for-this-test-only");
     assert!(admin().is_some());
-    let missing = "404: this agent-gateway does not have the route";
 
-    let (outcome, actual) = real_router_auth(admin(), Router::new()).await;
-    assert_eq!(outcome, Outcome::Unsupported);
-    assert_eq!(actual, ["404", missing, missing, "401", "401"]);
+    let (outcome, actual) = real_router_auth(admin()).await;
+    assert_eq!(outcome, Outcome::Pass);
+    assert_eq!(actual, ["404", "401", "401", "401", "401"]);
 
     let disabled = "503: this agent-gateway does not serve the route";
-    let (outcome, actual) = real_router_auth(None, Router::new()).await;
+    let (outcome, actual) = real_router_auth(None).await;
     assert_eq!(outcome, Outcome::Unsupported);
-    assert_eq!(actual, ["404", missing, missing, disabled, disabled]);
+    assert_eq!(actual, ["404", "401", "401", disabled, disabled]);
 
-    let open = Router::new().route("/v1/messages", axum::routing::post(|| async { "hello" }));
-    let (outcome, actual) = real_router_auth(admin(), open).await;
-    assert_eq!(outcome, Outcome::Fail);
-    assert_eq!(actual[1], "200: the route answers without a valid token");
+    let report = run_live(Stub::new(true), Stub::new(false).with("/v1/messages", 200)).await;
+    let auth = gate(&report, "live_app_auth");
+    assert_eq!(auth.outcome, Outcome::Fail);
+    assert_eq!(
+        auth.checks[1].actual,
+        "200: the route answers without a valid token"
+    );
 }
 
 /// Answers each request with `200` and a body that never ends.
