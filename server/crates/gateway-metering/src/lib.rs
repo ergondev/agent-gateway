@@ -1,0 +1,82 @@
+//! Metering, caps and runaway protection for text and voice turns.
+//!
+//! [`Meter::admit`] checks the model allowlist, the caps of the app and the runaway breaker. It returns a [`Turn`], and
+//! [`Turn::settle`] records the real use. All money is whole micro-USD, and each daily cap starts again at midnight ICT.
+//!
+//! ```
+//! # use std::sync::Arc;
+//! # use chrono::Utc;
+//! # use gateway_core::{ProviderKind, RequestAttribution, Track};
+//! use gateway_metering::{
+//!     AppPolicy, Attribution, Caps, CircuitBreaker, Fingerprint, InMemoryMeteringStore, MeteringError, Meter, Modality,
+//!     PriceCatalog, RunawayLimits, TurnReport, TurnRequest, Usage,
+//! };
+//!
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() -> Result<(), MeteringError> {
+//! let store = Arc::new(InMemoryMeteringStore::new());
+//! let breaker = CircuitBreaker::new(store.clone(), RunawayLimits::default());
+//! let meter = Meter::new(PriceCatalog::default(), store, breaker);
+//! // Each replica needs this task. It stops turns when another replica opens a circuit.
+//! let watched = meter.clone();
+//! tokio::spawn(async move { watched.breaker().watch().await });
+//!
+//! let policy = AppPolicy {
+//!     allowed_models: vec!["claude-*".to_string()],
+//!     daily: Caps { usd_micros: Some(5_000_000), tokens: None },
+//!     ..AppPolicy::default()
+//! };
+//! let headers = RequestAttribution::from_raw_headers("billing", None, None, Some("planner"), Some("session-1")).unwrap();
+//! let (provider, track) = (ProviderKind::Anthropic, Track::DirectHttp);
+//! let request = TurnRequest {
+//!     attribution: Attribution::new(headers, provider, "claude-opus-5-6", Modality::Text, track),
+//!     estimate: Usage { input_tokens: 2_000, output_tokens: 8_000, ..Usage::default() },
+//!     fingerprint: Some(Fingerprint::of("the last message")),
+//! };
+//! let turn = meter.admit(request, &policy, Utc::now()).await?;
+//!
+//! # async fn call_provider() -> Usage { Usage { input_tokens: 1_900, output_tokens: 700, ..Usage::default() } }
+//! let usage = tokio::select! {
+//!     // The breaker stops a turn that already runs.
+//!     refusal = turn.aborted() => return Err(refusal.into()),
+//!     usage = call_provider() => usage,
+//! };
+//! turn.settle(TurnReport::answered(usage), Utc::now()).await?;
+//!
+//! // Before the process exits, wait for the turns that ended without their client.
+//! meter.breaker().drain().await;
+//! # Ok(())
+//! # }
+//! ```
+#![forbid(unsafe_code)]
+
+mod breaker;
+mod day;
+mod ledger;
+mod memory;
+mod meter;
+mod policy;
+mod postgres;
+mod pricing;
+mod refusal;
+mod report;
+mod runaway;
+mod usage;
+
+pub use breaker::{CircuitBreaker, RunningTurn};
+pub use day::IctDay;
+pub use ledger::{Attribution, DailyUsage, LedgerStore, NewTurn, Receipt};
+pub use memory::InMemoryMeteringStore;
+pub use meter::{Bill, Meter, Turn, TurnReport, TurnRequest};
+pub use policy::{AppPolicy, CapReached, Caps, Charge, Measure};
+pub use postgres::{PostgresMeteringStore, METERING_SCHEMA_SQL};
+pub use pricing::{PriceCatalog, PriceEntry, PriceError, Rate};
+pub use refusal::{MeteringError, Refusal};
+pub use report::{
+    Dimension, LedgerCursor, LedgerRow, TimeBucket, UsageFilter, UsageQuery, UsageRollup,
+};
+pub use runaway::{
+    Circuit, Event, Figures, Fingerprint, RunawayLimits, RunawayStore, Scope, ScopeState,
+    ScopeStatus, TripReason,
+};
+pub use usage::{Modality, Unit, Usage};
