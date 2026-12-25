@@ -40,6 +40,29 @@ fn requests_get_the_class_of_their_purpose() {
             "/v1/projects/metrics/locations/x/models/claude-x:streamRawPredict",
             Model,
         ),
+        // A caller can choose the name of a project or a model.
+        (
+            "POST",
+            "/v1/projects/usage/locations/files/publishers/google/models/veo-x:predictLongRunning",
+            Model,
+        ),
+        ("POST", "/v1beta/models/files:batchGenerateContent", Model),
+        (
+            "POST",
+            "/v1/projects/billing/locations/x/models/gemini-x:batchGenerateContent",
+            Model,
+        ),
+        (
+            "POST",
+            "/v1/projects/logs/models/x:batchEmbedContents",
+            Model,
+        ),
+        (
+            "POST",
+            "/v1/projects/mcp/models/x:serverStreamingPredict",
+            Model,
+        ),
+        ("POST", "/model/usage/converse", Model),
         ("POST", "/v1/something-new", Model),
         ("GET", "/v1/models", Side),
         ("GET", "/v1/models/claude-x", Side),
@@ -48,6 +71,7 @@ fn requests_get_the_class_of_their_purpose() {
         ("OPTIONS", "/v1/messages", Side),
         ("POST", "/v1/messages/count_tokens", Side),
         ("POST", "/v1beta/models/gemini-x:countTokens", Side),
+        ("GET", "/v1beta/models/gemini-x:batchGenerateContent", Side),
         ("POST", "/model/claude-x/count-tokens", Side),
         ("POST", "/model/claude-x/converse-stream", Model),
         // The model id is an ARN with an encoded slash.

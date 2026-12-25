@@ -43,19 +43,30 @@ const ACCOUNT_SEGMENTS: &[&str] = &[
     "wham",
 ];
 
+/// The call is the last part of a path. It decides before any other segment, because a caller can choose
+/// those, such as a project with the name `usage`.
 const GENERATION_CALLS: &[&str] = &[
+    "asyncbatchembedcontent",
+    "asyncbatchgeneratecontent",
+    "batchembedcontents",
+    "batchgeneratecontent",
     "completions",
     "converse",
     "converse-stream",
+    "directpredict",
+    "directrawpredict",
     "embedcontent",
     "embeddings",
+    "generateanswer",
     "generatecontent",
     "invoke",
     "invoke-with-response-stream",
     "messages",
     "predict",
+    "predictlongrunning",
     "rawpredict",
     "responses",
+    "serverstreamingpredict",
     "streamgeneratecontent",
     "streamrawpredict",
 ];
