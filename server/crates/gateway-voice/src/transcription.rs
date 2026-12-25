@@ -46,6 +46,13 @@ const LISTS: [&str; 4] = [
     "timestamp_granularities",
 ];
 
+/// Subtitle response format requested by the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtitleKind {
+    Srt,
+    Vtt,
+}
+
 /// What the client wants to get.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
@@ -53,7 +60,7 @@ enum Format {
     /// The provider would not say how long the audio is, so the gateway asks for JSON and gives the
     /// client the text in it.
     Text,
-    Subtitles,
+    Subtitles(SubtitleKind),
 }
 
 struct Upload {
@@ -110,7 +117,8 @@ impl Upload {
         let format = fields.find(|(name, _)| name == "response_format");
         match format.map(|(_, value)| value.as_str()) {
             Some("text") => Format::Text,
-            Some("srt" | "vtt") => Format::Subtitles,
+            Some("srt") => Format::Subtitles(SubtitleKind::Srt),
+            Some("vtt") => Format::Subtitles(SubtitleKind::Vtt),
             _ => Format::Json,
         }
     }
@@ -182,25 +190,25 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let account = gateway
         .open(&caller, &upstream, &model, modality, usage)
         .await?;
-    let (caller, valid) =
-        match Upload::validate_deep(audio_for_validation, caller, file_format).await {
-            Ok(result) => result,
-            Err(error) => {
-                account.settle(error.report()).await;
-                return Err(error);
-            }
-        };
-    if !valid {
-        let error = VoiceError::invalid(
-            "the gateway cannot measure this audio file. \
-             Use WAV, MP3, FLAC, or a complete file with AAC (MP4) or Opus (Ogg, WebM)",
-        );
-        account.settle(error.report()).await;
-        return Err(error);
-    }
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
     to_the_end(async move {
+        let (caller, valid) =
+            match Upload::validate_deep(audio_for_validation, caller, file_format).await {
+                Ok(result) => result,
+                Err(error) => {
+                    account.settle(error.report()).await;
+                    return Err(error);
+                }
+            };
+        if !valid {
+            let error = VoiceError::invalid(
+                "the gateway cannot measure this audio file. \
+                 Use WAV, MP3, FLAC, or a complete file with AAC (MP4) or Opus (Ogg, WebM)",
+            );
+            account.settle(error.report()).await;
+            return Err(error);
+        }
         let answer = match upstream.send(upstream_request).await {
             Ok(answer) => answer,
             Err(error) => {
@@ -236,7 +244,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             let (body, content_type) = hide_transcript_error(&upstream, body, content_type, format);
             let response = match format {
                 Format::Text => plain_transcript(&body),
-                Format::Json | Format::Subtitles => Some(respond(content_type, body)),
+                Format::Json | Format::Subtitles(_) => Some(respond(content_type, body)),
             };
             (response, usage)
         };
@@ -255,11 +263,10 @@ fn plain_transcript(body: &[u8]) -> Option<Response> {
 
 /// Replaces error bodies returned with HTTP 200 by a self-hosted upstream.
 ///
-/// Invalid UTF-8 is always hidden. Subtitle responses only pass through when they start with
-/// `WEBVTT` (after optional BOM/whitespace) or contain a valid SRT/VTT timestamp cue line
-/// (`HH:MM:SS,mmm --> HH:MM:SS,mmm` or `MM:SS.mmm --> MM:SS.mmm`). JSON responses only pass
-/// through when they are valid JSON objects containing a string `"text"` field and no non-null
-/// `"error"` or `"detail"` field.
+/// Invalid UTF-8 is always hidden. Subtitle responses only pass through when they parse cleanly as
+/// the requested WebVTT or SRT document via [`parse_subtitles`]. JSON responses only pass through
+/// when they are valid JSON objects containing a string `"text"` field and no non-null `"error"`
+/// or `"detail"` field.
 fn hide_transcript_error(
     upstream: &Upstream,
     body: Vec<u8>,
@@ -288,7 +295,9 @@ fn hide_transcript_error(
             }),
             Err(_) => Some(upstream.hide_raw_error(text)),
         },
-        Format::Subtitles => (!is_valid_subtitles(text)).then(|| upstream.hide_raw_error(text)),
+        Format::Subtitles(kind) => parse_subtitles(text, kind)
+            .is_none()
+            .then(|| upstream.hide_raw_error(text)),
         Format::Text => None,
     };
     match hidden {
@@ -297,33 +306,272 @@ fn hide_transcript_error(
     }
 }
 
-fn is_valid_subtitles(text: &str) -> bool {
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    trimmed.starts_with("WEBVTT") || trimmed.lines().any(is_subtitle_cue_line)
+/// Strict format-specific subtitle parser shared by both response validation and billing.
+///
+/// Returns `Some(max_end_ms)` when `text` is a syntactically valid document of `kind`, skipping
+/// cue body text lines so caption text (e.g. `2025 --> 2026`) is never parsed as a timestamp.
+/// Returns `None` for invalid headers, malformed timestamps, non-cue error blocks, or invalid
+/// WebVTT cue settings.
+fn parse_subtitles(text: &str, kind: SubtitleKind) -> Option<u64> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match kind {
+        SubtitleKind::Vtt => parse_webvtt(text),
+        SubtitleKind::Srt => parse_srt(text),
+    }
 }
 
-fn is_subtitle_cue_line(line: &str) -> bool {
-    let Some((left, right)) = line.split_once("-->") else {
-        return false;
-    };
-    let Some((start_ms, start_sep)) = parse_subtitle_timestamp(left.trim()) else {
-        return false;
-    };
-    let end_token = right.split_whitespace().next().unwrap_or("");
-    let Some((end_ms, end_sep)) = parse_subtitle_timestamp(end_token) else {
-        return false;
-    };
-    start_sep == end_sep && start_ms <= end_ms
+fn split_subtitle_lines(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(&text[start..i]);
+            if bytes.get(i + 1) == Some(&b'\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&text[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        lines.push(&text[start..]);
+    }
+    lines
 }
 
-fn parse_subtitle_timestamp(token: &str) -> Option<(u64, char)> {
-    let (time, sep, frac) = if let Some((t, f)) = token.split_once(',') {
-        (t, ',', f)
-    } else if let Some((t, f)) = token.split_once('.') {
-        (t, '.', f)
-    } else {
+fn parse_webvtt(text: &str) -> Option<u64> {
+    // WebVTT magic: must begin with "WEBVTT" followed immediately by EOF, ' ', '\t', '\r', or '\n'.
+    let rest_after_magic = text.strip_prefix("WEBVTT")?;
+    if let Some(first) = rest_after_magic.as_bytes().first() {
+        if !matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+            return None;
+        }
+    }
+
+    let lines = split_subtitle_lines(text);
+    let first_line = *lines.first()?;
+    if first_line.contains("-->") {
         return None;
+    }
+
+    // Consume optional header metadata lines (e.g. `Kind: captions`) until the first blank line.
+    let mut idx = 1usize;
+    while idx < lines.len() && !lines[idx].is_empty() {
+        let header_line = lines[idx];
+        if header_line.contains("-->") {
+            return None;
+        }
+        let (key, _) = header_line.split_once(':')?;
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return None;
+        }
+        idx += 1;
+    }
+
+    // Parse blank-line-separated blocks.
+    let mut max_end_ms = 0u64;
+    while idx < lines.len() {
+        while idx < lines.len() && lines[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= lines.len() {
+            break;
+        }
+        let block_start = idx;
+        while idx < lines.len() && !lines[idx].is_empty() {
+            idx += 1;
+        }
+        let block = &lines[block_start..idx];
+        let head = block[0];
+        if head == "NOTE" || head.starts_with("NOTE ") || head.starts_with("NOTE\t") {
+            continue;
+        }
+        if head == "STYLE" {
+            if block.iter().any(|line| line.contains("-->")) {
+                return None;
+            }
+            continue;
+        }
+        if head == "REGION" {
+            for &line in &block[1..] {
+                if line.contains("-->") {
+                    return None;
+                }
+                let (key, _) = line.split_once(':')?;
+                if key.is_empty()
+                    || !key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    return None;
+                }
+            }
+            continue;
+        }
+        if let Some(end_ms) = parse_vtt_timing_line(head) {
+            max_end_ms = max_end_ms.max(end_ms);
+        } else if block.len() >= 2 && !head.contains("-->") {
+            let end_ms = parse_vtt_timing_line(block[1])?;
+            max_end_ms = max_end_ms.max(end_ms);
+        } else {
+            return None;
+        }
+    }
+    Some(max_end_ms)
+}
+
+fn parse_srt(text: &str) -> Option<u64> {
+    let lines = split_subtitle_lines(text);
+    let mut idx = 0usize;
+    let mut cue_count = 0usize;
+    let mut max_end_ms = 0u64;
+
+    while idx < lines.len() {
+        while idx < lines.len() && lines[idx].is_empty() {
+            idx += 1;
+        }
+        if idx >= lines.len() {
+            break;
+        }
+        let block_start = idx;
+        while idx < lines.len() && !lines[idx].is_empty() {
+            idx += 1;
+        }
+        let block = &lines[block_start..idx];
+        let end_ms = if is_srt_sequence_number(block[0]) {
+            if block.len() < 2 {
+                return None;
+            }
+            parse_srt_timing_line(block[1])?
+        } else {
+            parse_srt_timing_line(block[0])?
+        };
+        cue_count += 1;
+        max_end_ms = max_end_ms.max(end_ms);
+    }
+    (cue_count > 0).then_some(max_end_ms)
+}
+
+fn is_srt_sequence_number(line: &str) -> bool {
+    !line.is_empty()
+        && line.bytes().all(|b| b.is_ascii_digit())
+        && line.parse::<u64>().is_ok_and(|n| n >= 1)
+}
+
+fn parse_vtt_timing_line(line: &str) -> Option<u64> {
+    let (left, right) = line.split_once("-->")?;
+    if right.contains("-->") {
+        return None;
+    }
+    let start_ms = parse_subtitle_timestamp(left.trim_matches([' ', '\t']), '.')?;
+    let mut tokens = right.split([' ', '\t']).filter(|token| !token.is_empty());
+    let end_token = tokens.next()?;
+    let end_ms = parse_subtitle_timestamp(end_token, '.')?;
+    if start_ms > end_ms {
+        return None;
+    }
+    for setting in tokens {
+        if !is_valid_vtt_cue_setting(setting) {
+            return None;
+        }
+    }
+    Some(end_ms)
+}
+
+fn parse_srt_timing_line(line: &str) -> Option<u64> {
+    let (left, right) = line.split_once("-->")?;
+    let start_ms = parse_subtitle_timestamp(left.trim_matches([' ', '\t']), ',')?;
+    // SRT forbids arbitrary trailing non-whitespace text after the end timestamp.
+    let end_ms = parse_subtitle_timestamp(right.trim_matches([' ', '\t']), ',')?;
+    (start_ms <= end_ms).then_some(end_ms)
+}
+
+fn is_valid_vtt_cue_setting(token: &str) -> bool {
+    let Some((name, value)) = token.split_once(':') else {
+        return false;
     };
+    match name {
+        "vertical" => matches!(value, "rl" | "lr"),
+        "line" => {
+            let (pos, align) = match value.split_once(',') {
+                Some((p, a)) => (p, Some(a)),
+                None => (value, None),
+            };
+            let pos_ok = pos == "auto" || is_valid_vtt_percentage(pos) || is_valid_signed_int(pos);
+            let align_ok = align.is_none_or(|a| matches!(a, "start" | "center" | "end"));
+            pos_ok && align_ok
+        }
+        "position" => {
+            let (pct, align) = match value.split_once(',') {
+                Some((p, a)) => (p, Some(a)),
+                None => (value, None),
+            };
+            let align_ok = align.is_none_or(|a| matches!(a, "line-left" | "center" | "line-right"));
+            is_valid_vtt_percentage(pct) && align_ok
+        }
+        "size" => is_valid_vtt_percentage(value),
+        "align" => matches!(
+            value,
+            "start" | "center" | "end" | "left" | "right" | "middle"
+        ),
+        "region" => {
+            !value.is_empty()
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        }
+        _ => false,
+    }
+}
+
+fn is_valid_vtt_percentage(value: &str) -> bool {
+    let Some(num) = value.strip_suffix('%') else {
+        return false;
+    };
+    let (int_part, frac_part) = match num.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (num, None),
+    };
+    if int_part.is_empty() || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(whole) = int_part.parse::<u64>() else {
+        return false;
+    };
+    if whole > 100 {
+        return false;
+    }
+    if let Some(frac) = frac_part {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if whole == 100 && !frac.bytes().all(|b| b == b'0') {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_valid_signed_int(value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_subtitle_timestamp(token: &str, expected_sep: char) -> Option<u64> {
+    let (time, frac) = token.split_once(expected_sep)?;
     if frac.len() != 3 || !frac.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -336,7 +584,7 @@ fn parse_subtitle_timestamp(token: &str) -> Option<(u64, char)> {
             }
             (h.parse::<u64>().ok()?, *m, *s)
         }
-        [m, s] if sep == '.' => (0u64, *m, *s),
+        [m, s] if expected_sep == '.' => (0u64, *m, *s),
         _ => return None,
     };
     if mins_str.len() != 2 || !mins_str.bytes().all(|b| b.is_ascii_digit()) {
@@ -350,13 +598,12 @@ fn parse_subtitle_timestamp(token: &str) -> Option<(u64, char)> {
     if mins >= 60 || secs >= 60 {
         return None;
     }
-    let total_ms = hours
+    hours
         .checked_mul(3_600)?
         .checked_add(mins.checked_mul(60)?)?
         .checked_add(secs)?
         .checked_mul(1_000)?
-        .checked_add(ms)?;
-    Some((total_ms, sep))
+        .checked_add(ms)
 }
 
 fn is_valid_json_transcript(value: &Value) -> bool {
@@ -397,8 +644,8 @@ fn openai(
 /// Reads the numbers of the provider. The measured time stays when there are none.
 fn openai_usage(body: &[u8], format: Format, mut usage: VoiceUsage) -> VoiceUsage {
     usage.output_bytes = body.len() as u64;
-    if format == Format::Subtitles {
-        let end = millis(last_subtitle(body));
+    if let Format::Subtitles(kind) = format {
+        let end = subtitle_end_ms(body, kind);
         usage.audio_input_ms = usage.audio_input_ms.max(end);
         return usage;
     }
@@ -414,22 +661,13 @@ fn openai_usage(body: &[u8], format: Format, mut usage: VoiceUsage) -> VoiceUsag
     usage
 }
 
-/// The end of the last subtitle in SRT or WebVTT, such as `00:01:02,500 --> 00:01:04,000`. The audio
-/// is at least this long.
-fn last_subtitle(body: &[u8]) -> Duration {
-    let time = |text: &str| {
-        let mut total = 0.0;
-        for part in text.split(':') {
-            total = total * 60.0 + part.replace(',', ".").parse::<f64>().ok()?;
-        }
-        seconds(total)
-    };
-    String::from_utf8_lossy(body)
-        .lines()
-        .filter_map(|line| line.split_once("-->")?.1.split_whitespace().next())
-        .filter_map(time)
-        .max()
-        .unwrap_or_default()
+/// The end of the last subtitle cue in milliseconds using the unified strict parser.
+/// Returns `0` for non-UTF-8 or invalid subtitle documents.
+fn subtitle_end_ms(body: &[u8], kind: SubtitleKind) -> u64 {
+    std::str::from_utf8(body)
+        .ok()
+        .and_then(|text| parse_subtitles(text, kind))
+        .unwrap_or(0)
 }
 
 fn deepgram(
@@ -495,20 +733,46 @@ mod tests {
 
     #[test]
     fn subtitles_show_the_least_length() {
-        for (subtitles, milliseconds) in [
+        for (kind, subtitles, milliseconds) in [
             (
+                SubtitleKind::Srt,
                 "1\n00:00:01,000 --> 00:00:02,500\nHi\n\n2\n01:00:03,000 --> 01:00:04,250\nyou",
                 3_604_250,
             ),
             (
+                SubtitleKind::Vtt,
                 "WEBVTT\n\n00:01.000 --> 01:02.500 align:start\nHi --> there\n",
                 62_500,
             ),
-            ("no time --> at all", 0),
-            ("", 0),
+            // Caption body text like `2025 --> 2026` must never be billed as a timestamp.
+            (
+                SubtitleKind::Vtt,
+                "WEBVTT\n\n00:00:00.000 --> 00:00:03.132\n2025 --> 2026\n",
+                3_132,
+            ),
+            (
+                SubtitleKind::Srt,
+                "1\n00:00:00,000 --> 00:00:03,132\n2025 --> 2026\n",
+                3_132,
+            ),
+            // Malformed timestamps like `00:60:00.000` must never be billed.
+            (
+                SubtitleKind::Vtt,
+                "WEBVTT\n\n00:00:00.000 --> 00:60:00.000\nBad minutes\n",
+                0,
+            ),
+            (
+                SubtitleKind::Srt,
+                "1\n00:00:00,000 --> 00:60:00,000\nBad minutes\n",
+                0,
+            ),
+            (SubtitleKind::Srt, "no time --> at all", 0),
+            (SubtitleKind::Vtt, "no time --> at all", 0),
+            (SubtitleKind::Srt, "", 0),
+            (SubtitleKind::Vtt, "", 0),
         ] {
-            let end = last_subtitle(subtitles.as_bytes());
-            assert_eq!(millis(end), milliseconds, "{subtitles}");
+            let end = subtitle_end_ms(subtitles.as_bytes(), kind);
+            assert_eq!(end, milliseconds, "{kind:?}: {subtitles}");
         }
     }
 
@@ -550,7 +814,11 @@ mod tests {
         let upstream = Upstream::new(&config, &voice).unwrap();
         let internal = r#"{"error":{"message":"dial tcp 10.0.0.5:9000: refused"}}"#;
 
-        for format in [Format::Json, Format::Subtitles] {
+        for format in [
+            Format::Json,
+            Format::Subtitles(SubtitleKind::Srt),
+            Format::Subtitles(SubtitleKind::Vtt),
+        ] {
             let (body, content_type) = hide_transcript_error(
                 &upstream,
                 internal.as_bytes().to_vec(),
@@ -571,7 +839,7 @@ mod tests {
             &upstream,
             vtt.as_bytes().to_vec(),
             HeaderValue::from_static("text/vtt"),
-            Format::Subtitles,
+            Format::Subtitles(SubtitleKind::Vtt),
         );
         assert_eq!(body, vtt.as_bytes());
         assert_eq!(content_type, HeaderValue::from_static("text/vtt"));
@@ -652,27 +920,49 @@ mod tests {
         };
 
         // Invalid UTF-8 is always hidden.
-        for format in [Format::Json, Format::Subtitles] {
+        for format in [
+            Format::Json,
+            Format::Subtitles(SubtitleKind::Srt),
+            Format::Subtitles(SubtitleKind::Vtt),
+        ] {
             assert_hidden("bad_utf8", &bad_utf8, format);
         }
 
-        // Subtitles must start with WEBVTT (after optional BOM/whitespace) or contain a timestamp cue.
+        // Subtitles must parse strictly as the requested WebVTT or SRT format.
         for (name, body) in [
             ("plain", host.as_bytes()),
             ("bom_json", bom_json.as_slice()),
             ("two_docs", two_docs.as_slice()),
             ("empty", b""),
             ("html_comment", b"<html><!-- error 10.0.0.1 --></html>"),
+            (
+                "webvtt_no_sep",
+                b"WEBVTTtest\n\n00:01.000 --> 00:02.000\nHi",
+            ),
+            ("webvtt_error_concat", b"WEBVTTdial tcp 10.42.0.17:8000"),
+            (
+                "error_before_srt_cue",
+                b"dial tcp 10.42.0.17:8000\n\n1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+            ),
+            (
+                "srt_trailing_junk",
+                b"1\n00:00:01,000 --> 00:00:02,000 dial tcp 10.42.0.17:8000\nHi\n",
+            ),
+            (
+                "vtt_invalid_setting",
+                b"WEBVTT\n\n00:01.000 --> 00:02.000 dial:10.42.0.17\nHi\n",
+            ),
         ] {
-            assert_hidden(name, body, Format::Subtitles);
+            assert_hidden(name, body, Format::Subtitles(SubtitleKind::Srt));
+            assert_hidden(name, body, Format::Subtitles(SubtitleKind::Vtt));
         }
 
-        let bom_vtt = "\u{feff}  WEBVTT\n\n00:01.000 --> 00:02.000\nHello error\n";
+        let bom_vtt = "\u{feff}WEBVTT\n\n00:01.000 --> 00:02.000\nHello error\n";
         let (out, ct) = hide_transcript_error(
             &upstream,
             bom_vtt.as_bytes().to_vec(),
             HeaderValue::from_static("text/vtt"),
-            Format::Subtitles,
+            Format::Subtitles(SubtitleKind::Vtt),
         );
         assert_eq!(out, bom_vtt.as_bytes());
         assert_eq!(ct, HeaderValue::from_static("text/vtt"));
@@ -682,7 +972,7 @@ mod tests {
             &upstream,
             srt.as_bytes().to_vec(),
             HeaderValue::from_static("text/plain"),
-            Format::Subtitles,
+            Format::Subtitles(SubtitleKind::Srt),
         );
         assert_eq!(out, srt.as_bytes());
         assert_eq!(ct, HeaderValue::from_static("text/plain"));
@@ -717,31 +1007,80 @@ mod tests {
 
     #[test]
     fn subtitle_cue_validation_is_strict() {
-        for invalid in [
+        for invalid_srt in [
             "00:01 --> 00:02\nhello",
             "0:1.2 --> 3:4.5\nhello",
             "00:60:00,000 --> 00:61:00,000\nhello",
-            "00:00:60.000 --> 00:01:00.000\nhello",
+            "00:00:60,000 --> 00:01:00,000\nhello",
             "00:00:05,000 --> 00:00:02,000\nreversed",
             "00:01,000 --> 00:02,000\nsrt missing hours",
             "00:00:01,000 --> 00:00:02.000\nmixed sep",
             "00:00:01,00 --> 00:00:02,00\ntwo digit ms",
             "0:00:01,000 --> 0:00:02,000\none digit hour",
+            "00:00:01.000 --> 00:00:02.000\ndot sep in srt",
+            "1\n00:00:01,000 --> 00:00:02,000 trailing junk\nhello",
+            "error text\n\n1\n00:00:01,000 --> 00:00:02,000\nhello",
+            "0\n00:00:01,000 --> 00:00:02,000\nzero index",
             "<html><!-- error 10.0.0.1 --></html>",
         ] {
-            assert!(!is_valid_subtitles(invalid), "should reject: {invalid:?}");
+            assert_eq!(
+                parse_subtitles(invalid_srt, SubtitleKind::Srt),
+                None,
+                "SRT should reject: {invalid_srt:?}"
+            );
         }
 
-        for valid in [
-            "1\n00:00:01,000 --> 00:00:02,500\nHello",
-            "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello\r\n",
-            "\u{feff}1\n00:00:01,000 --> 00:00:02,500\nHello",
-            "100:00:01,000 --> 100:00:02,500\nLong recording",
-            "WEBVTT\n\n00:01.000 --> 01:02.500 align:start position:10%\nHello",
-            "00:01.000 --> 00:02.000 align:start\nHello",
-            "00:00:01.000 --> 00:00:02.000\nHello",
+        for invalid_vtt in [
+            "WEBVTTtest",
+            "WEBVTTdial tcp 10.0.0.1",
+            "  WEBVTT\n\n00:01.000 --> 00:02.000\nleading spaces",
+            "00:01.000 --> 00:02.000\nmissing header",
+            "WEBVTT\n\n00:00:60.000 --> 00:01:00.000\nbad seconds",
+            "WEBVTT\n\n00:60:00.000 --> 00:61:00.000\nbad minutes",
+            "WEBVTT\n\n00:05.000 --> 00:02.000\nreversed",
+            "WEBVTT\n\n00:00:01,000 --> 00:00:02,000\ncomma sep in vtt",
+            "WEBVTT\n\n00:01.000 --> 00:02.000 bad:setting\ninvalid setting",
+            "WEBVTT\n\n00:01.000 --> 00:02.000 align:bogus\ninvalid align",
+            "WEBVTT\n\n00:01.000 --> 00:02.000 size:101%\nover 100 pct",
+            "WEBVTT\n\n00:01.000 --> 00:02.000 trailing_junk\njunk token",
+            "WEBVTT\n\ndial tcp 10.0.0.1\n\n00:01.000 --> 00:02.000\nerror before cue",
+            "<html><!-- error 10.0.0.1 --></html>",
         ] {
-            assert!(is_valid_subtitles(valid), "should accept: {valid:?}");
+            assert_eq!(
+                parse_subtitles(invalid_vtt, SubtitleKind::Vtt),
+                None,
+                "VTT should reject: {invalid_vtt:?}"
+            );
+        }
+
+        for (valid_srt, expected_ms) in [
+            ("1\n00:00:01,000 --> 00:00:02,500\nHello", 2_500),
+            ("1\r\n00:00:01,000 --> 00:00:02,500\r\nHello\r\n", 2_500),
+            ("\u{feff}1\n00:00:01,000 --> 00:00:02,500\nHello", 2_500),
+            (
+                "100:00:01,000 --> 100:00:02,500\nLong recording",
+                360_002_500,
+            ),
+            ("1\n00:00:00,000 --> 00:00:03,132\n2025 --> 2026\n", 3_132),
+        ] {
+            assert_eq!(
+                parse_subtitles(valid_srt, SubtitleKind::Srt),
+                Some(expected_ms),
+                "SRT should accept: {valid_srt:?}"
+            );
+        }
+
+        for (valid_vtt, expected_ms) in [
+            ("WEBVTT", 0),
+            ("WEBVTT\n", 0),
+            ("WEBVTT - Transcript\nKind: captions\nLanguage: en\n\n00:01.000 --> 01:02.500 align:start position:10%,line-left size:80% line:50%,center vertical:rl region:r1\nHello", 62_500),
+            ("\u{feff}WEBVTT\n\nNOTE comment block\n\ncue-1\n00:00:01.000 --> 00:00:02.000\n2025 --> 2026\n", 2_000),
+        ] {
+            assert_eq!(
+                parse_subtitles(valid_vtt, SubtitleKind::Vtt),
+                Some(expected_ms),
+                "VTT should accept: {valid_vtt:?}"
+            );
         }
     }
 }

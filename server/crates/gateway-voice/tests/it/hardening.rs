@@ -967,3 +967,120 @@ async fn over_budget_m4a_rejected_before_expensive_aac_decode() {
         "over-budget 4 MB 1M-sample M4A should be rejected before symphonia decode, took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn client_disconnect_during_validate_deep_still_settles_budget() {
+    fn boxed(name: &str, body: &[u8]) -> Vec<u8> {
+        let mut out = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+    fn words(ws: &[u32]) -> Vec<u8> {
+        ws.iter().flat_map(|w| w.to_be_bytes()).collect()
+    }
+
+    // Build an M4A with 5,000 4-byte silent samples whose final sample is invalid (missing ID_END),
+    // so `validate_deep` runs for ~1s in debug mode and then rejects with `VoiceBill::Nothing`.
+    let sample_count: u32 = 5_000;
+    let valid_unit = [0x00u8, 0x00, 0x20, 0x07];
+    let invalid_unit = [0x00u8, 0x00, 0x20, 0x00]; // missing ID_END
+    let ftyp = boxed("ftyp", b"M4A \0\0\0\0");
+    let mdat_offset = (ftyp.len() + 8) as u32;
+    let mut mdat_body = Vec::with_capacity(sample_count as usize * valid_unit.len());
+    for _ in 0..sample_count - 1 {
+        mdat_body.extend_from_slice(&valid_unit);
+    }
+    mdat_body.extend_from_slice(&invalid_unit);
+
+    let config = [0x10u8, 0x08]; // AAC-LC 96 kHz mono
+    let config_desc = [&[5, config.len() as u8][..], &config].concat();
+    let decoder = [
+        &[4, 13 + config_desc.len() as u8, 0x40][..],
+        &[0; 12],
+        &config_desc,
+    ]
+    .concat();
+    let stream = [&[3, 0x80, 3 + decoder.len() as u8, 0, 1, 0][..], &decoder].concat();
+    let esds = boxed("esds", &[&[0; 4][..], &stream].concat());
+    let entry = boxed("mp4a", &[&[0; 28][..], &esds].concat());
+    let table = [
+        boxed("stsd", &[words(&[0, 1]), entry].concat()),
+        boxed("stts", &words(&[0, 1, sample_count, 1_024])),
+        boxed("stsc", &words(&[0, 1, 1, sample_count, 1])),
+        boxed("stsz", &words(&[0, valid_unit.len() as u32, sample_count])),
+        boxed("stco", &words(&[0, 1, mdat_offset])),
+    ];
+    let name = [&[0; 8][..], b"soun", &[0; 13]].concat();
+    let media = [
+        boxed("mdhd", &words(&[0, 0, 0, 96_000, 1, 0])),
+        boxed("hdlr", &name),
+        boxed("minf", &boxed("stbl", &table.concat())),
+    ];
+    let mut movie = boxed("mvhd", &words(&[0, 0, 0, 1_000, 1]));
+    movie.extend(boxed("trak", &boxed("mdia", &media.concat())));
+    let m4a = [ftyp, boxed("mdat", &mdat_body), boxed("moov", &movie)].concat();
+
+    let mock = Mock::http(|_| answer_with("application/json", r#"{"text":"ok"}"#)).await;
+    let budget = Budget::unlimited();
+    let limits = VoiceLimits {
+        max_upload_bytes: 2 * 1024 * 1024,
+        ..LIMITS
+    };
+    let gw = gateway_with(
+        &[mock.upstream(ProviderKind::OpenAi)],
+        &budget,
+        limits,
+        "whisper-1",
+    )
+    .await;
+
+    let address = gw.address.clone();
+    let client_task = tokio::spawn(async move {
+        let mut form = reqwest::multipart::Form::new()
+            .text("model", "whisper-1")
+            .text("response_format", "json");
+        form = form.part(
+            "file",
+            reqwest::multipart::Part::bytes(m4a).file_name("clip.m4a"),
+        );
+        let client = reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .no_proxy()
+            .build()
+            .unwrap();
+        let _ = client
+            .post(format!("http://{address}/v1/audio/transcriptions"))
+            .multipart(form)
+            .send()
+            .await;
+    });
+
+    // Wait until the budget reservation is opened (deep validation is running), then disconnect.
+    soon(async {
+        while budget.opened().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        budget.settled_now(),
+        0,
+        "client should disconnect before deep validation settles"
+    );
+    client_task.abort();
+    let _ = client_task.await;
+
+    // Even though the client disconnected mid-decode, the background task must settle cleanly.
+    let settled = budget.settled(1).await;
+    assert!(
+        matches!(settled[0].1.bill, VoiceBill::Nothing),
+        "expected VoiceBill::Nothing, got {:?}",
+        settled[0].1.bill
+    );
+    assert_eq!(budget.dropped(), 0, "budget session must not be dropped");
+    assert!(
+        mock.seen().is_empty(),
+        "invalid M4A must never reach upstream"
+    );
+}

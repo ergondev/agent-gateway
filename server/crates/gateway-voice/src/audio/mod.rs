@@ -5,6 +5,7 @@
 //! Audio that the gateway cannot measure like this has no duration, and the gateway refuses it.
 
 mod aac;
+mod aac_tables;
 mod disguise;
 mod flac;
 mod frames;
@@ -159,7 +160,10 @@ pub(crate) fn measure_header(file: &[u8]) -> Option<(FileFormat, Duration)> {
         FileFormat::Mp3 | FileFormat::Aac if disguise::in_frames(file) => return None,
         // A decoder can choose the codec that the first frame does not have.
         FileFormat::Mp3 => with_frames(file, duration, Frames::adts())?,
-        FileFormat::Aac => with_frames(file, duration, Frames::mp3())?,
+        // Raw ADTS files are already decoded frame-by-frame in `validate_deep`; check for
+        // chained MP3 frames whose duration could under-bill the stream rather than isolated
+        // 4-byte sync coincidences inside AAC payloads.
+        FileFormat::Aac if frames::hides_mp3_chain(file, duration) => return None,
         _ => duration,
     };
     Some((format, duration))

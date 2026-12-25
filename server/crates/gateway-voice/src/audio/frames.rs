@@ -222,6 +222,66 @@ pub(super) fn adts_len(bytes: &[u8]) -> Option<usize> {
     Codec::Adts.frame_len(bytes)
 }
 
+/// Returns `true` when `file` contains chained MPEG audio frames of the same
+/// `(version, layer, sample_rate)` format that could represent hidden audio longer than the
+/// measured ADTS `aac_duration`.
+///
+/// Checking consecutive chained frames (`>= 3`) against `aac_duration` prevents false positives
+/// from incidental sync words or repeated AAC bitstream headers (e.g. 96 kHz stereo 32 kbit/s
+/// `ms_mask` bytes coinciding with short MPEG-1 Layer I frames) while refusing MP3-in-ADTS
+/// polyglots and hidden MP3 chains inside `ID_DSE`/`ID_FIL`.
+pub(super) fn hides_mp3_chain(file: &[u8], aac_duration: Duration) -> bool {
+    const MIN_CHAIN_FRAMES: usize = 3;
+    if file.len() < 4 {
+        return false;
+    }
+    let last_start = file.len() - 4;
+    let mut covered_until = [0usize; FORMATS];
+    let mut format_total = [Duration::ZERO; FORMATS];
+    let budget = (aac_duration / PERMITTED_PART).saturating_add(PERMITTED_MIN);
+
+    for start in 0..=last_start {
+        if file[start] != 0xFF || file[start + 1] < 0xE0 {
+            continue;
+        }
+        let Some(first) = mpeg_header(&file[start..]) else {
+            continue;
+        };
+        let fmt_idx = usize::from(first.format);
+        if start < covered_until[fmt_idx] {
+            continue;
+        }
+        let mut pos = start.saturating_add(first.len);
+        let mut count = 1usize;
+        let mut chain_duration = first.duration;
+        while pos <= last_start {
+            if file[pos] != 0xFF || file[pos + 1] < 0xE0 {
+                break;
+            }
+            let Some(next) = mpeg_header(&file[pos..]) else {
+                break;
+            };
+            if next.format != first.format {
+                break;
+            }
+            count += 1;
+            chain_duration = chain_duration.saturating_add(next.duration);
+            pos = pos.saturating_add(next.len);
+        }
+        if count >= MIN_CHAIN_FRAMES {
+            if chain_duration > aac_duration {
+                return true;
+            }
+            covered_until[fmt_idx] = pos;
+            format_total[fmt_idx] = format_total[fmt_idx].saturating_add(chain_duration);
+            if format_total[fmt_idx] > budget {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Parses an ADTS frame header and returns `(frame_len, header_len, sample_rate, channels, blocks)`.
 pub(super) fn adts_frame_info(bytes: &[u8]) -> Option<(usize, usize, u64, u8, usize)> {
     const RATES: [u64; 13] = [
@@ -565,5 +625,62 @@ mod tests {
         ]
         .concat();
         assert_duration(&file, 48 * samples_to_duration(1_024, 24_000));
+    }
+
+    #[test]
+    fn mp3_chain_inside_valid_adts_dse_is_refused_while_isolated_sync_bytes_pass() {
+        // Build a valid 96 kHz stereo ADTS frame whose ID_DSE holds arbitrary payload bytes.
+        let build_adts_with_dse = |dse_payload: &[u8]| -> Vec<u8> {
+            assert!(dse_payload.len() <= 254);
+            let mut block = Vec::with_capacity(2 + dse_payload.len() + 6);
+            // Byte-aligned ID_DSE (tag=0, align=1, count=dse_payload.len())
+            block.push(0x81);
+            block.push(dse_payload.len() as u8);
+            block.extend_from_slice(dse_payload);
+            // Valid silent stereo CPE + ID_END
+            block.extend_from_slice(&[0x21, 0x10, 0x00, 0x00, 0x00, 0x1C]);
+            let frame_len = 7 + block.len();
+            let mut frame = vec![
+                0xFF,
+                0xF1,
+                0x40, // profile=LC (01), sfi=0 (96 kHz), chan_hi=0
+                0x80 | ((frame_len >> 11) as u8 & 0x03), // chan_lo=2 (stereo)
+                ((frame_len >> 3) & 0xFF) as u8,
+                (((frame_len & 0x07) as u8) << 5) | 0x1F,
+                0xFC,
+            ];
+            frame.extend_from_slice(&block);
+            frame
+        };
+
+        // 1. Incidental isolated 4-byte MPEG-2.5 8 kHz Layer III sync header (`FF E3 18 00`)
+        // repeated across many 96 kHz stereo frames (not chained at 72-byte frame boundaries):
+        // must NOT trigger false positives!
+        let incidental = [0xFF, 0xE3, 0x18, 0x00, 0x01, 0x02, 0x03, 0x04];
+        let clean = build_adts_with_dse(&incidental).repeat(40);
+        assert_duration(&clean, 40 * samples_to_duration(1_024, 96_000));
+
+        // 2. Repeated `FF FF E0 00` (all-1s `ms_mask` bytes in 96 kHz stereo 32 kbit/s AAC)
+        // landing exactly 484 bytes apart (coinciding with 8.7 ms MPEG-1 Layer I frames):
+        // total coincidental duration (~35 ms) is far below the ~1.07 s ADTS duration, so it
+        // must NOT trigger false positives!
+        let mut frame_54 = vec![0xFF, 0xFF, 0xE0, 0x00];
+        frame_54.resize(39, 0); // 7 ADTS + 2 DSE hdr + 39 payload + 6 CPE = 54 bytes
+        let mut frame_52 = vec![0xFF, 0xFF, 0xE0, 0x00];
+        frame_52.resize(37, 0); // 52 bytes -> 8*54 + 52 = 484 bytes exactly!
+        let mut group_484 = build_adts_with_dse(&frame_54).repeat(8);
+        group_484.extend_from_slice(&build_adts_with_dse(&frame_52));
+        assert_eq!(group_484.len(), 484);
+        assert_duration(
+            &group_484.repeat(10),
+            90 * samples_to_duration(1_024, 96_000),
+        );
+
+        // 3. Three consecutive chained 72-byte MPEG-2.5 8 kHz Layer III frames hidden inside a
+        // valid AAC ID_DSE: MUST be refused as an MP3 polyglot.
+        let mut mp3_8k = vec![0xFF, 0xE3, 0x18, 0x00];
+        mp3_8k.resize(72, 0);
+        let polyglot = build_adts_with_dse(&mp3_8k.repeat(3));
+        assert_refused(&polyglot);
     }
 }
