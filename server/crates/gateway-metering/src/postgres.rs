@@ -142,10 +142,13 @@ impl Drop for Connection {
 }
 
 impl PostgresMeteringStore {
+    /// Create the pool with [`gateway_store::create_pool`]. It checks the TLS policy and sets the time limits of the pool. A pool
+    /// that comes from elsewhere needs a `tcp_user_timeout` or `RecyclingMethod::Verified`, so that a connection that went
+    /// silent while nobody used it goes away.
+    ///
     /// No turn starts while Postgres does not answer, and each one waits as long as these limits allow:
     ///
-    /// - The time limits of the pool. Its wait limit also ends the wait for the other turns of the same app. Use
-    ///   `RecyclingMethod::Verified`, so that the pool finds a connection that went silent while nobody used it.
+    /// - The time limits of the pool. Its wait limit also ends the wait for the other turns of the same app.
     /// - [`PostgresMeteringStore::with_answer_timeout`].
     /// - The `statement_timeout` of the connections. Make it shorter than the answer timeout. Postgres then stops a slow
     ///   statement itself. Without it, Postgres goes on with each statement that the store gave up. Such a statement keeps a
