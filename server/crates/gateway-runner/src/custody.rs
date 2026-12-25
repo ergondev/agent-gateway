@@ -238,10 +238,15 @@ impl Custody {
             .map_err(|_| ClassBError::InvalidRequest("ttl_secs is too large".to_string()))
     }
 
-    fn seal(&self, account_id: &str, login: &ValidatedLogin) -> Result<SealedLogin, ClassBError> {
-        if login.expose().len() > self.config.max_login_bytes {
+    pub(crate) fn check_size(&self, login: &[u8]) -> Result<(), ClassBError> {
+        if login.len() > self.config.max_login_bytes {
             return Err(ClassBError::InvalidLogin("the login file is too large"));
         }
+        Ok(())
+    }
+
+    fn seal(&self, account_id: &str, login: &ValidatedLogin) -> Result<SealedLogin, ClassBError> {
+        self.check_size(login.expose())?;
         Ok(self.keys.seal(login.engine(), account_id, login.expose())?)
     }
 

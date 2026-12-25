@@ -340,6 +340,14 @@ async fn a_paid_key_in_the_login_file_never_reaches_custody() {
 }
 
 #[tokio::test]
+async fn a_login_file_that_is_too_large_does_not_keep_the_lease_open() {
+    let test = Fixture::new("bloat").await;
+    let events = test.run(Engine::Claude, "bloat").await;
+    assert_eq!(text_of(&events), "Hello");
+    assert!(test.stored_token_is(Engine::Claude, TOKEN).await);
+}
+
+#[tokio::test]
 async fn the_login_never_shows_in_the_output_or_an_error() {
     let test = Fixture::new("leak").await;
     for engine in [Engine::Agy, Engine::Claude, Engine::Grok] {

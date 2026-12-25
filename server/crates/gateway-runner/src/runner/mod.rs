@@ -24,6 +24,8 @@ use std::time::Duration;
 use gateway_core::{
     assert_oauth_track_allowed, redact_secrets, GuardError, OAuthGuardInput, RequestAttribution,
 };
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, sleep_until, timeout_at, Instant};
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -457,7 +459,7 @@ impl Inner {
                 unavailable("the official CLI cannot be started").into()
             }
         };
-        let refreshed = refreshed_login(lease, &login_path).await;
+        let refreshed = self.refreshed_login(lease, &login_path).await;
         // A CLI leaves many small files, so their removal must not block the runtime.
         let _ = tokio::task::spawn_blocking(move || drop(home)).await;
         (outcome, refreshed)
@@ -610,7 +612,7 @@ impl Inner {
     async fn renew(&self, lease: &HeldLease, login_path: &Path) -> Option<Instant> {
         loop {
             let asked = Instant::now();
-            let refreshed = refreshed_login(lease, login_path).await;
+            let refreshed = self.refreshed_login(lease, login_path).await;
             let renewal = self
                 .custody
                 .renew_lease(
@@ -672,21 +674,35 @@ impl Inner {
             }
         }
     }
-}
 
-/// Reads the login file and returns it when the CLI changed it.
-async fn refreshed_login(lease: &HeldLease, path: &Path) -> Option<ValidatedLogin> {
-    let file = tokio::fs::read(path).await;
-    let login = file
-        .map_err(|err| err.to_string())
-        .and_then(|bytes| {
-            ValidatedLogin::parse(lease.engine, &bytes).map_err(|err| err.to_string())
-        })
-        .inspect_err(|reason| {
-            tracing::warn!(lease_id = %lease.id, account_id = %lease.account_id, reason, "the CLI left no usable login file");
-        })
-        .ok()?;
-    (login.expose() != lease.login.expose()).then_some(login)
+    /// Reads the login file and returns it when the CLI changed it.
+    async fn refreshed_login(&self, lease: &HeldLease, path: &Path) -> Option<ValidatedLogin> {
+        let login = self
+            .read_login(lease.engine, path)
+            .await
+            .inspect_err(|err| {
+                tracing::warn!(lease_id = %lease.id, account_id = %lease.account_id, error = %err, "the CLI left no usable login file");
+            })
+            .ok()?;
+        (login.expose() != lease.login.expose()).then_some(login)
+    }
+
+    /// Accepts only a login that custody will accept too. Another one would block the renewal and
+    /// the return of the lease.
+    async fn read_login(&self, engine: Engine, path: &Path) -> io::Result<ValidatedLogin> {
+        let max_bytes = self.custody.config().max_login_bytes;
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let mut raw = Vec::new();
+        // One byte above the limit shows that the file is too large.
+        let mut file = File::open(path).await?.take(limit.saturating_add(1));
+        file.read_to_end(&mut raw).await?;
+        self.custody.check_size(&raw).map_err(io::Error::other)?;
+        let login = ValidatedLogin::parse(engine, &raw).map_err(io::Error::other)?;
+        self.custody
+            .check_size(login.expose())
+            .map_err(io::Error::other)?;
+        Ok(login)
+    }
 }
 
 /// How a CLI's part of the turn ended.

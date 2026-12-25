@@ -97,6 +97,10 @@ swap-in-paid-key)
     replace_token sk-ant-api03-notreal
     say Hello && finish
     ;;
+bloat)
+    { printf '{"notes":"%0300000d",' 0 && cut -c 2- "$reports/login"; } >"$login"
+    say Hello && finish
+    ;;
 leak)
     say "It is ${token%-*}"
     say "-${token##*-}."
