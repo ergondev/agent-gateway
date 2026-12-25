@@ -123,20 +123,32 @@ impl Server {
     }
 
     fn start(bin: PathBuf) -> Self {
-        let unique = uuid();
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pg-{unique}"));
+        // The name of the folder shows up in logs and in the process list. The password must not.
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("pg-{}", uuid()));
+        let password = uuid();
         std::fs::create_dir_all(&dir).expect("server folder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let only_owner = std::fs::Permissions::from_mode(0o700);
+            std::fs::set_permissions(&dir, only_owner).expect("private folder");
+        }
         let password_file = dir.join("password");
-        std::fs::write(&password_file, &unique).expect("password file");
+        std::fs::write(&password_file, &password).expect("password file");
         // The password keeps other users of this machine out. SCRAM would do so too, but it is very
         // slow for the client in a debug build.
-        run(Command::new(bin.join("initdb"))
+        let mut initdb = Command::new(bin.join("initdb"));
+        initdb
             .args(["--username=gateway", "--auth=password", "--no-sync"])
             .args(["--encoding=UTF8", "--locale=C"])
             .arg("--pwfile")
             .arg(&password_file)
             .arg("--pgdata")
-            .arg(dir.join("data")));
+            .arg(dir.join("data"));
+        if let Err(problem) = run(&mut initdb, &password) {
+            panic!("{problem}");
+        }
+        std::fs::remove_file(&password_file).expect("password file");
 
         // Another process can take the free port before the server does.
         for _ in 0..5 {
@@ -162,11 +174,12 @@ impl Server {
                     bin,
                     dir,
                     port,
-                    password: unique,
+                    password,
                 };
             }
         }
         let log = std::fs::read_to_string(dir.join("log")).unwrap_or_default();
+        let log = without(&log, &password);
         panic!("PostgreSQL does not start:\n{log}");
     }
 
@@ -188,10 +201,32 @@ impl Drop for Server {
     }
 }
 
-fn run(command: &mut Command) {
+/// Runs a command. The error says what went wrong, but never shows the password.
+fn run(command: &mut Command, password: &str) -> Result<(), String> {
     let output = command.output().expect("command");
+    if output.status.success() {
+        return Ok(());
+    }
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{command:?} failed: {error}");
+    Err(without(&format!("{command:?} failed: {error}"), password))
+}
+
+fn without(text: &str, password: &str) -> String {
+    text.replace(password, "[REDACTED]")
+}
+
+#[test]
+fn a_failure_of_the_test_server_does_not_show_its_password() {
+    let password = uuid();
+    let shell = |script: &str| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script, "sh", &password]);
+        run(&mut command, &password)
+    };
+    assert_eq!(shell("exit 0"), Ok(()));
+    let problem = shell("echo \"the password $1 is wrong\" >&2; exit 1").expect_err("it fails");
+    assert!(!problem.contains(&password));
+    assert!(problem.contains("the password [REDACTED] is wrong"));
 }
 
 fn uuid() -> String {
