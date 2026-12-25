@@ -1,13 +1,13 @@
+use std::collections::HashMap;
 use std::error::Error;
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use deadpool_postgres::{Object, Pool, PoolError};
 use gateway_store::StoreError;
-use tokio::sync::Mutex;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout};
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Row;
@@ -18,7 +18,9 @@ use crate::policy::{Caps, Charge};
 use crate::report::{
     Dimension, LedgerCursor, LedgerRow, TimeBucket, UsageFilter, UsageQuery, UsageRollup,
 };
-use crate::runaway::{Circuit, Event, RunawayLimits, RunawayStore, Scope, ScopeState, ScopeStatus};
+use crate::runaway::{
+    Circuit, Event, RunawayLimits, RunawayStore, Scope, ScopeFilter, ScopeState, StoredScope,
+};
 use crate::usage::Usage;
 
 /// The tables of this crate. They do not depend on the other migrations.
@@ -30,19 +32,47 @@ const MIGRATION_LOCK: i64 = 0x6167_775f_6d65_7465;
 /// How often a change of a runaway state starts again because another replica was first.
 const STATE_RACES: u64 = 100;
 
-/// How long a turn waits for the other turns of its scope in this process. While Postgres does not answer, each of them
-/// can need all of its time limit.
+/// How long a change waits for the other changes of its scope in this process. While Postgres does not answer, each of
+/// them can need all of its time limit.
 const SCOPE_WAIT: Duration = Duration::from_secs(1);
 
 type Param<'a> = &'a (dyn ToSql + Sync);
 
 /// Keeps the ledger and the runaway state in Postgres, which all replicas share.
+///
+/// The turns of one app use at most half of the connections of a pool, so that a busy app does not hold back the others.
+/// A report over many turns can take long. Give the reports a store with a small pool of its own.
 #[derive(Clone)]
 pub struct PostgresMeteringStore {
     pool: Pool,
-    /// The turns of one scope wait here for each other, so that only replicas race in Postgres. Scopes share the locks.
-    /// Without a lock, a turn is still correct, but it can need more attempts.
-    scope_locks: Arc<[Mutex<()>; 64]>,
+    apps: Arc<Gates>,
+    /// The changes of one scope wait here for each other, so that only replicas race in Postgres.
+    scopes: Arc<Gates>,
+}
+
+/// Semaphores with names. Each one exists only while somebody uses it.
+#[derive(Default)]
+struct Gates(Mutex<HashMap<String, Weak<Semaphore>>>);
+
+impl Gates {
+    async fn enter(&self, name: &str, places: usize) -> OwnedSemaphorePermit {
+        let gate = self.gate(name, places);
+        gate.acquire_owned().await.expect("nobody closes a gate")
+    }
+
+    fn gate(&self, name: &str, places: usize) -> Arc<Semaphore> {
+        let mut gates = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gate) = gates.get(name).and_then(Weak::upgrade) {
+            return gate;
+        }
+        if gates.len() == gates.capacity() {
+            // Clients choose the names of sessions, so the unused ones must not stay.
+            gates.retain(|_, gate| gate.strong_count() > 0);
+        }
+        let gate = Arc::new(Semaphore::new(places));
+        gates.insert(name.to_string(), Arc::downgrade(&gate));
+        gate
+    }
 }
 
 impl PostgresMeteringStore {
@@ -51,14 +81,9 @@ impl PostgresMeteringStore {
     pub fn from_pool(pool: Pool) -> Self {
         Self {
             pool,
-            scope_locks: Arc::new(std::array::from_fn(|_| Mutex::default())),
+            apps: Arc::default(),
+            scopes: Arc::default(),
         }
-    }
-
-    fn scope_lock(&self, key: &str) -> &Mutex<()> {
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        &self.scope_locks[hasher.finish() as usize % self.scope_locks.len()]
     }
 
     /// Creates the tables when they do not exist. Replicas can run it at the same time.
@@ -81,7 +106,26 @@ impl PostgresMeteringStore {
         self.pool.get().await.map_err(pool_error)
     }
 
-    /// Runs a statement of the request path. Each connection prepares it once.
+    /// Runs a statement for a turn of this app.
+    async fn query_for(
+        &self,
+        app_id: &str,
+        sql: &str,
+        params: &[Param<'_>],
+    ) -> Result<Vec<Row>, StoreError> {
+        let places = (self.pool.status().max_size / 2).max(1);
+        let enter = self.apps.enter(app_id, places);
+        let _place = match self.pool.timeouts().wait {
+            Some(limit) => timeout(limit, enter).await.map_err(|_| {
+                let message = "the app already uses its share of the Postgres connections";
+                StoreError::Unavailable(message.to_string())
+            })?,
+            None => enter.await,
+        };
+        self.query(sql, params).await
+    }
+
+    /// Runs a statement that each connection prepares once.
     async fn query(&self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>, StoreError> {
         let client = self.client().await?;
         let statement = client.prepare_cached(sql).await.map_err(pg_error)?;
@@ -177,27 +221,31 @@ const RAISE: &str = concat!(
      RETURNING u.id"
 );
 
-const SETTLE: &str = concat!(
-    "WITH turn AS ( \
-         UPDATE usage_ledger_v2 \
-         SET settled_at = $2, provider = $3, account_id = $4, model = $5, cost_usd_micros = $6, \
-             estimated = $7, status_code = $8, input_tokens = $11, output_tokens = $12, \
-             cache_read_tokens = $13, cache_write_tokens = $14, reasoning_tokens = $15, \
-             tts_characters = $16, audio_input_ms = $17, audio_output_ms = $18, \
-             audio_input_tokens = $19, audio_output_tokens = $20 \
-         WHERE id = $1 AND settled_at IS NULL \
-         RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens \
-     ) \
-     UPDATE app_daily_usage_ict AS d \
-     SET reserved_usd_micros = GREATEST(d.reserved_usd_micros - turn.reserved_usd_micros, 0), \
-         reserved_tokens = GREATEST(d.reserved_tokens - turn.reserved_tokens, 0), \
-         settled_usd_micros = ",
-    sum!("d.settled_usd_micros", "$9::BIGINT"),
-    ", settled_tokens = ",
-    sum!("d.settled_tokens", "$10::BIGINT"),
-    " FROM turn WHERE d.app_id = turn.app_id AND d.ict_day = turn.ict_day \
-     RETURNING d.app_id"
-);
+static SETTLE: LazyLock<String> = LazyLock::new(|| {
+    let usage: String = Usage::COLUMNS
+        .iter()
+        .zip(10..)
+        .map(|(column, number)| format!(", {column} = ${number}"))
+        .collect();
+    format!(
+        "WITH turn AS ( \
+             UPDATE usage_ledger_v2 \
+             SET settled_at = $2, provider = $3, account_id = $4, model = $5, cost_usd_micros = $6, \
+                 charged_tokens = $7, estimated = $8, status_code = $9{usage} \
+             WHERE id = $1 AND settled_at IS NULL \
+             RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens, \
+                       COALESCE(cost_usd_micros, 0) AS charged_usd_micros, charged_tokens \
+         ) \
+         UPDATE app_daily_usage_ict AS d \
+         SET reserved_usd_micros = GREATEST(d.reserved_usd_micros - turn.reserved_usd_micros, 0), \
+             reserved_tokens = GREATEST(d.reserved_tokens - turn.reserved_tokens, 0), \
+             settled_usd_micros = {}, settled_tokens = {} \
+         FROM turn WHERE d.app_id = turn.app_id AND d.ict_day = turn.ict_day \
+         RETURNING d.app_id",
+        sum!("d.settled_usd_micros", "turn.charged_usd_micros"),
+        sum!("d.settled_tokens", "turn.charged_tokens"),
+    )
+});
 
 /// The conditions of a report and their values.
 #[derive(Default)]
@@ -217,6 +265,19 @@ impl<'a> Conditions<'a> {
         }
         for (field, value) in &filter.matches {
             conditions.push(&format!("{} =", field.as_str()), value);
+        }
+        conditions
+    }
+
+    /// Mirrors [`Scope::covers`].
+    fn covered_by(scope: &'a Scope) -> Self {
+        let mut conditions = Self::default();
+        conditions.push("app_id =", &scope.app_id);
+        if let Some(session_id) = &scope.session_id {
+            conditions.push("session_id =", session_id);
+        }
+        if let Some(agent_id) = &scope.agent_id {
+            conditions.push("agent_id =", agent_id);
         }
         conditions
     }
@@ -256,6 +317,7 @@ fn read_ledger_row(row: &Row) -> LedgerRow {
         track: row.get("track"),
         usage: read_usage(row),
         cost_usd_micros: row.get("cost_usd_micros"),
+        charged_tokens: row.get("charged_tokens"),
         estimated: row.get("estimated"),
         reserved_usd_micros: row.get("reserved_usd_micros"),
         reserved_tokens: row.get("reserved_tokens"),
@@ -289,11 +351,17 @@ impl LedgerStore for PostgresMeteringStore {
             &to.modality.as_str(),
             &to.track_name(),
         ];
-        let rows = self.query(RESERVE, &params).await?;
+        let rows = self.query_for(&to.app_id, RESERVE, &params).await?;
         Ok(rows.first().map(|row| row.get("id")))
     }
 
-    async fn raise(&self, id: i64, to: Charge, caps: &Caps) -> Result<bool, StoreError> {
+    async fn raise(
+        &self,
+        app_id: &str,
+        id: i64,
+        to: Charge,
+        caps: &Caps,
+    ) -> Result<bool, StoreError> {
         let params: [Param; 5] = [
             &id,
             &to.usd_micros,
@@ -301,36 +369,38 @@ impl LedgerStore for PostgresMeteringStore {
             &caps.usd_micros,
             &caps.tokens,
         ];
-        Ok(!self.query(RAISE, &params).await?.is_empty())
+        let rows = self.query_for(app_id, RAISE, &params).await?;
+        Ok(!rows.is_empty())
     }
 
-    async fn settle(&self, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
+    async fn settle(&self, app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
         let usage = receipt
             .usage
             .to_array()
             .map(|amount| i64::try_from(amount).unwrap_or(i64::MAX));
-        let head: [Param; 10] = [
+        let head: [Param; 9] = [
             &id,
             &receipt.settled_at,
             &receipt.provider.as_str(),
             &receipt.account_id,
             &receipt.model,
             &receipt.cost_usd_micros,
+            &receipt.charged_tokens,
             &receipt.estimated,
             &receipt.status_code.map(i32::from),
-            &receipt.charge.usd_micros,
-            &receipt.charge.tokens,
         ];
         let params: Vec<Param> = head
             .into_iter()
             .chain(usage.iter().map(|amount| amount as Param))
             .collect();
-        Ok(!self.query(SETTLE, &params).await?.is_empty())
+        let rows = self.query_for(app_id, &SETTLE, &params).await?;
+        Ok(!rows.is_empty())
     }
 
     async fn daily_usage(&self, app_id: &str, day: IctDay) -> Result<DailyUsage, StoreError> {
         let rows = self
-            .query(
+            .query_for(
+                app_id,
                 "SELECT settled_usd_micros, settled_tokens, reserved_usd_micros, reserved_tokens \
                  FROM app_daily_usage_ict WHERE app_id = $1 AND ict_day = $2",
                 &[&app_id, &day.date()],
@@ -362,7 +432,7 @@ impl LedgerStore for PostgresMeteringStore {
             .collect();
         let sums: String = Usage::COLUMNS
             .iter()
-            .chain(&["cost_usd_micros"])
+            .chain(&["cost_usd_micros", "charged_tokens"])
             .map(|column| {
                 format!(
                     ", LEAST(COALESCE(SUM({column}), 0), 9223372036854775807)::BIGINT AS {column}"
@@ -395,6 +465,7 @@ impl LedgerStore for PostgresMeteringStore {
                 estimated_turns: row.get("estimated_turns"),
                 usage: read_usage(row),
                 cost_usd_micros: row.get("cost_usd_micros"),
+                charged_tokens: row.get("charged_tokens"),
             })
             .collect();
         // The order of text in Postgres depends on the collation of the database.
@@ -425,26 +496,44 @@ impl LedgerStore for PostgresMeteringStore {
     }
 }
 
-fn read_scope(row: &Row) -> Result<Scope, StoreError> {
-    let key: String = row.get("scope_key");
-    Scope::from_key(&key)
-        .ok_or_else(|| StoreError::Backend(format!("invalid runaway scope key \"{key}\"")))
-}
+/// Adds the row of a scope. A row that another replica made first stays as it is.
+const INSERT_STATE: &str = "INSERT INTO runaway_circuit_states \
+         (scope_key, state, open_until, exempt_until, expires_at, updated_at, app_id, session_id, agent_id) \
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+     ON CONFLICT (scope_key) DO NOTHING \
+     RETURNING version";
+
+/// Each write gets a new number from the sequence, and no number comes back. So a change that began before a reset cannot
+/// replace the row of a turn that started after it.
+const UPDATE_STATE: &str = "UPDATE runaway_circuit_states \
+     SET state = $2, open_until = $3, exempt_until = $4, expires_at = $5, updated_at = $6, version = DEFAULT \
+     WHERE scope_key = $1 AND version = $7 \
+     RETURNING version";
 
 fn read_state(row: &Row) -> Result<ScopeState, StoreError> {
     row.try_get("state")
         .map(|Json(state)| state)
-        .map_err(|error| StoreError::Backend(format!("invalid runaway state: {error}")))
+        .map_err(|error| StoreError::Backend(format!("cannot read a runaway state: {error}")))
 }
 
-fn read_circuits(rows: &[Row]) -> Result<Vec<(Scope, Circuit)>, StoreError> {
-    let mut circuits = Vec::new();
-    for row in rows {
-        if let Some(circuit) = read_state(row)?.circuit() {
-            circuits.push((read_scope(row)?, circuit.clone()));
-        }
-    }
-    Ok(circuits)
+fn read_scope(row: &Row) -> Result<StoredScope, StoreError> {
+    Ok(StoredScope {
+        scope: Scope {
+            app_id: row.get("app_id"),
+            session_id: row.get("session_id"),
+            agent_id: row.get("agent_id"),
+        },
+        state: read_state(row)?,
+        updated_at: row.get("updated_at"),
+    })
+}
+
+/// Reads many scopes. A state from a newer version must not hide the others.
+fn read_good_scopes(rows: &[Row]) -> Vec<StoredScope> {
+    let log = |error: &StoreError| tracing::error!(%error, "skipped a scope");
+    rows.iter()
+        .filter_map(|row| read_scope(row).inspect_err(log).ok())
+        .collect()
 }
 
 #[async_trait]
@@ -457,50 +546,35 @@ impl RunawayStore for PostgresMeteringStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError> {
         let key = scope.key();
-        let _turn = timeout(SCOPE_WAIT, self.scope_lock(&key).lock()).await;
+        let app_id = &scope.app_id;
+        // Without its place, a change is still correct, but it can need more attempts.
+        let _place = timeout(SCOPE_WAIT, self.scopes.enter(&key, 1)).await;
         for race in 0..STATE_RACES {
             // No connection waits for another replica, so one busy scope cannot use all connections of the pool.
             if race > 0 {
                 sleep(Duration::from_millis(race.min(20))).await;
             }
-            let rows = self
-                .query(
-                    "SELECT state, version FROM runaway_circuit_states WHERE scope_key = $1",
-                    &[&key],
-                )
-                .await?;
-            let (old, version) = match rows.first() {
-                Some(row) => (read_state(row)?, row.get("version")),
-                None => (ScopeState::default(), None::<i64>),
-            };
+            let read = "SELECT state, version FROM runaway_circuit_states WHERE scope_key = $1";
+            let rows = self.query_for(app_id, read, &[&key]).await?;
+            let old = rows.first().map(read_state).transpose()?;
+            let old = old.unwrap_or_default();
             let mut state = old.clone();
             let circuit = state.apply(event, limits, now);
             if state == old {
                 return Ok(circuit);
             }
-            let params: [Param; 6] = [
-                &key,
-                &Json(&state),
-                &state.circuit().map(|circuit| circuit.open_until),
-                &state.expires_at(limits, now),
-                &now,
-                &version,
-            ];
-            // No version is equal to null, so a new row never replaces the row of another replica.
-            let written = self
-                .query(
-                    "INSERT INTO runaway_circuit_states AS s \
-                         (scope_key, state, open_until, expires_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5) \
-                     ON CONFLICT (scope_key) DO UPDATE \
-                     SET state = EXCLUDED.state, open_until = EXCLUDED.open_until, \
-                         expires_at = EXCLUDED.expires_at, updated_at = EXCLUDED.updated_at, \
-                         version = EXCLUDED.version \
-                     WHERE s.version = $6 \
-                     RETURNING s.version",
-                    &params,
-                )
-                .await?;
+            let (stored, open_until) = (Json(&state), state.open_until());
+            let (exempt_until, expires_at) = (state.exempt_until(), state.expires_at(limits, now));
+            let mut params: Vec<Param> =
+                vec![&key, &stored, &open_until, &exempt_until, &expires_at, &now];
+            let version: Option<i64> = rows.first().map(|row| row.get("version"));
+            let written = if let Some(version) = &version {
+                params.push(version);
+                self.query_for(app_id, UPDATE_STATE, &params).await?
+            } else {
+                params.extend([app_id as Param, &scope.session_id, &scope.agent_id]);
+                self.query_for(app_id, INSERT_STATE, &params).await?
+            };
             if !written.is_empty() {
                 return Ok(circuit);
             }
@@ -510,55 +584,111 @@ impl RunawayStore for PostgresMeteringStore {
         )))
     }
 
-    async fn covering_circuit(
+    async fn covering(
         &self,
         scope: &Scope,
         now: DateTime<Utc>,
-    ) -> Result<Option<(Scope, Circuit)>, StoreError> {
+    ) -> Result<Vec<StoredScope>, StoreError> {
         let rows = self
-            .query(
-                "SELECT scope_key, state FROM runaway_circuit_states \
-                 WHERE scope_key = ANY($1) AND open_until > $2 \
-                 ORDER BY open_until DESC, scope_key COLLATE \"C\" LIMIT 1",
+            .query_for(
+                &scope.app_id,
+                "SELECT * FROM runaway_circuit_states \
+                 WHERE scope_key = ANY($1) AND (open_until > $2 OR exempt_until > $2)",
                 &[&scope.covering_keys(), &now],
             )
             .await?;
-        Ok(read_circuits(&rows)?.pop())
+        rows.iter().map(read_scope).collect()
     }
 
-    async fn open_circuits(&self, now: DateTime<Utc>) -> Result<Vec<(Scope, Circuit)>, StoreError> {
+    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError> {
+        let covered = Conditions::covered_by(scope);
+        let sql = format!(
+            "SELECT * FROM runaway_circuit_states WHERE {}",
+            covered.to_sql()
+        );
+        let rows = self.query_for(&scope.app_id, &sql, &covered.params).await?;
+        Ok(read_good_scopes(&rows))
+    }
+
+    async fn stopped(
+        &self,
+        keys: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredScope>, StoreError> {
         let rows = self
             .query(
-                "SELECT scope_key, state FROM runaway_circuit_states WHERE open_until > $1",
-                &[&now],
+                "SELECT * FROM runaway_circuit_states WHERE scope_key = ANY($1) AND open_until > $2",
+                &[&keys, &now],
             )
             .await?;
-        read_circuits(&rows)
+        Ok(read_good_scopes(&rows))
+    }
+
+    async fn reset(
+        &self,
+        scope: &Scope,
+        exempt_until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let transaction = client.transaction().await.map_err(pg_error)?;
+        let covered = Conditions::covered_by(scope);
+        let sql = format!(
+            "DELETE FROM runaway_circuit_states WHERE {}",
+            covered.to_sql()
+        );
+        let deleted = transaction.execute(&sql, &covered.params).await;
+        let deleted = deleted.map_err(pg_error)?;
+        if let Some(until) = &exempt_until {
+            let state = ScopeState::exempt(*until);
+            let none = None::<DateTime<Utc>>;
+            // A turn can have made the row again after the delete. An exemption does not need its figures.
+            let sql = INSERT_STATE.replace(
+                "DO NOTHING",
+                "DO UPDATE SET state = EXCLUDED.state, open_until = NULL, version = DEFAULT, \
+                 exempt_until = EXCLUDED.exempt_until, expires_at = EXCLUDED.expires_at, \
+                 updated_at = EXCLUDED.updated_at",
+            );
+            let params: [Param; 9] = [
+                &scope.key(),
+                &Json(&state),
+                &none,
+                until,
+                until,
+                &now,
+                &scope.app_id,
+                &scope.session_id,
+                &scope.agent_id,
+            ];
+            transaction.query(&sql, &params).await.map_err(pg_error)?;
+        }
+        transaction.commit().await.map_err(pg_error)?;
+        Ok(deleted > 0)
     }
 
     async fn scopes(
         &self,
-        limits: &RunawayLimits,
+        filter: &ScopeFilter,
+        after: Option<&str>,
+        limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ScopeStatus>, StoreError> {
+    ) -> Result<Vec<StoredScope>, StoreError> {
         let rows = self
             .query(
-                "SELECT scope_key, state, updated_at FROM runaway_circuit_states \
-                 ORDER BY scope_key COLLATE \"C\"",
-                &[],
+                "SELECT * FROM runaway_circuit_states \
+                 WHERE ($1::TEXT IS NULL OR app_id = $1) AND ($2::TEXT IS NULL OR scope_key > $2) \
+                   AND (NOT $3 OR open_until > $4) \
+                 ORDER BY scope_key LIMIT $5",
+                &[
+                    &filter.app_id,
+                    &after,
+                    &filter.stopped,
+                    &now,
+                    &i64::from(limit),
+                ],
             )
             .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(ScopeStatus::new(
-                    read_scope(row)?,
-                    read_state(row)?,
-                    row.get("updated_at"),
-                    limits,
-                    now,
-                ))
-            })
-            .collect()
+        Ok(read_good_scopes(&rows))
     }
 
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
@@ -568,5 +698,26 @@ impl RunawayStore for PostgresMeteringStore {
         )
         .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_gate_exists_only_while_somebody_uses_it() {
+        let gates = Gates::default();
+        let first = gates.enter("s", 1).await;
+        assert!(gates.gate("s", 1).try_acquire().is_err());
+        assert!(gates.gate("other", 1).try_acquire().is_ok());
+        for session in 0..10_000 {
+            drop(gates.enter(&session.to_string(), 1).await);
+        }
+        assert!(gates.0.lock().unwrap().len() < 100);
+        // The one in use is still the same.
+        assert!(gates.gate("s", 1).try_acquire().is_err());
+        drop(first);
+        assert!(gates.gate("s", 1).try_acquire().is_ok());
     }
 }

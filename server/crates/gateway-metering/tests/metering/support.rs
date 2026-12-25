@@ -13,7 +13,7 @@ use gateway_core::{ProviderKind, Track};
 use gateway_metering::{
     Attribution, CircuitBreaker, InMemoryMeteringStore, LedgerStore, Meter, MeteringError,
     Modality, PostgresMeteringStore, PriceCatalog, Refusal, RunawayLimits, RunawayStore,
-    TurnRequest, Usage,
+    ScopeFilter, ScopeStatus, TurnRequest, Usage,
 };
 use tokio::time::{sleep, Instant};
 use tokio_postgres::NoTls;
@@ -237,8 +237,18 @@ pub fn no_limits() -> RunawayLimits {
         identical_turns: 0,
         failed_turns: 0,
         active_turns: 0,
+        session_turns: 0,
+        session_tokens: 0,
+        session_usd_micros: 0,
+        session_active_turns: 0,
         ..RunawayLimits::default()
     }
+}
+
+/// All scopes that the breaker knows.
+pub async fn scopes(breaker: &CircuitBreaker, now: DateTime<Utc>) -> Vec<ScopeStatus> {
+    let all = ScopeFilter::default();
+    breaker.scopes(&all, None, 1_000, now).await.unwrap()
 }
 
 pub fn input(input_tokens: u64) -> Usage {

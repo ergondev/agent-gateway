@@ -11,12 +11,18 @@ pub(crate) fn match_model(pattern: &str, model: &str) -> Option<usize> {
     }
 }
 
-/// The length limit of the longest model identifier, which is an Amazon Bedrock ARN.
-const MAX_MODEL_LEN: usize = 2048;
+/// Longer than every real model name, also than an Amazon Bedrock ARN.
+const MAX_MODEL_LEN: usize = 256;
 
-/// Whether a client may send this text as a model name. The ledger stores the name.
+/// Whether a client may send this text as a model name.
+///
+/// The ledger stores the name, a log line can hold it, and a caller can put it into the path of a URL. So it cannot leave
+/// that path, or look like something else.
 pub(crate) fn is_model_name(model: &str) -> bool {
-    !model.is_empty() && model.len() <= MAX_MODEL_LEN && !model.chars().any(char::is_control)
+    let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-._:/@+[]".contains(&byte);
+    (1..=MAX_MODEL_LEN).contains(&model.len())
+        && model.bytes().all(allowed)
+        && !model.split('/').any(|part| part == "." || part == "..")
 }
 
 /// What one app may use.
@@ -42,8 +48,13 @@ impl AppPolicy {
             .iter()
             .any(|pattern| match_model(pattern, model).is_some())
     }
+
+    pub(crate) fn limits_spend(&self) -> bool {
+        self.daily.usd_micros.is_some() || self.request.usd_micros.is_some()
+    }
 }
 
+/// Takes the allowlist and the daily caps. The app record has no field for `deny_by_default` and `request`.
 impl From<&AppTokenAuthRecord> for AppPolicy {
     fn from(app: &AppTokenAuthRecord) -> Self {
         Self {
@@ -107,6 +118,8 @@ impl Charge {
 }
 
 /// Limits for each measure. `None` means no limit.
+///
+/// Speech has characters and seconds instead of tokens, so only a spend cap limits it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Caps {
@@ -205,15 +218,32 @@ mod tests {
     }
 
     #[test]
-    fn a_model_name_is_short_printable_text() {
-        assert!(is_model_name("claude-opus-5-6"));
-        assert!(is_model_name(
-            "projects/p/locations/l/publishers/google/models/gemini"
-        ));
-        assert!(!is_model_name(""));
-        assert!(!is_model_name("model\0"));
-        assert!(!is_model_name("model\nlog line"));
-        assert!(!is_model_name(&"m".repeat(MAX_MODEL_LEN + 1)));
+    fn a_model_name_is_safe_in_a_path_and_in_a_log() {
+        for name in [
+            "claude-opus-5-6[1m]",
+            "claude-opus-4@20250514",
+            "ft:gpt-4o:org::a1b2",
+            "projects/p/locations/l/publishers/google/models/gemini",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.model-v1:0",
+            "v1..2",
+        ] {
+            assert!(is_model_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "model\0",
+            "model\nlog line",
+            "flash-lite-20/../pro",
+            "..",
+            "model?key=1",
+            "model#part",
+            "model%2e%2e",
+            "model name",
+            "mod\u{202e}el",
+            &"m".repeat(MAX_MODEL_LEN + 1),
+        ] {
+            assert!(!is_model_name(name), "{name:?}");
+        }
     }
 
     #[test]

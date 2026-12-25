@@ -1,10 +1,12 @@
 # Default price catalogue for agent-gateway.
 #
-# usd_micros is micro-USD (1 USD = 1,000,000) for `per` units. Every value here is a public list price at standard speed.
+# usd_micros is micro-USD (1 USD = 1,000,000) for `per` units. Every value is a public list price for a normal request.
+# Fees for a faster speed, a fixed region or a web search are not prices of a model: add them as `extra_usd_micros` of the use.
+# Image tokens have the price of text tokens, which is lower than the real price for the realtime models of OpenAI.
 # Source: the LiteLLM public price list, read on 25 December 2026. Claude prices also match the published Anthropic table.
 # Load your own TOML or JSON file to replace any entry. Your entries always win over these.
 # A model that is not listed has no price, and an app with a spend cap cannot use it until you add one.
-# `min_prompt_tokens` starts a long-context tier. Cache writes use the short (default) cache lifetime price.
+# `min_prompt_tokens` starts a long-context tier.
 # Write a rate of 0 for a quantity that the provider reports but does not bill. A quantity with no rate has no price.
 
 [[prices]]
@@ -15,6 +17,7 @@ rates = [
   { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 16_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -25,6 +28,7 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 250_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -35,6 +39,40 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-mythos-5-2", "claude-mythos-5-2-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 8_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 16_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-mythos-5-1", "claude-mythos-5-1-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 250_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-mythos-5", "claude-mythos-5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -45,6 +83,7 @@ rates = [
   { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 8_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -55,6 +94,7 @@ rates = [
   { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 8_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -65,6 +105,51 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-opus-4-8", "claude-opus-4-8-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-opus-4-7", "claude-opus-4-7-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-opus-4-6", "claude-opus-4-6-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-opus-4-5", "claude-opus-4-5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -75,6 +160,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -85,6 +171,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -95,6 +182,18 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-sonnet-4-6", "claude-sonnet-4-6-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 15_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 300_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 3_750_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 6_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -105,6 +204,7 @@ rates = [
   { unit = "output_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 10_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 125_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 200_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -116,6 +216,18 @@ rates = [
   { unit = "output_token", usd_micros = 2_500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 50_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 625_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 1_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-haiku-4-5", "claude-haiku-4-5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 1_250_000, per = 1_000_000 },
+  { unit = "cache_write_1h_token", usd_micros = 2_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -391,6 +503,23 @@ rates = [
 
 [[prices]]
 provider = "openai"
+models = ["gpt-5.5-pro", "gpt-5.5-pro-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 30_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 180_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.5-pro", "gpt-5.5-pro-20*"]
+min_prompt_tokens = 272_001
+rates = [
+  { unit = "input_token", usd_micros = 60_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 270_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
 models = ["gpt-5.4", "gpt-5.4-20*"]
 rates = [
   { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
@@ -406,6 +535,23 @@ rates = [
   { unit = "input_token", usd_micros = 5_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 22_500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.4-pro", "gpt-5.4-pro-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 30_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 180_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.4-pro", "gpt-5.4-pro-20*"]
+min_prompt_tokens = 272_001
+rates = [
+  { unit = "input_token", usd_micros = 60_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 270_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -426,8 +572,78 @@ rates = [
   { unit = "cache_read_token", usd_micros = 20_000, per = 1_000_000 },
 ]
 
+[[prices]]
+provider = "openai"
+models = ["gpt-5.3-codex", "gpt-5.3-codex-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 14_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 175_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.2", "gpt-5.2-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 14_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 175_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.2-pro", "gpt-5.2-pro-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 21_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 168_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-5.1", "gpt-5.1-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_250_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 125_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-4.1", "gpt-4.1-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 8_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-4.1-mini", "gpt-4.1-mini-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 1_600_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-4o", "gpt-4o-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 1_250_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-4o-mini", "gpt-4o-mini-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 150_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 600_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+]
+
 # The duration rates bound a live session before OpenAI reports its audio tokens (1 token per 100 ms in, 50 ms out).
-# Cached audio and cached text are one quantity here, so their price is the higher one of the two.
 [[prices]]
 provider = "openai"
 models = ["gpt-realtime-2.1", "gpt-realtime-2.1-20*"]
@@ -435,6 +651,7 @@ rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 24_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 400_000, per = 1_000_000 },
   { unit = "audio_input_token", usd_micros = 32_000_000, per = 1_000_000 },
   { unit = "audio_output_token", usd_micros = 64_000_000, per = 1_000_000 },
   { unit = "audio_input_ms", usd_micros = 32_000_000, per = 100_000_000 },
@@ -442,28 +659,48 @@ rates = [
 ]
 
 # The duration rates bound a live session before OpenAI reports its audio tokens (1 token per 100 ms in, 50 ms out).
-# Cached audio and cached text are one quantity here, so their price is the higher one of the two.
 [[prices]]
 provider = "openai"
 models = ["gpt-realtime-2.1-mini", "gpt-realtime-2.1-mini-20*"]
 rates = [
   { unit = "input_token", usd_micros = 600_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 2_400_000, per = 1_000_000 },
-  { unit = "cache_read_token", usd_micros = 300_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 60_000, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 300_000, per = 1_000_000 },
   { unit = "audio_input_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "audio_output_token", usd_micros = 20_000_000, per = 1_000_000 },
   { unit = "audio_input_ms", usd_micros = 10_000_000, per = 100_000_000 },
   { unit = "audio_output_ms", usd_micros = 20_000_000, per = 50_000_000 },
 ]
 
+# The duration rates bound a live session before OpenAI reports its audio tokens (1 token per 100 ms in, 50 ms out).
 [[prices]]
-provider = "gemini"
-models = ["gemini-4-argon", "gemini-4-argon-20*"]
+provider = "openai"
+models = ["gpt-realtime-2", "gpt-realtime-2-20*"]
 rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
-  { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
-  { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
-  { unit = "reasoning_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 24_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 32_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 64_000_000, per = 1_000_000 },
+  { unit = "audio_input_ms", usd_micros = 32_000_000, per = 100_000_000 },
+  { unit = "audio_output_ms", usd_micros = 64_000_000, per = 50_000_000 },
+]
+
+# The duration rates bound a live session before OpenAI reports its audio tokens (1 token per 100 ms in, 50 ms out).
+[[prices]]
+provider = "openai"
+models = ["gpt-realtime-1.5", "gpt-realtime-1.5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 16_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 400_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 32_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 64_000_000, per = 1_000_000 },
+  { unit = "audio_input_ms", usd_micros = 32_000_000, per = 100_000_000 },
+  { unit = "audio_output_ms", usd_micros = 64_000_000, per = 50_000_000 },
 ]
 
 [[prices]]
@@ -488,6 +725,16 @@ rates = [
 
 [[prices]]
 provider = "gemini"
+models = ["gemini-4-hydrogen", "gemini-4-hydrogen-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 7_500_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 7_500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
 models = ["gemini-helium", "gemini-helium-20*"]
 rates = [
   { unit = "input_token", usd_micros = 1_500_000, per = 1_000_000 },
@@ -499,6 +746,26 @@ rates = [
 [[prices]]
 provider = "gemini"
 models = ["gemini-3.8-flash", "gemini-3.8-flash-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 3_750_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 3_750_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.7-flash", "gemini-3.7-flash-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 3_750_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 3_750_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.6-flash", "gemini-3.6-flash-20*"]
 rates = [
   { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 3_750_000, per = 1_000_000 },
@@ -529,6 +796,18 @@ rates = [
 
 [[prices]]
 provider = "gemini"
+models = ["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 250_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 1_500_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 25_000, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 50_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 1_500_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
 models = ["gemini-3.1-pro-preview", "gemini-3.1-pro-preview-20*"]
 rates = [
   { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
@@ -544,6 +823,121 @@ rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 18_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-pro-latest", "gemini-pro-latest-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-pro-latest", "gemini-pro-latest-20*"]
+min_prompt_tokens = 200_001
+rates = [
+  { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 18_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-flash-latest", "gemini-flash-latest-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 3_750_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 3_750_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-flash-lite-latest", "gemini-flash-lite-latest-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 300_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 30_000, per = 1_000_000 },
+  { unit = "reasoning_token", usd_micros = 2_500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-4-live", "gemini-4-live-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.8-live", "gemini-3.8-live-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.8-flash-tts", "gemini-3.8-flash-tts-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 9_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 9_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.8-flash-lite-tts", "gemini-3.8-flash-lite-tts-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 6_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "xai"
+models = ["grok-4.7", "grok-4.7-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "xai"
+models = ["grok-4.7", "grok-4.7-20*"]
+min_prompt_tokens = 200_001
+rates = [
+  { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "xai"
+models = ["grok-4.6", "grok-4.6-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "xai"
+models = ["grok-4.6", "grok-4.6-20*"]
+min_prompt_tokens = 200_001
+rates = [
+  { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -585,6 +979,25 @@ rates = [
 ]
 
 [[prices]]
+provider = "xai"
+models = ["grok-4.20", "grok-4.20-*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_250_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "xai"
+models = ["grok-4.20", "grok-4.20-*"]
+min_prompt_tokens = 200_001
+rates = [
+  { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
+]
+
+[[prices]]
 provider = "zai"
 models = ["glm-5.4", "glm-5.4-20*"]
 rates = [
@@ -609,6 +1022,33 @@ rates = [
   { unit = "input_token", usd_micros = 150_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 30_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "zai"
+models = ["glm-5.2", "glm-5.2-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_400_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_400_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 260_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "zai"
+models = ["glm-5.1", "glm-5.1-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_400_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_400_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 260_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "zai"
+models = ["glm-5", "glm-5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 3_200_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -669,7 +1109,31 @@ rates = [
 
 [[prices]]
 provider = "elevenlabs"
+models = ["eleven_turbo_v2_5"]
+rates = [
+  { unit = "tts_character", usd_micros = 40_000_000, per = 1_000_000 },
+  { unit = "audio_output_ms", usd_micros = 0, per = 1 },
+]
+
+[[prices]]
+provider = "elevenlabs"
+models = ["eleven_turbo_v2"]
+rates = [
+  { unit = "tts_character", usd_micros = 40_000_000, per = 1_000_000 },
+  { unit = "audio_output_ms", usd_micros = 0, per = 1 },
+]
+
+[[prices]]
+provider = "elevenlabs"
 models = ["eleven_flash_v2_5"]
+rates = [
+  { unit = "tts_character", usd_micros = 40_000_000, per = 1_000_000 },
+  { unit = "audio_output_ms", usd_micros = 0, per = 1 },
+]
+
+[[prices]]
+provider = "elevenlabs"
+models = ["eleven_flash_v2"]
 rates = [
   { unit = "tts_character", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },
@@ -683,15 +1147,50 @@ rates = [
 ]
 
 [[prices]]
+provider = "openai"
+models = ["gpt-transcribe"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 4_500, per = 60_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-live-transcribe"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 17_000, per = 60_000 },
+]
+
+[[prices]]
 provider = "deepgram"
-models = ["nova-3"]
+models = ["nova-3", "nova-3-general"]
 rates = [
   { unit = "audio_input_ms", usd_micros = 4_300, per = 60_000 },
 ]
 
 [[prices]]
+provider = "deepgram"
+models = ["nova-3-medical"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 5_200, per = 60_000 },
+]
+
+[[prices]]
+provider = "elevenlabs"
+models = ["scribe_v3_live"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 220_000, per = 3_600_000 },
+]
+
+[[prices]]
 provider = "elevenlabs"
 models = ["scribe_v2"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 220_000, per = 3_600_000 },
+]
+
+[[prices]]
+provider = "elevenlabs"
+models = ["scribe_v2_realtime"]
 rates = [
   { unit = "audio_input_ms", usd_micros = 220_000, per = 3_600_000 },
 ]
@@ -704,6 +1203,7 @@ rates = [
   { unit = "request", usd_micros = 0, per = 1 },
   { unit = "input_token", usd_micros = 0, per = 1 },
   { unit = "output_token", usd_micros = 0, per = 1 },
+  { unit = "cache_write_1h_token", usd_micros = 0, per = 1 },
   { unit = "tts_character", usd_micros = 0, per = 1 },
   { unit = "audio_input_ms", usd_micros = 0, per = 1 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },
@@ -719,6 +1219,7 @@ rates = [
   { unit = "request", usd_micros = 0, per = 1 },
   { unit = "input_token", usd_micros = 0, per = 1 },
   { unit = "output_token", usd_micros = 0, per = 1 },
+  { unit = "cache_write_1h_token", usd_micros = 0, per = 1 },
   { unit = "tts_character", usd_micros = 0, per = 1 },
   { unit = "audio_input_ms", usd_micros = 0, per = 1 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },

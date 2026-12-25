@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU32;
@@ -46,6 +47,7 @@ impl Scope {
         .to_string()
     }
 
+    /// Reads only the exact form of [`Scope::key`], so a key with a typing error does not name another scope.
     pub fn from_key(key: &str) -> Option<Self> {
         let mut parts = key
             .split('~')
@@ -55,7 +57,7 @@ impl Scope {
             session_id: parts.next().flatten(),
             agent_id: parts.next().flatten(),
         };
-        parts.next().is_none().then_some(scope)
+        (scope.key() == key).then_some(scope)
     }
 
     /// Whether a circuit of this scope also stops `other`.
@@ -86,33 +88,54 @@ impl Scope {
         keys
     }
 
+    /// The session of this scope, with all its agents.
+    pub(crate) fn session(&self) -> Option<Self> {
+        self.session_id.as_ref()?;
+        Some(Self {
+            agent_id: None,
+            ..self.clone()
+        })
+    }
+
     /// The detector needs a session or an agent with a name. A whole app that is busy is not a loop.
     pub(crate) fn is_detectable(&self) -> bool {
         self.key() != self.app_id
     }
 }
 
-/// Limits of the runaway detector for one session and agent of an app.
+/// Limits of the runaway detector.
 ///
-/// A figure that goes over its limit opens the circuit. A limit of zero turns that check off.
+/// A figure that goes over its limit opens a circuit. A limit of zero turns that check off.
+///
+/// The detector only knows the names that a client sends. A client that sends a new session name with each turn stays
+/// under these limits, and then only the daily caps of the app stop it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RunawayLimits {
-    /// The length of the sliding window for all figures except `active_turns`.
+    /// The length of the sliding window for all figures except the active turns.
     pub window_secs: NonZeroU32,
     /// How long a circuit stays open when nobody resets it.
     pub cooldown_secs: NonZeroU32,
+    /// Turns of one agent in one session. The next limits are also for one agent in one session.
     pub turns: u64,
     /// Cache reads do not count.
     pub tokens: u64,
     pub usd_micros: u64,
-    /// Turns in a row with the same fingerprint.
+    /// Turns in a row that are the same as one of the `loop_steps` turns before them. A turn without a fingerprint does
+    /// not count and does not end the row.
     pub identical_turns: u64,
+    /// The longest loop that `identical_turns` finds. A loop of two steps does A, B, A, B.
+    pub loop_steps: u8,
     /// Turns in a row that the client caused to fail, or in which a tool failed.
     pub failed_turns: u64,
-    /// Turns that run at the same time.
+    /// Turns that run at the same time. This also limits the size of the state, which each report of a turn writes again.
     pub active_turns: u64,
-    /// A turn that does not report for this long stops counting as active, because its replica can be gone.
+    /// Turns of a session with all its agents. The breaker adds up a session each time that one of its turns starts.
+    pub session_turns: u64,
+    pub session_tokens: u64,
+    pub session_usd_micros: u64,
+    pub session_active_turns: u64,
+    /// How long a turn counts as active after the last sign of life from its replica.
     pub lease_secs: NonZeroU32,
     /// How often a replica looks for circuits that other replicas opened.
     pub poll_ms: NonZeroU32,
@@ -128,25 +151,30 @@ impl Default for RunawayLimits {
             tokens: 3_000_000,
             usd_micros: 50_000_000,
             identical_turns: 20,
+            loop_steps: 4,
             failed_turns: 20,
             active_turns: 100,
-            lease_secs: nonzero(3600),
+            session_turns: 3_000,
+            session_tokens: 15_000_000,
+            session_usd_micros: 250_000_000,
+            session_active_turns: 500,
+            lease_secs: nonzero(300),
             poll_ms: nonzero(1000),
         }
     }
 }
 
 impl RunawayLimits {
-    fn window(&self) -> TimeDelta {
+    pub(crate) fn window(&self) -> TimeDelta {
         TimeDelta::seconds(self.window_secs.get().into())
+    }
+
+    pub(crate) fn cooldown(&self) -> TimeDelta {
+        TimeDelta::seconds(self.cooldown_secs.get().into())
     }
 
     fn lease(&self) -> TimeDelta {
         TimeDelta::seconds(self.lease_secs.get().into())
-    }
-
-    pub(crate) fn cooldown_end(&self, now: DateTime<Utc>) -> DateTime<Utc> {
-        now + TimeDelta::seconds(self.cooldown_secs.get().into())
     }
 }
 
@@ -161,6 +189,7 @@ pub struct Figures {
     pub active_turns: u64,
 }
 
+/// Why a circuit is open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TripReason {
@@ -191,7 +220,7 @@ impl fmt::Display for Circuit {
             TripReason::TurnRate => "too many turns in the window",
             TripReason::TokenRate => "too many tokens in the window",
             TripReason::SpendRate => "too much spend in the window, in micro-USD",
-            TripReason::IdenticalTurns => "too many identical turns in a row",
+            TripReason::IdenticalTurns => "too many turns in a row that repeat earlier ones",
             TripReason::FailedTurns => "too many failed turns in a row",
             TripReason::ActiveTurns => "too many turns at the same time",
             TripReason::Manual => return f.write_str("an administrator stopped it"),
@@ -206,36 +235,53 @@ impl fmt::Display for Circuit {
 pub struct Fingerprint(String);
 
 impl Fingerprint {
-    /// Hashes the part of a request that a loop repeats, such as its last message.
+    /// Hashes what shows that a session goes in circles: its last tool call with the input and the result, or its last
+    /// message. An agent that makes progress must get a new value.
     ///
     /// Do not hash the whole body of an agent request. It holds the history, so it is different in each turn.
+    /// The hash has no secret key, so a person who can read the store can test a guess of a short text.
     pub fn of(content: impl AsRef<[u8]>) -> Self {
         let digest = Sha256::digest(content);
         Self(digest[..16].iter().map(|b| format!("{b:02x}")).collect())
     }
 }
 
+/// How a turn ended, as far as it says something about the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Answered,
+    /// The request was wrong, or a tool of the client failed.
+    ClientFault,
+    /// An outage or a limit of the provider. A client that sends the same request again is not in a loop.
+    ProviderFault,
+    /// The turn stopped before its end.
+    Unknown,
+}
+
 /// Something that happens to one scope.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// A turn wants to start. It does not count when the circuit is open already.
+    ///
+    /// Only this event adds a turn. The other events change nothing for a turn that the state does not hold, so a late
+    /// report cannot bring back a turn that ended, or one from before a reset.
     Start {
         turn_id: String,
         fingerprint: Option<Fingerprint>,
     },
+    /// The replica of these turns still runs them.
+    Alive { turn_ids: Vec<String> },
     /// A running turn reports what it used since its start.
     Progress { turn_id: String, used: Charge },
-    /// A turn ended and reports what it used since its start. The second end of the same turn changes nothing.
+    /// A turn ended and reports what it used since its start.
     End {
         turn_id: String,
         used: Charge,
-        /// `None` when the result says nothing about the client, such as an outage of the provider.
-        failed: Option<bool>,
+        outcome: Outcome,
     },
-    /// An administrator opens the circuit. This also ends an exemption.
-    Trip { open_until: DateTime<Utc> },
-    /// An administrator closes the circuit and clears the figures. The detector ignores the scope until `exempt_until`.
-    Reset { exempt_until: Option<DateTime<Utc>> },
+    /// Opens the circuit, unless its end has passed. An automatic circuit replaces no other circuit and no exemption, and
+    /// a manual one replaces both.
+    Open(Circuit),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,28 +295,40 @@ struct Slice {
     failed_turns: u64,
 }
 
-/// The last report of a running turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-struct Report {
-    at: DateTime<Utc>,
-    /// The use since the start of the turn, which the window has counted.
+/// A turn that runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ActiveTurn {
+    /// The last sign of life. The turn leaves the state one lease after it.
+    seen_at: DateTime<Utc>,
+    /// The time of the last report of `used`, which the window has counted.
+    reported_at: DateTime<Utc>,
     used: Charge,
+    fingerprint: Option<Fingerprint>,
 }
 
-/// The state of one scope: its window, its running turns and its circuit.
+/// The state of one scope: its window, its running turns, its circuit and its exemption.
 ///
 /// It has no clock and no storage, so every [`RunawayStore`] decides in the same way.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScopeState {
     window: Vec<Slice>,
-    last_fingerprint: Option<Fingerprint>,
-    running: BTreeMap<String, Report>,
+    running: BTreeMap<String, ActiveTurn>,
+    /// The fingerprints of the last turns that ended, oldest first.
+    recent: Vec<Fingerprint>,
     circuit: Option<Circuit>,
     exempt_until: Option<DateTime<Utc>>,
 }
 
 impl ScopeState {
+    /// A state that only tells the detector to ignore the scope.
+    pub fn exempt(until: DateTime<Utc>) -> Self {
+        Self {
+            exempt_until: Some(until),
+            ..Self::default()
+        }
+    }
+
     /// Changes the state for one event. Returns the circuit when it is open after the event.
     pub fn apply(
         &mut self,
@@ -285,67 +343,54 @@ impl ScopeState {
                 turn_id,
                 fingerprint,
             } => {
-                if *fingerprint != self.last_fingerprint {
-                    self.window.iter_mut().for_each(|s| s.identical_turns = 0);
-                    self.last_fingerprint.clone_from(fingerprint);
-                }
-                let slice = self.slice(limits, now);
-                slice.turns += 1;
-                slice.identical_turns += u64::from(fingerprint.is_some());
-                let used = Charge::default();
-                self.running
-                    .insert(turn_id.clone(), Report { at: now, used });
+                self.slice(limits, now).turns += 1;
+                let turn = ActiveTurn {
+                    seen_at: now,
+                    reported_at: now,
+                    used: Charge::default(),
+                    fingerprint: fingerprint.clone(),
+                };
+                self.running.insert(turn_id.clone(), turn);
                 self.detect(limits, now);
                 if self.circuit.is_some() {
                     self.running.remove(turn_id);
                 }
             }
+            Event::Alive { turn_ids } => {
+                for turn_id in turn_ids {
+                    if let Some(turn) = self.running.get_mut(turn_id) {
+                        turn.seen_at = now;
+                    }
+                }
+            }
             Event::Progress { turn_id, used } => {
-                // A turn that was silent for longer than its lease starts again from here.
-                let unknown = Report {
-                    at: now,
-                    used: *used,
-                };
-                let last = self.running.entry(turn_id.clone()).or_insert(unknown);
-                let (more, since) = (used.above(last.used), last.at);
-                *last = Report {
-                    at: now,
-                    used: last.used.plus(more),
-                };
-                self.add(more, since, limits, now);
-                self.detect(limits, now);
+                if let Some(turn) = self.running.get_mut(turn_id) {
+                    let (more, since) = (used.above(turn.used), turn.reported_at);
+                    turn.used = turn.used.plus(more);
+                    turn.seen_at = now;
+                    turn.reported_at = now;
+                    self.add(more, since, limits, now);
+                    self.detect(limits, now);
+                }
             }
             Event::End {
                 turn_id,
                 used,
-                failed,
+                outcome,
             } => {
-                if let Some(last) = self.running.remove(turn_id) {
-                    self.add(used.above(last.used), last.at, limits, now);
-                    match failed {
-                        Some(true) => self.slice(limits, now).failed_turns += 1,
-                        Some(false) => self.window.iter_mut().for_each(|s| s.failed_turns = 0),
-                        None => {}
-                    }
+                if let Some(turn) = self.running.remove(turn_id) {
+                    self.add(used.above(turn.used), turn.reported_at, limits, now);
+                    self.judge(turn.fingerprint, *outcome, limits, now);
                     self.detect(limits, now);
                 }
             }
-            Event::Trip { open_until } => {
-                self.exempt_until = None;
-                self.circuit = Some(Circuit {
-                    reason: TripReason::Manual,
-                    observed: 0,
-                    limit: 0,
-                    opened_at: now,
-                    open_until: *open_until,
-                });
-            }
-            Event::Reset { exempt_until } => {
-                *self = Self {
-                    running: std::mem::take(&mut self.running),
-                    exempt_until: *exempt_until,
-                    ..Self::default()
-                };
+            Event::Open(circuit) if circuit.open_until <= now => {}
+            Event::Open(circuit) => {
+                let free = self.circuit.is_none() && self.exempt_until.is_none();
+                if free || circuit.reason == TripReason::Manual {
+                    self.circuit = Some(circuit.clone());
+                    self.exempt_until = None;
+                }
             }
         }
         self.circuit.clone()
@@ -366,20 +411,28 @@ impl ScopeState {
         sum
     }
 
-    pub fn circuit(&self) -> Option<&Circuit> {
-        self.circuit.as_ref()
+    pub fn open_circuit(&self, now: DateTime<Utc>) -> Option<&Circuit> {
+        self.circuit.as_ref().filter(|c| c.open_until > now)
     }
 
-    pub fn exempt_until(&self) -> Option<DateTime<Utc>> {
+    pub fn is_exempt(&self, now: DateTime<Utc>) -> bool {
+        self.exempt_until.is_some_and(|until| until > now)
+    }
+
+    /// The end of the circuit, open or not. A store can search by it.
+    pub(crate) fn open_until(&self) -> Option<DateTime<Utc>> {
+        self.circuit.as_ref().map(|c| c.open_until)
+    }
+
+    pub(crate) fn exempt_until(&self) -> Option<DateTime<Utc>> {
         self.exempt_until
     }
 
     /// When the state holds nothing that still counts, so that a store can delete it.
     pub fn expires_at(&self, limits: &RunawayLimits, now: DateTime<Utc>) -> DateTime<Utc> {
         let window_end = self.window.last().map(|s| s.start + limits.window());
-        let circuit_end = self.circuit.as_ref().map(|c| c.open_until);
-        let lease_ends = self.running.values().map(|last| last.at + limits.lease());
-        [window_end, circuit_end, self.exempt_until]
+        let lease_ends = self.running.values().map(|t| t.seen_at + limits.lease());
+        [window_end, self.open_until(), self.exempt_until]
             .into_iter()
             .flatten()
             .chain(lease_ends)
@@ -387,20 +440,16 @@ impl ScopeState {
     }
 
     /// Removes everything that no longer counts.
-    pub fn expire(&mut self, limits: &RunawayLimits, now: DateTime<Utc>) {
+    fn expire(&mut self, limits: &RunawayLimits, now: DateTime<Utc>) {
         if self.circuit.as_ref().is_some_and(|c| c.open_until <= now) {
             // The old figures would open the circuit again at once.
             self.circuit = None;
             self.window.clear();
         }
-        if self.exempt_until.is_some_and(|until| until <= now) {
-            // The turns that the exemption allowed must not open the circuit after it.
-            self.exempt_until = None;
-            self.window.clear();
-        }
+        self.exempt_until = self.exempt_until.filter(|until| *until > now);
         self.window.retain(|s| s.start + limits.window() > now);
         self.running
-            .retain(|_, last| last.at + limits.lease() > now);
+            .retain(|_, turn| turn.seen_at + limits.lease() > now);
     }
 
     fn slice(&mut self, limits: &RunawayLimits, now: DateTime<Utc>) -> &mut Slice {
@@ -428,6 +477,9 @@ impl ScopeState {
         limits: &RunawayLimits,
         now: DateTime<Utc>,
     ) {
+        if charge == Charge::default() {
+            return;
+        }
         let window = limits.window().num_milliseconds();
         let elapsed = (now - since).num_milliseconds().max(window);
         let share = |amount: i64| {
@@ -439,42 +491,145 @@ impl ScopeState {
         slice.usd_micros = slice.usd_micros.saturating_add(share(charge.usd_micros));
     }
 
+    /// Counts what the end of a turn says about its client.
+    fn judge(
+        &mut self,
+        fingerprint: Option<Fingerprint>,
+        outcome: Outcome,
+        limits: &RunawayLimits,
+        now: DateTime<Utc>,
+    ) {
+        match outcome {
+            Outcome::ProviderFault => return,
+            Outcome::ClientFault => self.slice(limits, now).failed_turns += 1,
+            Outcome::Answered => self.window.iter_mut().for_each(|s| s.failed_turns = 0),
+            Outcome::Unknown => {}
+        }
+        let Some(fingerprint) = fingerprint else {
+            return;
+        };
+        if self.recent.contains(&fingerprint) {
+            self.slice(limits, now).identical_turns += 1;
+        } else {
+            self.window.iter_mut().for_each(|s| s.identical_turns = 0);
+        }
+        self.recent.push(fingerprint);
+        let old = self.recent.len().saturating_sub(limits.loop_steps.into());
+        self.recent.drain(..old);
+    }
+
     /// Opens the circuit when a figure is over its limit.
     fn detect(&mut self, limits: &RunawayLimits, now: DateTime<Utc>) {
         if self.circuit.is_some() || self.exempt_until.is_some() {
             return;
         }
-        let figures = self.figures();
-        self.circuit = [
-            (TripReason::TurnRate, figures.turns, limits.turns),
-            (TripReason::TokenRate, figures.tokens, limits.tokens),
-            (TripReason::SpendRate, figures.usd_micros, limits.usd_micros),
+        let sum = self.figures();
+        let checks = [
+            (TripReason::TurnRate, sum.turns, limits.turns),
+            (TripReason::TokenRate, sum.tokens, limits.tokens),
+            (TripReason::SpendRate, sum.usd_micros, limits.usd_micros),
             (
                 TripReason::IdenticalTurns,
-                figures.identical_turns,
+                sum.identical_turns,
                 limits.identical_turns,
             ),
             (
                 TripReason::FailedTurns,
-                figures.failed_turns,
+                sum.failed_turns,
                 limits.failed_turns,
             ),
             (
                 TripReason::ActiveTurns,
-                figures.active_turns,
+                sum.active_turns,
                 limits.active_turns,
             ),
-        ]
+        ];
+        self.circuit = first_over_limit(checks, now, now + limits.cooldown());
+    }
+}
+
+fn first_over_limit(
+    checks: impl IntoIterator<Item = (TripReason, u64, u64)>,
+    opened_at: DateTime<Utc>,
+    open_until: DateTime<Utc>,
+) -> Option<Circuit> {
+    checks
         .into_iter()
         .find(|(_, observed, limit)| *limit > 0 && observed > limit)
         .map(|(reason, observed, limit)| Circuit {
             reason,
             observed,
             limit,
-            opened_at: now,
-            open_until: limits.cooldown_end(now),
-        });
+            opened_at,
+            open_until,
+        })
+}
+
+/// The state of one scope in a [`RunawayStore`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredScope {
+    pub scope: Scope,
+    pub state: ScopeState,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl StoredScope {
+    pub fn status(mut self, limits: &RunawayLimits, now: DateTime<Utc>) -> ScopeStatus {
+        self.state.expire(limits, now);
+        ScopeStatus {
+            scope_key: self.scope.key(),
+            scope: self.scope,
+            window_start: now - limits.window(),
+            figures: self.state.figures(),
+            circuit: self.state.circuit,
+            exempt_until: self.state.exempt_until,
+            updated_at: self.updated_at,
+        }
     }
+}
+
+/// The circuit that stops a turn. When more than one covers it, its client must wait for the one that is open longest.
+pub(crate) fn stopped_by<'a>(
+    covering: impl IntoIterator<Item = &'a StoredScope>,
+    now: DateTime<Utc>,
+) -> Option<(&'a Scope, &'a Circuit)> {
+    covering
+        .into_iter()
+        .filter_map(|stored| Some((&stored.scope, stored.state.open_circuit(now)?)))
+        .min_by_key(|(scope, circuit)| (Reverse(circuit.open_until), scope.key()))
+}
+
+/// The circuit that a session needs when all its agents together are over a limit.
+pub(crate) fn session_circuit(
+    session: Vec<StoredScope>,
+    limits: &RunawayLimits,
+    now: DateTime<Utc>,
+) -> Option<Circuit> {
+    let mut sum = Figures::default();
+    for stored in session {
+        let figures = stored.status(limits, now).figures;
+        sum.turns += figures.turns;
+        sum.tokens = sum.tokens.saturating_add(figures.tokens);
+        sum.usd_micros = sum.usd_micros.saturating_add(figures.usd_micros);
+        sum.active_turns += figures.active_turns;
+    }
+    let checks = [
+        (TripReason::TurnRate, sum.turns, limits.session_turns),
+        (TripReason::TokenRate, sum.tokens, limits.session_tokens),
+        (
+            TripReason::SpendRate,
+            sum.usd_micros,
+            limits.session_usd_micros,
+        ),
+        (
+            TripReason::ActiveTurns,
+            sum.active_turns,
+            limits.session_active_turns,
+        ),
+    ];
+    // The agents keep their own figures. The circuit must not close while the old ones still count.
+    let open_for = limits.cooldown().max(limits.window());
+    first_over_limit(checks, now, now + open_for)
 }
 
 /// One scope that the breaker knows, for the Admin API.
@@ -483,30 +638,22 @@ pub struct ScopeStatus {
     pub scope_key: String,
     #[serde(flatten)]
     pub scope: Scope,
+    /// The figures count from this time.
+    pub window_start: DateTime<Utc>,
+    /// The figures of this scope only. A session does not include its agents.
     pub figures: Figures,
     pub circuit: Option<Circuit>,
     pub exempt_until: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
-impl ScopeStatus {
-    pub(crate) fn new(
-        scope: Scope,
-        mut state: ScopeState,
-        updated_at: DateTime<Utc>,
-        limits: &RunawayLimits,
-        now: DateTime<Utc>,
-    ) -> Self {
-        state.expire(limits, now);
-        Self {
-            scope_key: scope.key(),
-            scope,
-            figures: state.figures(),
-            exempt_until: state.exempt_until,
-            circuit: state.circuit,
-            updated_at,
-        }
-    }
+/// Selects scopes for the Admin API.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScopeFilter {
+    pub app_id: Option<String>,
+    /// Only scopes whose circuit is open.
+    pub stopped: bool,
 }
 
 /// The state that all replicas share. A circuit that one replica opens stops new turns on every replica.
@@ -514,7 +661,8 @@ impl ScopeStatus {
 pub trait RunawayStore: Send + Sync {
     /// Reads the state of a scope, applies the event with [`ScopeState::apply`], and writes the state back.
     ///
-    /// No other change of the same scope may happen between the read and the write.
+    /// No other change of the same scope may happen between the read and the write. When the caller stops to wait, the
+    /// event may still happen later.
     async fn apply(
         &self,
         scope: &Scope,
@@ -523,21 +671,40 @@ pub trait RunawayStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError>;
 
-    /// The open circuit that covers the scope. When there are more, the one that stays open the longest, then the first key.
-    async fn covering_circuit(
+    /// The scopes that cover this one, with itself, and that have an open circuit or an exemption.
+    async fn covering(
         &self,
         scope: &Scope,
         now: DateTime<Utc>,
-    ) -> Result<Option<(Scope, Circuit)>, StoreError>;
+    ) -> Result<Vec<StoredScope>, StoreError>;
 
-    async fn open_circuits(&self, now: DateTime<Utc>) -> Result<Vec<(Scope, Circuit)>, StoreError>;
+    /// The scopes that this one covers, with itself.
+    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError>;
 
-    /// Every scope with state, in the order of the keys.
+    /// The scopes with these keys whose circuit is open.
+    async fn stopped(
+        &self,
+        keys: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredScope>, StoreError>;
+
+    /// Deletes the state of a scope and of every scope that it covers, and then exempts it when there is an end time.
+    /// Returns whether there was a state.
+    async fn reset(
+        &self,
+        scope: &Scope,
+        exempt_until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// Up to `limit` scopes in the order of their keys, from the first one after the key `after`.
     async fn scopes(
         &self,
-        limits: &RunawayLimits,
+        filter: &ScopeFilter,
+        after: Option<&str>,
+        limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ScopeStatus>, StoreError>;
+    ) -> Result<Vec<StoredScope>, StoreError>;
 
     /// Deletes the state of scopes for which nothing counts any more.
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError>;
@@ -562,6 +729,10 @@ mod tests {
             identical_turns: 0,
             failed_turns: 0,
             active_turns: 0,
+            session_turns: 0,
+            session_tokens: 0,
+            session_usd_micros: 0,
+            session_active_turns: 0,
             ..RunawayLimits::default()
         }
     }
@@ -584,11 +755,43 @@ mod tests {
         }
     }
 
-    fn end(turn: i64, tokens: i64, usd_micros: i64, failed: Option<bool>) -> Event {
+    fn end(turn: i64, tokens: i64, usd_micros: i64) -> Event {
+        end_with(turn, Charge { usd_micros, tokens }, Outcome::Unknown)
+    }
+
+    fn end_with(turn: i64, used: Charge, outcome: Outcome) -> Event {
         Event::End {
             turn_id: turn.to_string(),
-            used: Charge { usd_micros, tokens },
-            failed,
+            used,
+            outcome,
+        }
+    }
+
+    fn alive(turn: i64) -> Event {
+        Event::Alive {
+            turn_ids: vec![turn.to_string()],
+        }
+    }
+
+    fn open(reason: TripReason, open_until: DateTime<Utc>) -> Event {
+        Event::Open(Circuit {
+            reason,
+            observed: 0,
+            limit: 0,
+            opened_at: at(0),
+            open_until,
+        })
+    }
+
+    /// One scope of a store, after one turn with this use.
+    fn stored(key: &str, tokens: i64) -> StoredScope {
+        let mut state = ScopeState::default();
+        state.apply(&start(0), &off(), at(0));
+        state.apply(&progress(0, tokens, 0), &off(), at(0));
+        StoredScope {
+            scope: Scope::from_key(key).unwrap(),
+            state,
+            updated_at: at(0),
         }
     }
 
@@ -613,7 +816,8 @@ mod tests {
             assert_eq!(scope.is_detectable(), key != "billing");
             assert_eq!(Scope::from_key(key), Some(scope));
         }
-        for bad in ["", "~s1", "a~b~c~d"] {
+        // A typing error must not name the whole app.
+        for bad in ["", "~s1", "a~b~c~d", "billing~", "billing~~", "billing~s1~"] {
             assert_eq!(Scope::from_key(bad), None, "{bad}");
         }
     }
@@ -639,6 +843,8 @@ mod tests {
         }
         assert!(!turn.covers(&scope("billing~s1")));
         assert_eq!(scope("billing").covering_keys(), ["billing"]);
+        assert_eq!(turn.session(), Some(scope("billing~s1")));
+        assert_eq!(scope("billing~~planner").session(), None);
     }
 
     #[test]
@@ -704,9 +910,9 @@ mod tests {
         let mut state = ScopeState::default();
         state.apply(&start(0), &limits, at(0));
         state.apply(&start(1), &limits, at(0));
-        assert_eq!(state.apply(&end(0, 100, 0, None), &limits, at(1)), None);
+        assert_eq!(state.apply(&end(0, 100, 0), &limits, at(1)), None);
         // The second report of the same end does not count.
-        assert_eq!(state.apply(&end(0, 100, 0, None), &limits, at(1)), None);
+        assert_eq!(state.apply(&end(0, 100, 0), &limits, at(1)), None);
         assert_eq!(
             reason(state.apply(&progress(1, 0, 1_001), &limits, at(2))),
             Some(TripReason::SpendRate)
@@ -715,20 +921,16 @@ mod tests {
         let mut state = ScopeState::default();
         state.apply(&start(0), &limits, at(0));
         assert_eq!(
-            reason(state.apply(&end(0, 101, 0, None), &limits, at(1))),
+            reason(state.apply(&end(0, 101, 0), &limits, at(1))),
             Some(TripReason::TokenRate)
         );
     }
 
     #[test]
     fn a_report_counts_only_what_is_new() {
-        let limits = RunawayLimits {
-            lease_secs: NonZeroU32::new(50).unwrap(),
-            ..off()
-        };
         let mut state = ScopeState::default();
         let mut tokens = |event, secs| {
-            state.apply(&event, &limits, at(secs));
+            state.apply(&event, &off(), at(secs));
             state.figures().tokens
         };
         assert_eq!(tokens(start(0), 0), 0);
@@ -737,97 +939,143 @@ mod tests {
         assert_eq!(tokens(progress(0, 10, 0), 2), 10);
         assert_eq!(tokens(progress(0, 4, 0), 3), 10);
         assert_eq!(tokens(progress(0, 15, 0), 4), 15);
-        // A reset clears the window, but the use before it must not come back.
-        assert_eq!(tokens(Event::Reset { exempt_until: None }, 5), 0);
-        assert_eq!(tokens(progress(0, 18, 0), 6), 3);
-        // After its lease, the turn starts again from its next report.
-        assert_eq!(tokens(progress(0, 500, 0), 60), 3);
-        assert_eq!(tokens(end(0, 507, 0, None), 61), 10);
-        assert_eq!(tokens(end(0, 900, 0, None), 62), 10);
+        assert_eq!(tokens(end(0, 18, 0), 5), 18);
+    }
+
+    #[test]
+    fn only_a_start_adds_a_turn() {
+        let limits = RunawayLimits {
+            failed_turns: 1,
+            ..off()
+        };
+        // The state of these turns is gone, because of a reset or because their replica was silent for too long.
+        let mut state = ScopeState::default();
+        let used = Charge {
+            usd_micros: 5,
+            tokens: 5,
+        };
+        for event in [
+            alive(0),
+            progress(0, 5, 5),
+            end_with(0, used, Outcome::ClientFault),
+        ] {
+            assert_eq!(state.apply(&event, &limits, at(0)), None);
+            assert_eq!(state, ScopeState::default());
+        }
     }
 
     #[test]
     fn a_long_turn_counts_only_its_share_of_the_window() {
         let limits = RunawayLimits {
             tokens: 100,
+            lease_secs: NonZeroU32::new(300).unwrap(),
             ..off()
         };
         // 1,000 tokens in 1,000 seconds is 100 tokens in each window of 100 seconds.
         let mut state = ScopeState::default();
         state.apply(&start(0), &limits, at(0));
-        assert_eq!(
-            state.apply(&end(0, 1_000, 0, None), &limits, at(1_000)),
-            None
-        );
+        for secs in (100..1_000).step_by(100) {
+            // A sign of life keeps the turn, but it does not say that the turn used nothing until now.
+            state.apply(&alive(0), &limits, at(secs));
+        }
+        assert_eq!(state.apply(&end(0, 1_000, 0), &limits, at(1_000)), None);
         assert_eq!(state.figures().tokens, 100);
         // The same tokens in one window are ten times too many.
         let mut state = ScopeState::default();
         state.apply(&start(0), &limits, at(0));
         assert_eq!(
-            reason(state.apply(&end(0, 1_000, 0, None), &limits, at(100))),
+            reason(state.apply(&end(0, 1_000, 0), &limits, at(100))),
             Some(TripReason::TokenRate)
         );
     }
 
+    /// Runs one turn after the other, one each second, and returns how many ended before the circuit opened.
+    fn run(
+        limits: &RunawayLimits,
+        turns: impl IntoIterator<Item = (&'static str, Outcome)>,
+    ) -> usize {
+        let mut state = ScopeState::default();
+        (0..)
+            .zip(turns)
+            .take_while(|(turn, (content, outcome))| {
+                state.apply(&start_with(*turn, Some(content)), limits, at(*turn));
+                let end = end_with(*turn, Charge::default(), *outcome);
+                state.apply(&end, limits, at(*turn)).is_none()
+            })
+            .count()
+    }
+
     #[test]
-    fn only_identical_turns_in_a_row_count() {
+    fn a_session_that_goes_in_circles_is_found() {
         let limits = RunawayLimits {
-            identical_turns: 3,
+            identical_turns: 5,
+            loop_steps: 3,
             ..off()
         };
-        let mut state = ScopeState::default();
-        let same = |turn| start_with(turn, Some("read file a"));
-        for turn in 0..3 {
-            assert_eq!(state.apply(&same(turn), &limits, at(turn)), None);
-        }
-        // Another request ends the streak, and so does a turn without a fingerprint.
-        let other = start_with(3, Some("read file b"));
-        assert_eq!(state.apply(&other, &limits, at(3)), None);
-        for turn in 4..7 {
-            assert_eq!(state.apply(&same(turn), &limits, at(turn)), None);
-        }
-        assert_eq!(state.apply(&start(7), &limits, at(7)), None);
-        assert_eq!(state.figures().identical_turns, 0);
-        for turn in 8..11 {
-            assert_eq!(state.apply(&same(turn), &limits, at(turn)), None);
-        }
-        assert_eq!(
-            reason(state.apply(&same(11), &limits, at(11))),
-            Some(TripReason::IdenticalTurns)
-        );
+        let cycle = |steps: &[&'static str]| {
+            let steps = steps.iter().copied().cycle().take(60);
+            run(&limits, steps.map(|step| (step, Outcome::Answered)))
+        };
+        // The first round of a loop is new, and the sixth repeat after it opens the circuit.
+        assert_eq!(cycle(&["a"]), 6);
+        assert_eq!(cycle(&["a", "b"]), 7);
+        assert_eq!(cycle(&["a", "b", "c"]), 8);
+        assert_eq!(cycle(&["a", "b", "c", "d"]), 60);
+        // Something new in each round is progress.
+        assert_eq!(cycle(&["a", "a", "a", "a", "a", "b", "c", "d"]), 60);
+
+        // A client that hangs up and asks again is in a loop. One that tries again in an outage is not.
+        let retries = |outcome| run(&limits, vec![("a", outcome); 60]);
+        assert_eq!(retries(Outcome::Unknown), 6);
+        assert_eq!(retries(Outcome::ProviderFault), 60);
 
         // The same request once a minute, such as a health check, is not a loop.
         let mut state = ScopeState::default();
         for turn in 0..500 {
-            assert_eq!(state.apply(&same(turn), &limits, at(turn * 60)), None);
+            let now = at(turn * 60);
+            state.apply(&start_with(turn, Some("ping")), &limits, now);
+            assert_eq!(state.apply(&end(turn, 0, 0), &limits, now), None);
         }
+        // Without a fingerprint, nothing shows a repeat.
+        for turn in 0..500 {
+            state.apply(&start(turn), &limits, at(90_000));
+            assert_eq!(state.apply(&end(turn, 0, 0), &limits, at(90_000)), None);
+        }
+        // A voice agent that goes in circles also speaks and listens, and those turns have no fingerprint.
+        let found = (0..60).any(|turn| {
+            let content = (turn % 3 == 0).then_some("a");
+            state.apply(&start_with(turn, content), &limits, at(90_001));
+            state.apply(&end(turn, 0, 0), &limits, at(90_001)).is_some()
+        });
+        assert!(found);
     }
 
     #[test]
     fn only_failures_of_the_client_in_a_row_count() {
+        use Outcome::{Answered, ClientFault, ProviderFault, Unknown};
         let limits = RunawayLimits {
             failed_turns: 2,
             ..off()
         };
-        let mut state = ScopeState::default();
-        let mut turn = 0;
-        let mut finish = |failed| {
-            turn += 1;
-            state.apply(&start(turn), &limits, at(turn));
-            reason(state.apply(&end(turn, 0, 0, failed), &limits, at(turn)))
+        let turns = |outcomes: &[Outcome]| {
+            let outcomes = outcomes.iter().copied();
+            run(&limits, outcomes.map(|outcome| ("a", outcome)))
         };
-        assert_eq!(finish(Some(true)), None);
-        assert_eq!(finish(Some(true)), None);
-        assert_eq!(finish(Some(false)), None);
-        assert_eq!(finish(Some(true)), None);
+        assert_eq!(turns(&[ClientFault, ClientFault, ClientFault]), 2);
+        assert_eq!(turns(&[ClientFault, ClientFault, Answered, ClientFault]), 4);
         // An outage of the provider does not add to the streak and does not end it.
-        assert_eq!(finish(None), None);
-        assert_eq!(finish(Some(true)), None);
-        assert_eq!(finish(Some(true)), Some(TripReason::FailedTurns));
+        let outage = [
+            ClientFault,
+            ProviderFault,
+            ClientFault,
+            Unknown,
+            ClientFault,
+        ];
+        assert_eq!(turns(&outage), 4);
     }
 
     #[test]
-    fn a_turn_counts_as_active_until_it_ends_or_its_lease_ends() {
+    fn a_turn_counts_as_active_until_it_ends_or_its_replica_is_gone() {
         let limits = RunawayLimits {
             active_turns: 2,
             lease_secs: NonZeroU32::new(50).unwrap(),
@@ -836,10 +1084,11 @@ mod tests {
         let mut state = ScopeState::default();
         assert_eq!(state.apply(&start(0), &limits, at(0)), None);
         assert_eq!(state.apply(&start(1), &limits, at(0)), None);
-        state.apply(&end(0, 0, 0, None), &limits, at(1));
+        state.apply(&end(0, 0, 0), &limits, at(1));
         assert_eq!(state.apply(&start(2), &limits, at(1)), None);
-        // The replica of turn 1 is gone, but turn 2 still reports.
-        state.apply(&progress(2, 0, 0), &limits, at(40));
+        // The replica of turn 1 is gone, but the one of turn 2 still runs.
+        state.apply(&alive(2), &limits, at(40));
+        assert_eq!(state.expires_at(&limits, at(40)), at(100));
         assert_eq!(state.apply(&start(3), &limits, at(60)), None);
         assert_eq!(state.figures().active_turns, 2);
         assert_eq!(
@@ -849,39 +1098,87 @@ mod tests {
     }
 
     #[test]
-    fn an_administrator_can_trip_reset_and_exempt_a_scope() {
+    fn an_administrator_is_stronger_than_the_detector() {
         let limits = RunawayLimits { turns: 1, ..off() };
-        let mut state = ScopeState::default();
-        let exempt = Event::Reset {
-            exempt_until: Some(at(50)),
-        };
-        assert_eq!(state.apply(&exempt, &limits, at(0)), None);
-        for turn in 0..20 {
+        let mut state = ScopeState::exempt(at(50));
+        assert_eq!(state.expires_at(&limits, at(0)), at(50));
+        for turn in 0..9 {
             assert_eq!(state.apply(&start(turn), &limits, at(turn)), None);
         }
-        assert_eq!(state.expires_at(&limits, at(20)), at(3_619));
+        let automatic = open(TripReason::SpendRate, at(90));
+        assert_eq!(state.apply(&automatic, &limits, at(10)), None);
+        let manual = open(TripReason::Manual, at(40));
+        let circuit = state.apply(&manual, &limits, at(10));
+        assert_eq!(reason(circuit), Some(TripReason::Manual));
+        assert!(!state.is_exempt(at(10)));
+        // An automatic circuit does not replace the one of the administrator.
+        let circuit = state.apply(&automatic, &limits, at(11)).unwrap();
+        assert_eq!(circuit.open_until, at(40));
+        assert_eq!(state.open_circuit(at(39)), Some(&circuit));
+        assert_eq!(state.open_circuit(at(40)), None);
+        // A circuit that ends now is not open, so it must not stop the turns that run.
+        let ended = open(TripReason::Manual, at(40));
+        assert_eq!(state.apply(&ended, &limits, at(40)), None);
 
-        // A manual trip is stronger than an exemption.
-        let trip = Event::Trip { open_until: at(40) };
+        // The limits apply again when an exemption ends.
+        let mut state = ScopeState::exempt(at(50));
+        assert!(state.is_exempt(at(49)) && !state.is_exempt(at(50)));
+        assert_eq!(state.apply(&start(0), &limits, at(50)), None);
+        assert!(state.apply(&start(1), &limits, at(51)).is_some());
+    }
+
+    #[test]
+    fn the_agents_of_a_session_count_together() {
+        let limits = RunawayLimits {
+            session_tokens: 100,
+            ..off()
+        };
+        let session = |tokens: &[i64], now| {
+            let agents = tokens.iter().enumerate();
+            let agents = agents.map(|(agent, tokens)| stored(&format!("a~s~{agent}"), *tokens));
+            session_circuit(agents.collect(), &limits, now)
+        };
+        assert_eq!(session(&[60, 40], at(1)), None);
+        let circuit = session(&[60, 40, 1], at(1)).unwrap();
         assert_eq!(
-            reason(state.apply(&trip, &limits, at(20))),
-            Some(TripReason::Manual)
+            (circuit.reason, circuit.observed),
+            (TripReason::TokenRate, 101)
         );
-        assert_eq!(state.exempt_until(), None);
+        // The cool-down is 30 seconds, but the figures of the agents stay in the window for 100 seconds.
+        assert_eq!(circuit.open_until, at(101));
+        assert_eq!(session(&[60, 40, 1], circuit.open_until), None);
 
-        let reset = Event::Reset { exempt_until: None };
-        assert_eq!(state.apply(&reset, &limits, at(21)), None);
-        assert_eq!(state.figures().turns, 0);
-        assert_eq!(state.figures().active_turns, 20);
-        assert_eq!(state.apply(&start(20), &limits, at(22)), None);
-        assert!(state.apply(&start(21), &limits, at(23)).is_some());
+        for (name, reason) in [
+            ("session_turns", TripReason::TurnRate),
+            ("session_active_turns", TripReason::ActiveTurns),
+        ] {
+            let mut limits = toml::Table::try_from(off()).unwrap();
+            limits.insert(name.into(), 2.into());
+            let limits = limits.try_into().unwrap();
+            let agents = |count| vec![stored("a~s~1", 0); count];
+            assert_eq!(session_circuit(agents(2), &limits, at(1)), None);
+            let circuit = session_circuit(agents(3), &limits, at(1)).unwrap();
+            assert_eq!((circuit.reason, circuit.observed), (reason, 3));
+        }
+    }
 
-        // The limits apply again when an exemption ends, but not to the turns that it allowed.
-        assert_eq!(state.apply(&exempt, &limits, at(24)), None);
-        state.apply(&start(22), &limits, at(48));
-        assert_eq!(state.apply(&start(23), &limits, at(49)), None);
-        assert_eq!(state.apply(&start(24), &limits, at(50)), None);
-        assert!(state.apply(&start(25), &limits, at(51)).is_some());
+    #[test]
+    fn the_circuit_that_stays_open_longest_stops_the_turn() {
+        let with_circuit = |key, secs| {
+            let mut stored = stored(key, 0);
+            let circuit = open(TripReason::Manual, at(secs));
+            stored.state.apply(&circuit, &off(), at(0));
+            stored
+        };
+        let covering = [
+            with_circuit("a", 10),
+            with_circuit("a~s", 30),
+            with_circuit("a~~x", 30),
+            stored("a~s~x", 0),
+        ];
+        let stopped = |secs| stopped_by(&covering, at(secs)).map(|(scope, _)| scope.key());
+        assert_eq!(stopped(9), Some("a~s".into()));
+        assert_eq!(stopped(30), None);
     }
 
     #[test]
@@ -889,7 +1186,9 @@ mod tests {
         let limits = RunawayLimits::default();
         let mut state = ScopeState::default();
         state.apply(&start_with(1, Some("x")), &limits, at(0));
-        state.apply(&Event::Trip { open_until: at(9) }, &limits, at(1));
+        state.apply(&start_with(2, Some("y")), &limits, at(0));
+        state.apply(&end(1, 5, 5), &limits, at(1));
+        state.apply(&open(TripReason::Manual, at(9)), &limits, at(1));
         let stored = serde_json::to_string(&state).unwrap();
         assert_eq!(serde_json::from_str::<ScopeState>(&stored).unwrap(), state);
         assert_eq!(

@@ -35,8 +35,12 @@ pub enum Unit {
     OutputToken,
     /// Uses the input token price when a model has no price for it.
     CacheReadToken,
+    /// Uses the audio input price when a model has no price for it.
+    CacheReadAudioToken,
     /// Uses the input token price when a model has no price for it.
     CacheWriteToken,
+    #[serde(rename = "cache_write_1h_token")]
+    CacheWrite1hToken,
     /// Uses the output token price when a model has no price for it.
     ReasoningToken,
     TtsCharacter,
@@ -53,7 +57,9 @@ impl Unit {
             Self::InputToken => "input_token",
             Self::OutputToken => "output_token",
             Self::CacheReadToken => "cache_read_token",
+            Self::CacheReadAudioToken => "cache_read_audio_token",
             Self::CacheWriteToken => "cache_write_token",
+            Self::CacheWrite1hToken => "cache_write_1h_token",
             Self::ReasoningToken => "reasoning_token",
             Self::TtsCharacter => "tts_character",
             Self::AudioInputMs => "audio_input_ms",
@@ -70,6 +76,31 @@ impl fmt::Display for Unit {
     }
 }
 
+/// Makes the struct and its array form from one list, so that both have the same order.
+macro_rules! usage {
+    ($(#[$about:meta])* pub struct Usage { $($(#[$doc:meta])* pub $field:ident: u64,)+ }) => {
+        $(#[$about])*
+        pub struct Usage {
+            $($(#[$doc])* pub $field: u64,)+
+        }
+
+        impl Usage {
+            /// The ledger columns, in the order of the array form.
+            pub(crate) const COLUMNS: [&'static str; [$(stringify!($field)),+].len()] =
+                [$(stringify!($field)),+];
+
+            pub(crate) fn to_array(self) -> [u64; Self::COLUMNS.len()] {
+                [$(self.$field),+]
+            }
+
+            pub(crate) fn from_array([$($field),+]: [u64; Self::COLUMNS.len()]) -> Self {
+                Self { $($field),+ }
+            }
+        }
+    };
+}
+
+usage! {
 /// What one request used, or the sum for many requests.
 ///
 /// Each token is in one field only. OpenAI and the SDK `UsageMetrics` report totals that include cached and reasoning
@@ -79,36 +110,32 @@ impl fmt::Display for Unit {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Usage {
-    /// Text prompt tokens that the provider did not read from or write to its cache.
+    /// Text and image tokens of the prompt that the provider did not read from or write to its cache.
     pub input_tokens: u64,
-    /// Text answer tokens, without reasoning tokens.
+    /// Answer tokens, without reasoning and audio.
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
+    pub cache_read_audio_tokens: u64,
+    /// Tokens that the provider keeps for its normal time, which is some minutes.
     pub cache_write_tokens: u64,
+    /// Tokens that the provider keeps for one hour, at a higher price.
+    pub cache_write_1h_tokens: u64,
     pub reasoning_tokens: u64,
     pub tts_characters: u64,
     pub audio_input_ms: u64,
     pub audio_output_ms: u64,
-    /// Audio prompt tokens that did not come from the cache. Cached audio tokens are `cache_read_tokens`.
+    /// Audio prompt tokens that did not come from the cache.
     pub audio_input_tokens: u64,
     pub audio_output_tokens: u64,
+    /// Fees that no price covers, such as a web search, a faster speed or a region.
+    ///
+    /// The catalogue has the prices of a normal request. A client can choose such an option in its request, so refuse
+    /// the option or add its fee here. A spend cap cannot see it otherwise.
+    pub extra_usd_micros: u64,
+}
 }
 
 impl Usage {
-    /// The ledger columns, in the order of [`Usage::to_array`].
-    pub(crate) const COLUMNS: [&'static str; 10] = [
-        "input_tokens",
-        "output_tokens",
-        "cache_read_tokens",
-        "cache_write_tokens",
-        "reasoning_tokens",
-        "tts_characters",
-        "audio_input_ms",
-        "audio_output_ms",
-        "audio_input_tokens",
-        "audio_output_tokens",
-    ];
-
     /// Reads `input_tokens` and `output_tokens` as totals and removes the cached, reasoning and audio tokens from them.
     ///
     /// Returns `None` when the parts are larger than their total.
@@ -116,7 +143,9 @@ impl Usage {
         self.input_tokens = self
             .input_tokens
             .checked_sub(self.cache_read_tokens)?
+            .checked_sub(self.cache_read_audio_tokens)?
             .checked_sub(self.cache_write_tokens)?
+            .checked_sub(self.cache_write_1h_tokens)?
             .checked_sub(self.audio_input_tokens)?;
         self.output_tokens = self
             .output_tokens
@@ -127,19 +156,33 @@ impl Usage {
 
     /// The size of the prompt, which selects a long-context price tier.
     pub fn prompt_tokens(&self) -> u64 {
-        self.input_tokens
-            .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.cache_write_tokens)
-            .saturating_add(self.audio_input_tokens)
+        [
+            self.input_tokens,
+            self.cache_read_tokens,
+            self.cache_read_audio_tokens,
+            self.cache_write_tokens,
+            self.cache_write_1h_tokens,
+            self.audio_input_tokens,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     /// The tokens that count toward a token cap: all tokens except cache reads.
+    ///
+    /// Characters and seconds are not tokens, so only a spend cap limits speech that has no token count.
     pub fn capped_tokens(&self) -> u64 {
-        self.prompt_tokens()
-            .saturating_sub(self.cache_read_tokens)
-            .saturating_add(self.output_tokens)
-            .saturating_add(self.reasoning_tokens)
-            .saturating_add(self.audio_output_tokens)
+        [
+            self.input_tokens,
+            self.cache_write_tokens,
+            self.cache_write_1h_tokens,
+            self.audio_input_tokens,
+            self.output_tokens,
+            self.reasoning_tokens,
+            self.audio_output_tokens,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     /// The tokens in the type of the ledger and the caps.
@@ -147,44 +190,13 @@ impl Usage {
         i64::try_from(self.capped_tokens()).unwrap_or(i64::MAX)
     }
 
+    /// Each sum stops at the largest number that the ledger can hold.
     pub(crate) fn plus(self, other: Self) -> Self {
         let mut sum = self.to_array();
         for (total, value) in sum.iter_mut().zip(other.to_array()) {
-            *total = total.saturating_add(value);
+            *total = total.saturating_add(value).min(i64::MAX as u64);
         }
         Self::from_array(sum)
-    }
-
-    pub(crate) fn to_array(self) -> [u64; 10] {
-        [
-            self.input_tokens,
-            self.output_tokens,
-            self.cache_read_tokens,
-            self.cache_write_tokens,
-            self.reasoning_tokens,
-            self.tts_characters,
-            self.audio_input_ms,
-            self.audio_output_ms,
-            self.audio_input_tokens,
-            self.audio_output_tokens,
-        ]
-    }
-
-    pub(crate) fn from_array(values: [u64; 10]) -> Self {
-        let [input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, tts_characters, audio_input_ms, audio_output_ms, audio_input_tokens, audio_output_tokens] =
-            values;
-        Self {
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            reasoning_tokens,
-            tts_characters,
-            audio_input_ms,
-            audio_output_ms,
-            audio_input_tokens,
-            audio_output_tokens,
-        }
     }
 }
 
@@ -196,8 +208,10 @@ mod tests {
     fn totals_split_into_parts_that_do_not_overlap() {
         let reported = Usage {
             input_tokens: 1_000,
-            cache_read_tokens: 700,
-            cache_write_tokens: 100,
+            cache_read_tokens: 600,
+            cache_read_audio_tokens: 100,
+            cache_write_tokens: 60,
+            cache_write_1h_tokens: 40,
             audio_input_tokens: 50,
             output_tokens: 300,
             reasoning_tokens: 120,
@@ -210,6 +224,14 @@ mod tests {
         // Cache reads do not count toward a token cap.
         assert_eq!(split.capped_tokens(), 300 + 300);
         assert_eq!(Usage::from_array(split.to_array()), split);
+        // Absurd numbers stop at a limit and never become small.
+        let absurd = Usage {
+            input_tokens: u64::MAX,
+            cache_read_tokens: u64::MAX,
+            ..split
+        };
+        assert_eq!(absurd.capped_tokens(), u64::MAX);
+        assert_eq!(absurd.plus(absurd).input_tokens, i64::MAX as u64);
 
         // Anthropic style counts are not totals, so they must not be split.
         let separate = Usage {

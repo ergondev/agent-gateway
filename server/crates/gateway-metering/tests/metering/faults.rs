@@ -7,14 +7,15 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_metering::{
-    AppPolicy, Caps, Charge, Circuit, DailyUsage, Event, IctDay, InMemoryMeteringStore,
-    LedgerCursor, LedgerRow, LedgerStore, Meter, MeteringError, NewTurn, Receipt, RunawayLimits,
-    RunawayStore, Scope, ScopeStatus, TurnReport, UsageFilter, UsageQuery, UsageRollup,
+    AppPolicy, Caps, Charge, Circuit, CircuitBreaker, DailyUsage, Event, IctDay,
+    InMemoryMeteringStore, LedgerCursor, LedgerRow, LedgerStore, Meter, MeteringError, NewTurn,
+    Outcome, Receipt, RunawayLimits, RunawayStore, Scope, ScopeFilter, StoredScope, TurnReport,
+    UsageFilter, UsageQuery, UsageRollup,
 };
 use gateway_store::StoreError;
 use tokio::time::{sleep, timeout};
 
-use crate::support::{input, meter, no_limits, text, Store};
+use crate::support::{input, meter, morning, no_limits, refusal, scopes, text, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Fault {
@@ -24,13 +25,15 @@ enum Fault {
     LoseAnswer,
     /// The call does its work, but its answer takes a minute.
     Slow,
+    /// The call does its work after a minute, also when nobody waits for it. A statement on its way to Postgres does so.
+    Late,
     /// Another turn holds the room under the cap for a moment.
     NoRoom,
 }
 
 #[derive(Default)]
 struct FaultyStore {
-    inner: InMemoryMeteringStore,
+    inner: Arc<InMemoryMeteringStore>,
     faults: Mutex<Vec<(&'static str, Fault)>>,
 }
 
@@ -40,10 +43,10 @@ impl FaultyStore {
         faults.extend(vec![(call, fault); times]);
     }
 
-    async fn run<T>(
+    async fn run<T: Send + 'static>(
         &self,
         call: &'static str,
-        work: impl Future<Output = Result<T, StoreError>>,
+        work: impl Future<Output = Result<T, StoreError>> + Send + 'static,
         no_room: Option<T>,
     ) -> Result<T, StoreError> {
         let fault = {
@@ -64,6 +67,13 @@ impl FaultyStore {
                 sleep(Duration::from_secs(60)).await;
                 answer
             }
+            Some(Fault::Late) => {
+                let late = tokio::spawn(async move {
+                    sleep(Duration::from_secs(60)).await;
+                    work.await
+                });
+                late.await.unwrap()
+            }
             Some(Fault::NoRoom) => Ok(no_room.expect("the call can have no room")),
         }
     }
@@ -72,18 +82,27 @@ impl FaultyStore {
 #[async_trait]
 impl LedgerStore for FaultyStore {
     async fn reserve(&self, turn: &NewTurn, caps: &Caps) -> Result<Option<i64>, StoreError> {
-        let work = self.inner.reserve(turn, caps);
+        let (inner, turn, caps) = (self.inner.clone(), turn.clone(), *caps);
+        let work = async move { inner.reserve(&turn, &caps).await };
         self.run("reserve", work, Some(None)).await
     }
 
-    async fn raise(&self, id: i64, reserved: Charge, caps: &Caps) -> Result<bool, StoreError> {
-        let work = self.inner.raise(id, reserved, caps);
+    async fn raise(
+        &self,
+        app_id: &str,
+        id: i64,
+        reserved: Charge,
+        caps: &Caps,
+    ) -> Result<bool, StoreError> {
+        let (inner, app_id, caps) = (self.inner.clone(), app_id.to_string(), *caps);
+        let work = async move { inner.raise(&app_id, id, reserved, &caps).await };
         self.run("raise", work, Some(false)).await
     }
 
-    async fn settle(&self, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
-        self.run("settle", self.inner.settle(id, receipt), None)
-            .await
+    async fn settle(&self, app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
+        let (inner, app_id, receipt) = (self.inner.clone(), app_id.to_string(), receipt.clone());
+        let work = async move { inner.settle(&app_id, id, &receipt).await };
+        self.run("settle", work, None).await
     }
 
     async fn daily_usage(&self, app_id: &str, day: IctDay) -> Result<DailyUsage, StoreError> {
@@ -113,29 +132,55 @@ impl RunawayStore for FaultyStore {
         limits: &RunawayLimits,
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError> {
-        let work = self.inner.apply(scope, event, limits, now);
+        let inner = self.inner.clone();
+        let (scope, event, limits) = (scope.clone(), event.clone(), limits.clone());
+        let work = async move { inner.apply(&scope, &event, &limits, now).await };
         self.run("apply", work, None).await
     }
 
-    async fn covering_circuit(
+    async fn covering(
         &self,
         scope: &Scope,
         now: DateTime<Utc>,
-    ) -> Result<Option<(Scope, Circuit)>, StoreError> {
-        let work = self.inner.covering_circuit(scope, now);
-        self.run("covering_circuit", work, None).await
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        let (inner, scope) = (self.inner.clone(), scope.clone());
+        let work = async move { inner.covering(&scope, now).await };
+        self.run("covering", work, None).await
     }
 
-    async fn open_circuits(&self, now: DateTime<Utc>) -> Result<Vec<(Scope, Circuit)>, StoreError> {
-        self.inner.open_circuits(now).await
+    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError> {
+        let (inner, scope) = (self.inner.clone(), scope.clone());
+        let work = async move { inner.covered(&scope).await };
+        self.run("covered", work, None).await
+    }
+
+    async fn stopped(
+        &self,
+        keys: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        let (inner, keys) = (self.inner.clone(), keys.to_vec());
+        let work = async move { inner.stopped(&keys, now).await };
+        self.run("stopped", work, None).await
+    }
+
+    async fn reset(
+        &self,
+        scope: &Scope,
+        exempt_until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        self.inner.reset(scope, exempt_until, now).await
     }
 
     async fn scopes(
         &self,
-        limits: &RunawayLimits,
+        filter: &ScopeFilter,
+        after: Option<&str>,
+        limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ScopeStatus>, StoreError> {
-        self.inner.scopes(limits, now).await
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        self.inner.scopes(filter, after, limit, now).await
     }
 
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
@@ -173,45 +218,116 @@ async fn usage(store: &FaultyStore, day: IctDay) -> DailyUsage {
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_does_not_start_costs_nothing() {
     for (call, fault) in [
-        ("covering_circuit", Fault::Fail),
-        ("covering_circuit", Fault::Slow),
+        ("covering", Fault::Fail),
+        ("covering", Fault::Slow),
         ("reserve", Fault::Fail),
         ("reserve", Fault::Slow),
+        ("reserve", Fault::Late),
         ("apply", Fault::Fail),
         ("apply", Fault::LoseAnswer),
         ("apply", Fault::Slow),
+        ("apply", Fault::Late),
+        ("covered", Fault::Fail),
+        ("covered", Fault::Slow),
     ] {
         let (store, meter) = setup();
-        let now = Utc::now();
+        let now = morning();
         store.plan(call, fault, 1);
         let turn = impatient(&meter, meter.admit(text("s", 10), &policy(), now)).await;
         // Without the store nothing counts the turn, so it must not run.
         let store_error = matches!(turn, Some(Err(MeteringError::Store(_))));
         let gave_up = turn.is_none();
-        assert_eq!(
-            (store_error, gave_up),
-            (fault != Fault::Slow, fault == Fault::Slow)
-        );
+        let slow = matches!(fault, Fault::Slow | Fault::Late);
+        assert_eq!((store_error, gave_up), (!slow, slow), "{call} {fault:?}");
 
         let used = usage(&store, IctDay::of(now)).await;
         assert_eq!(used, DailyUsage::default(), "{call} {fault:?}");
         let total = store.rollup(&UsageQuery::default()).await.unwrap();
         assert!(total.iter().all(|total| total.open_turns == 0));
-        let scopes = meter.breaker().scopes(now).await.unwrap();
+        let scopes = scopes(meter.breaker(), now).await;
         assert!(scopes.iter().all(|scope| scope.figures.active_turns == 0));
     }
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_worker_that_gives_up_leaves_no_lease() {
+    for (call, fault) in [
+        ("covering", Fault::Slow),
+        ("apply", Fault::LoseAnswer),
+        ("apply", Fault::Slow),
+        ("apply", Fault::Late),
+        ("covered", Fault::Fail),
+        ("covered", Fault::Slow),
+    ] {
+        let (store, meter) = setup();
+        let now = morning();
+        store.plan(call, fault, 1);
+        let scope = text("s", 1).attribution.scope();
+        let lease = meter.breaker().start(scope, "lease", None, now);
+        let lease = impatient(&meter, lease).await;
+        assert!(!matches!(lease, Some(Ok(_))), "{call} {fault:?}");
+        let scopes = scopes(meter.breaker(), now).await;
+        assert!(scopes.iter().all(|scope| scope.figures.active_turns == 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_circuit_that_opens_during_the_start_refuses_the_turn() {
+    // The administrator stops the app after the check of the turn, and before the store counts the turn.
+    for call in ["apply", "covered"] {
+        let (store, meter) = setup();
+        let (policy, now) = (policy(), morning());
+        store.plan(call, Fault::Slow, 1);
+        let app = Scope::app("billing");
+        let trip = async {
+            sleep(Duration::from_secs(1)).await;
+            meter.breaker().trip(&app, None, now).await.unwrap();
+        };
+        let (turn, ()) = tokio::join!(meter.admit(text("s", 10), &policy, now), trip);
+        assert_eq!(refusal(turn).code(), "runaway_circuit_open");
+        meter.breaker().drain().await;
+        let used = usage(&store, IctDay::of(now)).await;
+        assert_eq!(used, DailyUsage::default());
+        let scopes = scopes(meter.breaker(), now).await;
+        assert!(scopes.iter().all(|scope| scope.figures.active_turns == 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_answer_does_not_stop_a_turn_that_started_after_a_reset() {
+    let (store, meter) = setup();
+    let (policy, now) = (policy(), morning());
+    let old = meter.admit(text("s", 10), &policy, now).await.unwrap();
+    let other_replica = CircuitBreaker::new(store.clone(), no_limits());
+    let app = Scope::app("billing");
+    other_replica.trip(&app, None, now).await.unwrap();
+    store.plan("stopped", Fault::Slow, 1);
+    let restart = async {
+        sleep(Duration::from_secs(1)).await;
+        other_replica.reset(&app, None, now).await.unwrap();
+        meter.admit(text("s", 10), &policy, now).await.unwrap()
+    };
+    let (stopped, new) = tokio::join!(meter.breaker().sync(now), restart);
+    assert_eq!(stopped.unwrap(), 1);
+    assert!(old.abort_token().is_cancelled());
+    assert!(!new.abort_token().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_end_of_a_turn_counts_once() {
     for call in ["settle", "apply"] {
-        for (fault, times) in [(Fault::Fail, 4), (Fault::LoseAnswer, 2), (Fault::Slow, 1)] {
+        for (fault, times) in [
+            (Fault::Fail, 4),
+            (Fault::LoseAnswer, 2),
+            (Fault::Slow, 1),
+            (Fault::Late, 1),
+        ] {
             let (store, meter) = setup();
-            let now = Utc::now();
+            let now = morning();
             let turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
             store.plan(call, fault, times);
             let report = TurnReport {
-                failed: Some(true),
+                outcome: Outcome::ClientFault,
                 ..TurnReport::answered(input(7))
             };
             let end = impatient(&meter, turn.settle(report, now)).await;
@@ -226,7 +342,7 @@ async fn the_end_of_a_turn_counts_once() {
             assert_eq!(used.reserved, Charge::default());
             let rows = store.rows(&UsageFilter::default(), None, 10).await.unwrap();
             assert_eq!((rows[0].usage, rows[0].estimated), (input(7), false));
-            let figures = meter.breaker().scopes(now).await.unwrap()[0].figures;
+            let figures = scopes(meter.breaker(), now).await[0].figures;
             assert_eq!(figures.active_turns, 0, "{call} {fault:?}");
             assert_eq!((figures.tokens, figures.failed_turns), (7, 1));
         }
@@ -236,7 +352,7 @@ async fn the_end_of_a_turn_counts_once() {
 #[tokio::test(start_paused = true)]
 async fn a_stream_that_reports_again_counts_once() {
     let (store, meter) = setup();
-    let now = Utc::now();
+    let now = morning();
     let mut turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
     for (call, fault) in [
         ("raise", Fault::Fail),
@@ -253,14 +369,46 @@ async fn a_stream_that_reports_again_counts_once() {
     }
     turn.cover(&input(20), now).await.unwrap();
     assert_eq!(usage(&store, IctDay::of(now)).await.reserved.tokens, 20);
-    let figures = meter.breaker().scopes(now).await.unwrap()[0].figures;
+    let figures = scopes(meter.breaker(), now).await[0].figures;
     assert_eq!((figures.tokens, figures.usd_micros), (20, 40));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stream_that_stops_pays_what_the_ledger_can_hold() {
+    let settled = |used: DailyUsage| (used.settled.tokens, used.reserved.tokens);
+    // The client goes away, or the answer gets lost, while the store raises the reservation to 20.
+    for fault in [Fault::Slow, Fault::Late, Fault::LoseAnswer] {
+        let (store, meter) = setup();
+        let now = morning();
+        let mut turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
+        store.plan("raise", fault, 1);
+        let part = timeout(Duration::from_secs(1), turn.cover(&input(20), now)).await;
+        assert!(!matches!(part, Ok(Ok(()))));
+        sleep(Duration::from_secs(100)).await;
+        drop(turn);
+        meter.breaker().drain().await;
+        let used = usage(&store, IctDay::of(now)).await;
+        assert_eq!(settled(used), (20, 0), "{fault:?}");
+        let figures = scopes(meter.breaker(), now).await[0].figures;
+        assert_eq!(figures.tokens, 20, "{fault:?}");
+    }
+
+    // A cap refused the next part, so the stream never used it.
+    let (store, meter) = setup();
+    let now = morning();
+    let mut turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
+    let _other = meter.admit(text("s", 480), &policy(), now).await.unwrap();
+    refusal(turn.cover(&input(100), now).await);
+    drop(turn);
+    meter.breaker().drain().await;
+    let used = usage(&store, IctDay::of(now)).await;
+    assert_eq!(settled(used), (10, 480));
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_can_never_settle_keeps_its_reservation() {
     let (store, meter) = setup();
-    let now = Utc::now();
+    let now = morning();
     let turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
     store.plan("settle", Fault::Fail, 1_000);
     impatient(&meter, turn.settle(TurnReport::answered(input(7)), now)).await;
@@ -271,7 +419,7 @@ async fn a_turn_that_can_never_settle_keeps_its_reservation() {
 #[tokio::test(start_paused = true)]
 async fn a_cap_that_has_room_again_does_not_refuse() {
     let (store, meter) = setup();
-    let now = Utc::now();
+    let now = morning();
     store.plan("reserve", Fault::NoRoom, 5);
     let mut turn = meter.admit(text("s", 10), &policy(), now).await.unwrap();
     store.plan("raise", Fault::NoRoom, 5);

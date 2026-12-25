@@ -4,5 +4,6 @@ mod breaker;
 mod caps;
 mod faults;
 mod postgres;
+mod prices;
 mod reports;
 mod support;

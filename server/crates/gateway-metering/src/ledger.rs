@@ -83,11 +83,21 @@ pub struct Receipt {
     pub usage: Usage,
     /// `None` when the cost is not known.
     pub cost_usd_micros: Option<i64>,
+    /// The tokens that count toward the daily cap.
+    pub charged_tokens: i64,
     /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
     pub estimated: bool,
-    /// What the turn adds to the settled totals of its day.
-    pub charge: Charge,
     pub status_code: Option<u16>,
+}
+
+impl Receipt {
+    /// What the turn adds to the settled totals of its day.
+    pub fn charge(&self) -> Charge {
+        Charge {
+            usd_micros: self.cost_usd_micros.unwrap_or(0),
+            tokens: self.charged_tokens,
+        }
+    }
 }
 
 /// The use of one app on one ICT day.
@@ -105,6 +115,9 @@ impl DailyUsage {
 }
 
 /// The usage ledger and the daily totals. Each change is one atomic step, also between replicas.
+///
+/// A turn that never settles keeps its reservation until the end of its ICT day. This happens when its replica stops, or
+/// when the answer of `reserve` gets lost.
 #[async_trait]
 pub trait LedgerStore: Send + Sync {
     /// Adds the turn to the ledger and to its ICT day, and returns its id. Returns `None` when a cap has no room.
@@ -113,16 +126,24 @@ pub trait LedgerStore: Send + Sync {
     /// Raises the reservation of a turn. Returns `false` when a cap has no room for it, or when the turn has settled.
     ///
     /// A reservation never becomes smaller, and it stays as it was when the answer is `false`.
-    async fn raise(&self, id: i64, reserved: Charge, caps: &Caps) -> Result<bool, StoreError>;
+    async fn raise(
+        &self,
+        app_id: &str,
+        id: i64,
+        reserved: Charge,
+        caps: &Caps,
+    ) -> Result<bool, StoreError>;
 
     /// Replaces the reservation with the real use. Returns `false` when the turn has settled before.
     ///
     /// The use counts toward the ICT day of the admission. It can go over a cap, because the money is spent.
-    async fn settle(&self, id: i64, receipt: &Receipt) -> Result<bool, StoreError>;
+    async fn settle(&self, app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError>;
 
     async fn daily_usage(&self, app_id: &str, day: IctDay) -> Result<DailyUsage, StoreError>;
 
     /// The totals of each group, in the order of the bucket and the group.
+    ///
+    /// Some fields, such as the session, have very many values. Group by them only with a short time range.
     async fn rollup(&self, query: &UsageQuery) -> Result<Vec<UsageRollup>, StoreError>;
 
     /// Up to `limit` rows, newest first, that come after the cursor.

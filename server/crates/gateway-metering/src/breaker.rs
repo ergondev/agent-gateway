@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -10,11 +10,13 @@ use tokio::runtime::Handle;
 use tokio::time::{interval, sleep, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tracing::Instrument;
 
 use crate::policy::Charge;
 use crate::refusal::{MeteringError, Refusal};
 use crate::runaway::{
-    Circuit, Event, Fingerprint, RunawayLimits, RunawayStore, Scope, ScopeStatus,
+    session_circuit, stopped_by, Circuit, Event, Fingerprint, Outcome, RunawayLimits, RunawayStore,
+    Scope, ScopeFilter, ScopeStatus, TripReason,
 };
 
 /// How often a turn in the background tries again. The waits double from one second to about nine minutes.
@@ -24,6 +26,8 @@ const RETRIES: u32 = 10;
 ///
 /// All replicas share one [`RunawayStore`]. A circuit that opens stops the running turns of its own replica at once and
 /// refuses new turns on all replicas at once. [`CircuitBreaker::watch`] stops the running turns of the other replicas.
+///
+/// The times in the store come from the replicas, so their clocks must agree, for example with NTP.
 #[derive(Clone)]
 pub struct CircuitBreaker {
     shared: Arc<Shared>,
@@ -41,9 +45,20 @@ struct Shared {
 
 struct Running {
     scope: Scope,
+    /// The keys of the scopes that cover the turn.
+    keys: Vec<String>,
+    /// The id of the turn in the store. It is not set when the detector does not count the turn.
+    id: OnceLock<String>,
     abort: CancellationToken,
     /// Why the breaker stopped the turn. It is set before `abort` is cancelled.
     cause: OnceLock<Refusal>,
+}
+
+fn circuit_open(scope: &Scope, circuit: &Circuit) -> Refusal {
+    Refusal::RunawayCircuitOpen {
+        scope: scope.clone(),
+        circuit: circuit.clone(),
+    }
 }
 
 impl CircuitBreaker {
@@ -65,17 +80,25 @@ impl CircuitBreaker {
         &self.shared.limits
     }
 
-    /// Refuses when a circuit covers the scope. Call it before you lease a provider login to a worker.
+    /// Refuses when a circuit covers the scope.
     pub async fn check(&self, scope: &Scope, now: DateTime<Utc>) -> Result<(), MeteringError> {
-        match self.shared.store.covering_circuit(scope, now).await? {
-            Some((scope, circuit)) => Err(Refusal::RunawayCircuitOpen { scope, circuit }.into()),
-            None => Ok(()),
-        }
+        self.is_counted(scope, now).await.map(drop)
     }
 
-    /// Starts to watch a turn, or a lease that a worker holds. Refuses when a circuit covers its scope.
+    /// Refuses when a circuit covers the scope. Returns whether the detector counts its turns.
+    async fn is_counted(&self, scope: &Scope, now: DateTime<Utc>) -> Result<bool, MeteringError> {
+        let covering = self.shared.store.covering(scope, now).await?;
+        if let Some((scope, circuit)) = stopped_by(&covering, now) {
+            return Err(circuit_open(scope, circuit).into());
+        }
+        let exempt = covering.iter().any(|stored| stored.state.is_exempt(now));
+        Ok(scope.is_detectable() && !exempt)
+    }
+
+    /// Starts to watch a turn, or a provider login that a worker leases. Refuses when a circuit covers its scope.
     ///
-    /// The id must be unique in the scope. The ledger id of the turn is a good choice.
+    /// Give out the login only after this returns a [`RunningTurn`]. The id must be unique in the scope. The ledger id
+    /// of the turn is a good choice.
     pub async fn start(
         &self,
         scope: Scope,
@@ -83,21 +106,39 @@ impl CircuitBreaker {
         fingerprint: Option<Fingerprint>,
         now: DateTime<Utc>,
     ) -> Result<RunningTurn, MeteringError> {
+        let turn_id = turn_id.into();
+        let turn = self.enter(scope, now).await?;
+        self.run_to_end(turn.count(turn_id, fingerprint, now)).await
+    }
+
+    /// Puts a turn on the list of this replica. Refuses when a circuit covers its scope.
+    pub(crate) async fn enter(
+        &self,
+        scope: Scope,
+        now: DateTime<Utc>,
+    ) -> Result<RunningTurn, MeteringError> {
         // The turn is on the list before the check, so a circuit that opens at this moment still finds it.
-        let mut turn = self.register(scope, turn_id.into());
-        self.check(&turn.running.scope, now).await?;
-        if turn.running.scope.is_detectable() {
-            let event = Event::Start {
-                turn_id: turn.id.clone(),
-                fingerprint,
-            };
-            turn.end = Some(turn.end_event(Charge::default(), None));
-            if let Some(refusal) = turn.report(&event, now).await? {
-                turn.end = None;
-                return Err(refusal.into());
-            }
-        }
+        let mut turn = self.register(scope, now);
+        turn.is_counted = self.is_counted(&turn.running.scope, now).await?;
         Ok(turn)
+    }
+
+    /// Runs the start of a turn in a task of its own, which goes on when the client goes away.
+    ///
+    /// The turn that nobody takes then ends itself. Without the task, its end could reach the store before its start.
+    pub(crate) async fn run_to_end<T: Send + 'static>(
+        &self,
+        start: impl Future<Output = Result<T, MeteringError>> + Send + 'static,
+    ) -> Result<T, MeteringError> {
+        let Shared {
+            background,
+            runtime,
+            ..
+        } = &*self.shared;
+        let start = background.spawn_on(start.in_current_span(), runtime);
+        start
+            .await
+            .map_err(|error| StoreError::Unavailable(format!("the turn did not start: {error}")))?
     }
 
     /// Opens a circuit by hand. It covers every scope below it, so the scope can be a whole app.
@@ -109,64 +150,121 @@ impl CircuitBreaker {
         open_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
-        let open_until = open_until.unwrap_or_else(|| self.limits().cooldown_end(now));
-        self.apply(scope, &Event::Trip { open_until }, now).await?;
+        let circuit = Circuit {
+            reason: TripReason::Manual,
+            observed: 0,
+            limit: 0,
+            opened_at: now,
+            open_until: open_until.unwrap_or_else(|| now + self.limits().cooldown()),
+        };
+        self.apply(scope, &Event::Open(circuit), now).await?;
         Ok(())
     }
 
-    /// Closes a circuit and clears its figures. The detector ignores the scope until `exempt_until`.
+    /// Closes the circuits of a scope and of every scope below it, and clears their figures. The scope can be a whole app.
+    /// Returns `false` when the breaker knows nothing about the scope.
+    ///
+    /// The detector does not count the turns that start before `exempt_until`. It also forgets the turns that run now.
+    /// A circuit of a scope above this one stays open.
     pub async fn reset(
         &self,
         scope: &Scope,
         exempt_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
-    ) -> Result<(), StoreError> {
-        self.apply(scope, &Event::Reset { exempt_until }, now)
-            .await?;
-        tracing::info!(scope = %scope.key(), "an administrator reset the runaway breaker");
-        Ok(())
+    ) -> Result<bool, StoreError> {
+        let known = self.shared.store.reset(scope, exempt_until, now).await?;
+        tracing::info!(scope = %scope.key(), known, "an administrator reset the runaway breaker");
+        Ok(known)
     }
 
-    /// Every scope that the breaker knows, for the Admin API.
-    pub async fn scopes(&self, now: DateTime<Utc>) -> Result<Vec<ScopeStatus>, StoreError> {
-        self.shared.store.scopes(self.limits(), now).await
+    /// A page of the scopes that the breaker knows, in the order of their keys. The next page starts after its last key.
+    pub async fn scopes(
+        &self,
+        filter: &ScopeFilter,
+        after: Option<&str>,
+        limit: u32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ScopeStatus>, StoreError> {
+        let scopes = self.shared.store.scopes(filter, after, limit, now).await?;
+        Ok(scopes
+            .into_iter()
+            .map(|stored| stored.status(self.limits(), now))
+            .collect())
     }
 
-    /// Stops the turns of this replica when another replica opened their circuit. Never returns.
+    /// Keeps this replica in step with the others. Never returns.
     ///
-    /// Run it once in each replica for as long as the replica serves turns.
+    /// Run it once in each replica for as long as the replica serves turns. It stops the turns whose circuit opened on
+    /// another replica, and it tells the store which turns still run. Without it, a turn that is silent for longer than
+    /// its lease does not count.
     pub async fn watch(&self) {
         let limits = self.limits();
         let window = Duration::from_secs(limits.window_secs.get().into());
-        let mut poll = interval(Duration::from_millis(limits.poll_ms.get().into()));
-        poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut pruned_at = Instant::now();
-        loop {
-            poll.tick().await;
-            match self.sync(Utc::now()).await {
-                Ok(0) => {}
-                Ok(stopped) => tracing::warn!(stopped, "another replica opened a runaway circuit"),
-                Err(error) => tracing::warn!(%error, "cannot read the open runaway circuits"),
-            }
-            if pruned_at.elapsed() >= window {
-                pruned_at = Instant::now();
+        let lease = Duration::from_secs(limits.lease_secs.get().into());
+        let poll = Duration::from_millis(limits.poll_ms.get().into());
+        // One slow step does not hold back the others.
+        tokio::join!(
+            repeat(poll, || async {
+                match self.sync(Utc::now()).await {
+                    Ok(0) => {}
+                    Ok(stopped) => {
+                        tracing::warn!(stopped, "another replica opened a runaway circuit");
+                    }
+                    Err(error) => tracing::warn!(%error, "cannot read the open runaway circuits"),
+                }
+            }),
+            repeat(lease / 3, || async {
+                if let Err(error) = self.renew(Utc::now()).await {
+                    tracing::warn!(%error, "cannot renew the running turns");
+                }
+            }),
+            repeat(window, || async {
                 if let Err(error) = self.shared.store.prune(Utc::now()).await {
                     tracing::warn!(%error, "cannot delete old runaway states");
                 }
-            }
-        }
+            }),
+        );
     }
 
-    /// One step of [`CircuitBreaker::watch`]. Returns the number of turns that it stopped.
+    /// Stops the turns of this replica whose circuit is open, and returns their number. [`CircuitBreaker::watch`] does it
+    /// at each poll.
     pub async fn sync(&self, now: DateTime<Utc>) -> Result<usize, StoreError> {
-        if self.lock().is_empty() {
+        // A turn that starts later checks the circuits itself. The answer below can be too old for it.
+        let turns = self.turns();
+        let keys: BTreeSet<&String> = turns.iter().flat_map(|turn| &turn.keys).collect();
+        if keys.is_empty() {
             return Ok(0);
         }
-        let circuits = self.shared.store.open_circuits(now).await?;
-        Ok(circuits
-            .iter()
-            .map(|(scope, circuit)| self.abort(scope, circuit))
-            .sum())
+        let keys: Vec<String> = keys.into_iter().cloned().collect();
+        let stopped = self.shared.store.stopped(&keys, now).await?;
+        let stopped: HashMap<String, _> = stopped
+            .into_iter()
+            .map(|stored| (stored.scope.key(), stored))
+            .collect();
+        Ok(abort(&turns, |turn| {
+            let covering = turn.keys.iter().filter_map(|key| stopped.get(key));
+            let (scope, circuit) = stopped_by(covering, now)?;
+            Some(circuit_open(scope, circuit))
+        }))
+    }
+
+    /// Tells the store which turns of this replica still run. [`CircuitBreaker::watch`] does it three times in each lease.
+    pub async fn renew(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let mut scopes: BTreeMap<Scope, Vec<String>> = BTreeMap::new();
+        for turn in self.lock().values() {
+            if let Some(id) = turn.id.get() {
+                let turn_ids = scopes.entry(turn.scope.clone()).or_default();
+                turn_ids.push(id.clone());
+            }
+        }
+        let mut result = Ok(());
+        for (scope, turn_ids) in scopes {
+            // One scope that fails does not hold back the others.
+            if let Err(error) = self.apply(&scope, &Event::Alive { turn_ids }, now).await {
+                result = Err(error);
+            }
+        }
+        result
     }
 
     /// Waits until the store knows the end of each turn that ended or was dropped.
@@ -176,11 +274,6 @@ impl CircuitBreaker {
     pub async fn drain(&self) {
         self.shared.background.close();
         self.shared.background.wait().await;
-    }
-
-    /// The work that [`CircuitBreaker::drain`] waits for.
-    pub(crate) fn background(&self) -> &TaskTracker {
-        &self.shared.background
     }
 
     /// Finishes a turn that its owner dropped, or that the store did not accept.
@@ -204,7 +297,12 @@ impl CircuitBreaker {
             }
         };
         // The owner can drop a turn on a thread that has no runtime.
-        self.background().spawn_on(retry, &self.shared.runtime);
+        let Shared {
+            background,
+            runtime,
+            ..
+        } = &*self.shared;
+        background.spawn_on(retry, runtime);
     }
 
     async fn apply(
@@ -216,7 +314,10 @@ impl CircuitBreaker {
         let store = &self.shared.store;
         let circuit = store.apply(scope, event, self.limits(), now).await?;
         if let Some(circuit) = &circuit {
-            let stopped = self.abort(scope, circuit);
+            let stopped = abort(&self.turns(), |turn| {
+                let covers = scope.covers(&turn.scope);
+                covers.then(|| circuit_open(scope, circuit))
+            });
             if circuit.opened_at == now {
                 tracing::warn!(scope = %scope.key(), %circuit, stopped, "the runaway breaker opened");
             }
@@ -224,28 +325,18 @@ impl CircuitBreaker {
         Ok(circuit)
     }
 
-    /// Stops the turns of this replica that the circuit covers.
-    fn abort(&self, scope: &Scope, circuit: &Circuit) -> usize {
-        let covered: Vec<_> = self
-            .lock()
-            .values()
-            .filter(|turn| scope.covers(&turn.scope) && !turn.abort.is_cancelled())
-            .cloned()
-            .collect();
-        for turn in &covered {
-            // A second circuit does not replace the cause.
-            let _ = turn.cause.set(Refusal::RunawayCircuitOpen {
-                scope: scope.clone(),
-                circuit: circuit.clone(),
-            });
-            turn.abort.cancel();
-        }
-        covered.len()
+    /// The turns of this replica that no circuit has stopped.
+    fn turns(&self) -> Vec<Arc<Running>> {
+        let running = self.lock();
+        let turns = running.values().filter(|turn| !turn.abort.is_cancelled());
+        turns.cloned().collect()
     }
 
-    fn register(&self, scope: Scope, id: String) -> RunningTurn {
+    fn register(&self, scope: Scope, now: DateTime<Utc>) -> RunningTurn {
         let running = Arc::new(Running {
+            keys: scope.covering_keys(),
             scope,
+            id: OnceLock::new(),
             abort: CancellationToken::new(),
             cause: OnceLock::new(),
         });
@@ -254,8 +345,9 @@ impl CircuitBreaker {
         RunningTurn {
             breaker: self.clone(),
             slot,
-            id,
             running,
+            clock: Clock::start(now),
+            is_counted: false,
             end: None,
         }
     }
@@ -269,17 +361,109 @@ impl CircuitBreaker {
     }
 }
 
+/// Stops the turns for which there is a cause, and returns their number.
+fn abort(turns: &[Arc<Running>], cause: impl Fn(&Running) -> Option<Refusal>) -> usize {
+    let mut stopped = 0;
+    for turn in turns {
+        if let Some(cause) = cause(turn) {
+            // A second circuit does not replace the cause.
+            let _ = turn.cause.set(cause);
+            turn.abort.cancel();
+            stopped += 1;
+        }
+    }
+    stopped
+}
+
+async fn repeat<F: Future<Output = ()>>(period: Duration, step: impl Fn() -> F) {
+    let mut period = interval(period);
+    period.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        period.tick().await;
+        step().await;
+    }
+}
+
+/// The clock of one turn. It continues from the time that the caller gave.
+///
+/// A turn that is dropped needs it, because nobody gives it the time of its end.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clock {
+    pub(crate) started_at: DateTime<Utc>,
+    start: Instant,
+}
+
+impl Clock {
+    fn start(now: DateTime<Utc>) -> Self {
+        Self {
+            started_at: now,
+            start: Instant::now(),
+        }
+    }
+
+    pub(crate) fn now(self) -> DateTime<Utc> {
+        self.started_at + self.start.elapsed()
+    }
+}
+
 /// A turn that the breaker can stop. It stops counting as active when it ends or is dropped.
 pub struct RunningTurn {
     breaker: CircuitBreaker,
     slot: u64,
-    id: String,
     running: Arc<Running>,
+    pub(crate) clock: Clock,
+    is_counted: bool,
     /// What ends the turn in the store when its owner drops it. `None` when the store does not hold the turn.
     end: Option<Event>,
 }
 
 impl RunningTurn {
+    /// Counts the turn. Refuses when a circuit covers its scope, or opens because of this turn.
+    ///
+    /// Run it with [`CircuitBreaker::run_to_end`].
+    pub(crate) async fn count(
+        mut self,
+        turn_id: String,
+        fingerprint: Option<Fingerprint>,
+        now: DateTime<Utc>,
+    ) -> Result<Self, MeteringError> {
+        if self.is_counted {
+            self.running.id.get_or_init(|| turn_id.clone());
+            self.assume(Charge::default());
+            let start = Event::Start {
+                turn_id,
+                fingerprint,
+            };
+            if let Some(refusal) = self.report(&start, now).await? {
+                self.end = None;
+                return Err(refusal.into());
+            }
+            self.check_session(now).await?;
+        }
+        // The circuit of the session can be open now, or another turn opened one since the check.
+        match self.stopped() {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(self),
+        }
+    }
+
+    /// Opens the circuit of the session when all its agents together are over a limit.
+    async fn check_session(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
+        let Some(session) = self.running.scope.session() else {
+            return Ok(());
+        };
+        let agents = self.breaker.shared.store.covered(&session).await?;
+        if let Some(circuit) = session_circuit(agents, self.breaker.limits(), now) {
+            let open = Event::Open(circuit);
+            self.breaker.apply(&session, &open, now).await?;
+        }
+        Ok(())
+    }
+
+    fn stopped(&self) -> Option<Refusal> {
+        self.running.cause.get().cloned()
+    }
+
     /// A token that is cancelled when the breaker stops the turn. Give it to the code that runs the turn.
     pub fn abort_token(&self) -> CancellationToken {
         // A child, so that its holder cannot cancel the turn itself.
@@ -289,17 +473,16 @@ impl RunningTurn {
     /// Waits until the breaker stops the turn, and returns the reason.
     pub async fn aborted(&self) -> Refusal {
         self.running.abort.cancelled().await;
-        self.running.cause.get().expect("the cause is set").clone()
+        self.stopped().expect("the cause is set")
     }
 
     /// Reports that the turn still runs, and what it used since its start. Refuses when the turn must stop.
     pub async fn progress(&self, used: Charge, now: DateTime<Utc>) -> Result<(), MeteringError> {
         // The circuit can be of a scope above this one, which the event below does not read.
-        if let Some(refusal) = self.running.cause.get() {
-            return Err(refusal.clone().into());
+        if let Some(refusal) = self.stopped() {
+            return Err(refusal.into());
         }
-        if self.end.is_some() {
-            let turn_id = self.id.clone();
+        if let Some(turn_id) = self.running.id.get().cloned() {
             let event = Event::Progress { turn_id, used };
             if let Some(refusal) = self.report(&event, now).await? {
                 return Err(refusal.into());
@@ -310,21 +493,19 @@ impl RunningTurn {
 
     /// Reports that the turn ended, and what it used since its start.
     ///
-    /// `failed` is `None` when the result says nothing about the client, such as an outage of the provider.
     /// After an error, the report continues in the background for some time.
     pub async fn end(
         mut self,
         used: Charge,
-        failed: Option<bool>,
+        outcome: Outcome,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
         // The turn ended, so a circuit that opens now must not count it as stopped.
         self.unregister();
-        if self.end.is_some() {
-            let event = self.end_event(used, failed);
-            // When this future is dropped, the background sends the same event.
-            self.end = Some(event.clone());
-            self.report(&event, now).await?;
+        // When this future is dropped, the background sends the same event.
+        self.end = self.end_event(used, outcome);
+        if let Some(event) = &self.end {
+            self.report(event, now).await?;
             self.end = None;
         }
         Ok(())
@@ -332,17 +513,16 @@ impl RunningTurn {
 
     /// Sets what the turn reports when its owner drops it.
     pub(crate) fn assume(&mut self, used: Charge) {
-        if self.end.is_some() {
-            self.end = Some(self.end_event(used, None));
-        }
+        self.end = self.end_event(used, Outcome::Unknown);
     }
 
-    fn end_event(&self, used: Charge, failed: Option<bool>) -> Event {
-        Event::End {
-            turn_id: self.id.clone(),
+    fn end_event(&self, used: Charge, outcome: Outcome) -> Option<Event> {
+        let turn_id = self.running.id.get()?.clone();
+        Some(Event::End {
+            turn_id,
             used,
-            failed,
-        }
+            outcome,
+        })
     }
 
     async fn report(
@@ -352,10 +532,7 @@ impl RunningTurn {
     ) -> Result<Option<Refusal>, StoreError> {
         let scope = &self.running.scope;
         let circuit = self.breaker.apply(scope, event, now).await?;
-        Ok(circuit.map(|circuit| Refusal::RunawayCircuitOpen {
-            scope: scope.clone(),
-            circuit,
-        }))
+        Ok(circuit.map(|circuit| circuit_open(scope, &circuit)))
     }
 
     fn unregister(&self) {
@@ -368,11 +545,11 @@ impl Drop for RunningTurn {
         self.unregister();
         if let Some(event) = self.end.take() {
             let breaker = self.breaker.clone();
-            let running = Arc::clone(&self.running);
+            let (running, clock) = (Arc::clone(&self.running), self.clock);
             self.breaker.finish_in_background(move || {
                 let (breaker, running, event) =
                     (breaker.clone(), Arc::clone(&running), event.clone());
-                async move { breaker.apply(&running.scope, &event, Utc::now()).await }
+                async move { breaker.apply(&running.scope, &event, clock.now()).await }
             });
         }
     }

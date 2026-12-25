@@ -57,9 +57,15 @@ pub enum PriceError {
         model: String,
         unit: Unit,
     },
+}
 
-    #[error("the cost is too large for the ledger")]
-    Overflow,
+/// The cost of one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cost {
+    /// The cost of everything that has a price. It stops at `i64::MAX`.
+    pub usd_micros: i64,
+    /// Something in the request has no price, so its real cost is more than `usd_micros`.
+    pub unpriced: Option<PriceError>,
 }
 
 /// Prices for each provider and model.
@@ -118,83 +124,87 @@ impl PriceCatalog {
         Ok(self)
     }
 
-    /// Calculates the cost of one request in micro-USD.
+    /// Calculates the cost of one request.
     ///
-    /// The sum is exact and is rounded up once to a whole micro. A quantity without a price is an error, so a missing
-    /// price never looks like a free request.
-    pub fn cost(
-        &self,
-        provider: ProviderKind,
-        model: &str,
-        usage: &Usage,
-    ) -> Result<i64, PriceError> {
-        let entry = self
-            .entry(provider, model, usage.prompt_tokens())
-            .ok_or_else(|| PriceError::UnknownModel {
-                provider: provider.as_str(),
-                model: model.to_string(),
-            })?;
-
-        // Tokens are the exact measure of audio. The duration prices the audio when there are no priced tokens.
-        let audio = |tokens: u64, token: Unit, ms: u64, duration: Unit| {
-            if ms == 0 || (tokens > 0 && entry.rate(token).is_some()) {
-                (tokens, token, token)
-            } else {
-                (ms, duration, duration)
-            }
+    /// The sum is exact and is rounded up once to a whole micro.
+    pub fn cost(&self, provider: ProviderKind, model: &str, usage: &Usage) -> Cost {
+        let extra = i64::try_from(usage.extra_usd_micros).unwrap_or(i64::MAX);
+        let Some(entry) = self.entry(provider, model, usage.prompt_tokens()) else {
+            return Cost {
+                usd_micros: extra,
+                unpriced: Some(PriceError::UnknownModel {
+                    provider: provider.as_str(),
+                    model: model.to_string(),
+                }),
+            };
         };
-        let quantities = [
-            (usage.input_tokens, Unit::InputToken, Unit::InputToken),
-            (usage.output_tokens, Unit::OutputToken, Unit::OutputToken),
+
+        // Tokens are the exact measure of audio. Its duration counts when there are no tokens, or when they have no price.
+        let mut usage = *usage;
+        let heard = usage.audio_input_tokens > 0 || usage.cache_read_audio_tokens > 0;
+        if usage.audio_input_ms == 0 || (heard && entry.rate(Unit::AudioInputToken).is_some()) {
+            usage.audio_input_ms = 0;
+        } else {
+            usage.audio_input_tokens = 0;
+            usage.cache_read_audio_tokens = 0;
+        }
+        let spoken = usage.audio_output_tokens > 0;
+        if usage.audio_output_ms == 0 || (spoken && entry.rate(Unit::AudioOutputToken).is_some()) {
+            usage.audio_output_ms = 0;
+        } else {
+            usage.audio_output_tokens = 0;
+        }
+
+        let mut lines: Vec<(u64, Rate)> = Vec::new();
+        lines.extend(entry.rate(Unit::Request).map(|rate| (1, rate)));
+        let mut unpriced = None;
+        for (quantity, unit, fallback) in [
+            (usage.input_tokens, Unit::InputToken, None),
+            (usage.output_tokens, Unit::OutputToken, None),
             (
                 usage.cache_read_tokens,
                 Unit::CacheReadToken,
-                Unit::InputToken,
+                Some(Unit::InputToken),
+            ),
+            (
+                usage.cache_read_audio_tokens,
+                Unit::CacheReadAudioToken,
+                Some(Unit::AudioInputToken),
             ),
             (
                 usage.cache_write_tokens,
                 Unit::CacheWriteToken,
-                Unit::InputToken,
+                Some(Unit::InputToken),
             ),
+            (usage.cache_write_1h_tokens, Unit::CacheWrite1hToken, None),
             (
                 usage.reasoning_tokens,
                 Unit::ReasoningToken,
-                Unit::OutputToken,
+                Some(Unit::OutputToken),
             ),
-            (usage.tts_characters, Unit::TtsCharacter, Unit::TtsCharacter),
-            audio(
-                usage.audio_input_tokens,
-                Unit::AudioInputToken,
-                usage.audio_input_ms,
-                Unit::AudioInputMs,
-            ),
-            audio(
-                usage.audio_output_tokens,
-                Unit::AudioOutputToken,
-                usage.audio_output_ms,
-                Unit::AudioOutputMs,
-            ),
-        ];
-
-        let mut lines: Vec<(u64, Rate)> = entry
-            .rate(Unit::Request)
-            .map(|rate| (1, rate))
-            .into_iter()
-            .collect();
-        for (quantity, unit, fallback) in quantities {
-            if quantity > 0 {
-                let rate = entry
-                    .rate(unit)
-                    .or_else(|| entry.rate(fallback))
-                    .ok_or_else(|| PriceError::UnknownUnit {
+            (usage.tts_characters, Unit::TtsCharacter, None),
+            (usage.audio_input_ms, Unit::AudioInputMs, None),
+            (usage.audio_output_ms, Unit::AudioOutputMs, None),
+            (usage.audio_input_tokens, Unit::AudioInputToken, None),
+            (usage.audio_output_tokens, Unit::AudioOutputToken, None),
+        ] {
+            let rate = entry.rate(unit).or_else(|| entry.rate(fallback?));
+            match rate {
+                _ if quantity == 0 => {}
+                Some(rate) => lines.push((quantity, rate)),
+                None => {
+                    unpriced.get_or_insert(PriceError::UnknownUnit {
                         provider: provider.as_str(),
                         model: model.to_string(),
                         unit,
-                    })?;
-                lines.push((quantity, rate));
+                    });
+                }
             }
         }
-        total(&lines).ok_or(PriceError::Overflow)
+        Cost {
+            usd_micros: total(&lines).saturating_add(extra),
+            unpriced,
+        }
     }
 
     /// Finds the last layer that knows the model, then its closest name, then its highest tier for the prompt.
@@ -214,17 +224,26 @@ impl PriceCatalog {
 }
 
 /// Adds the lines over one common denominator, so that no line is rounded on its own.
-fn total(lines: &[(u64, Rate)]) -> Option<i64> {
-    let denominator = lines.iter().try_fold(1_u128, |lcm, (_, rate)| {
-        let per = u128::from(rate.per);
-        lcm.checked_mul(per / gcd(lcm, per))
-    })?;
-    let numerator = lines.iter().try_fold(0_u128, |sum, (quantity, rate)| {
-        (u128::from(*quantity) * u128::from(rate.usd_micros))
-            .checked_mul(denominator / u128::from(rate.per))?
-            .checked_add(sum)
-    })?;
-    i64::try_from(numerator.div_ceil(denominator)).ok()
+fn total(lines: &[(u64, Rate)]) -> i64 {
+    // `validate` makes sure that the denominator fits into 64 bits. So a sum that does not fit into 128 bits is a cost
+    // that does not fit into 64 bits.
+    let sum = || {
+        let denominator = common_multiple(lines.iter().map(|(_, rate)| rate.per))?;
+        let numerator = lines.iter().try_fold(0_u128, |sum, (quantity, rate)| {
+            (u128::from(*quantity) * u128::from(rate.usd_micros))
+                .checked_mul(denominator / u128::from(rate.per))?
+                .checked_add(sum)
+        })?;
+        i64::try_from(numerator.div_ceil(denominator)).ok()
+    };
+    sum().unwrap_or(i64::MAX)
+}
+
+fn common_multiple(numbers: impl IntoIterator<Item = u64>) -> Option<u128> {
+    numbers.into_iter().try_fold(1, |multiple: u128, number| {
+        let number = u128::from(number);
+        multiple.checked_mul(number / gcd(multiple, number))
+    })
 }
 
 fn gcd(mut a: u128, mut b: u128) -> u128 {
@@ -268,6 +287,12 @@ fn validate(entries: &[PriceEntry]) -> Result<(), String> {
                 ));
             }
         }
+        let denominator = common_multiple(entry.rates.iter().map(|rate| rate.per));
+        if denominator.is_none_or(|denominator| denominator > u64::MAX.into()) {
+            return Err(format!(
+                "the `per` values in an entry of provider \"{provider}\" have no common multiple below 2^64"
+            ));
+        }
     }
     for (provider, model, _) in &tiers {
         if !tiers.contains(&(*provider, *model, 0)) {
@@ -286,9 +311,9 @@ mod tests {
     const MILLION: u64 = 1_000_000;
 
     fn cost(provider: ProviderKind, model: &str, usage: Usage) -> i64 {
-        PriceCatalog::default()
-            .cost(provider, model, &usage)
-            .unwrap()
+        let cost = PriceCatalog::default().cost(provider, model, &usage);
+        assert_eq!(cost.unpriced, None);
+        cost.usd_micros
     }
 
     #[test]
@@ -298,12 +323,13 @@ mod tests {
             output_tokens: MILLION,
             cache_read_tokens: MILLION,
             cache_write_tokens: MILLION,
+            cache_write_1h_tokens: MILLION,
             ..Usage::default()
         };
-        // 4.00 + 20.00 + 0.20 + 5.00 USD.
+        // 4.00 + 20.00 + 0.20 + 5.00 + 8.00 USD.
         assert_eq!(
             cost(ProviderKind::Anthropic, "claude-opus-5-6", each_million),
-            29_200_000
+            37_200_000
         );
         // A dated name has the same price.
         assert_eq!(
@@ -312,7 +338,16 @@ mod tests {
                 "claude-opus-5-6-20261201",
                 each_million
             ),
-            29_200_000
+            37_200_000
+        );
+        // A fee that no price covers, such as ten web searches.
+        let search = Usage {
+            extra_usd_micros: 100_000,
+            ..each_million
+        };
+        assert_eq!(
+            cost(ProviderKind::Anthropic, "claude-opus-5-6", search),
+            37_300_000
         );
         // Reasoning tokens use the output price when a model has no other price for them.
         let reasoning = Usage {
@@ -379,15 +414,16 @@ mod tests {
             cost(ProviderKind::OpenAi, "gpt-realtime-2.1", live_seconds),
             expected
         );
-        // Cached audio has its own price, which is higher than the price of cached text for the small model.
-        let cached = Usage {
-            cache_read_tokens: MILLION,
+        // Cached text and cached audio have different prices. The duration does not count the cached audio again.
+        let cached = |cache_read_tokens, cache_read_audio_tokens| Usage {
+            cache_read_tokens,
+            cache_read_audio_tokens,
+            audio_input_ms: 60_000,
             ..Usage::default()
         };
-        assert_eq!(
-            cost(ProviderKind::OpenAi, "gpt-realtime-2.1-mini", cached),
-            300_000
-        );
+        let mini = |usage| cost(ProviderKind::OpenAi, "gpt-realtime-2.1-mini", usage);
+        assert_eq!(mini(cached(0, MILLION)), 300_000);
+        assert_eq!(mini(cached(MILLION, MILLION)), 360_000);
         // The duration and the tokens measure the same audio, so the cost does not double.
         assert_eq!(
             cost(ProviderKind::OpenAi, "gpt-realtime-2.1", live_tokens),
@@ -400,7 +436,7 @@ mod tests {
             )
             .unwrap()
             .cost(ProviderKind::ElevenLabs, "design", &Usage::default());
-        assert_eq!(design, Ok(150_000));
+        assert_eq!((design.usd_micros, design.unpriced), (150_000, None));
     }
 
     #[test]
@@ -413,38 +449,50 @@ mod tests {
         // 1/3 + 1/6 + 1/2 is exactly one. A sum that rounds each line gives three.
         assert_eq!(
             total(&[(1, rate(1, 3)), (1, rate(1, 6)), (1, rate(1, 2))]),
-            Some(1)
+            1
         );
         // 0.1 + 0.2 has no exact binary fraction. Ten thousand of each is exactly 3,000.
         assert_eq!(
             total(&[(10_000, rate(1, 10)), (10_000, rate(2, 10))]),
-            Some(3_000)
+            3_000
         );
-        assert_eq!(total(&[(1, rate(1, 1_000_000))]), Some(1));
-        assert_eq!(total(&[(0, rate(1, 3))]), Some(0));
-        assert_eq!(total(&[]), Some(0));
-        // A cost that the ledger cannot hold is an error, not a wrapped number.
-        assert_eq!(total(&[(u64::MAX, rate(u64::MAX, 1))]), None);
-        assert_eq!(total(&[(1, rate(i64::MAX as u64 + 1, 1))]), None);
+        assert_eq!(total(&[(1, rate(1, 1_000_000))]), 1);
+        assert_eq!(total(&[(0, rate(1, 3))]), 0);
+        assert_eq!(total(&[]), 0);
+        // A cost that the ledger cannot hold stops at the largest number, and one that it can hold is exact.
+        let largest = i64::MAX as u64;
+        assert_eq!(total(&[(u64::MAX, rate(u64::MAX, 1))]), i64::MAX);
+        assert_eq!(total(&[(1, rate(largest + 1, 1))]), i64::MAX);
+        assert_eq!(total(&[(u64::MAX, rate(largest, u64::MAX))]), i64::MAX);
+        assert_eq!(
+            total(&[(u64::MAX, rate(largest - 1, u64::MAX)), (1, rate(0, 3))]),
+            i64::MAX - 1
+        );
     }
 
     #[test]
-    fn a_missing_price_is_an_error() {
+    fn a_quantity_without_a_price_does_not_hide_the_others() {
         let catalog = PriceCatalog::default();
         let usage = Usage {
+            input_tokens: MILLION,
             audio_input_ms: 10,
+            extra_usd_micros: 5,
             ..Usage::default()
         };
+        let cost = catalog.cost(ProviderKind::Anthropic, "claude-opus-5-6", &usage);
+        assert_eq!(cost.usd_micros, 4_000_005);
         assert!(matches!(
-            catalog.cost(ProviderKind::OpenAi, "not-listed", &usage),
-            Err(PriceError::UnknownModel { .. })
-        ));
-        assert!(matches!(
-            catalog.cost(ProviderKind::Anthropic, "claude-opus-5-6", &usage),
-            Err(PriceError::UnknownUnit {
+            cost.unpriced,
+            Some(PriceError::UnknownUnit {
                 unit: Unit::AudioInputMs,
                 ..
             })
+        ));
+        let cost = catalog.cost(ProviderKind::OpenAi, "not-listed", &usage);
+        assert_eq!(cost.usd_micros, 5);
+        assert!(matches!(
+            cost.unpriced,
+            Some(PriceError::UnknownModel { .. })
         ));
     }
 
@@ -474,10 +522,13 @@ mod tests {
                 input_tokens: 200_000,
                 ..Usage::default()
             };
-            let cost = |model| catalog.cost(ProviderKind::Anthropic, model, &long);
-            assert_eq!(cost("claude-haiku-5-5"), Ok(1_800_000));
-            assert_eq!(cost("claude-haiku-9"), Ok(1_400_000));
-            assert_eq!(cost("claude-opus-5-6"), Ok(800_000));
+            let cost = |model| {
+                let cost = catalog.cost(ProviderKind::Anthropic, model, &long);
+                (cost.usd_micros, cost.unpriced)
+            };
+            assert_eq!(cost("claude-haiku-5-5"), (1_800_000, None));
+            assert_eq!(cost("claude-haiku-9"), (1_400_000, None));
+            assert_eq!(cost("claude-opus-5-6"), (800_000, None));
         }
     }
 
@@ -513,6 +564,18 @@ mod tests {
                 entry("\"a\"", 0, &rate.replace("micros = 1", "micros = 1.5")),
             ),
             ("retired provider", good.replace("openai", "kimi")),
+            (
+                "numbers that have no exact sum",
+                entry(
+                    "\"a\"",
+                    0,
+                    &format!(
+                        "{}, {{ unit = \"output_token\", usd_micros = 1, per = {} }}",
+                        rate.replace("per = 1", "per = 9223372036854775807"),
+                        i64::MAX - 1
+                    ),
+                ),
+            ),
         ] {
             assert!(PriceCatalog::empty().overlay_toml(&bad).is_err(), "{name}");
         }

@@ -70,13 +70,13 @@ pub use memory::InMemoryMeteringStore;
 pub use meter::{Bill, Meter, Turn, TurnReport, TurnRequest};
 pub use policy::{AppPolicy, CapReached, Caps, Charge, Measure};
 pub use postgres::{PostgresMeteringStore, METERING_SCHEMA_SQL};
-pub use pricing::{PriceCatalog, PriceEntry, PriceError, Rate};
+pub use pricing::{Cost, PriceCatalog, PriceEntry, PriceError, Rate};
 pub use refusal::{MeteringError, Refusal};
 pub use report::{
     Dimension, LedgerCursor, LedgerRow, TimeBucket, UsageFilter, UsageQuery, UsageRollup,
 };
 pub use runaway::{
-    Circuit, Event, Figures, Fingerprint, RunawayLimits, RunawayStore, Scope, ScopeState,
-    ScopeStatus, TripReason,
+    Circuit, Event, Figures, Fingerprint, Outcome, RunawayLimits, RunawayStore, Scope, ScopeFilter,
+    ScopeState, ScopeStatus, StoredScope, TripReason,
 };
 pub use usage::{Modality, Unit, Usage};

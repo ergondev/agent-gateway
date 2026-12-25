@@ -57,16 +57,14 @@ async fn end(
         model: served.model.clone(),
         usage,
         cost_usd_micros: cost,
+        charged_tokens: i64::try_from(usage.capped_tokens()).unwrap_or(i64::MAX),
         estimated: cost.is_none(),
-        charge: Charge {
-            usd_micros: cost.unwrap_or(0),
-            tokens: i64::try_from(usage.capped_tokens()).unwrap_or(i64::MAX),
-        },
         status_code: Some(200),
     };
-    assert!(store.settle(id, &receipt).await.unwrap());
+    let app_id = &served.app_id;
+    assert!(store.settle(app_id, id, &receipt).await.unwrap());
     // The second end changes nothing.
-    assert!(!store.settle(id, &receipt).await.unwrap());
+    assert!(!store.settle(app_id, id, &receipt).await.unwrap());
 }
 
 fn by(fields: &[Dimension], bucket: Option<TimeBucket>) -> UsageQuery {
@@ -130,6 +128,7 @@ async fn a_report_adds_up_by_each_field(replicas: Replicas) {
             ..speech
         },
         cost_usd_micros: 157,
+        charged_tokens: 18,
         ..UsageRollup::default()
     };
     assert_eq!(report(UsageQuery::default()).await, [expected]);
@@ -263,6 +262,10 @@ async fn a_total_stops_at_the_largest_number(replicas: Replicas) {
     assert_eq!(day.settled, full);
     let total = store.rollup(&UsageQuery::default()).await.unwrap();
     assert_eq!(total[0].cost_usd_micros, i64::MAX);
+    assert_eq!(total[0].charged_tokens, i64::MAX);
+    assert_eq!(total[0].usage, input(i64::MAX as u64));
+    let rows = store.rows(&UsageFilter::default(), None, 1).await.unwrap();
+    assert_eq!(rows[0].usage, input(i64::MAX as u64));
 }
 
 /// Writes the same 400 turns to the store each time.
@@ -305,13 +308,16 @@ async fn write_mixed_turns(store: &dyn Store) {
                 input_tokens: pick(1_000),
                 output_tokens: pick(1_000),
                 cache_read_tokens: pick(1_000),
+                cache_read_audio_tokens: pick(1_000),
                 cache_write_tokens: pick(1_000),
+                cache_write_1h_tokens: pick(1_000),
                 reasoning_tokens: pick(1_000),
                 tts_characters: pick(1_000),
                 audio_input_ms: pick(1_000),
                 audio_output_ms: pick(1_000),
                 audio_input_tokens: pick(1_000),
                 audio_output_tokens: pick(1_000),
+                extra_usd_micros: pick(1_000),
             };
             let cost = (pick(8) > 0).then(|| pick(1_000_000) as i64);
             end(store, id, &served, at, usage, cost).await;

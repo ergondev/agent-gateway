@@ -21,13 +21,18 @@ pub enum Refusal {
     #[error("the request needs {} {}, but one request may use {}", .0.needed, .0.measure, .0.cap)]
     RequestCapReached(CapReached),
 
+    /// The request can also not pass on the next day.
+    #[error("the request needs {} {}, but the app may use {} on one ICT day", .0.needed, .0.measure, .0.cap)]
+    ExceedsDailyCap(CapReached),
+
     #[error(
         "the request needs {} {}, but the app has used or reserved {} of its {} for this ICT day",
         .reached.needed, .reached.measure, .reached.used, .reached.cap
     )]
     DailyCapReached {
         reached: CapReached,
-        /// The next midnight ICT.
+        /// The end of the ICT day on which the turn started. For a turn that runs past midnight it is the present time,
+        /// because its client can start again at once.
         resets_at: DateTime<Utc>,
     },
 
@@ -44,6 +49,7 @@ impl Refusal {
             Self::ModelNotAllowed { .. } => "model_not_allowed",
             Self::ModelNotPriced { .. } => "model_not_priced",
             Self::RequestCapReached(_) => "request_cap_reached",
+            Self::ExceedsDailyCap(_) => "exceeds_daily_cap",
             Self::DailyCapReached { .. } => "daily_cap_reached",
             Self::RunawayCircuitOpen { .. } => "runaway_circuit_open",
         }
@@ -77,9 +83,9 @@ impl Refusal {
     /// For an open circuit it names the scope key, which an administrator needs to reset or exempt the scope.
     pub fn to_json(&self, now: DateTime<Utc>) -> Value {
         let detail = match self {
-            Self::RequestCapReached(reached) | Self::DailyCapReached { reached, .. } => {
-                json!({ "limit": reached })
-            }
+            Self::RequestCapReached(reached)
+            | Self::ExceedsDailyCap(reached)
+            | Self::DailyCapReached { reached, .. } => json!({ "limit": reached }),
             Self::RunawayCircuitOpen { scope, circuit } => {
                 json!({ "circuit": OpenCircuit { scope_key: scope.key(), scope, circuit } })
             }
@@ -107,6 +113,7 @@ struct OpenCircuit<'a> {
     circuit: &'a Circuit,
 }
 
+/// Send only a [`Refusal`] to a client. The text of a store error can hold internal details.
 #[derive(Debug, Error)]
 pub enum MeteringError {
     #[error(transparent)]
@@ -178,7 +185,7 @@ mod tests {
         };
         let expected = json!({
             "code": "runaway_circuit_open",
-            "message": "the runaway breaker stopped scope \"billing~s1\": too many identical turns in a row (21, limit 20). It closes at 2026-12-25T03:15:00Z, or sooner when an administrator resets it",
+            "message": "the runaway breaker stopped scope \"billing~s1\": too many turns in a row that repeat earlier ones (21, limit 20). It closes at 2026-12-25T03:15:00Z, or sooner when an administrator resets it",
             "resets_at": "2026-12-25T03:15:00Z",
             "retry_after_secs": 900,
             "circuit": {

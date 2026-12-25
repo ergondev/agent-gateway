@@ -10,7 +10,9 @@ use crate::day::IctDay;
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
 use crate::policy::{Caps, Charge};
 use crate::report::{LedgerCursor, LedgerRow, UsageFilter, UsageQuery, UsageRollup};
-use crate::runaway::{Circuit, Event, RunawayLimits, RunawayStore, Scope, ScopeState, ScopeStatus};
+use crate::runaway::{
+    Circuit, Event, RunawayLimits, RunawayStore, Scope, ScopeFilter, ScopeState, StoredScope,
+};
 use crate::usage::Usage;
 
 /// Keeps the ledger and the runaway state in memory, for tests and for local development.
@@ -19,7 +21,7 @@ use crate::usage::Usage;
 #[derive(Default)]
 pub struct InMemoryMeteringStore {
     ledger: Mutex<Ledger>,
-    scopes: Mutex<BTreeMap<String, StoredScope>>,
+    scopes: Mutex<BTreeMap<String, ExpiringScope>>,
 }
 
 #[derive(Default)]
@@ -29,10 +31,8 @@ struct Ledger {
     days: HashMap<(String, IctDay), DailyUsage>,
 }
 
-struct StoredScope {
-    scope: Scope,
-    state: ScopeState,
-    updated_at: DateTime<Utc>,
+struct ExpiringScope {
+    stored: StoredScope,
     expires_at: DateTime<Utc>,
 }
 
@@ -102,6 +102,7 @@ impl LedgerStore for InMemoryMeteringStore {
             track: attribution.track_name().to_string(),
             usage: Usage::default(),
             cost_usd_micros: None,
+            charged_tokens: 0,
             estimated: false,
             reserved_usd_micros: turn.reserved.usd_micros,
             reserved_tokens: turn.reserved.tokens,
@@ -110,7 +111,13 @@ impl LedgerStore for InMemoryMeteringStore {
         Ok(Some(id))
     }
 
-    async fn raise(&self, id: i64, to: Charge, caps: &Caps) -> Result<bool, StoreError> {
+    async fn raise(
+        &self,
+        _app_id: &str,
+        id: i64,
+        to: Charge,
+        caps: &Caps,
+    ) -> Result<bool, StoreError> {
         let mut ledger = lock(&self.ledger);
         let Some((row, day)) = ledger.open_turn(id) else {
             return Ok(false);
@@ -125,19 +132,21 @@ impl LedgerStore for InMemoryMeteringStore {
         Ok(true)
     }
 
-    async fn settle(&self, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
+    async fn settle(&self, _app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
         let mut ledger = lock(&self.ledger);
         let Some((row, day)) = ledger.open_turn(id) else {
             return Ok(false);
         };
         day.reserved = day.reserved.above(reserved(row));
-        day.settled = day.settled.plus(receipt.charge);
+        day.settled = day.settled.plus(receipt.charge());
         row.settled_at = Some(receipt.settled_at);
         row.provider = receipt.provider.as_str().to_string();
         row.account_id.clone_from(&receipt.account_id);
         row.model.clone_from(&receipt.model);
-        row.usage = receipt.usage;
+        // A sum has the limits of a column in Postgres.
+        row.usage = Usage::default().plus(receipt.usage);
         row.cost_usd_micros = receipt.cost_usd_micros;
+        row.charged_tokens = receipt.charged_tokens;
         row.estimated = receipt.estimated;
         row.status_code = receipt.status_code.map(i32::from);
         Ok(true)
@@ -191,6 +200,17 @@ impl LedgerStore for InMemoryMeteringStore {
     }
 }
 
+impl InMemoryMeteringStore {
+    fn find(&self, mut wanted: impl FnMut(&StoredScope) -> bool) -> Vec<StoredScope> {
+        lock(&self.scopes)
+            .values()
+            .map(|expiring| &expiring.stored)
+            .filter(|stored| wanted(stored))
+            .cloned()
+            .collect()
+    }
+}
+
 #[async_trait]
 impl RunawayStore for InMemoryMeteringStore {
     async fn apply(
@@ -202,63 +222,90 @@ impl RunawayStore for InMemoryMeteringStore {
     ) -> Result<Option<Circuit>, StoreError> {
         let mut scopes = lock(&self.scopes);
         let key = scope.key();
-        let old = scopes.get(&key).map(|stored| stored.state.clone());
+        let old = scopes.get(&key).map(|old| old.stored.state.clone());
         let old = old.unwrap_or_default();
         let mut state = old.clone();
         let circuit = state.apply(event, limits, now);
         if state != old {
+            let expires_at = state.expires_at(limits, now);
             let stored = StoredScope {
                 scope: scope.clone(),
-                expires_at: state.expires_at(limits, now),
                 state,
                 updated_at: now,
             };
-            scopes.insert(key, stored);
+            scopes.insert(key, ExpiringScope { stored, expires_at });
         }
         Ok(circuit)
     }
 
-    async fn covering_circuit(
+    async fn covering(
         &self,
         scope: &Scope,
         now: DateTime<Utc>,
-    ) -> Result<Option<(Scope, Circuit)>, StoreError> {
-        let circuits = self.open_circuits(now).await?;
-        Ok(circuits
-            .into_iter()
-            .filter(|(open, _)| open.covers(scope))
-            .min_by_key(|(_, circuit)| Reverse(circuit.open_until)))
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        Ok(self.find(|stored| {
+            let state = &stored.state;
+            stored.scope.covers(scope)
+                && (state.open_circuit(now).is_some() || state.is_exempt(now))
+        }))
     }
 
-    async fn open_circuits(&self, now: DateTime<Utc>) -> Result<Vec<(Scope, Circuit)>, StoreError> {
-        Ok(lock(&self.scopes)
-            .values()
-            .filter_map(|stored| Some((stored.scope.clone(), stored.state.circuit()?.clone())))
-            .filter(|(_, circuit)| circuit.open_until > now)
-            .collect())
+    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError> {
+        Ok(self.find(|stored| scope.covers(&stored.scope)))
+    }
+
+    async fn stopped(
+        &self,
+        keys: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        Ok(self.find(|stored| {
+            keys.contains(&stored.scope.key()) && stored.state.open_circuit(now).is_some()
+        }))
+    }
+
+    async fn reset(
+        &self,
+        scope: &Scope,
+        exempt_until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut scopes = lock(&self.scopes);
+        let before = scopes.len();
+        scopes.retain(|_, expiring| !scope.covers(&expiring.stored.scope));
+        let known = scopes.len() < before;
+        if let Some(expires_at) = exempt_until {
+            let stored = StoredScope {
+                scope: scope.clone(),
+                state: ScopeState::exempt(expires_at),
+                updated_at: now,
+            };
+            scopes.insert(scope.key(), ExpiringScope { stored, expires_at });
+        }
+        Ok(known)
     }
 
     async fn scopes(
         &self,
-        limits: &RunawayLimits,
+        filter: &ScopeFilter,
+        after: Option<&str>,
+        limit: u32,
         now: DateTime<Utc>,
-    ) -> Result<Vec<ScopeStatus>, StoreError> {
-        Ok(lock(&self.scopes)
-            .values()
-            .map(|stored| {
-                ScopeStatus::new(
-                    stored.scope.clone(),
-                    stored.state.clone(),
-                    stored.updated_at,
-                    limits,
-                    now,
-                )
-            })
-            .collect())
+    ) -> Result<Vec<StoredScope>, StoreError> {
+        let mut scopes = self.find(|stored| {
+            after.is_none_or(|after| stored.scope.key().as_str() > after)
+                && filter
+                    .app_id
+                    .as_ref()
+                    .is_none_or(|app_id| stored.scope.app_id == *app_id)
+                && (!filter.stopped || stored.state.open_circuit(now).is_some())
+        });
+        scopes.truncate(limit as usize);
+        Ok(scopes)
     }
 
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        lock(&self.scopes).retain(|_, stored| stored.expires_at > now);
+        lock(&self.scopes).retain(|_, expiring| expiring.expires_at > now);
         Ok(())
     }
 }

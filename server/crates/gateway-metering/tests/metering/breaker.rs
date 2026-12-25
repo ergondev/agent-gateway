@@ -2,15 +2,16 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 use chrono::{TimeDelta, Utc};
+use gateway_core::Track;
 use gateway_metering::{
-    AppPolicy, Caps, Charge, Event, Figures, Fingerprint, Meter, MeteringError, Refusal,
-    RunawayLimits, Scope, TripReason, Turn, TurnReport, UsageFilter,
+    AppPolicy, Caps, Charge, Event, Figures, Fingerprint, Meter, MeteringError, Outcome, Refusal,
+    RunawayLimits, Scope, ScopeFilter, TripReason, Turn, TurnReport, TurnRequest, UsageFilter,
 };
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::support::{
-    input, meter, morning, no_limits, on_each_store, refusal, speech, text, Replicas,
+    input, meter, morning, no_limits, on_each_store, refusal, scopes, speech, text, Replicas,
 };
 
 on_each_store!(
@@ -19,13 +20,16 @@ on_each_store!(
     replicas_that_meet_on_a_new_scope_both_count,
     a_circuit_stops_the_running_turns_of_every_replica,
     a_replica_watches_the_circuits_of_the_others,
+    the_agents_of_a_session_count_together,
     a_session_that_repeats_itself_is_stopped,
     a_session_that_only_fails_is_stopped,
     a_session_that_spends_too_fast_is_stopped,
     a_client_that_always_hangs_up_is_stopped,
     a_worker_lease_follows_the_same_rules,
+    a_silent_turn_counts_while_its_replica_runs,
     an_administrator_can_stop_an_app_and_start_it_again,
-    an_administrator_can_exempt_a_session,
+    an_administrator_can_exempt_a_session_or_an_app,
+    a_reset_forgets_the_turns_of_a_lost_replica,
     the_admin_api_can_list_the_scopes,
 );
 
@@ -36,6 +40,12 @@ fn meters(replicas: &Replicas, limits: &RunawayLimits) -> [Meter; 2] {
 async fn admit(meter: &Meter, session: &str) -> Result<Turn, MeteringError> {
     let policy = AppPolicy::default();
     meter.admit(text(session, 10), &policy, morning()).await
+}
+
+fn agent_turn(agent: impl ToString) -> TurnRequest {
+    let mut turn = text("s", 10);
+    turn.attribution.agent_id = Some(agent.to_string());
+    turn
 }
 
 async fn run(meter: &Meter, session: &str, report: TurnReport) {
@@ -75,6 +85,10 @@ async fn a_loop_is_refused_on_every_replica(replicas: Replicas) {
     assert_eq!(refusal(write), refused);
     let speak = second.admit(speech("loop", 1), &policy, later).await;
     assert_eq!(refusal(speak), refused);
+    let mut agent_run = text("loop", 1);
+    agent_run.attribution.track = Track::OAuthOfficialSdkCli;
+    let agent_run = second.admit(agent_run, &policy, later).await;
+    assert_eq!(refusal(agent_run), refused);
     assert_eq!(refusal(breaker.check(&scope, later).await), refused);
     let lease = breaker.start(scope, "lease", None, later).await;
     assert_eq!(refusal(lease), refused);
@@ -100,15 +114,18 @@ async fn the_turns_of_all_replicas_count_together(replicas: Replicas) {
         ..no_limits()
     };
     let meters = meters(&replicas, &limits);
-    let mut turns = JoinSet::new();
-    for number in 0..120 {
-        let meter = meters[number % 2].clone();
-        turns.spawn(async move { admit(&meter, "loop").await });
-    }
-    let (admitted, refused): (Vec<_>, Vec<_>) =
-        turns.join_all().await.into_iter().partition(Result::is_ok);
-    assert_eq!((admitted.len(), refused.len()), (50, 70));
-    for turn in refused {
+    let admit_at_once = |count| {
+        let mut turns = JoinSet::new();
+        for number in 0..count {
+            let meter = meters[number % 2].clone();
+            turns.spawn(async move { admit(&meter, "loop").await });
+        }
+        turns.join_all()
+    };
+    // Both replicas write at the same time, and no turn gets lost.
+    let admitted = admit_at_once(50).await;
+    assert!(admitted.iter().all(Result::is_ok));
+    for turn in admit_at_once(70).await {
         let Refusal::RunawayCircuitOpen { circuit, .. } = refusal(turn) else {
             panic!("another refusal");
         };
@@ -135,10 +152,12 @@ async fn replicas_that_meet_on_a_new_scope_both_count(replicas: Replicas) {
     for start in starts.join_all().await {
         start.unwrap();
     }
-    let scopes = replicas[0].scopes(&no_limits(), morning()).await.unwrap();
+    let all = ScopeFilter::default();
+    let scopes = replicas[0].scopes(&all, None, 1_000, morning()).await;
+    let scopes = scopes.unwrap();
     assert_eq!(scopes.len(), 100);
     for scope in scopes {
-        assert_eq!(scope.figures.turns, 2, "{}", scope.scope_key);
+        assert_eq!(scope.state.figures().turns, 2, "{}", scope.scope.key());
     }
 }
 
@@ -205,23 +224,87 @@ async fn a_replica_watches_the_circuits_of_the_others(replicas: Replicas) {
     watch.abort();
 }
 
+async fn the_agents_of_a_session_count_together(replicas: Replicas) {
+    let policy = AppPolicy::default();
+    // Each agent stays far below the limit for one agent.
+    for (limits, reason_of_it) in [
+        (
+            RunawayLimits {
+                turns: 5,
+                session_active_turns: 20,
+                ..no_limits()
+            },
+            TripReason::ActiveTurns,
+        ),
+        (
+            RunawayLimits {
+                active_turns: 5,
+                session_turns: 20,
+                ..no_limits()
+            },
+            TripReason::TurnRate,
+        ),
+    ] {
+        let meters = meters(&replicas, &limits);
+        let mut running = Vec::new();
+        for number in 0..20 {
+            let turn = agent_turn(format!("sub-{number}"));
+            let turn = meters[number % 2].admit(turn, &policy, morning()).await;
+            running.push(turn.unwrap());
+        }
+        let last = meters[0].admit(agent_turn("sub-20"), &policy, morning());
+        let refused = refusal(last.await);
+        assert_eq!(reason(&refused), reason_of_it);
+        let session = text("s", 1).attribution.scope();
+        let Refusal::RunawayCircuitOpen { scope, circuit } = &refused else {
+            unreachable!();
+        };
+        assert_eq!((scope, circuit.observed), (&session, 21));
+
+        // It stops all agents of the session on both replicas, and a new agent cannot start.
+        meters[1].breaker().sync(morning()).await.unwrap();
+        for turn in &running {
+            assert_eq!(turn.aborted().await, refused);
+        }
+        let next = meters[1].admit(agent_turn("sub-21"), &policy, morning());
+        assert_eq!(refusal(next.await), refused);
+        assert!(admit(&meters[1], "other").await.is_ok());
+
+        drop(running);
+        for meter in &meters {
+            meter.breaker().drain().await;
+        }
+        let app = Scope::app("billing");
+        let known = meters[1].breaker().reset(&app, None, morning()).await;
+        assert!(known.unwrap());
+        assert_eq!(scopes(meters[0].breaker(), morning()).await, []);
+    }
+}
+
 async fn a_session_that_repeats_itself_is_stopped(replicas: Replicas) {
     let limits = RunawayLimits {
-        identical_turns: 3,
+        identical_turns: 5,
+        loop_steps: 2,
         ..no_limits()
     };
     let meters = meters(&replicas, &limits);
     let policy = AppPolicy::default();
-    let mut results = Vec::new();
-    for (number, message) in ["a", "a", "a", "b", "a", "a", "a", "a"].iter().enumerate() {
+    // The agent reads a file and fails to change it, again and again.
+    let mut ended = 0;
+    let refused = loop {
         let mut request = text("loop", 1);
-        request.fingerprint = Some(Fingerprint::of(message));
-        let meter = &meters[number % 2];
-        results.push(meter.admit(request, &policy, morning()).await);
-    }
-    let last = results.pop().unwrap();
-    assert!(results.iter().all(Result::is_ok));
-    assert_eq!(reason(&refusal(last)), TripReason::IdenticalTurns);
+        request.fingerprint = Some(Fingerprint::of(["read a", "write a"][ended % 2]));
+        match meters[ended % 2].admit(request, &policy, morning()).await {
+            Ok(turn) => {
+                let end = TurnReport::answered(input(1));
+                turn.settle(end, morning()).await.unwrap();
+                ended += 1;
+            }
+            refused => break refusal(refused),
+        }
+    };
+    assert_eq!(reason(&refused), TripReason::IdenticalTurns);
+    assert_eq!(ended, 2 + 6);
 }
 
 async fn a_session_that_only_fails_is_stopped(replicas: Replicas) {
@@ -271,7 +354,7 @@ async fn a_session_that_spends_too_fast_is_stopped(replicas: Replicas) {
     // Its end does not count the same use again.
     let used = TurnReport::answered(input(502));
     stream.settle(used, morning()).await.unwrap();
-    let scopes = first.breaker().scopes(morning()).await.unwrap();
+    let scopes = scopes(first.breaker(), morning()).await;
     assert_eq!(scopes[1].scope_key, "billing~stream");
     assert_eq!(scopes[1].figures.tokens, 502);
     assert_eq!(scopes[1].figures.usd_micros, 1_004);
@@ -292,21 +375,26 @@ async fn a_client_that_always_hangs_up_is_stopped(replicas: Replicas) {
             },
             ..AppPolicy::default()
         };
-        // A dropped turn reports with the real clock, so this scenario uses it too.
         // Each turn expects to use 200 micros, and one of them grows to 210.
         for (number, meter) in [&first, &second, &first, &second, &first]
             .iter()
             .enumerate()
         {
-            let turn = meter.admit(text(session, 100), &policy, Utc::now()).await;
+            let turn = meter.admit(text(session, 100), &policy, morning()).await;
             let mut turn = turn.unwrap();
             if number == 0 {
-                turn.cover(&input(105), Utc::now()).await.unwrap();
+                turn.cover(&input(105), morning()).await.unwrap();
             }
-            drop(turn);
+            // The gateway can see that the client is gone, or it only drops the turn.
+            if number % 2 == 0 {
+                drop(turn);
+            } else {
+                let end = TurnReport::interrupted();
+                turn.settle(end, morning()).await.unwrap();
+            }
             meter.breaker().drain().await;
         }
-        let refused = refusal(first.admit(text(session, 100), &policy, Utc::now()).await);
+        let refused = refusal(first.admit(text(session, 100), &policy, morning()).await);
         let Refusal::RunawayCircuitOpen { circuit, .. } = refused else {
             panic!("another refusal");
         };
@@ -328,7 +416,7 @@ async fn a_worker_lease_follows_the_same_rules(replicas: Replicas) {
         session_id: None,
         agent_id: Some("coder".into()),
     };
-    let now = Utc::now();
+    let now = morning();
     let lease = |breaker, id| {
         let scope = scope.clone();
         let breaker: &gateway_metering::CircuitBreaker = breaker;
@@ -337,7 +425,8 @@ async fn a_worker_lease_follows_the_same_rules(replicas: Replicas) {
     let one = lease(&first, "1").await.unwrap();
     let two = lease(&second, "2").await.unwrap();
     // A lease makes room when it ends, also when its owner only drops it.
-    one.end(Charge::default(), Some(false), now).await.unwrap();
+    let ended = one.end(Charge::default(), Outcome::Answered, now);
+    ended.await.unwrap();
     let three = lease(&second, "3").await.unwrap();
     drop(two);
     second.drain().await;
@@ -348,6 +437,44 @@ async fn a_worker_lease_follows_the_same_rules(replicas: Replicas) {
     assert_eq!(three.aborted().await, refused);
     first.sync(now).await.unwrap();
     assert_eq!(four.aborted().await, refused);
+}
+
+async fn a_silent_turn_counts_while_its_replica_runs(replicas: Replicas) {
+    let limits = RunawayLimits {
+        window_secs: NonZeroU32::new(100).unwrap(),
+        lease_secs: NonZeroU32::new(60).unwrap(),
+        active_turns: 1,
+        tokens: 1_000,
+        ..no_limits()
+    };
+    let [first, second] = meters(&replicas, &limits);
+    let policy = AppPolicy::default();
+    let at = |secs| morning() + TimeDelta::seconds(secs);
+    // A run of an official CLI reports its use only at its end.
+    let silent = first.admit(text("s", 10), &policy, at(0)).await.unwrap();
+    for secs in (0..400).step_by(20) {
+        first.breaker().renew(at(secs)).await.unwrap();
+        second.breaker().renew(at(secs)).await.unwrap();
+    }
+    let figures = scopes(second.breaker(), at(400)).await[0].figures;
+    assert_eq!(figures.active_turns, 1);
+    // A quarter of its use was in the window of 100 seconds.
+    let end = TurnReport::answered(input(4_004));
+    silent.settle(end, at(400)).await.unwrap();
+    let refused = refusal(second.admit(text("s", 10), &policy, at(400)).await);
+    let Refusal::RunawayCircuitOpen { circuit, .. } = refused else {
+        panic!("another refusal");
+    };
+    assert_eq!(
+        (circuit.reason, circuit.observed),
+        (TripReason::TokenRate, 1_001)
+    );
+
+    // Nothing renews the turns of a replica that is gone, so they make room for others.
+    let lost = first.admit(text("lost", 10), &policy, at(0)).await.unwrap();
+    let next = second.admit(text("lost", 10), &policy, at(60)).await;
+    assert!(next.is_ok());
+    assert!(!lost.abort_token().is_cancelled());
 }
 
 async fn an_administrator_can_stop_an_app_and_start_it_again(replicas: Replicas) {
@@ -378,47 +505,105 @@ async fn an_administrator_can_stop_an_app_and_start_it_again(replicas: Replicas)
     search.attribution.app_id = "search".into();
     assert!(second.admit(search, &policy, morning()).await.is_ok());
 
-    // A circuit of one session under it stays when the app starts again.
+    // The reset of a session does not start the app. The reset of the app also starts its sessions.
     let trip = first.breaker().trip(&session, None, morning());
     trip.await.unwrap();
-    let reset = second.breaker().reset(&app, None, morning());
-    reset.await.unwrap();
-    assert!(admit(&first, "b").await.is_ok());
+    let breaker = second.breaker();
+    let reset = |scope| async move { breaker.reset(scope, None, morning()).await.unwrap() };
+    assert!(reset(&session).await);
+    assert_eq!(refusal(admit(&first, "a").await), refused);
+    let trip = first.breaker().trip(&session, None, morning());
+    trip.await.unwrap();
+    assert!(reset(&app).await);
+    assert!(admit(&first, "a").await.is_ok());
     assert!(first.admit(bare, &policy, morning()).await.is_ok());
-    assert_eq!(
-        reason(&refusal(admit(&first, "a").await)),
-        TripReason::Manual
-    );
+    // A wrong name gives an answer that an administrator can see.
+    assert!(!reset(&Scope::app("unknown")).await);
 }
 
-async fn an_administrator_can_exempt_a_session(replicas: Replicas) {
+async fn an_administrator_can_exempt_a_session_or_an_app(replicas: Replicas) {
     let limits = RunawayLimits {
         turns: 2,
         ..no_limits()
     };
     let [first, second] = meters(&replicas, &limits);
-    let policy = AppPolicy::default();
-    for _ in 0..2 {
-        run(&first, "import", TurnReport::answered(input(1))).await;
-    }
-    let refused = refusal(admit(&first, "import").await);
+    let one = || TurnReport::answered(input(1));
+    for exempt_app in [false, true] {
+        for _ in 0..2 {
+            run(&first, "import", one()).await;
+        }
+        let refused = refusal(admit(&first, "import").await);
 
-    // The error of the client holds the key that an administrator needs.
-    let error = refused.to_json(morning());
-    let key = error["circuit"]["scope_key"].as_str().unwrap();
-    let scope = Scope::from_key(key).unwrap();
+        // The error of the client holds the key that an administrator needs.
+        let error = refused.to_json(morning());
+        let key = error["circuit"]["scope_key"].as_str().unwrap();
+        let mut scope = Scope::from_key(key).unwrap();
+        if exempt_app {
+            scope = Scope::app("billing");
+        }
+        let until = morning() + TimeDelta::hours(1);
+        let reset = second.breaker().reset(&scope, Some(until), morning());
+        assert!(reset.await.unwrap());
+        let list = scopes(first.breaker(), morning()).await;
+        assert_eq!(list[0].exempt_until, Some(until));
+        for _ in 0..10 {
+            run(&first, "import", one()).await;
+        }
+        let runs = |meter: Meter, session, now| async move {
+            let policy = AppPolicy::default();
+            meter.admit(text(session, 1), &policy, now).await.is_ok()
+        };
+        // The exemption of an app is also for sessions that have no name yet.
+        for allowed in [true, true, exempt_app] {
+            assert_eq!(runs(second.clone(), "new", morning()).await, allowed);
+        }
+
+        // The limits apply again after the exemption, and the turns before do not count.
+        for allowed in [true, true, false] {
+            assert_eq!(runs(first.clone(), "import", until).await, allowed);
+        }
+        let app = Scope::app("billing");
+        let reset = first.breaker().reset(&app, None, until);
+        reset.await.unwrap();
+    }
+
+    // An administrator can stop an app that has an exemption.
+    let app = Scope::app("billing");
     let until = morning() + TimeDelta::hours(1);
-    let reset = second.breaker().reset(&scope, Some(until), morning());
-    reset.await.unwrap();
-    for _ in 0..10 {
-        run(&first, "import", TurnReport::answered(input(1))).await;
-    }
+    let reset = first.breaker().reset(&app, Some(until), morning());
+    assert!(!reset.await.unwrap());
+    let trip = second.breaker().trip(&app, None, morning());
+    trip.await.unwrap();
+    assert_eq!(
+        reason(&refusal(admit(&first, "new").await)),
+        TripReason::Manual
+    );
+}
 
-    // The limits apply again after the exemption.
-    for allowed in [true, true, false] {
-        let turn = first.admit(text("import", 1), &policy, until).await;
-        assert_eq!(turn.is_ok(), allowed);
-    }
+async fn a_reset_forgets_the_turns_of_a_lost_replica(replicas: Replicas) {
+    let limits = RunawayLimits {
+        active_turns: 2,
+        ..no_limits()
+    };
+    let [first, second] = meters(&replicas, &limits);
+    let _lost = [
+        admit(&first, "s").await.unwrap(),
+        admit(&first, "s").await.unwrap(),
+    ];
+    let refused = refusal(admit(&second, "s").await);
+    assert_eq!(reason(&refused), TripReason::ActiveTurns);
+    let session = text("s", 1).attribution.scope();
+    let reset = second.breaker().reset(&session, None, morning());
+    assert!(reset.await.unwrap());
+    // A late sign of life does not bring them back.
+    first.breaker().renew(morning()).await.unwrap();
+    let running = [
+        admit(&second, "s").await.unwrap(),
+        admit(&second, "s").await.unwrap(),
+    ];
+    let figures = scopes(first.breaker(), morning()).await[0].figures;
+    assert_eq!(figures.active_turns, 2);
+    drop(running);
 }
 
 async fn the_admin_api_can_list_the_scopes(replicas: Replicas) {
@@ -427,21 +612,25 @@ async fn the_admin_api_can_list_the_scopes(replicas: Replicas) {
         ..no_limits()
     };
     let [first, second] = meters(&replicas, &limits);
+    let policy = AppPolicy::default();
     run(&first, "b", TurnReport::answered(input(10))).await;
     let _running = admit(&second, "a").await.unwrap();
     refusal(admit(&second, "a").await);
-    let unknown = Scope::app("unknown");
-    let reset = second.breaker().reset(&unknown, None, morning());
-    reset.await.unwrap();
+    let mut search = text("a", 1);
+    search.attribution.app_id = "Search".into();
+    let _search = second.admit(search, &policy, morning()).await.unwrap();
 
-    let scopes = first.breaker().scopes(morning()).await.unwrap();
-    let [a, b] = scopes.as_slice() else {
-        panic!("{scopes:?}");
+    let list = scopes(first.breaker(), morning()).await;
+    let [search, a, b] = list.as_slice() else {
+        panic!("{list:?}");
     };
+    // The order of the keys does not depend on the language of the database.
+    assert_eq!(search.scope_key, "Search~a");
     assert_eq!((&*a.scope_key, &*b.scope_key), ("billing~a", "billing~b"));
     assert_eq!(a.scope, text("a", 1).attribution.scope());
     assert_eq!((a.figures.turns, a.figures.active_turns), (2, 1));
     assert_eq!(a.circuit.as_ref().unwrap().reason, TripReason::TurnRate);
+    assert_eq!(a.window_start, morning() - TimeDelta::seconds(600));
     let expected = Figures {
         turns: 1,
         tokens: 10,
@@ -450,20 +639,40 @@ async fn the_admin_api_can_list_the_scopes(replicas: Replicas) {
     };
     assert_eq!((b.figures, &b.circuit), (expected, &None));
 
-    // Nothing of "b" counts after its window. The circuit and the lease of "a" last longer.
-    let store = &replicas[1];
-    let window_end = morning() + TimeDelta::seconds(600);
-    let keys = || async {
-        let scopes = first.breaker().scopes(window_end).await.unwrap();
-        scopes.into_iter().map(|scope| scope.scope_key)
+    let page = |app_id: Option<&str>, stopped, after, limit, now| {
+        let breaker = second.breaker().clone();
+        let app_id = app_id.map(str::to_string);
+        async move {
+            let filter = ScopeFilter { app_id, stopped };
+            let page = breaker.scopes(&filter, after, limit, now).await.unwrap();
+            let keys = page.into_iter().map(|scope| scope.scope_key);
+            keys.collect::<Vec<_>>()
+        }
     };
-    let before = window_end - TimeDelta::microseconds(1);
-    store.prune(before).await.unwrap();
-    assert!(keys().await.eq(["billing~a", "billing~b"]));
-    store.prune(window_end).await.unwrap();
-    assert!(keys().await.eq(["billing~a"]));
+    let now = morning();
+    assert_eq!(
+        page(None, false, None, 2, now).await,
+        ["Search~a", "billing~a"]
+    );
+    let next = page(None, false, Some("billing~a"), 2, now).await;
+    assert_eq!(next, ["billing~b"]);
+    let app = page(Some("billing"), false, None, 9, now).await;
+    assert_eq!(app, ["billing~a", "billing~b"]);
+    assert_eq!(page(None, true, None, 9, now).await, ["billing~a"]);
     // A circuit that ended is not open in the list, also before the store deletes it.
-    let circuit_end = morning() + TimeDelta::seconds(900);
-    let scopes = first.breaker().scopes(circuit_end).await.unwrap();
-    assert_eq!(scopes[0].circuit, None);
+    let circuit_end = now + TimeDelta::seconds(900);
+    assert_eq!(page(None, true, None, 9, circuit_end).await, [""; 0]);
+    let list = scopes(first.breaker(), circuit_end).await;
+    assert_eq!(list[1].circuit, None);
+
+    // Nothing of "b" counts after its window. The circuit of "a" lasts longer.
+    let store = &replicas[1];
+    let window_end = now + TimeDelta::seconds(600);
+    store
+        .prune(window_end - TimeDelta::microseconds(1))
+        .await
+        .unwrap();
+    assert_eq!(page(None, false, None, 9, now).await.len(), 3);
+    store.prune(window_end).await.unwrap();
+    assert_eq!(page(None, false, None, 9, now).await, ["billing~a"]);
 }

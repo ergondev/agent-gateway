@@ -123,6 +123,8 @@ pub struct UsageRollup {
     pub estimated_turns: i64,
     pub usage: Usage,
     pub cost_usd_micros: i64,
+    /// The tokens that counted toward a daily cap.
+    pub charged_tokens: i64,
 }
 
 impl UsageRollup {
@@ -138,6 +140,7 @@ impl UsageRollup {
         self.cost_usd_micros = self
             .cost_usd_micros
             .saturating_add(row.cost_usd_micros.unwrap_or(0));
+        self.charged_tokens = self.charged_tokens.saturating_add(row.charged_tokens);
     }
 
     pub(crate) fn sort_key(&self) -> (Option<DateTime<Utc>>, &BTreeMap<Dimension, Option<String>>) {
@@ -167,6 +170,8 @@ pub struct LedgerRow {
     pub usage: Usage,
     /// Null when the turn has not settled, or when its cost is not known.
     pub cost_usd_micros: Option<i64>,
+    /// The tokens that counted toward the daily cap: the reservation when the use is not known.
+    pub charged_tokens: i64,
     /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
     pub estimated: bool,
     pub reserved_usd_micros: i64,
