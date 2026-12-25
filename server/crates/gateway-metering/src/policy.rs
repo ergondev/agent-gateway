@@ -17,11 +17,12 @@ const MAX_MODEL_LEN: usize = 256;
 /// Whether a client may send this text as a model name.
 ///
 /// The ledger stores the name, a log line can hold it, and a caller can put it into the path of a URL. So it cannot leave
-/// that path or name another host. Some URL parsers read `https:host/path` in the same way as `https://host/path`.
+/// that path or name another host. Some URL parsers read `https:host/path` in the same way as `https://host/path`. The
+/// same is true for the other schemes in the list, but `file:` names a local file.
 pub(crate) fn is_model_name(model: &str) -> bool {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-._:/@+[]".contains(&byte);
     let scheme = model.split(':').next().unwrap_or_default();
-    let web = ["http", "https", "ws", "wss"].iter();
+    let web = ["file", "ftp", "http", "https", "ws", "wss"].iter();
     (1..=MAX_MODEL_LEN).contains(&model.len())
         && model.bytes().all(allowed)
         && !model.split('/').any(|part| matches!(part, "" | "." | ".."))
@@ -33,6 +34,9 @@ pub(crate) fn is_model_name(model: &str) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub struct AppPolicy {
     /// Model names. A final `*` matches every name with that prefix. A list that is not empty refuses all other models.
+    ///
+    /// The meter also refuses a name that is not safe in a URL, for each app. A name that starts with `/` is one of these,
+    /// so a local server that uses the path of a file as the name of its model must give the model another name.
     pub allowed_models: Vec<String>,
     /// Refuses every model while `allowed_models` is empty. Without it, an empty list allows every model.
     pub deny_by_default: bool,
@@ -248,6 +252,8 @@ mod tests {
             "https://evil.example/v1",
             "Https:evil.example/v1",
             "ws:evil.example",
+            "ftp:evil.example/x",
+            "FILE:evil.example/x",
             "//evil.example/v1",
             "/v1/files",
             "models//model",

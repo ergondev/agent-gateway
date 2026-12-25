@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::net::{Ipv4Addr, TcpListener};
+use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -9,12 +10,13 @@ use std::time::Duration;
 use deadpool_postgres::{Connect, Manager, ManagerConfig, Pool, Runtime};
 use gateway_metering::{
     Caps, Charge, CircuitBreaker, Event, IctDay, LedgerStore, MeteringError, NewTurn, Outcome,
-    PostgresMeteringStore, RunawayStore, Scope, ScopeFilter, UsageFilter,
+    PostgresMeteringStore, RunawayLimits, RunawayStore, Scope, ScopeFilter, UsageFilter,
 };
 use gateway_store::{StoreError, INITIAL_SCHEMA_SQL};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout, Instant};
 use tokio_postgres::NoTls;
+use tokio_util::sync::CancellationToken;
 
 use crate::support::{morning, new_database, no_limits, text};
 
@@ -115,6 +117,8 @@ fn trip() -> Event {
     })
 }
 
+const ONE_SECOND: Duration = Duration::from_secs(1);
+
 /// A client that must not wait for the others.
 async fn at_once<T>(call: impl Future<Output = Result<T, StoreError>>) -> T {
     let answer = timeout(Duration::from_secs(20), call).await;
@@ -168,14 +172,21 @@ async fn a_change_that_began_before_a_reset_does_not_undo_it() {
     assert_eq!((scopes.len(), scopes[0].state.figures().turns), (1, 1));
 }
 
-/// Opens connections that a test can cut. A statement on its way then still runs in Postgres.
+/// Opens connections that a test can cut or silence. A statement on its way then still runs in Postgres.
 #[derive(Clone, Default)]
-struct Cable(Arc<Mutex<Vec<AbortHandle>>>);
+struct Cable(Arc<Mutex<Vec<(AbortHandle, CancellationToken)>>>);
 
 impl Cable {
     fn cut(&self) {
-        for connection in self.0.lock().unwrap().drain(..) {
+        for (connection, _) in self.0.lock().unwrap().drain(..) {
             connection.abort();
+        }
+    }
+
+    /// Nothing comes through the open connections any more, and nobody gets an error.
+    fn silence(&self) {
+        for (_, silence) in self.0.lock().unwrap().drain(..) {
+            silence.cancel();
         }
     }
 }
@@ -189,12 +200,20 @@ impl Connect for Cable {
     ) -> Pin<Box<dyn Future<Output = Result<Connected, tokio_postgres::Error>> + Send + '_>> {
         let config = config.clone();
         Box::pin(async move {
-            let (client, connection) = config.connect(NoTls).await?;
+            let (client, mut connection) = config.connect(NoTls).await?;
+            let silence = CancellationToken::new();
+            let is_silent = silence.clone();
             let connection = tokio::spawn(async move {
-                // The client gets the error too.
-                let _ = connection.await;
+                tokio::select! {
+                    biased;
+                    // The connection stays open, but nobody reads or writes.
+                    () = is_silent.cancelled() => std::future::pending().await,
+                    // The client gets the error too.
+                    _ = &mut connection => {}
+                }
             });
-            self.0.lock().unwrap().push(connection.abort_handle());
+            let handles = (connection.abort_handle(), silence);
+            self.0.lock().unwrap().push(handles);
             Ok((client, connection))
         })
     }
@@ -240,6 +259,193 @@ async fn a_start_whose_answer_got_lost_does_not_count() {
         let scopes = other_replica.scopes(&all, None, 10, morning()).await;
         assert_eq!(scopes.unwrap()[0].state.figures().active_turns, 0);
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_withdrawal_stays_for_one_lease() {
+    let Some((_, store)) = new_store().await else {
+        return;
+    };
+    // The start of turn 1 can still be on its way, so nobody may delete the row that stops it.
+    let scope = Scope::from_key("billing~s").unwrap();
+    let limits = RunawayLimits {
+        window_secs: NonZeroU32::new(60).unwrap(),
+        ..no_limits()
+    };
+    let after = |secs| morning() + chrono::TimeDelta::seconds(secs);
+    let withdraw = Event::Withdraw {
+        turn_id: "1".into(),
+    };
+    // Another turn of the scope needs the row only until its window is over.
+    let end = Event::End {
+        turn_id: "2".into(),
+        used: Charge::default(),
+        outcome: Outcome::Answered,
+    };
+    for (secs, event) in [(0, start("2")), (10, withdraw), (20, end)] {
+        at_once(store.apply(&scope, &event, &limits, after(secs))).await;
+    }
+    for (secs, left) in [(309, 1), (310, 0)] {
+        store.prune(after(secs)).await.unwrap();
+        let all = ScopeFilter::default();
+        let scopes = store.scopes(&all, None, 10, after(secs)).await.unwrap();
+        assert_eq!(scopes.len(), left, "after {secs} seconds");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_states_go_away_in_parts() {
+    let Some((pool, store)) = new_store().await else {
+        return;
+    };
+    let client = pool.get().await.unwrap();
+    let add = "INSERT INTO runaway_circuit_states (scope_key, app_id, state, expires_at, updated_at) \
+               SELECT 'app' || n, 'app' || n, '{}', $1::TIMESTAMPTZ + (n / 25001) * INTERVAL '1 second', $1 \
+               FROM generate_series(1, 25001) AS n";
+    client.execute(add, &[&morning()]).await.unwrap();
+    // A turn uses one of the old scopes again at this moment.
+    let mut turn = pool.get().await.unwrap();
+    let change = turn.transaction().await.unwrap();
+    let lock = "SELECT 1 FROM runaway_circuit_states WHERE scope_key = 'app1' FOR UPDATE";
+    change.execute(lock, &[]).await.unwrap();
+    at_once(store.prune(morning())).await;
+    let left = "SELECT COUNT(*) FROM runaway_circuit_states";
+    let rows = client.query_one(left, &[]).await.unwrap();
+    assert_eq!(rows.get::<_, i64>(0), 2);
+    change.commit().await.unwrap();
+    at_once(store.prune(morning())).await;
+    assert_eq!(
+        client.query_one(left, &[]).await.unwrap().get::<_, i64>(0),
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_connection_does_not_keep_its_place() {
+    let Some(database) = new_database().await else {
+        return;
+    };
+    let pool = database.pool();
+    let direct = PostgresMeteringStore::from_pool(pool.clone());
+    direct.run_migrations().await.unwrap();
+    let cable = Cable::default();
+    let config = ManagerConfig::default();
+    let manager = Manager::from_connect(database.config(), cable.clone(), config);
+    let small = Pool::builder(manager).max_size(2).build().unwrap();
+    let store = PostgresMeteringStore::from_pool(small).with_answer_timeout(ONE_SECOND);
+    let check = |app_id: &str| {
+        let (store, scope) = (store.clone(), Scope::app(app_id));
+        async move { store.covering(&scope, morning()).await }
+    };
+
+    // Each statement waits for a lock, and then the path to Postgres goes silent.
+    let mut admin = pool.get().await.unwrap();
+    let slow = admin.transaction().await.unwrap();
+    let lock = "LOCK TABLE runaway_circuit_states IN ACCESS EXCLUSIVE MODE";
+    slow.batch_execute(lock).await.unwrap();
+    let (waits, gives_up) = (tokio::spawn(check("a")), tokio::spawn(check("b")));
+    until_waiting(&pool, 2).await;
+    cable.silence();
+    gives_up.abort();
+    slow.commit().await.unwrap();
+
+    // The path works again, so the next turns only need new connections. Each app has one place.
+    let (a, b) = tokio::join!(at_once(check("a")), at_once(check("b")));
+    assert_eq!((a.len(), b.len()), (0, 0));
+    let lost = waits.await.unwrap();
+    assert!(matches!(lost, Err(StoreError::Unavailable(_))), "{lost:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_that_nobody_waits_for_does_not_hold_back_the_others() {
+    let Some(database) = new_database().await else {
+        return;
+    };
+    let pool = database.pool();
+    PostgresMeteringStore::from_pool(pool.clone())
+        .run_migrations()
+        .await
+        .unwrap();
+    let manager = Manager::new(database.config(), NoTls);
+    let single = Pool::builder(manager).max_size(1).build().unwrap();
+    let store = PostgresMeteringStore::from_pool(single).with_answer_timeout(ONE_SECOND);
+    let (busy, calm) = (Scope::app("busy"), Scope::app("calm"));
+    at_once(store.apply(&busy, &trip(), &no_limits(), morning())).await;
+
+    let mut admin = pool.get().await.unwrap();
+    let slow = admin.transaction().await.unwrap();
+    let lock = "SELECT 1 FROM runaway_circuit_states FOR UPDATE";
+    slow.execute(lock, &[]).await.unwrap();
+    let reset = tokio::spawn({
+        let (store, busy) = (store.clone(), busy.clone());
+        async move { store.reset(&busy, None, morning()).await }
+    });
+    until_waiting(&pool, 1).await;
+    reset.abort();
+    // The lock is still there, but the store does not wait for it any more.
+    at_once(store.covering(&calm, morning())).await;
+    slow.commit().await.unwrap();
+    // The reset did not end, so it changed nothing.
+    let circuits = at_once(store.covering(&busy, morning())).await;
+    assert_eq!(circuits.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_time_limit_of_a_statement_stops_a_turn_but_no_migration() {
+    let Some(database) = new_database().await else {
+        return;
+    };
+    let mut config = database.config();
+    config.options("-c statement_timeout=300");
+    let manager = Manager::new(config, NoTls);
+    let limited = Pool::builder(manager).max_size(1).build().unwrap();
+    let store = PostgresMeteringStore::from_pool(limited.clone());
+    store.run_migrations().await.unwrap();
+
+    // The next migration has to make this index again.
+    let pool = database.pool();
+    let mut admin = pool.get().await.unwrap();
+    let index = "DROP INDEX idx_usage_ledger_v2_admitted";
+    admin.batch_execute(index).await.unwrap();
+    let slow = admin.transaction().await.unwrap();
+    let lock = "LOCK TABLE usage_ledger_v2 IN SHARE ROW EXCLUSIVE MODE";
+    slow.batch_execute(lock).await.unwrap();
+    let turn = NewTurn {
+        attribution: text("s", 1).attribution,
+        admitted_at: morning(),
+        reserved: Charge::default(),
+    };
+    let late = store.reserve(&turn, &Caps::default()).await;
+    assert!(matches!(late, Err(StoreError::Unavailable(_))), "{late:?}");
+    let migration = tokio::spawn(async move { store.run_migrations().await });
+    until_waiting(&pool, 1).await;
+    sleep(Duration::from_millis(600)).await;
+    slow.commit().await.unwrap();
+    migration.await.unwrap().unwrap();
+
+    // The limit still holds for the turns after it.
+    let client = limited.get().await.unwrap();
+    let limit = client.query_one("SHOW statement_timeout", &[]).await;
+    assert_eq!(limit.unwrap().get::<_, &str>(0), "300ms");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_that_starts_does_not_wait_for_a_long_write() {
+    let Some((pool, store)) = new_store().await else {
+        return;
+    };
+    // An operator deletes old rows. When the migration waited for the lock, each later write would wait behind it.
+    let mut admin = pool.get().await.unwrap();
+    let slow = admin.transaction().await.unwrap();
+    for table in [
+        "usage_ledger_v2",
+        "app_daily_usage_ict",
+        "runaway_circuit_states",
+    ] {
+        let delete = format!("DELETE FROM {table}");
+        slow.execute(&delete, &[]).await.unwrap();
+    }
+    at_once(store.run_migrations()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

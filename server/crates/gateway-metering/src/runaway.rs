@@ -136,7 +136,8 @@ pub struct RunawayLimits {
     pub session_tokens: u64,
     pub session_usd_micros: u64,
     pub session_active_turns: u64,
-    /// How long a turn counts as active after the last sign of life from its replica.
+    /// How long a turn counts as active after the last sign of life from its replica. The breaker gives up a call to the
+    /// store after a third of this time.
     pub lease_secs: NonZeroU32,
     /// How often a replica adds up its sessions, and looks for circuits that other replicas opened.
     pub poll_ms: NonZeroU32,
@@ -291,8 +292,8 @@ pub enum Event {
     },
     /// The answer to a start got lost, so the turn does not run.
     ///
-    /// The store must write the state also when it does not hold the turn. A start that is still on its way to the store
-    /// then finds a newer state, and does nothing.
+    /// When a start can still be on its way to the store, the store must write the state also when it does not hold the
+    /// turn, and keep it for at least one lease. The late start then finds a newer state, and does nothing.
     Withdraw { turn_id: String },
     /// The replica of these turns still runs them.
     Alive { turn_ids: Vec<String> },

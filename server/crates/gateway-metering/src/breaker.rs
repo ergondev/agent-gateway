@@ -1,5 +1,5 @@
-use std::collections::{BTreeSet, HashMap};
-use std::future::Future;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::{ready, Future};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -7,6 +7,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{interval, sleep, timeout, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,13 @@ use crate::runaway::{
 /// How often a turn in the background tries again. The waits double from one second to about nine minutes.
 const RETRIES: u32 = 10;
 
+/// How many sessions the breaker asks for at once. A session can have thousands of agents, and a call that is too large
+/// can run into a time limit of the store.
+const SESSIONS_PER_CALL: usize = 20;
+
+/// How many apps have a call of their own at the same time. The turns of all apps wait behind these calls for a connection.
+const APPS_AT_ONCE: usize = 20;
+
 /// Stops runaway sessions and agents on every replica.
 ///
 /// All replicas share one [`RunawayStore`]. A circuit that opens stops the running turns of its own replica at once and
@@ -40,11 +48,22 @@ struct Shared {
     limits: RunawayLimits,
     /// The turns that run on this replica.
     running: Mutex<HashMap<u64, Arc<Running>>>,
-    /// The sessions of which a turn reported something since the breaker last added them up.
-    changed: Mutex<BTreeSet<Scope>>,
+    /// The apps with sessions that the breaker must add up, or adds up now.
+    changed: Mutex<BTreeMap<String, Changed>>,
     next: AtomicU64,
     background: TaskTracker,
     runtime: Handle,
+}
+
+#[derive(Default)]
+struct Changed {
+    /// The sessions of which a turn reported something since the breaker last added them up.
+    sessions: BTreeSet<Scope>,
+    /// A [`SessionCheck`] works on this app. An app has only one at a time, so that a slow app does not start more and
+    /// more calls.
+    is_busy: bool,
+    /// The last check did not finish this app, so its next one must not hold back other apps.
+    is_slow: bool,
 }
 
 struct Running {
@@ -103,7 +122,7 @@ impl CircuitBreaker {
     /// Starts to watch a turn, or a provider login that a worker leases. Refuses when a circuit covers its scope.
     ///
     /// Give out the login only after this returns a [`RunningTurn`]. The id must be unique in the scope. The ledger id
-    /// of the turn is a good choice.
+    /// of the turn is a good choice. After an error, start with a new id, because the breaker can still withdraw the old one.
     pub async fn start(
         &self,
         scope: Scope,
@@ -171,7 +190,7 @@ impl CircuitBreaker {
     ///
     /// The detector does not count the turns that start before `exempt_until`. It also forgets the turns that run now.
     /// A circuit of a scope above this one stays open. A replica that adds up a session at the same moment can still open
-    /// its circuit from the old figures.
+    /// its circuit from the old figures. A start whose answer gets lost at the same moment can still count for one lease.
     pub async fn reset(
         &self,
         scope: &Scope,
@@ -204,15 +223,16 @@ impl CircuitBreaker {
     /// another replica, it adds up the sessions, and it tells the store which turns still run. Without it, nothing limits
     /// a session with many agents, the breaker keeps the name of each session in memory, and a turn that is silent for
     /// longer than its lease does not count.
+    ///
+    /// It gives up a step that takes longer than a third of a lease, and tries again later.
     pub async fn watch(&self) {
         let limits = self.limits();
         let window = Duration::from_secs(limits.window_secs.get().into());
-        let renewal = Duration::from_secs(limits.lease_secs.get().into()) / 3;
         let poll = Duration::from_millis(limits.poll_ms.get().into());
         // One slow step does not hold back the others.
         tokio::join!(
             repeat(poll, || async {
-                match self.sync(Utc::now()).await {
+                match self.within(self.sync(Utc::now())).await {
                     Ok(0) => {}
                     Ok(stopped) => {
                         tracing::warn!(stopped, "another replica opened a runaway circuit");
@@ -220,25 +240,52 @@ impl CircuitBreaker {
                     Err(error) => tracing::warn!(%error, "cannot read the open runaway circuits"),
                 }
             }),
-            repeat(poll, || async {
-                if let Err(error) = self.check_sessions(Utc::now()).await {
-                    tracing::warn!(%error, "cannot add up the sessions");
-                }
-            }),
-            repeat(renewal, || async {
+            self.watch_sessions(poll),
+            repeat(self.third_of_lease(), || async {
                 // An app that takes too long must not delay the next renewal of the others.
-                let too_slow = |_| Err(StoreError::Unavailable("it takes too long".to_string()));
-                let renewed = timeout(renewal, self.renew(Utc::now())).await;
-                if let Err(error) = renewed.unwrap_or_else(too_slow) {
+                if let Err(error) = self.within(self.renew(Utc::now())).await {
                     tracing::warn!(%error, "cannot renew all running turns");
                 }
             }),
             repeat(window, || async {
-                if let Err(error) = self.shared.store.prune(Utc::now()).await {
+                let prune = self.shared.store.prune(Utc::now());
+                if let Err(error) = self.within(prune).await {
                     tracing::warn!(%error, "cannot delete old runaway states");
                 }
             }),
         );
+    }
+
+    /// Adds up the changed sessions at each poll. The next poll does not wait for a check that takes long.
+    async fn watch_sessions(&self, poll: Duration) {
+        let mut checks = JoinSet::new();
+        repeat(poll, || {
+            while checks.try_join_next().is_some() {}
+            for check in self.start_checks() {
+                checks.spawn(async move {
+                    let apps: Vec<_> = check.apps.keys().cloned().collect();
+                    if let Err(error) = check.run(Utc::now()).await {
+                        tracing::warn!(?apps, %error, "cannot add up all sessions of these apps");
+                    }
+                });
+            }
+            ready(())
+        })
+        .await;
+    }
+
+    fn third_of_lease(&self) -> Duration {
+        Duration::from_secs(self.limits().lease_secs.get().into()) / 3
+    }
+
+    /// Ends a step that takes longer than a third of a lease.
+    async fn within<T>(
+        &self,
+        step: impl Future<Output = Result<T, StoreError>>,
+    ) -> Result<T, StoreError> {
+        let too_slow = |_| Err(StoreError::Unavailable("it takes too long".to_string()));
+        let step = timeout(self.third_of_lease(), step).await;
+        step.unwrap_or_else(too_slow)
     }
 
     /// Stops the turns of this replica whose circuit is open, and returns their number. [`CircuitBreaker::watch`] does it
@@ -265,30 +312,58 @@ impl CircuitBreaker {
 
     /// Adds up each session of which a turn of this replica reported something since the last call, and opens its circuit
     /// when all its agents together are over a limit. [`CircuitBreaker::watch`] does it at each poll.
+    ///
+    /// It leaves out an app that another call still works on. After an error, or when nobody waits for this call any more, a
+    /// later call looks at the same sessions again. It needs no time limit, because it gives up each call to the store after
+    /// a third of a lease.
     pub async fn check_sessions(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let Shared { store, changed, .. } = &*self.shared;
-        let sessions = std::mem::take(&mut *lock(changed));
-        if sessions.is_empty() {
-            return Ok(());
-        }
-        let sessions: Vec<Scope> = sessions.into_iter().collect();
-        let figures = store.session_figures(&sessions, self.limits(), now).await;
-        // After an error, the next call looks at the same sessions again.
-        let figures = figures.inspect_err(|_| lock(changed).extend(sessions))?;
-        let mut result = Ok(());
-        for (session, sum) in figures {
-            if let Some(circuit) = session_circuit(&sum, self.limits(), now) {
-                let opened = self.apply(&session, &Event::Open(circuit), now).await;
-                if let Err(error) = opened {
-                    lock(changed).insert(session);
-                    result = Err(error);
+        // An app with very many sessions does not hold back the others.
+        let checks = self.start_checks().into_iter().map(|check| check.run(now));
+        let checks: JoinSet<_> = checks.collect();
+        let results = checks.join_all().await;
+        results.into_iter().fold(Ok(()), Result::and)
+    }
+
+    /// Takes the changed sessions of each app that has no check yet.
+    ///
+    /// Apps with few sessions share a check, so that the turns do not have to wait behind one call for each app.
+    fn start_checks(&self) -> Vec<SessionCheck> {
+        let mut changed = lock(&self.shared.changed);
+        let mut groups: Vec<BTreeMap<_, _>> = Vec::new();
+        // After an outage every app is slow.
+        let (mut room, mut slow) = (0, 0);
+        for (app_id, app) in changed.iter_mut().filter(|(_, app)| !app.is_busy) {
+            app.is_busy = true;
+            let sessions = std::mem::take(&mut app.sessions);
+            slow += usize::from(app.is_slow);
+            let is_alone = app.is_slow && slow <= APPS_AT_ONCE;
+            let needed = if is_alone {
+                SESSIONS_PER_CALL
+            } else {
+                sessions.len()
+            };
+            match groups.last_mut() {
+                Some(group) if needed <= room => {
+                    group.insert(app_id.clone(), sessions);
+                }
+                _ => {
+                    groups.push(BTreeMap::from([(app_id.clone(), sessions)]));
+                    room = SESSIONS_PER_CALL;
                 }
             }
+            room = room.saturating_sub(needed);
         }
-        result
+        let check = |apps| SessionCheck {
+            breaker: self.clone(),
+            apps,
+        };
+        groups.into_iter().map(check).collect()
     }
 
     /// Tells the store which turns of this replica still run. [`CircuitBreaker::watch`] does it three times in each lease.
+    ///
+    /// The breaker then adds up the sessions of these turns again. It finds a report that reached the store too late for the
+    /// last sum.
     pub async fn renew(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         let mut apps: HashMap<String, HashMap<Scope, Vec<String>>> = HashMap::new();
         for turn in lock(&self.shared.running).values() {
@@ -300,13 +375,15 @@ impl CircuitBreaker {
         }
         // An app with very many turns does not hold back the others.
         let mut renewals = JoinSet::new();
+        let places = Arc::new(Semaphore::new(APPS_AT_ONCE));
         for scopes in apps.into_values() {
-            let breaker = self.clone();
+            let (breaker, places) = (self.clone(), Arc::clone(&places));
             renewals.spawn(async move {
+                let _place = places.acquire_owned().await;
                 let mut result = Ok(());
                 for (scope, turn_ids) in scopes {
                     let alive = Event::Alive { turn_ids };
-                    let renewed = breaker.apply(&scope, &alive, now).await;
+                    let renewed = breaker.report(&scope, &alive, now).await;
                     result = result.and(renewed.map(drop));
                 }
                 result
@@ -319,7 +396,7 @@ impl CircuitBreaker {
     /// Waits until the store knows the end of each turn that ended or was dropped.
     ///
     /// Call it when the last turn has ended, before the process exits. Give it a time limit, because it tries again for
-    /// about a quarter of an hour when the store does not answer.
+    /// about 20 minutes when the store does not answer.
     pub async fn drain(&self) {
         self.shared.background.close();
         self.shared.background.wait().await;
@@ -363,7 +440,11 @@ impl CircuitBreaker {
     ) -> Result<Option<Circuit>, StoreError> {
         let result = self.apply(scope, event, now).await;
         // The store can hold the event also after an error.
-        lock(&self.shared.changed).extend(scope.session());
+        if let Some(session) = scope.session() {
+            let mut changed = lock(&self.shared.changed);
+            let app = changed.entry(session.app_id.clone()).or_default();
+            app.sessions.insert(session);
+        }
         result
     }
 
@@ -415,6 +496,75 @@ impl CircuitBreaker {
     }
 }
 
+/// Adds up the sessions of one app, or of some apps with few sessions.
+///
+/// When it is dropped, the sessions that it did not finish go back to the list, and its apps can have a new check.
+struct SessionCheck {
+    breaker: CircuitBreaker,
+    /// The sessions of each app that it did not finish yet.
+    apps: BTreeMap<String, BTreeSet<Scope>>,
+}
+
+impl SessionCheck {
+    /// One session that takes too long does not hold back the ones after it for ever, so only each call has a time limit.
+    async fn run(mut self, now: DateTime<Utc>) -> Result<(), StoreError> {
+        // A later call must not count the time that the calls before it took as a part of the window.
+        let clock = Clock::start(now);
+        let sessions: Vec<Scope> = self.apps.values().flatten().cloned().collect();
+        let mut result = Ok(());
+        for sessions in sessions.chunks(SESSIONS_PER_CALL) {
+            result = result.and(self.check(sessions, clock).await);
+        }
+        result
+    }
+
+    async fn check(&mut self, sessions: &[Scope], clock: Clock) -> Result<(), StoreError> {
+        let (breaker, limits) = (&self.breaker, self.breaker.limits());
+        let store = &breaker.shared.store;
+        let figures = store.session_figures(sessions, limits, clock.now());
+        let is_shared = self.apps.len() > 1;
+        let mut result = Ok(());
+        let mut failed = BTreeSet::new();
+        for (session, sum) in breaker.within(figures).await? {
+            let now = clock.now();
+            let Some(circuit) = session_circuit(&sum, limits, now) else {
+                continue;
+            };
+            let open = Event::Open(circuit);
+            if let Err(error) = breaker.within(breaker.apply(&session, &open, now)).await {
+                if is_shared {
+                    // The other apps do not wait for the rest of this one. The next check of each app is its own.
+                    return Err(error);
+                }
+                failed.insert(session);
+                result = Err(error);
+            }
+        }
+        for session in sessions.iter().filter(|session| !failed.contains(session)) {
+            if let Some(app) = self.apps.get_mut(&session.app_id) {
+                app.remove(session);
+            }
+        }
+        result
+    }
+}
+
+impl Drop for SessionCheck {
+    fn drop(&mut self) {
+        let mut changed = lock(&self.breaker.shared.changed);
+        for (app_id, sessions) in &mut self.apps {
+            if let Some(app) = changed.get_mut(app_id) {
+                app.is_busy = false;
+                app.is_slow = !sessions.is_empty();
+                app.sessions.append(sessions);
+                if app.sessions.is_empty() {
+                    changed.remove(app_id);
+                }
+            }
+        }
+    }
+}
+
 /// Stops the turns for which there is a cause, and returns their number.
 fn abort(turns: &[Arc<Running>], cause: impl Fn(&Running) -> Option<Refusal>) -> usize {
     let mut stopped = 0;
@@ -429,7 +579,7 @@ fn abort(turns: &[Arc<Running>], cause: impl Fn(&Running) -> Option<Refusal>) ->
     stopped
 }
 
-async fn repeat<F: Future<Output = ()>>(period: Duration, step: impl Fn() -> F) {
+async fn repeat<F: Future<Output = ()>>(period: Duration, mut step: impl FnMut() -> F) {
     let mut period = interval(period);
     period.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {

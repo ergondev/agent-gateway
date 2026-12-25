@@ -9,7 +9,8 @@ use deadpool_postgres::{Object, Pool, PoolError};
 use gateway_store::StoreError;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, Instant};
+use tokio_postgres::error::SqlState;
 use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Row;
 
@@ -35,6 +36,9 @@ const MIGRATION_LOCK: i64 = 0x6167_775f_6d65_7465;
 /// How often a change of a runaway state starts again because another replica was first.
 const STATE_RACES: u64 = 100;
 
+/// How many old runaway states one statement deletes. Many of them together can take longer than a statement may.
+const PRUNE_ROWS: i64 = 10_000;
+
 type Param<'a> = &'a (dyn ToSql + Sync);
 
 /// Keeps the ledger and the runaway state in Postgres, which all replicas share.
@@ -44,6 +48,8 @@ type Param<'a> = &'a (dyn ToSql + Sync);
 #[derive(Clone)]
 pub struct PostgresMeteringStore {
     pool: Pool,
+    /// How long the store waits for the answer to a statement.
+    answer_timeout: Duration,
     apps: Arc<Gates>,
     /// The changes of one scope wait here for each other, so that only replicas race in Postgres.
     scopes: Arc<Gates>,
@@ -79,8 +85,9 @@ struct Connection {
     /// It is `None` only when the connection goes back.
     client: Option<Object>,
     place: Option<OwnedSemaphorePermit>,
-    /// Postgres works on a statement.
-    is_busy: bool,
+    /// When Postgres got the statement that it works on.
+    busy_since: Option<Instant>,
+    answer_timeout: Duration,
     runtime: Handle,
 }
 
@@ -102,46 +109,83 @@ impl Connection {
 
     async fn run<T>(
         &mut self,
-        statement: impl AsyncFnOnce(&Object) -> Result<T, tokio_postgres::Error>,
+        statement: impl AsyncFnOnce(&mut Object) -> Result<T, tokio_postgres::Error>,
     ) -> Result<T, StoreError> {
-        let client = self.client.as_ref().expect("the connection is in use");
-        self.is_busy = true;
-        let answer = statement(client).await;
-        self.is_busy = false;
+        let client = self.client.as_mut().expect("the connection is in use");
+        self.busy_since = Some(Instant::now());
+        let answer = timeout(self.answer_timeout, statement(client)).await;
+        let answer = answer
+            .map_err(|_| StoreError::Unavailable("Postgres did not answer in time".to_string()))?;
+        self.busy_since = None;
         answer.map_err(pg_error)
     }
 }
 
 impl Drop for Connection {
     /// Postgres goes on with a statement when nobody waits for it. The next user of the connection would wait behind it, so
-    /// the connection and its place stay in use until the answer comes.
+    /// the connection and its place stay in use until the answer comes, or until its time is over.
     fn drop(&mut self) {
         let (client, place) = (self.client.take(), self.place.take());
-        if let (Some(client), true) = (client, self.is_busy) {
+        if let (Some(client), Some(since)) = (client, self.busy_since) {
+            let time_left = self.answer_timeout.saturating_sub(since.elapsed());
             self.runtime.spawn(async move {
                 // The answers come in order. An error means that the connection is closed, and the pool finds that out.
-                let _ = client.batch_execute("").await;
-                drop((client, place));
+                let answer = timeout(time_left, client.batch_execute("")).await;
+                if answer.is_err() {
+                    // The pool cannot see that a connection is silent, so this one must not go back.
+                    drop(Object::take(client));
+                }
+                drop(place);
             });
         }
     }
 }
 
 impl PostgresMeteringStore {
-    /// Give the pool and its connections time limits. No turn starts while Postgres does not answer, and each one waits
-    /// as long as they allow. The limit of the pool also ends the wait for the other turns of the same app.
+    /// No turn starts while Postgres does not answer, and each one waits as long as these limits allow:
+    ///
+    /// - The time limits of the pool. Its wait limit also ends the wait for the other turns of the same app. Use
+    ///   `RecyclingMethod::Verified`, so that the pool finds a connection that went silent while nobody used it.
+    /// - [`PostgresMeteringStore::with_answer_timeout`].
+    /// - The `statement_timeout` of the connections. Make it shorter than the answer timeout. Postgres then stops a slow
+    ///   statement itself. Without it, Postgres goes on with each statement that the store gave up. Such a statement keeps a
+    ///   connection that the pool does not count, so a long lock can use up all connections of the server. And a turn that
+    ///   never started can keep its reservation until the end of its ICT day.
     pub fn from_pool(pool: Pool) -> Self {
         Self {
             pool,
+            answer_timeout: Duration::from_secs(30),
             apps: Arc::default(),
             scopes: Arc::default(),
         }
     }
 
-    /// Creates the tables when they do not exist. Replicas can run it at the same time.
+    /// Changes how long the store waits for the answer to a statement. Without this, it waits 30 seconds.
+    ///
+    /// After that time the call fails and the store closes the connection. A report over many turns can need longer.
+    ///
+    /// Keep it shorter than a third of [`RunawayLimits::lease_secs`] for the store of the breaker. The breaker gives up a
+    /// call after that time. The connection of the call then stays in use until the answer timeout is over, and the next
+    /// call takes another one.
+    pub fn with_answer_timeout(self, answer_timeout: Duration) -> Self {
+        Self {
+            answer_timeout,
+            ..self
+        }
+    }
+
+    /// Creates the tables and the indexes that do not exist. Replicas can run it at the same time.
+    ///
+    /// When nothing is missing, it locks no table, so a replica can start while the others serve turns. A new index stops
+    /// all turns until it is ready. The `statement_timeout` of the connections does not hold here, because the call can
+    /// have to wait for another replica.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
         let mut client = self.pool.get().await.map_err(pool_error)?;
         let transaction = client.transaction().await.map_err(pg_error)?;
+        transaction
+            .batch_execute("SET LOCAL statement_timeout = 0")
+            .await
+            .map_err(pg_error)?;
         // Without the lock, two replicas that create the same table make one of them fail.
         transaction
             .execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
@@ -158,7 +202,8 @@ impl PostgresMeteringStore {
         Ok(Connection {
             client: Some(self.pool.get().await.map_err(pool_error)?),
             place: None,
-            is_busy: false,
+            busy_since: None,
+            answer_timeout: self.answer_timeout,
             runtime: Handle::current(),
         })
     }
@@ -196,9 +241,11 @@ fn pool_error(error: PoolError) -> StoreError {
 fn pg_error(error: tokio_postgres::Error) -> StoreError {
     let cause = error.source();
     let offline = error.is_closed() || cause.is_some_and(|cause| cause.is::<std::io::Error>());
+    // The statement ran into the time limit of its connection.
+    let too_slow = error.code() == Some(&SqlState::QUERY_CANCELED);
     let cause = cause.map_or_else(String::new, |cause| format!(": {cause}"));
     let message = format!("Postgres {error}{cause}");
-    if offline {
+    if offline || too_slow {
         StoreError::Unavailable(message)
     } else {
         StoreError::Backend(message)
@@ -561,9 +608,11 @@ const INSERT_STATE: &str = "INSERT INTO runaway_circuit_states \
      RETURNING version";
 
 /// Each write gets a new number from the sequence, and no number comes back. So a change that began before a reset cannot
-/// replace the row of a turn that started after it.
+/// replace the row of a turn that started after it. The row never expires earlier than a write before this one said, because
+/// a withdrawal needs it for one lease.
 const UPDATE_STATE: &str = "UPDATE runaway_circuit_states \
-     SET state = $2, open_until = $3, exempt_until = $4, expires_at = $5, updated_at = $6, version = DEFAULT \
+     SET state = $2, open_until = $3, exempt_until = $4, expires_at = GREATEST(expires_at, $5), updated_at = $6, \
+         version = DEFAULT \
      WHERE scope_key = $1 AND version = $7 \
      RETURNING version";
 
@@ -648,12 +697,17 @@ impl RunawayStore for PostgresMeteringStore {
             let old = old.unwrap_or_default();
             let mut state = old.clone();
             let circuit = state.apply(event, limits, now);
-            // A new version stops the start that got lost.
-            if state == old && !matches!(event, Event::Withdraw { .. }) {
+            // A new version stops the start that got lost, so the row must also stay until that start can no longer come.
+            let is_withdrawal = matches!(event, Event::Withdraw { .. });
+            if state == old && !is_withdrawal {
                 return Ok(circuit);
             }
+            let mut expires_at = state.expires_at(limits, now);
+            if is_withdrawal {
+                expires_at = expires_at.max(now + limits.lease());
+            }
             let (stored, open_until) = (Json(&state), state.open_until());
-            let (exempt_until, expires_at) = (state.exempt_until(), state.expires_at(limits, now));
+            let exempt_until = state.exempt_until();
             let mut params: Vec<Param> =
                 vec![&key, &stored, &open_until, &exempt_until, &expires_at, &now];
             let version: Option<i64> = rows.first().map(|row| row.get("version"));
@@ -742,40 +796,42 @@ impl RunawayStore for PostgresMeteringStore {
         exempt_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<bool, StoreError> {
-        let mut client = self.pool.get().await.map_err(pool_error)?;
-        let transaction = client.transaction().await.map_err(pg_error)?;
         let covered = Conditions::covered_by(scope);
-        let sql = format!(
+        let delete = format!(
             "DELETE FROM runaway_circuit_states WHERE {}",
             covered.to_sql()
         );
-        let deleted = transaction.execute(&sql, &covered.params).await;
-        let deleted = deleted.map_err(pg_error)?;
-        if let Some(until) = &exempt_until {
-            let state = ScopeState::exempt(*until);
-            let none = None::<DateTime<Utc>>;
-            // A turn can have made the row again after the delete. An exemption does not need its figures.
-            let sql = INSERT_STATE.replace(
-                "DO NOTHING",
-                "DO UPDATE SET state = EXCLUDED.state, open_until = NULL, version = DEFAULT, \
-                 exempt_until = EXCLUDED.exempt_until, expires_at = EXCLUDED.expires_at, \
-                 updated_at = EXCLUDED.updated_at",
-            );
-            let params: [Param; 9] = [
-                &scope.key(),
-                &Json(&state),
-                &none,
-                until,
-                until,
-                &now,
-                &scope.app_id,
-                &scope.session_id,
-                &scope.agent_id,
-            ];
-            transaction.query(&sql, &params).await.map_err(pg_error)?;
-        }
-        transaction.commit().await.map_err(pg_error)?;
-        Ok(deleted > 0)
+        let mut connection = self.connect().await?;
+        let reset = connection.run(async |client| {
+            let transaction = client.transaction().await?;
+            let deleted = transaction.execute(&delete, &covered.params).await?;
+            if let Some(until) = &exempt_until {
+                let state = ScopeState::exempt(*until);
+                let none = None::<DateTime<Utc>>;
+                // A turn can have made the row again after the delete. An exemption does not need its figures.
+                let sql = INSERT_STATE.replace(
+                    "DO NOTHING",
+                    "DO UPDATE SET state = EXCLUDED.state, open_until = NULL, version = DEFAULT, \
+                     exempt_until = EXCLUDED.exempt_until, expires_at = EXCLUDED.expires_at, \
+                     updated_at = EXCLUDED.updated_at",
+                );
+                let params: [Param; 9] = [
+                    &scope.key(),
+                    &Json(&state),
+                    &none,
+                    until,
+                    until,
+                    &now,
+                    &scope.app_id,
+                    &scope.session_id,
+                    &scope.agent_id,
+                ];
+                transaction.query(&sql, &params).await?;
+            }
+            transaction.commit().await?;
+            Ok(deleted)
+        });
+        Ok(reset.await? > 0)
     }
 
     async fn scopes(
@@ -817,10 +873,22 @@ impl RunawayStore for PostgresMeteringStore {
     }
 
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let expired = "DELETE FROM runaway_circuit_states WHERE expires_at <= $1";
+        // It skips a row that somebody changes at this moment.
+        let delete = "WITH old AS ( \
+                 SELECT scope_key FROM runaway_circuit_states WHERE expires_at <= $1 \
+                 LIMIT $2 FOR UPDATE SKIP LOCKED \
+             ), deleted AS ( \
+                 DELETE FROM runaway_circuit_states AS s USING old WHERE s.scope_key = old.scope_key \
+             ) \
+             SELECT COUNT(*) AS found FROM old";
         let mut connection = self.connect().await?;
-        connection.query(expired, &[&now]).await?;
-        Ok(())
+        loop {
+            let rows = connection.query(delete, &[&now, &PRUNE_ROWS]).await?;
+            let found: i64 = rows.first().map_or(0, |row| row.get("found"));
+            if found < PRUNE_ROWS {
+                return Ok(());
+            }
+        }
     }
 }
 

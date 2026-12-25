@@ -51,20 +51,6 @@ CREATE TABLE IF NOT EXISTS usage_ledger_v2 (
     status_code INTEGER
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_admitted
-    ON usage_ledger_v2 (admitted_at DESC, id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_app_admitted
-    ON usage_ledger_v2 (app_id, admitted_at DESC, id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_project_issue_admitted
-    ON usage_ledger_v2 (project, issue_id, admitted_at DESC)
-    WHERE project IS NOT NULL;
-
-CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_session_admitted
-    ON usage_ledger_v2 (session_id, admitted_at DESC)
-    WHERE session_id IS NOT NULL;
-
 -- The totals that the daily caps check. The row lock makes concurrent turns of one app take turns.
 CREATE TABLE IF NOT EXISTS app_daily_usage_ict (
     app_id TEXT NOT NULL,
@@ -97,8 +83,37 @@ CREATE TABLE IF NOT EXISTS runaway_circuit_states (
     version BIGSERIAL NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_session
-    ON runaway_circuit_states (app_id, session_id);
-
-CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_expires
-    ON runaway_circuit_states (expires_at);
+-- CREATE INDEX locks its table, also when IF NOT EXISTS then finds the index. The lock waits for each long write, and all
+-- later writes wait behind it. Each replica runs this file when it starts, so it looks for each index first.
+DO $$
+DECLARE
+    known TEXT[] := ARRAY(SELECT indexname FROM pg_indexes WHERE schemaname = current_schema());
+BEGIN
+    IF 'idx_usage_ledger_v2_admitted' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_admitted
+            ON usage_ledger_v2 (admitted_at DESC, id DESC);
+    END IF;
+    IF 'idx_usage_ledger_v2_app_admitted' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_app_admitted
+            ON usage_ledger_v2 (app_id, admitted_at DESC, id DESC);
+    END IF;
+    IF 'idx_usage_ledger_v2_project_issue_admitted' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_project_issue_admitted
+            ON usage_ledger_v2 (project, issue_id, admitted_at DESC)
+            WHERE project IS NOT NULL;
+    END IF;
+    IF 'idx_usage_ledger_v2_session_admitted' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_session_admitted
+            ON usage_ledger_v2 (session_id, admitted_at DESC)
+            WHERE session_id IS NOT NULL;
+    END IF;
+    IF 'idx_runaway_circuit_states_session' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_session
+            ON runaway_circuit_states (app_id, session_id);
+    END IF;
+    IF 'idx_runaway_circuit_states_expires' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_expires
+            ON runaway_circuit_states (expires_at);
+    END IF;
+END
+$$;

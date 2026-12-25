@@ -51,7 +51,8 @@
 //!
 //! # What the gateway must do
 //!
-//! - Give the Postgres pool time limits, and call [`PostgresMeteringStore::run_migrations`] before the first turn.
+//! - Give the Postgres pool and its connections the time limits that [`PostgresMeteringStore::from_pool`] names, and call
+//!   [`PostgresMeteringStore::run_migrations`] before the first turn.
 //! - Run [`CircuitBreaker::watch`] in each replica, and call [`CircuitBreaker::drain`] before the process exits.
 //! - Limit how many requests an app may send. A turn that the provider refuses costs nothing, but it leaves a ledger row.
 //! - Delete old ledger rows that have settled. Nothing in this crate deletes them.
