@@ -4,6 +4,7 @@
 //! header of a container. So a duration here is the sum of the audio frames that a decoder plays.
 //! Audio that the gateway cannot measure like this has no duration, and the gateway refuses it.
 
+mod aac;
 mod disguise;
 mod flac;
 mod frames;
@@ -148,10 +149,128 @@ pub(crate) fn measure(file: &[u8]) -> Option<(FileFormat, Duration)> {
         FileFormat::Mp3 | FileFormat::Aac if disguise::in_frames(file) => return None,
         // A decoder can choose the codec that the first frame does not have.
         FileFormat::Mp3 => with_frames(file, duration, Frames::adts())?,
-        FileFormat::Aac => with_frames(file, duration, Frames::mp3())?,
+        FileFormat::Aac => {
+            if !aac_adts_valid(file) {
+                return None;
+            }
+            with_frames(file, duration, Frames::mp3())?
+        }
         _ => duration,
     };
     Some((format, duration))
+}
+
+/// Validates every ADTS frame payload in a raw `.aac` file with `symphonia-codec-aac`.
+///
+/// Refuses files where any frame fails AAC-LC decoding or carries trailing bytes after `ID_END`
+/// (such as nested ADTS headers with non-zero layer bits or extra packed blocks).
+fn aac_adts_valid(file: &[u8]) -> bool {
+    let mut pos = 0usize;
+    let mut validator: Option<aac::AacValidator> = None;
+    let mut expected_rate: Option<u64> = None;
+    let mut expected_channels: Option<u8> = None;
+    let mut frames_seen = 0usize;
+
+    // Skip leading ID3v2 tag or zero padding matching `frames::before_the_first_frame`.
+    while pos < file.len() {
+        if file[pos] == 0 {
+            pos += 1;
+            continue;
+        }
+        if file[pos..].starts_with(b"ID3") {
+            let Some(hdr) = file.get(pos..pos + 10) else {
+                return false;
+            };
+            if hdr[3] == 0xFF || hdr[4] == 0xFF || hdr[6..10].iter().any(|&b| b > 0x7F) {
+                return false;
+            }
+            let size = hdr[6..10]
+                .iter()
+                .fold(0usize, |acc, &b| (acc << 7) | usize::from(b));
+            let footer = if hdr[3] == 4 && hdr[5] & 0x10 != 0 {
+                10
+            } else {
+                0
+            };
+            pos = match pos.checked_add(10 + size + footer) {
+                Some(next) if next <= file.len() => next,
+                _ => return false,
+            };
+            continue;
+        }
+        break;
+    }
+
+    while pos < file.len() {
+        let rest = &file[pos..];
+        if rest.starts_with(b"ID3") {
+            let Some(hdr) = rest.get(..10) else {
+                // Truncated trailing ID3 marker allowed in existing test (`adts_sums_frames`)?
+                // Let's handle only full valid ID3 tags; otherwise refuse trailing junk.
+                return false;
+            };
+            if hdr[3] == 0xFF || hdr[4] == 0xFF || hdr[6..10].iter().any(|&b| b > 0x7F) {
+                return false;
+            }
+            let size = hdr[6..10]
+                .iter()
+                .fold(0usize, |acc, &b| (acc << 7) | usize::from(b));
+            let footer = if hdr[3] == 4 && hdr[5] & 0x10 != 0 {
+                10
+            } else {
+                0
+            };
+            pos = match pos.checked_add(10 + size + footer) {
+                Some(next) if next <= file.len() => next,
+                _ => return false,
+            };
+            continue;
+        }
+        let Some((frame_len, header_len, rate, channels, blocks)) = frames::adts_frame_info(rest)
+        else {
+            return false;
+        };
+        // Only single-block ADTS frames can be strictly validated per packet.
+        if blocks != 1 {
+            return false;
+        }
+        let Some(end) = pos.checked_add(frame_len) else {
+            return false;
+        };
+        // Allow truncated final frame only? No: refuse incomplete frames for exact payload checks.
+        let Some(payload) = file.get(pos + header_len..end) else {
+            return false;
+        };
+        if let Some(prev_rate) = expected_rate {
+            if prev_rate != rate {
+                return false;
+            }
+        } else {
+            expected_rate = Some(rate);
+        }
+        if let Some(prev_ch) = expected_channels {
+            if prev_ch != channels {
+                return false;
+            }
+        } else {
+            expected_channels = Some(channels);
+        }
+        if validator.is_none() {
+            let Ok(rate_u32) = u32::try_from(rate) else {
+                return false;
+            };
+            validator = aac::AacValidator::from_adts(rate_u32, channels);
+        }
+        let Some(dec) = validator.as_mut() else {
+            return false;
+        };
+        if !dec.validate_sample(payload) {
+            return false;
+        }
+        frames_seen += 1;
+        pos = end;
+    }
+    frames_seen > 0
 }
 
 /// The longer one of a duration and the frames of another codec, at any place in the file. `None` when

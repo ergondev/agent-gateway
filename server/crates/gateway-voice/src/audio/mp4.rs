@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use super::aac::AacValidator;
 use super::frames::max_aac_block;
 use super::{big_endian, samples_to_duration};
 
@@ -118,7 +119,7 @@ fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
     if number(description, 4)? != 1 || description.get(12..16)? != b"mp4a" {
         return None;
     }
-    let (rate, channels) = aac_config(only(description, "esds")?)?;
+    let (rate, channels, asc) = aac_config(only(description, "esds")?)?;
     let sizes = only(track, "stsz")?;
     let frames = number(sizes, 8)?;
     // A decoder plays all blocks in an entry, but an encoder writes one.
@@ -128,7 +129,7 @@ fn track(file: &[u8], track: &[u8]) -> Option<Duration> {
     if has(track, "stz2") || !plays_once(track) {
         return None;
     }
-    if !samples_lack_adts(file, track, sizes, frames)? {
+    if !samples_are_valid_aac(file, track, sizes, frames, asc)? {
         return None;
     }
 
@@ -165,16 +166,23 @@ fn largest_frame(sizes: &[u8]) -> Option<u64> {
     Some(entries.chunks(4).map(big_endian).max().unwrap_or_default())
 }
 
-/// Checks every sample payload using `stsc`, `stco`/`co64`, and `stsz`.
+/// Validates every sample payload using `stsc`, `stco`/`co64`, and `stsz`, backed by
+/// `symphonia-codec-aac`.
 ///
-/// Validates that samples are non-zero in size, chunk byte ranges fit in `file`, and chunks do
-/// not overlap so total work is bounded by `file.len()`.
+/// First verifies that samples are non-zero in size, chunk byte ranges fit in `file`, and chunks
+/// do not overlap so total work is strictly bounded by `file.len()` (refusing algorithmic-cost
+/// bombs like `c1_16M`, `c2_268M`, `c3_4G` immediately).
 ///
-/// A raw AAC access unit in MP4 cannot start with the ADTS sync word (`0xFFF`), cannot contain
-/// trailing bytes after an `END` element (such as `0xE0` or `0xC1 0xC0`), and cannot end with a
-/// structurally valid ADTS frame. If FFmpeg sees an ADTS header in a sample, it switches to the
-/// sample rate in that header instead of `esds`, which can bypass the duration cap.
-fn samples_lack_adts(file: &[u8], track: &[u8], sizes: &[u8], frames: u64) -> Option<bool> {
+/// Then decodes every access unit with [`AacValidator`] initialized from the track's `esds`
+/// `AudioSpecificConfig` and refuses any sample that fails decoding, starts with an ADTS sync
+/// word, or contains trailing bytes after `ID_END` (embedded ADTS headers or packed AAC blocks).
+fn samples_are_valid_aac(
+    file: &[u8],
+    track: &[u8],
+    sizes: &[u8],
+    frames: u64,
+    asc: &[u8],
+) -> Option<bool> {
     if frames == 0 {
         return Some(true);
     }
@@ -298,172 +306,21 @@ fn samples_lack_adts(file: &[u8], track: &[u8], sizes: &[u8], frames: u64) -> Op
         return None;
     }
 
-    // Second pass: inspect every sample payload (total bytes visited <= file.len()).
+    // Second pass: decode and verify every AAC access unit (total bytes visited <= file.len()).
+    let mut validator = AacValidator::from_asc(asc)?;
     for (start, first_sample, count) in chunk_plans {
         let mut offset = start;
         for i in 0..count {
             let len = sample_size(first_sample + i)?;
             let end = offset.checked_add(len)?;
             let sample = file.get(offset..end)?;
-            if sample_has_adts(sample) {
+            if !validator.validate_sample(sample) {
                 return Some(false);
             }
             offset = end;
         }
     }
     Some(true)
-}
-
-/// Checks whether a single raw AAC access unit begins with an ADTS sync word, has trailing bytes
-/// after a leading `END` element (possibly preceded by `FIL`/`DSE` elements), or ends with a
-/// structurally valid ADTS frame.
-fn sample_has_adts(sample: &[u8]) -> bool {
-    if sample.len() >= 2 && sample[0] == 0xFF && (sample[1] & 0xF0) == 0xF0 {
-        return true;
-    }
-    if has_trailing_bytes_after_end(sample) {
-        return true;
-    }
-    has_trailing_adts_frame(sample)
-}
-
-struct BitReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    fn read_bits(&mut self, count: usize) -> Option<u32> {
-        let mut value = 0u32;
-        for _ in 0..count {
-            let byte = *self.bytes.get(self.pos / 8)?;
-            let shift = 7 - (self.pos % 8);
-            value = (value << 1) | u32::from((byte >> shift) & 1);
-            self.pos += 1;
-        }
-        Some(value)
-    }
-
-    fn byte_align(&mut self) {
-        let rem = self.pos % 8;
-        if rem != 0 {
-            self.pos += 8 - rem;
-        }
-    }
-
-    fn skip_bytes(&mut self, count: usize) -> Option<()> {
-        let bits = count.checked_mul(8)?;
-        let next = self.pos.checked_add(bits)?;
-        if next > self.bytes.len().checked_mul(8)? {
-            return None;
-        }
-        self.pos = next;
-        Some(())
-    }
-
-    fn remaining_bytes(&self) -> usize {
-        self.bytes.len().saturating_sub(self.pos.div_ceil(8))
-    }
-}
-
-/// Walks leading `ID_FIL` (110) and `ID_DSE` (100) AAC syntactic elements. If an `ID_END` (111)
-/// element is reached and bytes remain after byte alignment, returns `true`.
-fn has_trailing_bytes_after_end(sample: &[u8]) -> bool {
-    let mut bits = BitReader::new(sample);
-    loop {
-        let Some(element_id) = bits.read_bits(3) else {
-            return false;
-        };
-        match element_id {
-            // ID_DSE: 4-bit instance tag, 1-bit align flag, 8-bit count (+8-bit esc if 255).
-            4 => {
-                let Some(_) = bits.read_bits(4) else {
-                    return false;
-                };
-                let Some(align) = bits.read_bits(1) else {
-                    return false;
-                };
-                let Some(mut count) = bits.read_bits(8) else {
-                    return false;
-                };
-                if count == 255 {
-                    let Some(esc) = bits.read_bits(8) else {
-                        return false;
-                    };
-                    count += esc;
-                }
-                if align != 0 {
-                    bits.byte_align();
-                }
-                if bits.skip_bytes(count as usize).is_none() {
-                    return false;
-                }
-            }
-            // ID_FIL: 4-bit count (+8-bit esc_count - 1 if 15).
-            6 => {
-                let Some(mut count) = bits.read_bits(4) else {
-                    return false;
-                };
-                if count == 15 {
-                    let Some(esc) = bits.read_bits(8) else {
-                        return false;
-                    };
-                    count = count + esc - 1;
-                }
-                if bits.skip_bytes(count as usize).is_none() {
-                    return false;
-                }
-            }
-            // ID_END: byte-align and refuse if any trailing bytes follow.
-            7 => {
-                bits.byte_align();
-                return bits.remaining_bytes() > 0;
-            }
-            // Any other element (SCE/CPE/CCE/LFE/PCE): stop walking leading elements.
-            _ => return false,
-        }
-    }
-}
-
-/// Returns `true` if any structurally valid ADTS frame inside `sample` ends exactly at
-/// `sample.len()`. (Equivalent to any valid consecutive ADTS frame chain ending at `sample.len()`,
-/// since the last frame in such a chain ends at `sample.len()`.)
-fn has_trailing_adts_frame(sample: &[u8]) -> bool {
-    let n = sample.len();
-    if n < 7 {
-        return false;
-    }
-    for pos in 0..=n - 7 {
-        if let Some(frame_len) = adts_frame_len(sample, pos) {
-            if pos.checked_add(frame_len) == Some(n) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Parses a 7-byte ADTS header at `pos` and returns `aac_frame_length` if structurally valid.
-fn adts_frame_len(bytes: &[u8], pos: usize) -> Option<usize> {
-    let hdr = bytes.get(pos..pos.checked_add(7)?)?;
-    // 12-bit syncword 0xFFF and 2-bit layer 0b00.
-    if hdr[0] != 0xFF || (hdr[1] & 0xF6) != 0xF0 {
-        return None;
-    }
-    let sampling_freq_index = (hdr[2] >> 2) & 0x0F;
-    if sampling_freq_index > 12 {
-        return None;
-    }
-    let protection_absent = hdr[1] & 0x01;
-    let min_header = if protection_absent == 0 { 9 } else { 7 };
-    let frame_len = ((usize::from(hdr[3] & 0x03)) << 11)
-        | (usize::from(hdr[4]) << 3)
-        | usize::from(hdr[5] >> 5);
-    (frame_len >= min_header).then_some(frame_len)
 }
 
 /// An edit list can play the same audio again and again.
@@ -488,8 +345,8 @@ fn plays_once(track: &[u8]) -> bool {
     played().is_some_and(|count| count <= 1)
 }
 
-/// The sample rate and the channels in the configuration of the AAC decoder.
-fn aac_config(esds: &[u8]) -> Option<(u64, u8)> {
+/// The sample rate, channels, and raw `AudioSpecificConfig` bytes in the AAC decoder config.
+fn aac_config(esds: &[u8]) -> Option<(u64, u8, &[u8])> {
     const RATES: [u64; 13] = [
         96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
         8_000, 7_350,
@@ -531,7 +388,7 @@ fn aac_config(esds: &[u8]) -> Option<(u64, u8)> {
     }
     // Main, LC and LTP.
     let is_known = matches!(kind, 1 | 2 | 4) && (7_350..=96_000).contains(&rate);
-    is_known.then_some((rate, channels))
+    is_known.then_some((rate, channels, config))
 }
 
 /// The content of an MPEG-4 descriptor with this tag.
@@ -653,7 +510,37 @@ mod tests {
             .unwrap_or(0)
             .max(mdat_prefix.len())
             .clamp(500, 500_000);
-        let mut mdat_body = vec![7u8; needed];
+        let mut mdat_body = Vec::with_capacity(needed);
+        if let Some(first) = tracks.first() {
+            let channels = if first.config.get(1).copied().unwrap_or(0x08) & 0x78 == 0x10 {
+                2
+            } else {
+                1
+            };
+            match first.sizes[..] {
+                [size] => {
+                    let block = super::super::aac::padded_silent_block(channels, size as usize);
+                    for _ in 0..first.frames {
+                        mdat_body.extend_from_slice(&block);
+                    }
+                }
+                _ => {
+                    for &size in &first.sizes[1..] {
+                        let sz = size as usize;
+                        if (6..=1_600).contains(&sz) {
+                            mdat_body.extend_from_slice(&super::super::aac::padded_silent_block(
+                                channels, sz,
+                            ));
+                        } else {
+                            mdat_body.resize(mdat_body.len().saturating_add(sz).min(500_000), 7);
+                        }
+                    }
+                }
+            }
+        }
+        if mdat_body.len() < needed {
+            mdat_body.resize(needed, 7);
+        }
         let copy_len = mdat_prefix.len().min(mdat_body.len());
         mdat_body[..copy_len].copy_from_slice(&mdat_prefix[..copy_len]);
         let mdat_offset = (ftyp.len() + 8) as u32;
@@ -669,17 +556,18 @@ mod tests {
     #[test]
     fn frames_give_the_length() {
         assert_duration(&file(&[Track::default()]), Duration::from_secs(8));
-        // HE-AAC with 16 kHz inside 32 kHz, and a sample rate that is not in the table.
-        for config in [
-            vec![0x2C, 0x0A, 0x88, 0x00],
-            vec![0x17, 0x80, 0x1F, 0x40, 0x08],
-        ] {
-            let track = Track {
-                config,
-                ..Track::default()
-            };
-            assert_duration(&file(&[track]), Duration::from_secs(8));
-        }
+        // A sample rate that is not in the table (custom 24-bit rate: 16 kHz LC mono).
+        let track = Track {
+            config: vec![0x17, 0x80, 0x1F, 0x40, 0x08],
+            ..Track::default()
+        };
+        assert_duration(&file(&[track]), Duration::from_secs(8));
+        // HE-AAC (SBR) is refused because symphonia-codec-aac only decodes AAC-LC.
+        let he_aac = Track {
+            config: vec![0x2C, 0x0A, 0x88, 0x00],
+            ..Track::default()
+        };
+        assert_refused(&file(&[he_aac]));
     }
 
     #[test]
@@ -701,15 +589,16 @@ mod tests {
             format: "text",
             ..Track::default()
         };
-        let file = file(&[Track::default(), video, longer, chapters]);
+        // Put the longest audio track first so `file_with_mdat` fills enough valid AAC blocks.
+        let file = file(&[longer, video, Track::default(), chapters]);
         assert_duration(&file, Duration::from_secs(16));
     }
 
     #[test]
     fn a_frame_has_one_block_at_most() {
         let mono = vec![0x14, 0x08];
-        let (stereo, surround) = (vec![0x14, 0x10], vec![0x14, 0x38]);
-        for (config, max) in [(mono, 800), (stereo, 1_600), (surround, 1_600)] {
+        let stereo = vec![0x14, 0x10];
+        for (config, max) in [(mono, 800), (stereo, 1_600)] {
             let each = |size: u32| [vec![0, size], vec![100; 124]].concat();
             for (sizes, passes) in [
                 (vec![max], true),
@@ -730,6 +619,12 @@ mod tests {
                 }
             }
         }
+        // Surround (>2 channels) is refused by symphonia-codec-aac.
+        let surround = Track {
+            config: vec![0x14, 0x38],
+            ..Track::default()
+        };
+        assert_refused(&file(&[surround]));
     }
 
     #[test]
@@ -994,16 +889,19 @@ mod tests {
         trailing[50..100].copy_from_slice(&adts_50);
         assert_refused(&file_with_mdat(&[Track::default()], &trailing));
 
-        // Raw audio with a coincidental 0xFF 0xF1 whose frame length does not end at sample.len() passes.
-        let mut benign = vec![7u8; track.sample_bytes_len()];
+        // Raw audio with a coincidental 0xFF 0xF1 inside an ID_DSE filler payload passes because
+        // it is still a single valid AAC-LC block ending at sample.len().
+        let mut benign = super::super::aac::padded_silent_block(1, 100);
         benign[20] = 0xFF;
         benign[21] = 0xF1;
         benign[22] = 0x50; // sfi = 4 (44.1 kHz)
         benign[23] = 0x40;
         benign[24] = 0x10; // length != 80
         benign[25] = 0x1F;
+        let mut mdat_benign = benign.repeat(125);
+        mdat_benign.truncate(track.sample_bytes_len());
         assert_duration(
-            &file_with_mdat(&[Track::default()], &benign),
+            &file_with_mdat(&[Track::default()], &mdat_benign),
             Duration::from_secs(8),
         );
     }

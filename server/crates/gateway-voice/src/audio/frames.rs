@@ -217,6 +217,33 @@ pub(super) fn adts_len(bytes: &[u8]) -> Option<usize> {
     Codec::Adts.frame_len(bytes)
 }
 
+/// Parses an ADTS frame header and returns `(frame_len, header_len, sample_rate, channels, blocks)`.
+pub(super) fn adts_frame_info(bytes: &[u8]) -> Option<(usize, usize, u64, u8, usize)> {
+    const RATES: [u64; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+    let header = bytes.get(..7)?;
+    if header[0] != 0xFF || (header[1] & 0xF6) != 0xF0 {
+        return None;
+    }
+    let rate_idx = usize::from((header[2] >> 2) & 0x0F);
+    let rate = *RATES.get(rate_idx)?;
+    let frame_len = (usize::from(header[3] & 0b11) << 11)
+        | (usize::from(header[4]) << 3)
+        | usize::from(header[5] >> 5);
+    let blocks = usize::from(header[6] & 0b11) + 1;
+    let channels = (header[2] & 1) << 2 | header[3] >> 6;
+    let header_len = match header[1] & 1 {
+        1 => 7,
+        _ => 7 + 2 * blocks,
+    };
+    if frame_len < header_len || frame_len > header_len + blocks * max_aac_block(channels) {
+        return None;
+    }
+    Some((frame_len, header_len, rate, channels, blocks))
+}
+
 impl Codec {
     fn frame_len(self, bytes: &[u8]) -> Option<usize> {
         match self.header(bytes) {
@@ -412,15 +439,15 @@ mod tests {
 
     #[test]
     fn one_frame_of_the_other_codec_hides_nothing() {
-        // Each AAC frame has 3 frames of MP3 in it.
+        // Each AAC frame has 3 frames of MP3 in it instead of valid AAC-LC: refused.
         let mut large = adts(2, 1_543);
         large.truncate(7);
         large.extend(mp3(3));
         large.resize(1_543, 0);
-        assert_duration(&large.repeat(5), mp3_length(15));
+        assert_refused(&large.repeat(5));
     }
 
-    /// A frame of AAC at 24 kHz.
+    /// A valid silent AAC-LC ADTS frame at 24 kHz padded to `len` bytes.
     fn adts(channels: u8, len: usize) -> Vec<u8> {
         let mut frame = vec![
             0xFF,
@@ -431,23 +458,32 @@ mod tests {
             (len as u8) << 5 | 0x1F,
             0xFC,
         ];
-        frame.resize(len, 0);
+        if len >= 7 + 6 {
+            frame.extend(super::super::aac::padded_silent_block(channels, len - 7));
+        } else {
+            frame.resize(len, 0);
+        }
         frame
     }
 
     #[test]
     fn an_aac_frame_has_the_size_of_its_blocks_at_most() {
-        for (channels, max) in [(1, 800), (2, 1_600), (0, 1_600), (7, 1_600)] {
+        for (channels, max) in [(1, 800), (2, 1_600)] {
             let block = samples_to_duration(1_024, 24_000);
             assert_duration(&adts(channels, 7 + max).repeat(5), 5 * block);
             let large = adts(channels, 7 + max + 1);
             assert_refused(&large.repeat(5));
             // One of them is enough, also in the middle.
             assert_refused(&[adts(1, 700).repeat(9), large, adts(1, 700).repeat(9)].concat());
-            // The header can count more blocks.
+            // Multi-block ADTS frames are refused when strict per-packet decoding is enabled.
             let mut two = adts(channels, 7 + 2 * max);
             two[6] |= 1;
-            assert_duration(&two.repeat(5), 10 * block);
+            assert_refused(&two.repeat(5));
+        }
+        // Unknown channel counts (0, 7) cannot be validated as AAC-LC mono/stereo.
+        for channels in [0, 7] {
+            let block = adts(channels, 7 + 1_600);
+            assert_refused(&block.repeat(5));
         }
     }
 
@@ -514,10 +550,15 @@ mod tests {
 
     #[test]
     fn adts_sums_frames() {
-        // 24 kHz, frame length 100, one raw data block: 1024 samples.
+        // 24 kHz mono, frame length 100, one valid silent raw data block: 1024 samples.
         let mut frame = vec![0xFF, 0xF1, 0x58, 0x40, 0x0C, 0x9F, 0xFC];
-        frame.resize(100, 0);
-        let file = [frame.repeat(24), b"ID3\x04".to_vec(), frame.repeat(24)].concat();
+        frame.extend(super::super::aac::padded_silent_block(1, 93));
+        let file = [
+            frame.repeat(24),
+            b"ID3\x04\0\0\0\0\0\0".to_vec(),
+            frame.repeat(24),
+        ]
+        .concat();
         assert_duration(&file, 48 * samples_to_duration(1_024, 24_000));
     }
 }

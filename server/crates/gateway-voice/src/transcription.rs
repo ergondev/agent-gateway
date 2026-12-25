@@ -221,9 +221,10 @@ fn plain_transcript(body: &[u8]) -> Option<Response> {
 /// Replaces error bodies returned with HTTP 200 by a self-hosted upstream.
 ///
 /// Invalid UTF-8 is always hidden. Subtitle responses only pass through when they start with
-/// `WEBVTT` (after optional BOM/whitespace) or contain a `-->` timestamp line. JSON responses
-/// only pass through when they are valid JSON objects containing a string `"text"` field and no
-/// non-null `"error"` or `"detail"` field.
+/// `WEBVTT` (after optional BOM/whitespace) or contain a valid SRT/VTT timestamp cue line
+/// (`HH:MM:SS,mmm --> HH:MM:SS,mmm` or `MM:SS.mmm --> MM:SS.mmm`). JSON responses only pass
+/// through when they are valid JSON objects containing a string `"text"` field and no non-null
+/// `"error"` or `"detail"` field.
 fn hide_transcript_error(
     upstream: &Upstream,
     body: Vec<u8>,
@@ -263,7 +264,34 @@ fn hide_transcript_error(
 
 fn is_valid_subtitles(text: &str) -> bool {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
-    trimmed.starts_with("WEBVTT") || trimmed.lines().any(|line| line.contains("-->"))
+    trimmed.starts_with("WEBVTT") || trimmed.lines().any(is_subtitle_cue_line)
+}
+
+fn is_subtitle_cue_line(line: &str) -> bool {
+    let Some((left, right)) = line.split_once("-->") else {
+        return false;
+    };
+    is_subtitle_timestamp(left.trim())
+        && is_subtitle_timestamp(right.split_whitespace().next().unwrap_or(""))
+}
+
+fn is_subtitle_timestamp(token: &str) -> bool {
+    let (time, frac) = match token.split_once([',', '.']) {
+        Some((t, f)) => (t, Some(f)),
+        None => (token, None),
+    };
+    if let Some(f) = frac {
+        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    let parts: Vec<&str> = time.split(':').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return false;
+    }
+    parts
+        .iter()
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_valid_json_transcript(value: &Value) -> bool {
@@ -563,12 +591,13 @@ mod tests {
             assert_hidden("bad_utf8", &bad_utf8, format);
         }
 
-        // Subtitles must start with WEBVTT (after optional BOM/whitespace) or contain `-->`.
+        // Subtitles must start with WEBVTT (after optional BOM/whitespace) or contain a timestamp cue.
         for (name, body) in [
             ("plain", host.as_bytes()),
             ("bom_json", bom_json.as_slice()),
             ("two_docs", two_docs.as_slice()),
             ("empty", b""),
+            ("html_comment", b"<html><!-- error 10.0.0.1 --></html>"),
         ] {
             assert_hidden(name, body, Format::Subtitles);
         }
