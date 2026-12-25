@@ -663,27 +663,33 @@ async fn the_breaker_does_not_renew_all_apps_at_once() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn stuck_apps_do_not_keep_all_places_of_the_renewals() {
-    let (store, meter) = setup();
-    let now = morning();
-    let mut turns = Vec::new();
-    for app in 0..30 {
-        let app_id = format!("stuck-{app}");
-        for session in ["1", "2", "3", "4"] {
-            turns.push(agent(&meter, &app_id, session, "1", now).await);
+async fn slow_apps_do_not_keep_all_places_of_the_renewals() {
+    for fault in [Fault::TimeOut, Fault::Slow] {
+        let (store, meter) = setup();
+        let now = morning();
+        let mut turns = Vec::new();
+        for app in 0..30 {
+            let app_id = format!("slow-{app}");
+            for name in ["1", "2", "3", "4"] {
+                turns.push(agent(&meter, &app_id, "s", name, now).await);
+            }
+            store.break_scope("apply", &app_id, fault);
         }
-        store.break_scope("apply", &app_id, Fault::TimeOut);
+        for app in 0..50 {
+            for name in 0..10 {
+                let app_id = format!("calm-{app}");
+                turns.push(agent(&meter, &app_id, "s", &name.to_string(), now).await);
+            }
+        }
+        let later = now + TimeDelta::seconds(60);
+        // The breaker gives up a pass after a third of a lease.
+        let pass = timeout(Duration::from_secs(100), meter.breaker().renew(later)).await;
+        assert!(pass.is_err());
+        let scopes = scopes(meter.breaker(), later).await;
+        let calm = scopes.iter().filter(|s| s.scope.app_id.starts_with("calm"));
+        let renewed = calm.filter(|scope| scope.updated_at == later);
+        assert_eq!(renewed.count(), 500, "{fault:?}");
     }
-    for app in 0..50 {
-        turns.push(agent(&meter, &format!("calm-{app}"), "s", "1", now).await);
-    }
-    let later = now + TimeDelta::seconds(60);
-    // The breaker gives up a pass after a third of a lease.
-    let pass = timeout(Duration::from_secs(100), meter.breaker().renew(later)).await;
-    assert!(pass.is_err());
-    let scopes = scopes(meter.breaker(), later).await;
-    let renewed = scopes.iter().filter(|scope| scope.updated_at == later);
-    assert_eq!(renewed.count(), 50);
 }
 
 #[tokio::test(start_paused = true)]

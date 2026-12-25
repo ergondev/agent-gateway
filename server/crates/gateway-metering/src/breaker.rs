@@ -332,7 +332,8 @@ impl CircuitBreaker {
     ///
     /// Apps with few sessions share a call, so that the turns do not have to wait behind one call for each app. When a call
     /// fails, nobody knows which session was the cause. So each of its sessions then has a call of its own, and until that
-    /// goes well, its app shares no call.
+    /// goes well, its app shares no call. The new sessions of the app wait for these calls. That takes long only when at least
+    /// [`CALLS_AT_ONCE`] sessions have a sum that runs into the time limit also on its own.
     fn take_changed(&self) -> Vec<Vec<Call>> {
         let mut changed = lock(&self.shared.changed);
         let mut lists = Vec::new();
@@ -424,18 +425,26 @@ impl CircuitBreaker {
                 turn_ids.push(id.clone());
             }
         }
-        // An app with very many turns does not hold back the others.
+        // An app that needs long, because it has very many turns or slow calls, does not hold back the others: it keeps its
+        // place only for a part of the pass, and then waits again.
+        let time_in_place = self.third_of_lease() / 10;
         let mut renewals = JoinSet::new();
         for scopes in apps.into_values() {
             let breaker = self.clone();
             renewals.spawn(async move {
                 let mut result = Ok(());
-                for (scope, turn_ids) in scopes {
-                    // The app waits again after each call, so that apps whose calls take long do not keep all places.
+                let mut scopes = scopes.into_iter();
+                while scopes.len() > 0 {
                     let _place = breaker.shared.renewals.acquire().await;
-                    let alive = Event::Alive { turn_ids };
-                    let renewed = breaker.report(&scope, &alive, now).await;
-                    result = result.and(renewed.map(drop));
+                    let start = Instant::now();
+                    for (scope, turn_ids) in scopes.by_ref() {
+                        let alive = Event::Alive { turn_ids };
+                        let renewed = breaker.report(&scope, &alive, now).await;
+                        result = result.and(renewed.map(drop));
+                        if start.elapsed() >= time_in_place {
+                            break;
+                        }
+                    }
                 }
                 result
             });
