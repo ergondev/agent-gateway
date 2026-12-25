@@ -1,0 +1,38 @@
+[package]
+name = "gateway-runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Class B OAuth credential custody, leases, official CLI runner boundary, route classes, and allowlisted CONNECT proxy for agent-gateway"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-store = { path = "../gateway-store" }
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+nix = { workspace = true, features = ["fs", "process", "user"] }
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "process", "rt"] }
+tokio-postgres.workspace = true
+tokio-util = { workspace = true, features = ["rt"] }
+tracing.workspace = true
+url.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http-body-util = "0.1"
+toml.workspace = true
+tower = { version = "0.5", features = ["util"] }
