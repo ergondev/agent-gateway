@@ -48,6 +48,14 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # What the gateway must do
+//!
+//! - Give the Postgres pool time limits, and call [`PostgresMeteringStore::run_migrations`] before the first turn.
+//! - Run [`CircuitBreaker::watch`] in each replica, and call [`CircuitBreaker::drain`] before the process exits.
+//! - Limit how many requests an app may send. A turn that the provider refuses costs nothing, but it leaves a ledger row.
+//! - Delete old ledger rows that have settled. Nothing in this crate deletes them.
+//! - Send only a [`Refusal`] to a client. A store error is for the log.
 #![forbid(unsafe_code)]
 
 mod breaker;
@@ -62,6 +70,13 @@ mod refusal;
 mod report;
 mod runaway;
 mod usage;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Locks a mutex of this crate. No code panics while it holds one, so the data is always complete.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 pub use breaker::{CircuitBreaker, RunningTurn};
 pub use day::IctDay;

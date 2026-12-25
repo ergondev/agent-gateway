@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -8,10 +8,12 @@ use gateway_store::StoreError;
 
 use crate::day::IctDay;
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
+use crate::lock;
 use crate::policy::{Caps, Charge};
 use crate::report::{LedgerCursor, LedgerRow, UsageFilter, UsageQuery, UsageRollup};
 use crate::runaway::{
-    Circuit, Event, RunawayLimits, RunawayStore, Scope, ScopeFilter, ScopeState, StoredScope,
+    Circuit, Event, Figures, RunawayLimits, RunawayStore, Scope, ScopeFilter, ScopeState,
+    StoredScope,
 };
 use crate::usage::Usage;
 
@@ -40,11 +42,6 @@ impl InMemoryMeteringStore {
     pub fn new() -> Self {
         Self::default()
     }
-}
-
-/// No code panics while it holds one of the locks, so the data is always complete.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Ledger {
@@ -103,6 +100,7 @@ impl LedgerStore for InMemoryMeteringStore {
             usage: Usage::default(),
             cost_usd_micros: None,
             charged_tokens: 0,
+            unpriced: false,
             estimated: false,
             reserved_usd_micros: turn.reserved.usd_micros,
             reserved_tokens: turn.reserved.tokens,
@@ -147,6 +145,7 @@ impl LedgerStore for InMemoryMeteringStore {
         row.usage = Usage::default().plus(receipt.usage);
         row.cost_usd_micros = receipt.cost_usd_micros;
         row.charged_tokens = receipt.charged_tokens;
+        row.unpriced = receipt.unpriced;
         row.estimated = receipt.estimated;
         row.status_code = receipt.status_code.map(i32::from);
         Ok(true)
@@ -250,8 +249,17 @@ impl RunawayStore for InMemoryMeteringStore {
         }))
     }
 
-    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError> {
-        Ok(self.find(|stored| scope.covers(&stored.scope)))
+    async fn session_figures(
+        &self,
+        sessions: &[Scope],
+        limits: &RunawayLimits,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(Scope, Figures)>, StoreError> {
+        let add_up = |session: &Scope| {
+            let agents = self.find(|stored| stored.scope.session().as_ref() == Some(session));
+            (session.clone(), Figures::of_session(agents, limits, now))
+        };
+        Ok(sessions.iter().map(add_up).collect())
     }
 
     async fn stopped(

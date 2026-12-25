@@ -122,22 +122,23 @@ pub struct RunawayLimits {
     pub tokens: u64,
     pub usd_micros: u64,
     /// Turns in a row that are the same as one of the `loop_steps` turns before them. A turn without a fingerprint does
-    /// not count and does not end the row.
+    /// not count and does not end the row. Only the part of a row inside the window counts, so a slow loop can pass.
     pub identical_turns: u64,
     /// The longest loop that `identical_turns` finds. A loop of two steps does A, B, A, B.
     pub loop_steps: u8,
-    /// Turns in a row that the client caused to fail, or in which a tool failed.
+    /// Turns in a row that the client caused to fail, or in which a tool failed. Only the part inside the window counts.
     pub failed_turns: u64,
     /// Turns that run at the same time. This also limits the size of the state, which each report of a turn writes again.
     pub active_turns: u64,
-    /// Turns of a session with all its agents. The breaker adds up a session each time that one of its turns starts.
+    /// Turns of a session with all its agents. The breaker adds up a session at the next poll after a report of one of its
+    /// turns, so a burst can go over the limits of a session for a moment.
     pub session_turns: u64,
     pub session_tokens: u64,
     pub session_usd_micros: u64,
     pub session_active_turns: u64,
     /// How long a turn counts as active after the last sign of life from its replica.
     pub lease_secs: NonZeroU32,
-    /// How often a replica looks for circuits that other replicas opened.
+    /// How often a replica adds up its sessions, and looks for circuits that other replicas opened.
     pub poll_ms: NonZeroU32,
 }
 
@@ -173,7 +174,7 @@ impl RunawayLimits {
         TimeDelta::seconds(self.cooldown_secs.get().into())
     }
 
-    fn lease(&self) -> TimeDelta {
+    pub(crate) fn lease(&self) -> TimeDelta {
         TimeDelta::seconds(self.lease_secs.get().into())
     }
 }
@@ -187,6 +188,25 @@ pub struct Figures {
     pub identical_turns: u64,
     pub failed_turns: u64,
     pub active_turns: u64,
+}
+
+impl Figures {
+    /// The figures of a session with all its agents. A row of turns belongs to one agent, so those figures stay zero.
+    pub(crate) fn of_session(
+        agents: impl IntoIterator<Item = StoredScope>,
+        limits: &RunawayLimits,
+        now: DateTime<Utc>,
+    ) -> Self {
+        let mut sum = Self::default();
+        for agent in agents {
+            let figures = agent.status(limits, now).figures;
+            sum.turns += figures.turns;
+            sum.tokens = sum.tokens.saturating_add(figures.tokens);
+            sum.usd_micros = sum.usd_micros.saturating_add(figures.usd_micros);
+            sum.active_turns += figures.active_turns;
+        }
+        sum
+    }
 }
 
 /// Why a circuit is open.
@@ -269,6 +289,11 @@ pub enum Event {
         turn_id: String,
         fingerprint: Option<Fingerprint>,
     },
+    /// The answer to a start got lost, so the turn does not run.
+    ///
+    /// The store must write the state also when it does not hold the turn. A start that is still on its way to the store
+    /// then finds a newer state, and does nothing.
+    Withdraw { turn_id: String },
     /// The replica of these turns still runs them.
     Alive { turn_ids: Vec<String> },
     /// A running turn reports what it used since its start.
@@ -355,6 +380,9 @@ impl ScopeState {
                 if self.circuit.is_some() {
                     self.running.remove(turn_id);
                 }
+            }
+            Event::Withdraw { turn_id } => {
+                self.running.remove(turn_id);
             }
             Event::Alive { turn_ids } => {
                 for turn_id in turn_ids {
@@ -601,18 +629,10 @@ pub(crate) fn stopped_by<'a>(
 
 /// The circuit that a session needs when all its agents together are over a limit.
 pub(crate) fn session_circuit(
-    session: Vec<StoredScope>,
+    sum: &Figures,
     limits: &RunawayLimits,
     now: DateTime<Utc>,
 ) -> Option<Circuit> {
-    let mut sum = Figures::default();
-    for stored in session {
-        let figures = stored.status(limits, now).figures;
-        sum.turns += figures.turns;
-        sum.tokens = sum.tokens.saturating_add(figures.tokens);
-        sum.usd_micros = sum.usd_micros.saturating_add(figures.usd_micros);
-        sum.active_turns += figures.active_turns;
-    }
     let checks = [
         (TripReason::TurnRate, sum.turns, limits.session_turns),
         (TripReason::TokenRate, sum.tokens, limits.session_tokens),
@@ -678,8 +698,15 @@ pub trait RunawayStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredScope>, StoreError>;
 
-    /// The scopes that this one covers, with itself.
-    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError>;
+    /// The figures of these sessions, each one with all its agents. A session for which nothing counts can be missing.
+    ///
+    /// A row of turns belongs to one agent, so `identical_turns` and `failed_turns` are zero.
+    async fn session_figures(
+        &self,
+        sessions: &[Scope],
+        limits: &RunawayLimits,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(Scope, Figures)>, StoreError>;
 
     /// The scopes with these keys whose circuit is open.
     async fn stopped(
@@ -954,7 +981,11 @@ mod tests {
             usd_micros: 5,
             tokens: 5,
         };
+        let withdraw = Event::Withdraw {
+            turn_id: "0".into(),
+        };
         for event in [
+            withdraw,
             alive(0),
             progress(0, 5, 5),
             end_with(0, used, Outcome::ClientFault),
@@ -1136,7 +1167,7 @@ mod tests {
         let session = |tokens: &[i64], now| {
             let agents = tokens.iter().enumerate();
             let agents = agents.map(|(agent, tokens)| stored(&format!("a~s~{agent}"), *tokens));
-            session_circuit(agents.collect(), &limits, now)
+            session_circuit(&Figures::of_session(agents, &limits, now), &limits, now)
         };
         assert_eq!(session(&[60, 40], at(1)), None);
         let circuit = session(&[60, 40, 1], at(1)).unwrap();
@@ -1156,8 +1187,12 @@ mod tests {
             limits.insert(name.into(), 2.into());
             let limits = limits.try_into().unwrap();
             let agents = |count| vec![stored("a~s~1", 0); count];
-            assert_eq!(session_circuit(agents(2), &limits, at(1)), None);
-            let circuit = session_circuit(agents(3), &limits, at(1)).unwrap();
+            let circuit = |count| {
+                let sum = Figures::of_session(agents(count), &limits, at(1));
+                session_circuit(&sum, &limits, at(1))
+            };
+            assert_eq!(circuit(2), None);
+            let circuit = circuit(3).unwrap();
             assert_eq!((circuit.reason, circuit.observed), (reason, 3));
         }
     }

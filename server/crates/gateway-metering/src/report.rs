@@ -117,9 +117,9 @@ pub struct UsageRollup {
     pub turns: i64,
     /// Turns that have not settled. Their use is not in the totals.
     pub open_turns: i64,
-    /// Settled turns whose cost is not known. Without them, `cost_usd_micros` is too low.
+    /// Settled turns of which a part of the cost is not known, so `cost_usd_micros` can be too low.
     pub unpriced_turns: i64,
-    /// Settled turns that paid an estimate, because their use or price is not known.
+    /// Settled turns that paid an estimate, because their use or a price is not known.
     pub estimated_turns: i64,
     pub usage: Usage,
     pub cost_usd_micros: i64,
@@ -134,7 +134,7 @@ impl UsageRollup {
             self.open_turns += 1;
             return;
         }
-        self.unpriced_turns += i64::from(row.cost_usd_micros.is_none());
+        self.unpriced_turns += i64::from(row.unpriced);
         self.estimated_turns += i64::from(row.estimated);
         self.usage = self.usage.plus(row.usage);
         self.cost_usd_micros = self
@@ -168,11 +168,13 @@ pub struct LedgerRow {
     pub modality: String,
     pub track: String,
     pub usage: Usage,
-    /// Null when the turn has not settled, or when its cost is not known.
+    /// The part of the cost that is known. Null when the turn has not settled, or when nothing is known.
     pub cost_usd_micros: Option<i64>,
     /// The tokens that counted toward the daily cap: the reservation when the use is not known.
     pub charged_tokens: i64,
-    /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
+    /// A part of the cost is not known, so `cost_usd_micros` can be too low.
+    pub unpriced: bool,
+    /// The turn paid its reservation, or its known use when that is more, because its use or a price is not known.
     pub estimated: bool,
     pub reserved_usd_micros: i64,
     pub reserved_tokens: i64,

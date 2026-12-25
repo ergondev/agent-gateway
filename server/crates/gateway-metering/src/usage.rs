@@ -39,8 +39,7 @@ pub enum Unit {
     CacheReadAudioToken,
     /// Uses the input token price when a model has no price for it.
     CacheWriteToken,
-    #[serde(rename = "cache_write_1h_token")]
-    CacheWrite1hToken,
+    CacheWriteLongToken,
     /// Uses the output token price when a model has no price for it.
     ReasoningToken,
     TtsCharacter,
@@ -59,7 +58,7 @@ impl Unit {
             Self::CacheReadToken => "cache_read_token",
             Self::CacheReadAudioToken => "cache_read_audio_token",
             Self::CacheWriteToken => "cache_write_token",
-            Self::CacheWrite1hToken => "cache_write_1h_token",
+            Self::CacheWriteLongToken => "cache_write_long_token",
             Self::ReasoningToken => "reasoning_token",
             Self::TtsCharacter => "tts_character",
             Self::AudioInputMs => "audio_input_ms",
@@ -118,8 +117,8 @@ pub struct Usage {
     pub cache_read_audio_tokens: u64,
     /// Tokens that the provider keeps for its normal time, which is some minutes.
     pub cache_write_tokens: u64,
-    /// Tokens that the provider keeps for one hour, at a higher price.
-    pub cache_write_1h_tokens: u64,
+    /// Tokens that the provider keeps longer at a higher price: for one hour at Anthropic, and for 12 hours at OpenAI.
+    pub cache_write_long_tokens: u64,
     pub reasoning_tokens: u64,
     pub tts_characters: u64,
     pub audio_input_ms: u64,
@@ -145,7 +144,7 @@ impl Usage {
             .checked_sub(self.cache_read_tokens)?
             .checked_sub(self.cache_read_audio_tokens)?
             .checked_sub(self.cache_write_tokens)?
-            .checked_sub(self.cache_write_1h_tokens)?
+            .checked_sub(self.cache_write_long_tokens)?
             .checked_sub(self.audio_input_tokens)?;
         self.output_tokens = self
             .output_tokens
@@ -161,7 +160,7 @@ impl Usage {
             self.cache_read_tokens,
             self.cache_read_audio_tokens,
             self.cache_write_tokens,
-            self.cache_write_1h_tokens,
+            self.cache_write_long_tokens,
             self.audio_input_tokens,
         ]
         .into_iter()
@@ -175,7 +174,7 @@ impl Usage {
         [
             self.input_tokens,
             self.cache_write_tokens,
-            self.cache_write_1h_tokens,
+            self.cache_write_long_tokens,
             self.audio_input_tokens,
             self.output_tokens,
             self.reasoning_tokens,
@@ -211,7 +210,7 @@ mod tests {
             cache_read_tokens: 600,
             cache_read_audio_tokens: 100,
             cache_write_tokens: 60,
-            cache_write_1h_tokens: 40,
+            cache_write_long_tokens: 40,
             audio_input_tokens: 50,
             output_tokens: 300,
             reasoning_tokens: 120,

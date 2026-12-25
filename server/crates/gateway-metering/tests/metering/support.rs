@@ -67,6 +67,10 @@ impl Database {
     pub fn pool(&self) -> Pool {
         self.server.pool(&self.name)
     }
+
+    pub fn config(&self) -> tokio_postgres::Config {
+        self.server.config(&self.name)
+    }
 }
 
 pub async fn new_database() -> Option<Database> {
@@ -156,7 +160,7 @@ impl Server {
         })
     }
 
-    fn pool(&self, database: &str) -> Pool {
+    fn config(&self, database: &str) -> tokio_postgres::Config {
         let mut config = tokio_postgres::Config::new();
         config
             .host(Ipv4Addr::LOCALHOST.to_string())
@@ -164,7 +168,11 @@ impl Server {
             .user("postgres")
             .password(&self.password)
             .dbname(database);
-        Pool::builder(Manager::new(config, NoTls))
+        config
+    }
+
+    fn pool(&self, database: &str) -> Pool {
+        Pool::builder(Manager::new(self.config(database), NoTls))
             .max_size(8)
             .runtime(Runtime::Tokio1)
             .build()

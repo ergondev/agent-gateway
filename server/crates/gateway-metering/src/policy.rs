@@ -17,12 +17,15 @@ const MAX_MODEL_LEN: usize = 256;
 /// Whether a client may send this text as a model name.
 ///
 /// The ledger stores the name, a log line can hold it, and a caller can put it into the path of a URL. So it cannot leave
-/// that path, or look like something else.
+/// that path or name another host. Some URL parsers read `https:host/path` in the same way as `https://host/path`.
 pub(crate) fn is_model_name(model: &str) -> bool {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"-._:/@+[]".contains(&byte);
+    let scheme = model.split(':').next().unwrap_or_default();
+    let web = ["http", "https", "ws", "wss"].iter();
     (1..=MAX_MODEL_LEN).contains(&model.len())
         && model.bytes().all(allowed)
-        && !model.split('/').any(|part| part == "." || part == "..")
+        && !model.split('/').any(|part| matches!(part, "" | "." | ".."))
+        && !(model.contains(':') && web.into_iter().any(|web| scheme.eq_ignore_ascii_case(web)))
 }
 
 /// What one app may use.
@@ -226,6 +229,8 @@ mod tests {
             "projects/p/locations/l/publishers/google/models/gemini",
             "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.model-v1:0",
             "v1..2",
+            "https",
+            "http-model:8b",
         ] {
             assert!(is_model_name(name), "{name}");
         }
@@ -240,6 +245,13 @@ mod tests {
             "model%2e%2e",
             "model name",
             "mod\u{202e}el",
+            "https://evil.example/v1",
+            "Https:evil.example/v1",
+            "ws:evil.example",
+            "//evil.example/v1",
+            "/v1/files",
+            "models//model",
+            "models/",
             &"m".repeat(MAX_MODEL_LEN + 1),
         ] {
             assert!(!is_model_name(name), "{name:?}");

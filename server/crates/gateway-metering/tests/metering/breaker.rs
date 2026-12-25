@@ -4,8 +4,9 @@ use std::time::Duration;
 use chrono::{TimeDelta, Utc};
 use gateway_core::Track;
 use gateway_metering::{
-    AppPolicy, Caps, Charge, Event, Figures, Fingerprint, Meter, MeteringError, Outcome, Refusal,
-    RunawayLimits, Scope, ScopeFilter, TripReason, Turn, TurnReport, TurnRequest, UsageFilter,
+    AppPolicy, Caps, Charge, Circuit, Event, Figures, Fingerprint, Meter, MeteringError, Outcome,
+    Refusal, RunawayLimits, Scope, ScopeFilter, TripReason, Turn, TurnReport, TurnRequest,
+    UsageFilter,
 };
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -19,8 +20,9 @@ on_each_store!(
     the_turns_of_all_replicas_count_together,
     replicas_that_meet_on_a_new_scope_both_count,
     a_circuit_stops_the_running_turns_of_every_replica,
-    a_replica_watches_the_circuits_of_the_others,
+    a_replica_watches_its_sessions_and_the_circuits_of_the_others,
     the_agents_of_a_session_count_together,
+    a_session_is_the_sum_of_its_agents,
     a_session_that_repeats_itself_is_stopped,
     a_session_that_only_fails_is_stopped,
     a_session_that_spends_too_fast_is_stopped,
@@ -92,11 +94,12 @@ async fn a_loop_is_refused_on_every_replica(replicas: Replicas) {
     assert_eq!(refusal(breaker.check(&scope, later).await), refused);
     let lease = breaker.start(scope, "lease", None, later).await;
     assert_eq!(refusal(lease), refused);
-    // Only the turn that opened the circuit is in the ledger, and it costs nothing.
+    // Only the turn that opened the circuit is in the ledger. It costs nothing, and its status says why.
     first.breaker().drain().await;
     let rows = replicas[0].rows(&UsageFilter::default(), None, 100).await;
     let rows = rows.unwrap();
     assert_eq!((rows.len(), rows[0].cost_usd_micros), (11, Some(0)));
+    assert_eq!(rows[0].status_code, Some(429));
 
     // Other sessions and other apps go on.
     assert!(admit(&second, "calm").await.is_ok());
@@ -202,25 +205,39 @@ async fn a_circuit_stops_the_running_turns_of_every_replica(replicas: Replicas) 
     assert_eq!((row.usage, row.cost_usd_micros), (input(7), Some(14)));
 }
 
-async fn a_replica_watches_the_circuits_of_the_others(replicas: Replicas) {
+async fn a_replica_watches_its_sessions_and_the_circuits_of_the_others(replicas: Replicas) {
     let limits = RunawayLimits {
+        session_turns: 1,
         poll_ms: NonZeroU32::new(5).unwrap(),
         ..no_limits()
     };
     let [first, second] = meters(&replicas, &limits);
     let watched = second.breaker().clone();
     let watch = tokio::spawn(async move { watched.watch().await });
-    let policy = AppPolicy::default();
-    let turn = second
-        .admit(text("s", 1), &policy, Utc::now())
-        .await
-        .unwrap();
+    let admit = |turn| {
+        let meter = &second;
+        async move {
+            let policy = AppPolicy::default();
+            meter.admit(turn, &policy, Utc::now()).await
+        }
+    };
+    let stopped = |turn: Turn| async move {
+        let refused = timeout(Duration::from_secs(20), turn.aborted()).await;
+        reason(&refused.expect("the watch stops the turn"))
+    };
+    let calm = admit(text("calm", 1)).await.unwrap();
+    let one = admit(agent_turn("1")).await.unwrap();
+    // The watch can find the circuit before the second turn is in the hands of its owner.
+    let two = admit(agent_turn("2")).await;
+    assert_eq!(stopped(one).await, TripReason::TurnRate);
+    if let Ok(two) = two {
+        assert_eq!(stopped(two).await, TripReason::TurnRate);
+    }
+    assert!(!calm.abort_token().is_cancelled());
+
     let app = Scope::app("billing");
     first.breaker().trip(&app, None, Utc::now()).await.unwrap();
-    let refused = timeout(Duration::from_secs(20), turn.aborted())
-        .await
-        .expect("the watch stops the turn");
-    assert_eq!(reason(&refused), TripReason::Manual);
+    assert_eq!(stopped(calm).await, TripReason::Manual);
     watch.abort();
 }
 
@@ -247,27 +264,31 @@ async fn the_agents_of_a_session_count_together(replicas: Replicas) {
     ] {
         let meters = meters(&replicas, &limits);
         let mut running = Vec::new();
-        for number in 0..20 {
+        for number in 0..21 {
+            // The breaker adds up the session at each poll. A session at its limit goes on.
+            for meter in &meters {
+                meter.breaker().check_sessions(morning()).await.unwrap();
+            }
             let turn = agent_turn(format!("sub-{number}"));
             let turn = meters[number % 2].admit(turn, &policy, morning()).await;
             running.push(turn.unwrap());
         }
-        let last = meters[0].admit(agent_turn("sub-20"), &policy, morning());
-        let refused = refusal(last.await);
+        assert!(!running.iter().any(|turn| turn.abort_token().is_cancelled()));
+        meters[0].breaker().check_sessions(morning()).await.unwrap();
+
+        // It stops all agents of the session on both replicas, and a new agent cannot start.
+        let next = meters[1].admit(agent_turn("sub-21"), &policy, morning());
+        let refused = refusal(next.await);
         assert_eq!(reason(&refused), reason_of_it);
         let session = text("s", 1).attribution.scope();
         let Refusal::RunawayCircuitOpen { scope, circuit } = &refused else {
             unreachable!();
         };
         assert_eq!((scope, circuit.observed), (&session, 21));
-
-        // It stops all agents of the session on both replicas, and a new agent cannot start.
         meters[1].breaker().sync(morning()).await.unwrap();
         for turn in &running {
             assert_eq!(turn.aborted().await, refused);
         }
-        let next = meters[1].admit(agent_turn("sub-21"), &policy, morning());
-        assert_eq!(refusal(next.await), refused);
         assert!(admit(&meters[1], "other").await.is_ok());
 
         drop(running);
@@ -278,6 +299,89 @@ async fn the_agents_of_a_session_count_together(replicas: Replicas) {
         let known = meters[1].breaker().reset(&app, None, morning()).await;
         assert!(known.unwrap());
         assert_eq!(scopes(meters[0].breaker(), morning()).await, []);
+    }
+}
+
+/// Postgres adds up the stored states in SQL, so each rule must give the same answer as the Rust code.
+async fn a_session_is_the_sum_of_its_agents(replicas: Replicas) {
+    let store = &replicas[0];
+    let limits = &no_limits();
+    let at = |secs| morning() + TimeDelta::seconds(secs);
+    let scope = |key| Scope::from_key(key).unwrap();
+    let start = |turn_id: &str| Event::Start {
+        turn_id: turn_id.into(),
+        fingerprint: None,
+    };
+    let progress = Event::Progress {
+        turn_id: "1".into(),
+        used: Charge {
+            usd_micros: 10,
+            tokens: 5,
+        },
+    };
+    let end = Event::End {
+        turn_id: "3".into(),
+        used: Charge {
+            usd_micros: 7,
+            tokens: 3,
+        },
+        outcome: Outcome::Answered,
+    };
+    let short_circuit = Event::Open(Circuit {
+        reason: TripReason::Manual,
+        observed: 0,
+        limit: 0,
+        opened_at: at(500),
+        open_until: at(550),
+    });
+    for (secs, key, event) in [
+        (0, "billing~s~a", start("1")),
+        (0, "billing~s~a", progress),
+        (500, "billing~s~a", start("2")),
+        (500, "billing~s~b", start("3")),
+        (500, "billing~s~b", end),
+        (500, "billing~s", start("4")),
+        // The figures of this agent start again when its circuit ends, but its turn still runs.
+        (500, "billing~s~c", start("5")),
+        (500, "billing~s~c", short_circuit),
+        // These have the same names, and they belong to other sessions.
+        (500, "billing~t~a", start("6")),
+        (500, "search~s~a", start("7")),
+        (500, "billing~~a", start("8")),
+    ] {
+        let scope = scope(key);
+        let apply = store.apply(&scope, &event, limits, at(secs));
+        apply.await.unwrap();
+    }
+    let figures = |turns, tokens, usd_micros, active_turns| Figures {
+        turns,
+        tokens,
+        usd_micros,
+        active_turns,
+        ..Figures::default()
+    };
+    for (secs, expected) in [
+        (549, figures(5, 8, 17, 3)),
+        // Now the short circuit is over.
+        (550, figures(4, 8, 17, 3)),
+        // The oldest slice leaves the window of 600 seconds.
+        (600, figures(3, 3, 7, 3)),
+        // The turns gave no sign of life for 300 seconds.
+        (800, figures(3, 3, 7, 0)),
+        (1_100, figures(0, 0, 0, 0)),
+    ] {
+        let sessions = ["billing~s", "billing~t", "billing~unknown"].map(scope);
+        let sums = store.session_figures(&sessions, limits, at(secs)).await;
+        let sums = sums.unwrap();
+        let of = |session| {
+            let mut sums = sums.iter().filter(|(scope, _)| scope == session);
+            let sum = sums.next().map(|(_, figures)| *figures);
+            assert!(sums.next().is_none());
+            sum.unwrap_or_default()
+        };
+        assert_eq!(of(&sessions[0]), expected, "{secs}");
+        assert_eq!(of(&sessions[1]).turns, u64::from(secs < 1_100));
+        assert_eq!(of(&sessions[2]), Figures::default());
     }
 }
 

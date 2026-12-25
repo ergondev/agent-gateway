@@ -176,7 +176,11 @@ impl PriceCatalog {
                 Unit::CacheWriteToken,
                 Some(Unit::InputToken),
             ),
-            (usage.cache_write_1h_tokens, Unit::CacheWrite1hToken, None),
+            (
+                usage.cache_write_long_tokens,
+                Unit::CacheWriteLongToken,
+                None,
+            ),
             (
                 usage.reasoning_tokens,
                 Unit::ReasoningToken,
@@ -323,7 +327,7 @@ mod tests {
             output_tokens: MILLION,
             cache_read_tokens: MILLION,
             cache_write_tokens: MILLION,
-            cache_write_1h_tokens: MILLION,
+            cache_write_long_tokens: MILLION,
             ..Usage::default()
         };
         // 4.00 + 20.00 + 0.20 + 5.00 + 8.00 USD.
@@ -339,6 +343,15 @@ mod tests {
                 each_million
             ),
             37_200_000
+        );
+        // OpenAI also has a cache that lasts longer, for 5.00 USD.
+        let long_cache = Usage {
+            cache_write_long_tokens: MILLION / 10,
+            ..Usage::default()
+        };
+        assert_eq!(
+            cost(ProviderKind::OpenAi, "gpt-6.2-sol", long_cache),
+            500_000
         );
         // A fee that no price covers, such as ten web searches.
         let search = Usage {
@@ -414,6 +427,11 @@ mod tests {
             cost(ProviderKind::OpenAi, "gpt-realtime-2.1", live_seconds),
             expected
         );
+        // Gemini also has a price before it reports its tokens: 0.005 USD for a minute in, and 0.018 USD for a minute out.
+        assert_eq!(
+            cost(ProviderKind::Gemini, "gemini-4-live", live_seconds),
+            23_000
+        );
         // Cached text and cached audio have different prices. The duration does not count the cached audio again.
         let cached = |cache_read_tokens, cache_read_audio_tokens| Usage {
             cache_read_tokens,
@@ -488,12 +506,15 @@ mod tests {
                 ..
             })
         ));
-        let cost = catalog.cost(ProviderKind::OpenAi, "not-listed", &usage);
-        assert_eq!(cost.usd_micros, 5);
-        assert!(matches!(
-            cost.unpriced,
-            Some(PriceError::UnknownModel { .. })
-        ));
+        // An old version can have another price than its family, so the list does not guess.
+        for model in ["not-listed", "gpt-4o-2024-05-13"] {
+            let cost = catalog.cost(ProviderKind::OpenAi, model, &usage);
+            assert_eq!(cost.usd_micros, 5);
+            assert!(matches!(
+                cost.unpriced,
+                Some(PriceError::UnknownModel { .. })
+            ));
+        }
     }
 
     #[test]

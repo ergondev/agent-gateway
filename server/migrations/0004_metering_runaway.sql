@@ -1,7 +1,7 @@
 -- Text and voice metering, ICT daily caps, and the runaway circuit breaker (idempotent).
 
--- One row for each turn: a text request, a voice request, a realtime session, or a run of an official SDK or CLI.
--- Nothing deletes old rows. The daily caps do not need them, so you can delete them by admitted_at.
+-- One row for each turn that the meter admits: a text request, a voice request, a realtime session, or an agent run.
+-- Nothing deletes old rows. The daily caps do not need the rows that have settled, so you can delete those by admitted_at.
 CREATE TABLE IF NOT EXISTS usage_ledger_v2 (
     id BIGSERIAL PRIMARY KEY,
     admitted_at TIMESTAMPTZ NOT NULL,
@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS usage_ledger_v2 (
     cache_read_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_read_tokens >= 0),
     cache_read_audio_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_read_audio_tokens >= 0),
     cache_write_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_write_tokens >= 0),
-    cache_write_1h_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_write_1h_tokens >= 0),
+    cache_write_long_tokens BIGINT NOT NULL DEFAULT 0 CHECK (cache_write_long_tokens >= 0),
     reasoning_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reasoning_tokens >= 0),
     tts_characters BIGINT NOT NULL DEFAULT 0 CHECK (tts_characters >= 0),
     audio_input_ms BIGINT NOT NULL DEFAULT 0 CHECK (audio_input_ms >= 0),
@@ -38,11 +38,13 @@ CREATE TABLE IF NOT EXISTS usage_ledger_v2 (
     -- Fees that no price covers. They are part of cost_usd_micros.
     extra_usd_micros BIGINT NOT NULL DEFAULT 0 CHECK (extra_usd_micros >= 0),
 
-    -- NULL when the turn has not settled, or when its cost is not known.
+    -- The part of the cost that is known. NULL when the turn has not settled, or when nothing is known.
     cost_usd_micros BIGINT CHECK (cost_usd_micros >= 0),
     -- The tokens that counted toward the daily cap: the reservation when the use is not known.
     charged_tokens BIGINT NOT NULL DEFAULT 0 CHECK (charged_tokens >= 0),
-    -- The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
+    -- A part of the cost is not known, so cost_usd_micros can be too low.
+    unpriced BOOLEAN NOT NULL DEFAULT FALSE,
+    -- The turn paid its reservation, or its known use when that is more, because its use or a price is not known.
     estimated BOOLEAN NOT NULL DEFAULT FALSE,
     reserved_usd_micros BIGINT NOT NULL DEFAULT 0 CHECK (reserved_usd_micros >= 0),
     reserved_tokens BIGINT NOT NULL DEFAULT 0 CHECK (reserved_tokens >= 0),

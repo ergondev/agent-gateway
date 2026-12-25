@@ -81,11 +81,13 @@ pub struct Receipt {
     pub account_id: Option<String>,
     pub model: String,
     pub usage: Usage,
-    /// `None` when the cost is not known.
+    /// The part of the cost that is known, or `None` when nothing is known.
     pub cost_usd_micros: Option<i64>,
     /// The tokens that count toward the daily cap.
     pub charged_tokens: i64,
-    /// The use or the price is not known, so the turn paid its reservation, or its known cost when that is more.
+    /// A part of the cost is not known, so `cost_usd_micros` can be too low.
+    pub unpriced: bool,
+    /// The turn paid its reservation, or its known use when that is more, because its use or a price is not known.
     pub estimated: bool,
     pub status_code: Option<u16>,
 }
@@ -118,6 +120,9 @@ impl DailyUsage {
 ///
 /// A turn that never settles keeps its reservation until the end of its ICT day. This happens when its replica stops, or
 /// when the answer of `reserve` gets lost.
+///
+/// Each turn that starts leaves a row, also when it costs nothing because the provider refused it. No cap limits the number
+/// of these rows. So limit how many requests an app may send, and delete old rows that have settled.
 #[async_trait]
 pub trait LedgerStore: Send + Sync {
     /// Adds the turn to the ledger and to its ICT day, and returns its id. Returns `None` when a cap has no room.
@@ -143,7 +148,8 @@ pub trait LedgerStore: Send + Sync {
 
     /// The totals of each group, in the order of the bucket and the group.
     ///
-    /// Some fields, such as the session, have very many values. Group by them only with a short time range.
+    /// The result is in memory. Some fields, such as the session, have very many values. Group by them only with a short
+    /// time range.
     async fn rollup(&self, query: &UsageQuery) -> Result<Vec<UsageRollup>, StoreError>;
 
     /// Up to `limit` rows, newest first, that come after the cursor.

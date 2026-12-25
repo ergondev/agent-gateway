@@ -58,7 +58,9 @@ async fn end(
         usage,
         cost_usd_micros: cost,
         charged_tokens: i64::try_from(usage.capped_tokens()).unwrap_or(i64::MAX),
-        estimated: cost.is_none(),
+        // A cost can be known in part only.
+        unpriced: cost.is_none() || id % 5 == 0,
+        estimated: id % 2 == 0,
         status_code: Some(200),
     };
     let app_id = &served.app_id;
@@ -122,7 +124,7 @@ async fn a_report_adds_up_by_each_field(replicas: Replicas) {
         turns: 5,
         open_turns: 1,
         unpriced_turns: 1,
-        estimated_turns: 1,
+        estimated_turns: 2,
         usage: Usage {
             input_tokens: 18,
             ..speech
@@ -310,7 +312,7 @@ async fn write_mixed_turns(store: &dyn Store) {
                 cache_read_tokens: pick(1_000),
                 cache_read_audio_tokens: pick(1_000),
                 cache_write_tokens: pick(1_000),
-                cache_write_1h_tokens: pick(1_000),
+                cache_write_long_tokens: pick(1_000),
                 reasoning_tokens: pick(1_000),
                 tts_characters: pick(1_000),
                 audio_input_ms: pick(1_000),

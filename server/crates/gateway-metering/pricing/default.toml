@@ -2,7 +2,7 @@
 #
 # usd_micros is micro-USD (1 USD = 1,000,000) for `per` units. Every value is a public list price for a normal request.
 # Fees for a faster speed, a fixed region or a web search are not prices of a model: add them as `extra_usd_micros` of the use.
-# Image tokens have the price of text tokens, which is lower than the real price for the realtime models of OpenAI.
+# Image tokens have the price of text tokens, which is lower than the real price for the live models of OpenAI and Gemini.
 # Source: the LiteLLM public price list, read on 25 December 2026. Claude prices also match the published Anthropic table.
 # Load your own TOML or JSON file to replace any entry. Your entries always win over these.
 # A model that is not listed has no price, and an app with a spend cap cannot use it until you add one.
@@ -17,7 +17,7 @@ rates = [
   { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 16_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 16_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -28,7 +28,7 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 250_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -39,7 +39,7 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -50,7 +50,7 @@ rates = [
   { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 16_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 16_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -61,7 +61,7 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 250_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -72,7 +72,18 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "anthropic"
+models = ["claude-mythos-preview", "claude-mythos-preview-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
+  { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -83,7 +94,7 @@ rates = [
   { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 8_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 8_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -94,7 +105,7 @@ rates = [
   { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 8_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 8_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -105,7 +116,7 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -116,7 +127,7 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -127,7 +138,7 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -138,7 +149,7 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -149,7 +160,7 @@ rates = [
   { unit = "output_token", usd_micros = 25_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -160,7 +171,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 4_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -171,7 +182,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 4_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -182,7 +193,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 4_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 4_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -193,7 +204,7 @@ rates = [
   { unit = "output_token", usd_micros = 15_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 300_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 3_750_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 6_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 6_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -204,7 +215,7 @@ rates = [
   { unit = "output_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 10_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 125_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 200_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 200_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -216,7 +227,7 @@ rates = [
   { unit = "output_token", usd_micros = 2_500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 50_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 625_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 1_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 1_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -227,7 +238,7 @@ rates = [
   { unit = "output_token", usd_micros = 5_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 1_250_000, per = 1_000_000 },
-  { unit = "cache_write_1h_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 2_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -238,6 +249,7 @@ rates = [
   { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -249,6 +261,7 @@ rates = [
   { unit = "output_token", usd_micros = 60_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 800_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 40_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -259,6 +272,7 @@ rates = [
   { unit = "output_token", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 20_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -270,6 +284,7 @@ rates = [
   { unit = "output_token", usd_micros = 60_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 800_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 20_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 40_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -280,6 +295,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 5_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -291,6 +307,7 @@ rates = [
   { unit = "output_token", usd_micros = 15_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -301,6 +318,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 5_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -312,6 +330,7 @@ rates = [
   { unit = "output_token", usd_micros = 15_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -322,6 +341,7 @@ rates = [
   { unit = "output_token", usd_micros = 5_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 50_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 1_250_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 2_500_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -333,6 +353,7 @@ rates = [
   { unit = "output_token", usd_micros = 7_500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 100_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 5_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -343,6 +364,7 @@ rates = [
   { unit = "output_token", usd_micros = 50_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 25_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -354,6 +376,7 @@ rates = [
   { unit = "output_token", usd_micros = 75_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 2_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 25_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 50_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -364,6 +387,7 @@ rates = [
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 5_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -375,6 +399,7 @@ rates = [
   { unit = "output_token", usd_micros = 15_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -385,6 +410,7 @@ rates = [
   { unit = "output_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 10_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 125_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 250_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -396,6 +422,7 @@ rates = [
   { unit = "output_token", usd_micros = 750_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 20_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 250_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 500_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -406,6 +433,7 @@ rates = [
   { unit = "output_token", usd_micros = 30_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 12_500_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -417,6 +445,7 @@ rates = [
   { unit = "output_token", usd_micros = 45_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 25_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -427,6 +456,7 @@ rates = [
   { unit = "output_token", usd_micros = 30_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 500_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 6_250_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 12_500_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -438,6 +468,7 @@ rates = [
   { unit = "output_token", usd_micros = 45_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 1_000_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 12_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 25_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -448,6 +479,7 @@ rates = [
   { unit = "output_token", usd_micros = 12_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 200_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 5_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -459,6 +491,7 @@ rates = [
   { unit = "output_token", usd_micros = 18_000_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 400_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 10_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -469,6 +502,7 @@ rates = [
   { unit = "output_token", usd_micros = 1_200_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 20_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 250_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 500_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -480,6 +514,7 @@ rates = [
   { unit = "output_token", usd_micros = 1_800_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 40_000, per = 1_000_000 },
   { unit = "cache_write_token", usd_micros = 500_000, per = 1_000_000 },
+  { unit = "cache_write_long_token", usd_micros = 1_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -627,7 +662,7 @@ rates = [
 
 [[prices]]
 provider = "openai"
-models = ["gpt-4o", "gpt-4o-20*"]
+models = ["gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"]
 rates = [
   { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
@@ -641,6 +676,16 @@ rates = [
   { unit = "input_token", usd_micros = 150_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 600_000, per = 1_000_000 },
   { unit = "cache_read_token", usd_micros = 75_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "openai"
+models = ["gpt-audio-1.5", "gpt-audio-1.5-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 10_000_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 32_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 64_000_000, per = 1_000_000 },
 ]
 
 # The duration rates bound a live session before OpenAI reports its audio tokens (1 token per 100 ms in, 50 ms out).
@@ -866,22 +911,11 @@ rates = [
 
 [[prices]]
 provider = "gemini"
-models = ["gemini-4-live", "gemini-4-live-20*"]
+models = ["gemini-3.5-transcribe", "gemini-3.5-transcribe-20*"]
 rates = [
-  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
-  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
-  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
-  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
-]
-
-[[prices]]
-provider = "gemini"
-models = ["gemini-3.8-live", "gemini-3.8-live-20*"]
-rates = [
-  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
-  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
-  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
-  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 2_000_000, per = 1_000_000 },
 ]
 
 [[prices]]
@@ -902,9 +936,50 @@ rates = [
   { unit = "audio_output_token", usd_micros = 6_000_000, per = 1_000_000 },
 ]
 
+# The duration rates are the published prices of a minute. They bound a live session before Gemini reports its audio tokens.
+[[prices]]
+provider = "gemini"
+models = ["gemini-4-live", "gemini-4-live-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "audio_input_ms", usd_micros = 5_000, per = 60_000 },
+  { unit = "audio_output_ms", usd_micros = 18_000, per = 60_000 },
+]
+
+# The duration rates are the published prices of a minute. They bound a live session before Gemini reports its audio tokens.
+[[prices]]
+provider = "gemini"
+models = ["gemini-3.8-live", "gemini-3.8-live-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "audio_input_ms", usd_micros = 5_000, per = 60_000 },
+  { unit = "audio_output_ms", usd_micros = 18_000, per = 60_000 },
+]
+
+# The duration rates are the published prices of a minute. They bound a live session before Gemini reports its audio tokens.
+[[prices]]
+provider = "gemini"
+models = ["gemini-live-1", "gemini-live-1-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 750_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 4_500_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 37_500, per = 1_000_000 },
+  { unit = "cache_read_audio_token", usd_micros = 150_000, per = 1_000_000 },
+  { unit = "audio_input_token", usd_micros = 3_000_000, per = 1_000_000 },
+  { unit = "audio_output_token", usd_micros = 12_000_000, per = 1_000_000 },
+  { unit = "audio_input_ms", usd_micros = 5_000, per = 60_000 },
+  { unit = "audio_output_ms", usd_micros = 18_000, per = 60_000 },
+]
+
 [[prices]]
 provider = "xai"
-models = ["grok-4.7", "grok-4.7-20*"]
+models = ["grok-4.7", "grok-4.7-20*", "grok-4.7-latest"]
 rates = [
   { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
@@ -913,7 +988,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.7", "grok-4.7-20*"]
+models = ["grok-4.7", "grok-4.7-20*", "grok-4.7-latest"]
 min_prompt_tokens = 200_001
 rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
@@ -923,7 +998,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.6", "grok-4.6-20*"]
+models = ["grok-4.6", "grok-4.6-20*", "grok-4.6-latest"]
 rates = [
   { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
@@ -932,7 +1007,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.6", "grok-4.6-20*"]
+models = ["grok-4.6", "grok-4.6-20*", "grok-4.6-latest"]
 min_prompt_tokens = 200_001
 rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
@@ -942,7 +1017,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.5", "grok-4.5-20*"]
+models = ["grok-4.5", "grok-4.5-20*", "grok-4.5-latest"]
 rates = [
   { unit = "input_token", usd_micros = 2_000_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 6_000_000, per = 1_000_000 },
@@ -951,7 +1026,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.5", "grok-4.5-20*"]
+models = ["grok-4.5", "grok-4.5-20*", "grok-4.5-latest"]
 min_prompt_tokens = 200_001
 rates = [
   { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
@@ -961,7 +1036,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.3", "grok-4.3-20*"]
+models = ["grok-4.3", "grok-4.3-20*", "grok-4.3-latest"]
 rates = [
   { unit = "input_token", usd_micros = 1_250_000, per = 1_000_000 },
   { unit = "output_token", usd_micros = 2_500_000, per = 1_000_000 },
@@ -970,7 +1045,7 @@ rates = [
 
 [[prices]]
 provider = "xai"
-models = ["grok-4.3", "grok-4.3-20*"]
+models = ["grok-4.3", "grok-4.3-20*", "grok-4.3-latest"]
 min_prompt_tokens = 200_001
 rates = [
   { unit = "input_token", usd_micros = 2_500_000, per = 1_000_000 },
@@ -1052,6 +1127,24 @@ rates = [
 ]
 
 [[prices]]
+provider = "zai"
+models = ["glm-5-code", "glm-5-code-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 1_200_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 5_000_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 300_000, per = 1_000_000 },
+]
+
+[[prices]]
+provider = "zai"
+models = ["glm-4.7", "glm-4.7-20*"]
+rates = [
+  { unit = "input_token", usd_micros = 600_000, per = 1_000_000 },
+  { unit = "output_token", usd_micros = 2_200_000, per = 1_000_000 },
+  { unit = "cache_read_token", usd_micros = 110_000, per = 1_000_000 },
+]
+
+[[prices]]
 provider = "openai"
 models = ["tts-1"]
 rates = [
@@ -1096,6 +1189,14 @@ provider = "elevenlabs"
 models = ["eleven_v3"]
 rates = [
   { unit = "tts_character", usd_micros = 80_000_000, per = 1_000_000 },
+  { unit = "audio_output_ms", usd_micros = 0, per = 1 },
+]
+
+[[prices]]
+provider = "elevenlabs"
+models = ["eleven_v3_conversational"]
+rates = [
+  { unit = "tts_character", usd_micros = 40_000_000, per = 1_000_000 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },
 ]
 
@@ -1161,6 +1262,13 @@ rates = [
 ]
 
 [[prices]]
+provider = "openai"
+models = ["gpt-realtime-whisper"]
+rates = [
+  { unit = "audio_input_ms", usd_micros = 17_000, per = 60_000 },
+]
+
+[[prices]]
 provider = "deepgram"
 models = ["nova-3", "nova-3-general"]
 rates = [
@@ -1203,7 +1311,7 @@ rates = [
   { unit = "request", usd_micros = 0, per = 1 },
   { unit = "input_token", usd_micros = 0, per = 1 },
   { unit = "output_token", usd_micros = 0, per = 1 },
-  { unit = "cache_write_1h_token", usd_micros = 0, per = 1 },
+  { unit = "cache_write_long_token", usd_micros = 0, per = 1 },
   { unit = "tts_character", usd_micros = 0, per = 1 },
   { unit = "audio_input_ms", usd_micros = 0, per = 1 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },
@@ -1219,7 +1327,7 @@ rates = [
   { unit = "request", usd_micros = 0, per = 1 },
   { unit = "input_token", usd_micros = 0, per = 1 },
   { unit = "output_token", usd_micros = 0, per = 1 },
-  { unit = "cache_write_1h_token", usd_micros = 0, per = 1 },
+  { unit = "cache_write_long_token", usd_micros = 0, per = 1 },
   { unit = "tts_character", usd_micros = 0, per = 1 },
   { unit = "audio_input_ms", usd_micros = 0, per = 1 },
   { unit = "audio_output_ms", usd_micros = 0, per = 1 },

@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use gateway_metering::{
-    AppPolicy, Caps, Charge, Circuit, CircuitBreaker, DailyUsage, Event, IctDay,
+    AppPolicy, Caps, Charge, Circuit, CircuitBreaker, DailyUsage, Event, Figures, IctDay,
     InMemoryMeteringStore, LedgerCursor, LedgerRow, LedgerStore, Meter, MeteringError, NewTurn,
     Outcome, Receipt, RunawayLimits, RunawayStore, Scope, ScopeFilter, StoredScope, TurnReport,
     UsageFilter, UsageQuery, UsageRollup,
@@ -27,6 +27,8 @@ enum Fault {
     Slow,
     /// The call does its work after a minute, also when nobody waits for it. A statement on its way to Postgres does so.
     Late,
+    /// The call never does its work, and it never answers.
+    Stuck,
     /// Another turn holds the room under the cap for a moment.
     NoRoom,
 }
@@ -74,6 +76,7 @@ impl FaultyStore {
                 });
                 late.await.unwrap()
             }
+            Some(Fault::Stuck) => std::future::pending().await,
             Some(Fault::NoRoom) => Ok(no_room.expect("the call can have no room")),
         }
     }
@@ -148,10 +151,15 @@ impl RunawayStore for FaultyStore {
         self.run("covering", work, None).await
     }
 
-    async fn covered(&self, scope: &Scope) -> Result<Vec<StoredScope>, StoreError> {
-        let (inner, scope) = (self.inner.clone(), scope.clone());
-        let work = async move { inner.covered(&scope).await };
-        self.run("covered", work, None).await
+    async fn session_figures(
+        &self,
+        sessions: &[Scope],
+        limits: &RunawayLimits,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<(Scope, Figures)>, StoreError> {
+        let (inner, sessions, limits) = (self.inner.clone(), sessions.to_vec(), limits.clone());
+        let work = async move { inner.session_figures(&sessions, &limits, now).await };
+        self.run("session_figures", work, None).await
     }
 
     async fn stopped(
@@ -189,9 +197,13 @@ impl RunawayStore for FaultyStore {
 }
 
 fn setup() -> (Arc<FaultyStore>, Meter) {
+    setup_with(&no_limits())
+}
+
+fn setup_with(limits: &RunawayLimits) -> (Arc<FaultyStore>, Meter) {
     let store = Arc::new(FaultyStore::default());
     let shared: Arc<dyn Store> = store.clone();
-    (store, meter(&shared, &no_limits()))
+    (store, meter(&shared, limits))
 }
 
 fn policy() -> AppPolicy {
@@ -227,8 +239,6 @@ async fn a_turn_that_does_not_start_costs_nothing() {
         ("apply", Fault::LoseAnswer),
         ("apply", Fault::Slow),
         ("apply", Fault::Late),
-        ("covered", Fault::Fail),
-        ("covered", Fault::Slow),
     ] {
         let (store, meter) = setup();
         let now = morning();
@@ -253,11 +263,10 @@ async fn a_turn_that_does_not_start_costs_nothing() {
 async fn a_worker_that_gives_up_leaves_no_lease() {
     for (call, fault) in [
         ("covering", Fault::Slow),
+        ("apply", Fault::Fail),
         ("apply", Fault::LoseAnswer),
         ("apply", Fault::Slow),
         ("apply", Fault::Late),
-        ("covered", Fault::Fail),
-        ("covered", Fault::Slow),
     ] {
         let (store, meter) = setup();
         let now = morning();
@@ -273,8 +282,8 @@ async fn a_worker_that_gives_up_leaves_no_lease() {
 
 #[tokio::test(start_paused = true)]
 async fn a_circuit_that_opens_during_the_start_refuses_the_turn() {
-    // The administrator stops the app after the check of the turn, and before the store counts the turn.
-    for call in ["apply", "covered"] {
+    // The administrator stops the app after the store checked the turn, and before its owner gets the turn.
+    for call in ["covering", "reserve", "apply"] {
         let (store, meter) = setup();
         let (policy, now) = (policy(), morning());
         store.plan(call, Fault::Slow, 1);
@@ -290,6 +299,8 @@ async fn a_circuit_that_opens_during_the_start_refuses_the_turn() {
         assert_eq!(used, DailyUsage::default());
         let scopes = scopes(meter.breaker(), now).await;
         assert!(scopes.iter().all(|scope| scope.figures.active_turns == 0));
+        // The store counts the turn only when the circuit opened after that.
+        assert_eq!(scopes.len(), 1 + usize::from(call == "apply"), "{call}");
     }
 }
 
@@ -311,6 +322,91 @@ async fn a_late_answer_does_not_stop_a_turn_that_started_after_a_reset() {
     assert_eq!(stopped.unwrap(), 1);
     assert!(old.abort_token().is_cancelled());
     assert!(!new.abort_token().is_cancelled());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_breaker_adds_up_a_session_again_after_an_error() {
+    let (store, meter) = setup_with(&RunawayLimits {
+        session_turns: 1,
+        ..no_limits()
+    });
+    let (policy, now) = (policy(), morning());
+    // No turn waits for the sum of its session when it starts, so only the breaker finds the error.
+    store.plan("session_figures", Fault::Fail, 1);
+    let mut turns = Vec::new();
+    for agent in ["a", "b"] {
+        let mut request = text("s", 10);
+        request.attribution.agent_id = Some(agent.into());
+        turns.push(meter.admit(request, &policy, now).await.unwrap());
+    }
+    let breaker = meter.breaker();
+    let is_stopped = || turns.iter().map(|turn| turn.abort_token().is_cancelled());
+    breaker.check_sessions(now).await.unwrap_err();
+    store.plan("apply", Fault::Fail, 1);
+    breaker.check_sessions(now).await.unwrap_err();
+    assert!(!is_stopped().any(|stopped| stopped));
+    breaker.check_sessions(now).await.unwrap();
+    assert!(is_stopped().all(|stopped| stopped));
+    // No turn reported something since then, so the next poll does not read the session.
+    store.plan("session_figures", Fault::Fail, 1);
+    breaker.check_sessions(now).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_error_does_not_hold_back_the_other_renewals() {
+    let (store, meter) = setup();
+    let (policy, now) = (policy(), morning());
+    let mut turns = Vec::new();
+    for session in ["1", "2", "3"] {
+        let turn = meter.admit(text(session, 10), &policy, now).await;
+        turns.push(turn.unwrap());
+    }
+    let later = now + TimeDelta::seconds(60);
+    store.plan("apply", Fault::Fail, 1);
+    meter.breaker().renew(later).await.unwrap_err();
+    let scopes = scopes(meter.breaker(), later).await;
+    let renewed = scopes.iter().filter(|scope| scope.updated_at == later);
+    assert_eq!(renewed.count(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stuck_app_does_not_hold_back_the_watch() {
+    let (store, meter) = setup();
+    let begin = Utc::now();
+    let mut turns = Vec::new();
+    for app in ["a", "b"] {
+        let mut request = text("s", 10);
+        request.attribution.app_id = app.into();
+        turns.push(meter.admit(request, &policy(), begin).await.unwrap());
+    }
+    let (old, limits) = (Scope::app("old"), no_limits());
+    let start = Event::Start {
+        turn_id: "1".into(),
+        fingerprint: None,
+    };
+    let yesterday = begin - TimeDelta::days(1);
+    let start = store.apply(&old, &start, &limits, yesterday);
+    start.await.unwrap();
+
+    store.plan("apply", Fault::Stuck, 1);
+    let breaker = meter.breaker().clone();
+    let watch = tokio::spawn(async move { breaker.watch().await });
+    let renewed_since = |since| {
+        let breaker = meter.breaker();
+        async move {
+            let scopes = scopes(breaker, Utc::now()).await;
+            // The watch deletes the old state.
+            assert_eq!(scopes.len(), 2);
+            scopes.iter().filter(|s| s.updated_at > since).count()
+        }
+    };
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(renewed_since(begin).await, 1);
+    // The lease is 300 seconds, so the next pass begins after 100 seconds.
+    let first_pass = Utc::now();
+    sleep(Duration::from_secs(100)).await;
+    assert_eq!(renewed_since(first_pass).await, 2);
+    watch.abort();
 }
 
 #[tokio::test(start_paused = true)]
@@ -429,8 +525,14 @@ async fn a_cap_that_has_room_again_does_not_refuse() {
     // A store that never agrees with itself must not hold the client forever.
     store.plan("raise", Fault::NoRoom, 6);
     let more = turn.cover(&input(30), now).await;
-    assert!(matches!(more, Err(MeteringError::Store(_))));
+    assert!(matches!(
+        more,
+        Err(MeteringError::Store(StoreError::Unavailable(_)))
+    ));
     store.plan("reserve", Fault::NoRoom, 6);
     let next = meter.admit(text("s", 10), &policy(), now).await;
-    assert!(matches!(next, Err(MeteringError::Store(_))));
+    assert!(matches!(
+        next,
+        Err(MeteringError::Store(StoreError::Unavailable(_)))
+    ));
 }

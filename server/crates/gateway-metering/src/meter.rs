@@ -136,7 +136,7 @@ impl Meter {
             .clone()
             .start(turn, needed, policy.clone(), running, request.fingerprint);
         let mut turn = self.breaker.run_to_end(start).await?;
-        turn.reservation.started = true;
+        turn.reservation.abandoned = TurnReport::interrupted();
         turn.running.assume(needed);
         Ok(turn)
     }
@@ -150,7 +150,7 @@ impl Meter {
         fingerprint: Option<Fingerprint>,
     ) -> Result<Turn, MeteringError> {
         let now = turn.admitted_at;
-        let reservation = Reservation {
+        let mut reservation = Reservation {
             ledger: Arc::clone(&self.ledger),
             breaker: self.breaker.clone(),
             id: self.reserve(&turn, &policy.daily).await?,
@@ -160,12 +160,18 @@ impl Meter {
             held: turn.reserved,
             expected,
             ended: Ended::default(),
-            started: false,
+            abandoned: TurnReport {
+                bill: Bill::Nothing,
+                ..TurnReport::interrupted()
+            },
             receipt: None,
             open: true,
         };
         let turn_id = reservation.id.to_string();
-        let running = running.count(turn_id, fingerprint, now).await?;
+        let running = running.count(turn_id, fingerprint, now).await;
+        let running = running.inspect_err(|error| {
+            reservation.abandoned.status_code = error.refusal().map(Refusal::http_status);
+        })?;
         Ok(Turn {
             running,
             reservation,
@@ -219,15 +225,10 @@ impl Meter {
     ) -> Result<Charge, Refusal> {
         let mut total = ended.clone();
         total.add(&self.prices, turn, next);
-        match total.unpriced {
-            Some(source) if policy.limits_spend() => Err(Refusal::ModelNotPriced {
-                app_id: turn.app_id.clone(),
-                source,
-            }),
-            _ => match policy.request.refuse_turn(Charge::default(), total.charge) {
-                Some(reached) => Err(Refusal::RequestCapReached(reached)),
-                None => Ok(total.charge),
-            },
+        check_price(policy, &turn.app_id, total.unpriced)?;
+        match policy.request.refuse_turn(Charge::default(), total.charge) {
+            Some(reached) => Err(Refusal::RequestCapReached(reached)),
+            None => Ok(total.charge),
         }
     }
 
@@ -257,7 +258,7 @@ impl Meter {
 const CAP_RACES: usize = 6;
 
 fn busy_caps() -> StoreError {
-    StoreError::Conflict("the daily use of the app changes too fast, try again".to_string())
+    StoreError::Unavailable("the daily use of the app changes too fast".to_string())
 }
 
 fn check_model(policy: &AppPolicy, app_id: &str, model: &str) -> Result<(), Refusal> {
@@ -270,6 +271,21 @@ fn check_model(policy: &AppPolicy, app_id: &str, model: &str) -> Result<(), Refu
         // An invalid name can be very long, so the refusal does not repeat it.
         model: if named { model } else { "" }.to_string(),
     })
+}
+
+/// Without a price, a spend cap cannot see what the app uses.
+fn check_price(
+    policy: &AppPolicy,
+    app_id: &str,
+    unpriced: Option<PriceError>,
+) -> Result<(), Refusal> {
+    match unpriced {
+        Some(source) if policy.limits_spend() => Err(Refusal::ModelNotPriced {
+            app_id: app_id.to_string(),
+            source,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The requests of a turn that ended.
@@ -321,9 +337,9 @@ impl Turn {
 
     /// Records what serves the next request of the turn, after a failover to another account, provider or model.
     ///
-    /// Refuses a model that the app may not use. When the provider bills the request that failed, call
-    /// [`Turn::add_request`] first, because this changes the price. Then call [`Turn::cover`] with the estimate of the next
-    /// request, because the new model can cost more.
+    /// Refuses a model that the app may not use, or that has no price while the app has a spend cap. When the provider bills
+    /// the request that failed, call [`Turn::add_request`] first, because this changes the price. Then call [`Turn::cover`]
+    /// with the estimate of the next request, because the new model can cost more.
     pub fn served_by(
         &mut self,
         provider: ProviderKind,
@@ -333,6 +349,8 @@ impl Turn {
         let model = model.into();
         let turn = &mut self.reservation;
         check_model(&turn.policy, &turn.attribution.app_id, &model)?;
+        let price = self.meter.prices.cost(provider, &model, &Usage::default());
+        check_price(&turn.policy, &turn.attribution.app_id, price.unpriced)?;
         turn.attribution.provider = provider;
         turn.attribution.account_id = account_id;
         turn.attribution.model = model;
@@ -413,8 +431,8 @@ struct Reservation {
     /// The most that the turn can use. It is never less than the requests that ended.
     expected: Charge,
     ended: Ended,
-    /// The turn can have reached the provider.
-    started: bool,
+    /// How the turn ends when its owner drops it.
+    abandoned: TurnReport,
     /// The end of the turn, when it is known.
     receipt: Option<Receipt>,
     open: bool,
@@ -440,29 +458,25 @@ impl Reservation {
             tracing::warn!(turn = self.id, %error, "the cost of a turn is not known");
         }
         let known = total.charge;
-        // The reservation stands in for what is not known, but the requests that ended can have used more.
+        // The reservation stands in for what is not known, but the requests that ended can have used more. Without a spend
+        // cap there is no reservation, so the cost is only the part that is known.
         let daily = &self.policy.daily;
         let estimate = daily.hold(self.expected).max(known);
+        let has_reservation = daily.usd_micros.is_some();
         let unknown_use = report.bill == Bill::Unknown;
-        let (cost_usd_micros, estimated) = if unknown_use || total.unpriced.is_some() {
-            let has_estimate = daily.usd_micros.is_some() || known.usd_micros > 0;
-            let cost = has_estimate.then_some(estimate.usd_micros);
-            (cost, unknown_use || has_estimate)
-        } else {
-            (Some(known.usd_micros), false)
-        };
+        let unpriced = total.unpriced.is_some() || (unknown_use && !has_reservation);
+        let estimated = unknown_use || (unpriced && has_reservation);
+        let cost = if estimated { estimate } else { known }.usd_micros;
+        let nothing_known = unpriced && !has_reservation && cost == 0;
         Receipt {
             settled_at: now,
             provider: turn.provider,
             account_id: turn.account_id.clone(),
             model: turn.model.clone(),
             usage: total.usage,
-            cost_usd_micros,
-            charged_tokens: if unknown_use {
-                estimate.tokens
-            } else {
-                known.tokens
-            },
+            cost_usd_micros: (!nothing_known).then_some(cost),
+            charged_tokens: if unknown_use { estimate } else { known }.tokens,
+            unpriced,
             estimated,
             status_code: report.status_code,
         }
@@ -475,11 +489,7 @@ impl Drop for Reservation {
             return;
         }
         let receipt = self.receipt.take().unwrap_or_else(|| {
-            let mut report = TurnReport::interrupted();
-            if !self.started {
-                report.bill = Bill::Nothing;
-            }
-            self.receipt(&report, &PriceCatalog::empty(), self.clock.now())
+            self.receipt(&self.abandoned, &PriceCatalog::empty(), self.clock.now())
         });
         let (ledger, id) = (Arc::clone(&self.ledger), self.id);
         let app_id = self.attribution.app_id.clone();
