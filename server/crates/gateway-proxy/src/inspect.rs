@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use gateway_core::{contains_oauth_credential, is_oauth_token_value, GuardError};
+use gateway_core::{
+    contains_oauth_credential, is_oauth_token_value, percent_decode_fully, GuardError,
+};
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
 use crate::error::ProxyError;
@@ -215,7 +217,7 @@ impl<'de> Visitor<'de> for Element<'_> {
             }
             _ => {
                 is_oauth_token_value(value)
-                    || (is_url_string(value) && contains_oauth_credential(value))
+                    || (is_url_string(value) && url_has_oauth_credential(value))
             }
         };
         if has_credential {
@@ -360,6 +362,48 @@ fn is_url_string(value: &str) -> bool {
                 .get(..scheme.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(scheme))
         })
+}
+
+/// Whether the URL at the start of a text has an OAuth or `aisg_` token as its login or as a parameter.
+/// The text after the URL can be a prompt that only mentions a token.
+fn url_has_oauth_credential(text: &str) -> bool {
+    let url = text.split_whitespace().next().unwrap_or_default();
+    if contains_oauth_credential(url_login(url)) {
+        return true;
+    }
+    // A text that is still encoded after the decode limit can hide a token.
+    let Some(url) = percent_decode_fully(url) else {
+        return true;
+    };
+    let Some((_, parameters)) = url.split_once(['?', '#']) else {
+        return false;
+    };
+    // The value of a parameter can be a URL with parameters. This split finds those too.
+    parameters.split(['?', '&', '#', ';']).any(|parameter| {
+        let (name, value) = parameter.split_once('=').unwrap_or(("", parameter));
+        let value = value.replace('+', " ");
+        is_oauth_token_value(name)
+            || is_oauth_token_value(&value)
+            || (is_url_string(&value) && contains_oauth_credential(url_login(&value)))
+            || (is_credential_key(name) && !is_jwt(&value) && contains_oauth_credential(&value))
+    })
+}
+
+/// The user name and password of a URL, or an empty text.
+fn url_login(url: &str) -> &str {
+    let (_, rest) = url.split_once("://").unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    authority.rsplit_once('@').map_or("", |(login, _)| login)
+}
+
+/// Whether a value has the form of a signed token. Storage services sign the links to their files with
+/// one, and such a link is not a login.
+fn is_jwt(value: &str) -> bool {
+    value.starts_with("ey")
+        && value.split('.').count() == 3
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".-_=".contains(&byte))
 }
 
 /// Folds case like the JSON decoder of Go, which also accepts `ſ` for `s` and the Kelvin sign for `k`.
@@ -531,9 +575,39 @@ mod tests {
             r#"{"mcp_servers":[{"url":"http://example.com/mcp?token=aisg_example"}]}"#,
             r#"{"endpoint":"wss://example.com/ws?auth=sk-ant-oat01-abc"}"#,
             r#"{"endpoint":"WS://example.com/ws?k=gho_abcdefghijklmnopqrstuvwxyz"}"#,
+            r#"{"url":"https://ya29.abc123@example.com/mcp"}"#,
+            r#"{"url":"https://user:aisg%5Fexample@example.com/mcp"}"#,
+            r#"{"url":"https://example.com/cb#access_token=ya29.abc123"}"#,
+            r#"{"url":"https://example.com/mcp?auth=Bearer+ya29.abc123 is my server"}"#,
+            r#"{"url":"https://example.com/mcp?x=Bearer%20aisg%255Fexample"}"#,
+            r#"{"url":"https://example.com/go?to=https%3A%2F%2Fe.com%2Fmcp%3Ftoken%3Dya29.abc123"}"#,
+            r#"{"url":"https://example.com/go?to=https%3A%2F%2Faisg_example%40e.com%2Fmcp"}"#,
+            r#"{"url":"https://example.com/mcp?token=key:ya29.abc123"}"#,
+            // {"alg":"none"} . {"scope":"openid"} . x
+            r#"{"url":"https://example.com/a?token=eyJhbGciOiJub25lIn0.eyJzY29wZSI6Im9wZW5pZCJ9.x"}"#,
         ] {
             let error = inspect(body).unwrap_err();
             assert!(matches!(error, ProxyError::Guard(_)), "{body}: {error}");
+        }
+    }
+
+    #[test]
+    fn accepts_signed_links_and_text_after_a_url() {
+        for text in [
+            // {"alg":"HS256"} . {"url":"a/b.png","iat":1} . abc
+            "https://p.supabase.co/storage/v1/object/sign/a/b.png?token=eyJhbGciOiJIUzI1NiJ9.eyJ1cmwiOiJhL2IucG5nIiwiaWF0IjoxfQ.abc",
+            // {"alg":"HS256"} . {"url":"aisg_logo.png"} . abc
+            "https://p.supabase.co/sign/b.png?token=eyJhbGciOiJIUzI1NiJ9.eyJ1cmwiOiJhaXNnX2xvZ28ucG5nIn0.abc&download=1",
+            "https://docs.example.com/x explains the aisg_ prefix",
+            "https://docs.example.com/x?page=2\nWhat do aisg_example and ya29.abc123 mean?",
+            "https://example.com/search?q=aisg_+prefix",
+            "https://b.s3.amazonaws.com/a.png?X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=0a1b",
+            "https://github.com/org/repo/blob/main/aisg_client.py#L10",
+        ] {
+            let body = serde_json::json!({
+                "messages": [{ "content": [{ "image_url": { "url": text } }] }]
+            });
+            assert!(inspect(&body.to_string()).is_ok(), "{text}");
         }
     }
 }
