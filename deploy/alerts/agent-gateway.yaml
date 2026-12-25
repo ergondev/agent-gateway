@@ -1,0 +1,118 @@
+# Prometheus / VictoriaMetrics alert rules for agent-gateway.
+#
+# Every metric referenced in this file is verified by scripts/check-alert-metrics.py
+# against the Prometheus metric families actually exported by gateway-server's
+# GET /metrics endpoint (server/crates/gateway-core/src/metrics.rs).
+#
+# Note on unemitted domains:
+# Dedicated pool exhaustion, circuit-breaker trip, metering/database failure,
+# and voice-specific latency metrics are not yet exported on /metrics. Do not
+# add alerts for those domains until the corresponding metrics are implemented
+# and rendered in gateway-core/src/metrics.rs.
+#
+# CONNECT proxy metrics in gateway-runner/src/connect/meter.rs are likewise not
+# yet merged into gateway-server's /metrics output.
+
+groups:
+  - name: agent-gateway.availability
+    rules:
+      - alert: AgentGatewayDown
+        expr: up{job=~".*agent-gateway.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway target is down"
+          description: "Prometheus/VictoriaMetrics cannot scrape {{ $labels.instance }} for more than 2 minutes."
+
+      - alert: AgentGatewayNotReady
+        expr: agent_gateway_ready == 0
+        for: 2m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway replica is not ready"
+          description: "Instance {{ $labels.instance }} has reported agent_gateway_ready == 0 for more than 2 minutes."
+
+      - alert: AgentGatewayDrainStuck
+        expr: agent_gateway_drain_phase > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway graceful drain has been active for over 5 minutes"
+          description: "Instance {{ $labels.instance }} is still in drain phase {{ $value }} (1=draining_readiness, 2=draining_inflight, 3=stopped)."
+
+      - alert: AgentGatewayNoUpstreamsConfigured
+        expr: agent_gateway_upstreams_configured == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway has zero enabled upstreams"
+          description: "Instance {{ $labels.instance }} reports agent_gateway_upstreams_configured == 0."
+
+  - name: agent-gateway.errors
+    rules:
+      - alert: AgentGatewayHigh5xxErrorRate
+        expr: >
+          sum(rate(agent_gateway_requests_total{status=~"5.."}[5m]))
+          / clamp_min(sum(rate(agent_gateway_requests_total[5m])), 1e-9)
+          > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway 5xx error rate exceeds 5%"
+          description: "Over 5% of HTTP requests returned 5xx responses over the last 5 minutes (current: {{ $value | humanizePercentage }})."
+
+      - alert: AgentGatewayStreamErrorsHigh
+        expr: sum by (provider) (rate(agent_gateway_stream_errors_total[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "Elevated mid-stream SSE errors for provider {{ $labels.provider }}"
+          description: "Provider {{ $labels.provider }} is emitting more than 0.1 mid-stream SSE errors/s over 5 minutes."
+
+      - alert: AgentGatewayGuardRejectionsSpike
+        expr: sum by (track, reason) (rate(agent_gateway_guard_rejections_total[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "Elevated credential/provider guard rejections ({{ $labels.track }}/{{ $labels.reason }})"
+          description: "Guard rejections for track={{ $labels.track }} reason={{ $labels.reason }} exceed 0.5/s over 5 minutes."
+
+  - name: agent-gateway.latency
+    rules:
+      - alert: AgentGatewayHighLatencyP95
+        expr: >
+          histogram_quantile(
+            0.95,
+            sum by (le, route) (rate(agent_gateway_request_duration_seconds_bucket[5m]))
+          ) > 5
+        for: 10m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "High p95 request latency on route {{ $labels.route }}"
+          description: "p95 latency for route {{ $labels.route }} has exceeded 5 seconds for 10 minutes (current: {{ $value | humanizeDuration }})."
+
+      - alert: AgentGatewayHighInflightRequests
+        expr: agent_gateway_inflight_requests > 100
+        for: 5m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "High in-flight request count on agent-gateway"
+          description: "Instance {{ $labels.instance }} has had more than 100 concurrent in-flight requests for 5 minutes."

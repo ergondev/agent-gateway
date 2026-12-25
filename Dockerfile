@@ -1,0 +1,33 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.88-bookworm AS builder
+
+WORKDIR /app/server
+COPY server/ .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/app/server/target,sharing=locked \
+    cargo build --release --locked --bin gateway-server --bin agent-gateway-migrate && \
+    install -D -m 0755 target/release/gateway-server /out/gateway-server && \
+    install -D -m 0755 target/release/agent-gateway-migrate /out/agent-gateway-migrate
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd --system --gid 65532 nonroot && \
+    useradd --system --uid 65532 --gid 65532 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin nonroot
+
+COPY --from=builder --chown=65532:65532 /out/gateway-server /usr/local/bin/gateway-server
+COPY --from=builder --chown=65532:65532 /out/agent-gateway-migrate /usr/local/bin/agent-gateway-migrate
+
+USER 65532:65532
+
+ENV GATEWAY_BIND_ADDR=0.0.0.0:8080
+
+EXPOSE 8080
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/usr/local/bin/gateway-server"]

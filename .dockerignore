@@ -1,0 +1,10 @@
+# Ignore everything except the Rust server workspace
+*
+!server/
+!server/**
+
+# Exclude build artifacts, secrets, and editor/test scratch files
+server/**/target/
+server/**/.env*
+server/**/*.log
+server/**/.DS_Store
