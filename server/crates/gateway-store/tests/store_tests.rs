@@ -234,6 +234,17 @@ fn postgres_tls_policy_enforcement() {
         !validate_tls_policy("postgres://user:pass@localhost/app?sslmode=disable", false).unwrap()
     );
     assert!(!validate_tls_policy("postgres://user:pass@[::1]/app?sslmode=disable", false).unwrap());
+    // The client connects to `hostaddr`, so a loopback `host` does not make it a local connection
+    for hostaddr in ["203.0.113.10", "127.0.0.1,203.0.113.10"] {
+        let url = format!("postgres://u:pw@localhost:5432/x?sslmode=disable&hostaddr={hostaddr}");
+        assert!(matches!(
+            validate_tls_policy(&url, false),
+            Err(StoreError::InvalidInput(_))
+        ));
+        assert!(!validate_tls_policy(&url, true).unwrap());
+    }
+    let local = "postgres://u:pw@localhost:5432/x?sslmode=disable&hostaddr=127.0.0.1";
+    assert!(!validate_tls_policy(local, false).unwrap());
 }
 
 #[tokio::test]
