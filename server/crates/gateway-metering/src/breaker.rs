@@ -491,6 +491,14 @@ impl CircuitBreaker {
         background.spawn_on(retry, runtime);
     }
 
+    fn mark_changed(&self, scope: &Scope) {
+        if let Some(session) = scope.session() {
+            let mut changed = lock(&self.shared.changed);
+            let app = changed.entry(session.app_id.clone()).or_default();
+            app.sessions.entry(session).or_default();
+        }
+    }
+
     /// Sends an event of a turn to the store.
     async fn report(
         &self,
@@ -498,14 +506,13 @@ impl CircuitBreaker {
         event: &Event,
         now: DateTime<Utc>,
     ) -> Result<Option<Circuit>, StoreError> {
-        let result = self.apply(scope, event, now).await;
-        // The store can hold the event also after an error.
-        if let Some(session) = scope.session() {
-            let mut changed = lock(&self.shared.changed);
-            let app = changed.entry(session.app_id.clone()).or_default();
-            app.sessions.entry(session).or_default();
-        }
-        result
+        // The store can hold the event even after an error or if this future is dropped mid-flight.
+        self.mark_changed(scope);
+        let _mark_on_exit = MarkChangedOnDrop {
+            breaker: self,
+            scope,
+        };
+        self.apply(scope, event, now).await
     }
 
     async fn apply(
@@ -799,6 +806,154 @@ impl Drop for RunningTurn {
                     (breaker.clone(), Arc::clone(&running), event.clone());
                 async move { breaker.report(&running.scope, &event, clock.now()).await }
             });
+        }
+    }
+}
+
+/// Ensures a reported session stays scheduled for aggregation whether `report` completes or is dropped.
+struct MarkChangedOnDrop<'a> {
+    breaker: &'a CircuitBreaker,
+    scope: &'a Scope,
+}
+
+impl Drop for MarkChangedOnDrop<'_> {
+    fn drop(&mut self) {
+        self.breaker.mark_changed(self.scope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runaway::{ScopeFilter, StoredScope};
+    use tokio::sync::Notify;
+
+    struct BlockingStore {
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+        checked: Arc<Mutex<Vec<Scope>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl RunawayStore for BlockingStore {
+        async fn apply(
+            &self,
+            _scope: &Scope,
+            _event: &Event,
+            _limits: &RunawayLimits,
+            _now: DateTime<Utc>,
+        ) -> Result<Option<Circuit>, StoreError> {
+            self.started.notify_one();
+            self.release.notified().await;
+            Ok(None)
+        }
+
+        async fn session_figures(
+            &self,
+            sessions: &[Scope],
+            _limits: &RunawayLimits,
+            _now: DateTime<Utc>,
+        ) -> Result<Vec<(Scope, Figures)>, StoreError> {
+            lock(&self.checked).extend(sessions.iter().cloned());
+            Ok(Vec::new())
+        }
+
+        async fn covering(
+            &self,
+            _scope: &Scope,
+            _now: DateTime<Utc>,
+        ) -> Result<Vec<StoredScope>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn stopped(
+            &self,
+            _keys: &[String],
+            _now: DateTime<Utc>,
+        ) -> Result<Vec<StoredScope>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn scopes(
+            &self,
+            _filter: &ScopeFilter,
+            _cursor: Option<&str>,
+            _limit: u32,
+            _now: DateTime<Utc>,
+        ) -> Result<Vec<StoredScope>, StoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn reset(
+            &self,
+            _scope: &Scope,
+            _exempt_until: Option<DateTime<Utc>>,
+            _now: DateTime<Utc>,
+        ) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+
+        async fn prune(&self, _now: DateTime<Utc>) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_progress_or_end_report_still_schedules_session_check() {
+        let now = Utc::now();
+        for (name, event) in [
+            (
+                "progress",
+                Event::Progress {
+                    turn_id: "t1".into(),
+                    used: crate::policy::Charge::default(),
+                },
+            ),
+            (
+                "end",
+                Event::End {
+                    turn_id: "t2".into(),
+                    used: crate::policy::Charge::default(),
+                    outcome: crate::Outcome::Answered,
+                },
+            ),
+        ] {
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let checked = Arc::new(Mutex::new(Vec::new()));
+            let store = Arc::new(BlockingStore {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                checked: Arc::clone(&checked),
+            });
+            let breaker = CircuitBreaker::new(store, RunawayLimits::default());
+            let scope = Scope::from_key("app~sess~agent").unwrap();
+            let expected_session = scope.session().unwrap();
+
+            let mut report = Box::pin(breaker.report(&scope, &event, now));
+            tokio::select! {
+                _ = &mut report => panic!("{name} report finished unexpectedly"),
+                _ = started.notified() => {}
+            }
+            // Simulate caller cancelling/dropping the future while the store call is in flight.
+            // `changed` must already contain the session so the next aggregation checks it.
+            assert!(
+                lock(&breaker.shared.changed)
+                    .get(&expected_session.app_id)
+                    .is_some_and(|app| app.sessions.contains_key(&expected_session)),
+                "{name}: session must be marked changed before apply returns"
+            );
+            // Drain changed once while in flight, then drop the report future to verify the drop guard.
+            breaker.check_sessions(now).await.unwrap();
+            lock(&checked).clear();
+            drop(report);
+            breaker.check_sessions(now).await.unwrap();
+            assert_eq!(
+                *lock(&checked),
+                vec![expected_session],
+                "{name}: dropped report must reschedule session aggregation"
+            );
+            release.notify_waiters();
         }
     }
 }
