@@ -1,0 +1,357 @@
+//! HTTP routes for login enrolment and leases.
+//!
+//! | Route | Caller | Result |
+//! | --- | --- | --- |
+//! | `PUT /v1/admin/class-b/{engine}/accounts/{account_id}` | admin | enrols a login |
+//! | `POST /v1/admin/class-b/{engine}/leases/{id}/revoke` | admin | ends any lease |
+//! | `POST /v1/class-b/{engine}/leases` | app | issues a lease with its login |
+//! | `POST /v1/class-b/{engine}/leases/{id}/renew` | holder | extends the lease |
+//! | `POST /v1/class-b/{engine}/leases/{id}/revoke` | holder | ends the lease |
+//!
+//! A `login` in the body of a renew or a revoke gets the error `login_not_accepted`, and the lease does
+//! not change. An app whose CLI refreshed the login gives it to the operator, who enrols it.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{from_fn_with_state, map_response, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{post, put};
+use axum::{Json, Router};
+use gateway_core::{
+    assert_oauth_track_allowed, parse_bearer_token, verify_admin_token, AdminAuthResult,
+    AdminToken, MetricsRegistry, OAuthGuardInput,
+};
+use gateway_store::AppTokenStore;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::api_error::ApiError;
+use crate::auth::authenticate;
+use crate::custody::Custody;
+use crate::engine::Engine;
+use crate::error::ClassBError;
+use crate::lease::{Lease, Revoker};
+use crate::login::ValidatedLogin;
+
+/// Room for the JSON around a login file.
+const BODY_OVERHEAD_BYTES: usize = 16 * 1024;
+
+/// Shared state of the Class B routes.
+#[derive(Clone)]
+pub struct ClassBState {
+    pub custody: Custody,
+    pub app_tokens: Arc<dyn AppTokenStore>,
+    pub admin_token: Option<AdminToken>,
+    pub metrics: Arc<MetricsRegistry>,
+}
+
+/// Builds the Class B router. Every answer carries `Cache-Control: no-store`.
+///
+/// The layers cover only these routes, so a router that merges this one keeps its own fallback.
+pub fn class_b_router(state: ClassBState) -> Router {
+    let body_limit = state.custody.config().max_login_bytes + BODY_OVERHEAD_BYTES;
+    Router::new()
+        .route(
+            "/v1/admin/class-b/{engine}/accounts/{account_id}",
+            put(enrol),
+        )
+        .route(
+            "/v1/admin/class-b/{engine}/leases/{lease_id}/revoke",
+            post(admin_revoke),
+        )
+        .route("/v1/class-b/{engine}/leases", post(issue))
+        .route("/v1/class-b/{engine}/leases/{lease_id}/renew", post(renew))
+        .route(
+            "/v1/class-b/{engine}/leases/{lease_id}/revoke",
+            post(revoke),
+        )
+        .route_layer(DefaultBodyLimit::max(body_limit))
+        .route_layer(from_fn_with_state(state.clone(), refuse_paid_keys))
+        .route_layer(map_response(|mut response: Response| async {
+            response
+                .headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }))
+        .with_state(state)
+}
+
+/// Refuses a request with a paid API key in a header or in the URL. The body has its own check,
+/// because only its login may hold tokens.
+async fn refuse_paid_keys(
+    State(state): State<ClassBState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut headers = BTreeMap::<String, String>::new();
+    for (name, value) in request.headers() {
+        // A repeated header keeps every value.
+        let values = headers.entry(name.to_string()).or_default();
+        values.push_str(&String::from_utf8_lossy(value.as_bytes()));
+        values.push(' ');
+    }
+    let target = request.uri().path_and_query();
+    let checked = assert_oauth_track_allowed(&OAuthGuardInput {
+        provider: "class-b".to_string(),
+        base_url: target.map(|target| format!("http://gateway{target}")),
+        headers,
+        ..OAuthGuardInput::default()
+    });
+    match checked {
+        Ok(()) => next.run(request).await,
+        Err(err) => state.fail(err.into()).into_response(),
+    }
+}
+
+impl ClassBState {
+    /// Converts a custody error and counts a guard rejection.
+    fn fail(&self, err: ClassBError) -> ApiError {
+        if matches!(err, ClassBError::Guard(_)) {
+            self.metrics
+                .record_guard_rejection("oauth_official_sdk_cli", "paid_api_key");
+        }
+        err.into()
+    }
+
+    fn check_admin(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let provided = authorization(headers)?.and_then(parse_bearer_token);
+        match verify_admin_token(provided, self.admin_token.as_ref()) {
+            AdminAuthResult::Authorized => Ok(()),
+            AdminAuthResult::Unauthorized => Err(ApiError::new(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid admin bearer token",
+            )),
+            AdminAuthResult::NotConfigured => Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "admin_token_not_configured",
+                "the admin API is disabled because no admin token is configured",
+            )),
+        }
+    }
+
+    async fn holder(&self, headers: &HeaderMap, engine: Engine) -> Result<String, ApiError> {
+        let token = authorization(headers)?.and_then(parse_bearer_token);
+        Ok(authenticate(self.app_tokens.as_ref(), token, &engine.scope()).await?)
+    }
+}
+
+/// Reads the one `Authorization` header. Two headers could be read differently by two servers.
+fn authorization(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let first = values.next().and_then(|value| value.to_str().ok());
+    if values.next().is_some() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "duplicate_header",
+            "duplicate Authorization headers are not allowed",
+        ));
+    }
+    Ok(first)
+}
+
+fn parse_engine(raw: &str) -> Result<Engine, ApiError> {
+    raw.parse()
+        .map_err(|_| ApiError::new(StatusCode::NOT_FOUND, "unknown_engine", "unknown engine"))
+}
+
+/// Parses a JSON body. An empty body means "use the defaults".
+fn parse_body<T: DeserializeOwned + Default>(body: &Bytes) -> Result<T, ApiError> {
+    if body.is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_slice(body).map_err(|err| {
+        // The parser text can quote the body, so only the position is reported.
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+            format!(
+                "invalid JSON body at line {} column {}",
+                err.line(),
+                err.column()
+            ),
+        )
+    })
+}
+
+fn ttl(secs: Option<u64>) -> Option<Duration> {
+    secs.map(Duration::from_secs)
+}
+
+#[derive(Default, Deserialize)]
+struct EnrolQuery {
+    #[serde(default)]
+    end_active_lease: bool,
+}
+
+async fn enrol(
+    State(state): State<ClassBState>,
+    Path((engine, account_id)): Path<(String, String)>,
+    Query(query): Query<EnrolQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    state.check_admin(&headers)?;
+    let engine = parse_engine(&engine)?;
+    let login = ValidatedLogin::parse(engine, &body).map_err(|err| state.fail(err))?;
+    state
+        .custody
+        .enrol(&account_id, &login, query.end_active_lease)
+        .await
+        .map_err(|err| state.fail(err))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueBody {
+    account_id: Option<String>,
+    ttl_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct IssueResponse {
+    lease: Lease,
+    login: Value,
+}
+
+async fn issue(
+    State(state): State<ClassBState>,
+    Path(engine): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<IssueResponse>), ApiError> {
+    let engine = parse_engine(&engine)?;
+    let holder = state.holder(&headers, engine).await?;
+    let body: IssueBody = parse_body(&body)?;
+    let issued = state
+        .custody
+        .issue_lease(
+            engine,
+            body.account_id.as_deref(),
+            &holder,
+            ttl(body.ttl_secs),
+        )
+        .await
+        .map_err(|err| state.fail(err))?;
+    let login = issued.login.to_value().map_err(|err| state.fail(err))?;
+    let response = IssueResponse {
+        lease: issued.lease,
+        login,
+    };
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenewBody {
+    ttl_secs: Option<u64>,
+    login: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct LeaseResponse {
+    lease: Lease,
+}
+
+async fn renew(
+    State(state): State<ClassBState>,
+    Path((engine, lease_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<LeaseResponse>, ApiError> {
+    let engine = parse_engine(&engine)?;
+    let holder = state.holder(&headers, engine).await?;
+    let body: RenewBody = parse_body(&body)?;
+    let login = updated_login(&state, engine, body.login.as_ref())?;
+    let lease = state
+        .custody
+        .renew_lease(
+            engine,
+            &lease_id,
+            &holder,
+            ttl(body.ttl_secs),
+            login.as_ref(),
+        )
+        .await
+        .map_err(|err| state.fail(err))?;
+    Ok(Json(LeaseResponse { lease }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeBody {
+    login: Option<Value>,
+}
+
+#[derive(Serialize)]
+struct RevokeResponse {
+    lease: Lease,
+    login_stored: bool,
+}
+
+async fn revoke(
+    State(state): State<ClassBState>,
+    Path((engine, lease_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<RevokeResponse>, ApiError> {
+    let engine = parse_engine(&engine)?;
+    let holder = state.holder(&headers, engine).await?;
+    let body: RevokeBody = parse_body(&body)?;
+    let login = updated_login(&state, engine, body.login.as_ref())?;
+    end_lease(
+        &state,
+        engine,
+        &lease_id,
+        &Revoker::Holder(holder),
+        login.as_ref(),
+    )
+    .await
+}
+
+async fn admin_revoke(
+    State(state): State<ClassBState>,
+    Path((engine, lease_id)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Json<RevokeResponse>, ApiError> {
+    state.check_admin(&headers)?;
+    let engine = parse_engine(&engine)?;
+    end_lease(&state, engine, &lease_id, &Revoker::Operator, None).await
+}
+
+async fn end_lease(
+    state: &ClassBState,
+    engine: Engine,
+    lease_id: &str,
+    revoker: &Revoker,
+    login: Option<&ValidatedLogin>,
+) -> Result<Json<RevokeResponse>, ApiError> {
+    let revoked = state
+        .custody
+        .revoke_lease(engine, lease_id, revoker, login)
+        .await
+        .map_err(|err| state.fail(err))?;
+    Ok(Json(RevokeResponse {
+        lease: revoked.lease,
+        login_stored: revoked.login_stored,
+    }))
+}
+
+fn updated_login(
+    state: &ClassBState,
+    engine: Engine,
+    login: Option<&Value>,
+) -> Result<Option<ValidatedLogin>, ApiError> {
+    login
+        .map(|value| ValidatedLogin::from_value(engine, value))
+        .transpose()
+        .map_err(|err| state.fail(err))
+}
