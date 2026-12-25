@@ -78,7 +78,8 @@ fn is_loopback_host(host: &str) -> bool {
 /// plaintext (`NoTls`) is explicitly requested via `sslmode=disable` and permitted by policy.
 /// Every other `sslmode` means TLS, also `prefer`. PostgreSQL has no TLS on a Unix socket, so a
 /// connection string for one needs `sslmode=disable`.
-/// Plaintext to non-loopback hosts is rejected unless `allow_insecure_plaintext_db` is `true`.
+/// Plaintext to a `host` or `hostaddr` that is not a loopback one is rejected unless
+/// `allow_insecure_plaintext_db` is `true`.
 /// A string with more than one `sslmode` is rejected.
 pub fn validate_tls_policy(
     database_url: &str,
