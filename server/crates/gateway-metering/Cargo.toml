@@ -1,0 +1,30 @@
+[package]
+name = "gateway-metering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Text and voice metering, ICT daily caps, model allowlists, and the runaway circuit breaker for agent-gateway"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+deadpool-postgres.workspace = true
+gateway-core = { path = "../gateway-core" }
+gateway-store = { path = "../gateway-store" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio-postgres = { workspace = true, features = ["with-serde_json-1"] }
+tokio-util = { workspace = true, features = ["rt"] }
+toml.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
