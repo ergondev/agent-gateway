@@ -397,23 +397,36 @@ impl Inner {
             asked,
         };
 
-        let (mut outcome, refreshed) = self.run_leased(active, &lease).await;
+        // Re-check stop signals immediately after acquiring the lease so a turn cancelled during
+        // `issue_lease` never creates a private home or spawns the CLI.
+        let stop_early = if active.cancel.is_cancelled() {
+            Some(cancelled())
+        } else if abort.is_some_and(CancellationToken::is_cancelled) {
+            Some(runaway())
+        } else if self.stop_all.is_cancelled() {
+            Some(unavailable("the gateway is shutting down"))
+        } else {
+            None
+        };
+        if let Some(error) = stop_early {
+            self.return_login_with_retry(&lease, None).await;
+            return error.into();
+        }
+
+        let (mut outcome, refreshed, all_gone) = self.run_leased(active, &lease).await;
         if let Err(error) = &mut outcome.result {
             // Before the login returns, so that no other turn picks a login that just failed.
             self.cool_down(&lease, error).await;
         }
-        if !self.return_login(&lease, refreshed.as_ref()).await {
-            let inner = Arc::clone(self);
-            // The lease has surely ended by then, and another holder may have refreshed the login.
-            let give_up = Instant::now() + self.custody.config().default_ttl;
-            self.turns.spawn(async move {
-                while Instant::now() < give_up {
-                    sleep(STORE_RETRY).await;
-                    if inner.return_login(&lease, refreshed.as_ref()).await {
-                        return;
-                    }
-                }
-            });
+        if all_gone {
+            self.return_login_with_retry(&lease, refreshed.as_ref())
+                .await;
+        } else {
+            tracing::error!(
+                lease_id = %lease.id,
+                account_id = %lease.account_id,
+                "keeping lease held until expiry because a CLI process survived kill"
+            );
         }
         let end = match &outcome.result {
             Ok(_) => SessionEnd::Completed,
@@ -431,12 +444,13 @@ impl Inner {
         outcome
     }
 
-    /// Runs the CLI in a private home. Returns the login too when the CLI refreshed it.
+    /// Runs the CLI in a private home. Returns the login too when the CLI refreshed it, and whether
+    /// every process of the CLI exited cleanly.
     async fn run_leased(
         self: &Arc<Self>,
         active: &ActiveTurn,
         lease: &HeldLease,
-    ) -> (Outcome, Option<ValidatedLogin>) {
+    ) -> (Outcome, Option<ValidatedLogin>, bool) {
         let session_id = active.session_id.as_str();
         let session = NewSession {
             session_id: session_id.to_string(),
@@ -448,7 +462,11 @@ impl Inner {
         };
         if let Err(err) = self.custody.start_session(&session).await {
             tracing::error!(session_id, error = %err, "cannot record a turn");
-            return (unavailable("the turn cannot be recorded").into(), None);
+            return (
+                unavailable("the turn cannot be recorded").into(),
+                None,
+                true,
+            );
         }
         let endpoint = self.config.cloud_code_endpoint.as_deref();
         let mut cli = official_cli(lease.engine, endpoint);
@@ -462,24 +480,28 @@ impl Inner {
                 return (
                     unavailable("the private home cannot be created").into(),
                     None,
+                    true,
                 );
             }
         };
         let login_path = home.path().join(cli.login_file());
-        let outcome = match self.spawn(&active.turn, cli.as_ref(), &home) {
+        let (outcome, all_gone) = match self.spawn(&active.turn, cli.as_ref(), &home) {
             Ok((process, lines)) => {
                 self.supervise(active, lease, process, lines, cli.as_mut(), &login_path)
                     .await
             }
             Err(err) => {
                 tracing::error!(session_id, engine = %lease.engine, error = %err, "cannot start the official CLI");
-                unavailable("the official CLI cannot be started").into()
+                (
+                    unavailable("the official CLI cannot be started").into(),
+                    true,
+                )
             }
         };
         let refreshed = self.refreshed_login(lease, &login_path).await;
         // A CLI leaves many small files, so their removal must not block the runtime.
         let _ = tokio::task::spawn_blocking(move || drop(home)).await;
-        (outcome, refreshed)
+        (outcome, refreshed, all_gone)
     }
 
     async fn create_home(
@@ -529,11 +551,11 @@ impl Inner {
         &self,
         active: &ActiveTurn,
         lease: &HeldLease,
-        process: CliProcess,
+        mut process: CliProcess,
         mut lines: Lines,
         cli: &mut dyn OfficialCli,
         login_path: &Path,
-    ) -> Outcome {
+    ) -> (Outcome, bool) {
         let start = TurnEventKind::Start {
             auth_mode: "cli",
             request_id: active.session_id.clone(),
@@ -553,20 +575,29 @@ impl Inner {
         let ending = tokio::select! {
             error = self.stop_reason(active, lease, login_path) => Ending::Stopped(error),
             ending = read_turn(&mut lines, cli, &mut output, max_line_bytes) => ending,
+            () = process.wait_exit() => {
+                // Drain remaining buffered output briefly so a fast exit never loses the final
+                // event, while a helper holding stdout open cannot stall the turn.
+                timeout(PIPE_WAIT, read_turn(&mut lines, cli, &mut output, max_line_bytes))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Ending::Silent("the official CLI ended without a result".to_string())
+                    })
+            }
         };
         let reported = matches!(ending, Ending::Reported(_));
         // The CLI may have counted tokens that nobody has read yet, and it can write more until it is
         // gone. The end of its output comes only after that.
         let stop = process.stop(reported, self.config.stop_grace);
-        let stderr = if reported {
+        let (stderr, all_gone) = if reported {
             stop.await
         } else {
             let rest = read_usage(&mut lines, cli, &mut output, max_line_bytes);
             tokio::pin!(stop, rest);
             tokio::select! {
-                stderr = &mut stop => {
+                stopped = &mut stop => {
                     let _ = timeout(PIPE_WAIT, rest).await;
-                    stderr
+                    stopped
                 }
                 () = &mut rest => stop.await,
             }
@@ -577,10 +608,13 @@ impl Inner {
         let usage = output.usage;
         let mut error = match ending {
             Ending::Reported(Ok(finish_reason)) => {
-                return Outcome {
-                    usage,
-                    result: Ok(finish_reason),
-                };
+                return (
+                    Outcome {
+                        usage,
+                        result: Ok(finish_reason),
+                    },
+                    all_gone,
+                );
             }
             Ending::Reported(Err(error)) if error.status_code.is_some() => error,
             Ending::Reported(Err(error)) => {
@@ -608,10 +642,13 @@ impl Inner {
             stderr,
             "turn failed"
         );
-        Outcome {
-            usage,
-            result: Err(error),
-        }
+        (
+            Outcome {
+                usage,
+                result: Err(error),
+            },
+            all_gone,
+        )
     }
 
     /// Returns when the turn must stop, although the CLI still runs.
@@ -700,6 +737,36 @@ impl Inner {
         };
         if let Err(err) = self.custody.cool_down(&order).await {
             tracing::error!(account_id = %lease.account_id, error = %err, "cannot cool down an account");
+        }
+    }
+
+    /// Returns the login now, or retries in the background for as long as the process lives.
+    async fn return_login_with_retry(
+        self: &Arc<Self>,
+        lease: &HeldLease,
+        refreshed: Option<&ValidatedLogin>,
+    ) {
+        if !self.return_login(lease, refreshed).await {
+            let inner = Arc::clone(self);
+            let lease = HeldLease {
+                engine: lease.engine,
+                id: lease.id.clone(),
+                account_id: lease.account_id.clone(),
+                holder: lease.holder.clone(),
+                login: lease.login.clone(),
+                asked: lease.asked,
+            };
+            let refreshed = refreshed.cloned();
+            // Retry as long as the process lives. The store refuses a late login if another holder
+            // already leased the account.
+            self.turns.spawn(async move {
+                loop {
+                    sleep(STORE_RETRY).await;
+                    if inner.return_login(&lease, refreshed.as_ref()).await {
+                        return;
+                    }
+                }
+            });
         }
     }
 

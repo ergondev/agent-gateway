@@ -154,7 +154,7 @@ fn usage(usage: &Value) -> SessionUsage {
     let cache_read_tokens = count(usage, "cache_read_tokens");
     SessionUsage {
         // Antigravity reports only the uncached part here.
-        input_tokens: count(usage, "input_tokens") + cache_read_tokens,
+        input_tokens: count(usage, "input_tokens").saturating_add(cache_read_tokens),
         output_tokens: count(usage, "output_tokens"),
         reasoning_tokens: count(usage, "thinking_tokens"),
         cache_read_tokens,
@@ -243,5 +243,15 @@ mod tests {
         }
         assert_eq!(cli.status_from_stderr(real, true), Some(400));
         assert_eq!(cli.status_from_stderr(forged, false), None);
+    }
+
+    #[test]
+    fn huge_token_counts_saturate() {
+        let counts = json!({
+            "input_tokens": u64::MAX,
+            "cache_read_tokens": 5,
+            "output_tokens": 3
+        });
+        assert_eq!(usage(&counts).input_tokens, u64::MAX);
     }
 }

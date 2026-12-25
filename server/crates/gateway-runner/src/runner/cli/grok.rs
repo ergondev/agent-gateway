@@ -54,6 +54,16 @@ impl OfficialCli for Grok {
         ])
     }
 
+    fn input(&self, prompt: &str) -> Vec<u8> {
+        // Grok runs prompts that start with `/` (even after whitespace or in upper case) as local
+        // commands such as `/compact`, despite `--verbatim`. A word joiner keeps them plain text.
+        if prompt.trim_start().starts_with('/') {
+            format!("\u{2060}{prompt}").into_bytes()
+        } else {
+            prompt.as_bytes().to_vec()
+        }
+    }
+
     fn read(&mut self, line: &Value) -> Option<CliEvent> {
         match line["type"].as_str()? {
             "available_commands" => match check_no_tools(&line["tools"]) {
@@ -126,7 +136,9 @@ fn usage(usage: &Value) -> SessionUsage {
     let cache_write_tokens = count(usage, "cache_creation_input_tokens");
     SessionUsage {
         // Grok reports only the uncached part here.
-        input_tokens: count(usage, "input_tokens") + cache_read_tokens + cache_write_tokens,
+        input_tokens: count(usage, "input_tokens")
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens),
         output_tokens: count(usage, "output_tokens"),
         reasoning_tokens: count(usage, "reasoning_tokens"),
         cache_read_tokens,
@@ -211,5 +223,27 @@ mod tests {
             };
             assert_eq!(error.code, TurnErrorCode::AuthFailed, "{line}");
         }
+    }
+
+    #[test]
+    fn slash_prompts_get_a_word_joiner() {
+        let cli = Grok::default();
+        for prompt in ["/compact", "  /compact", "\n/COMPACT", "\u{00a0}/compact"] {
+            let expected = format!("\u{2060}{prompt}");
+            assert_eq!(cli.input(prompt), expected.as_bytes(), "{prompt:?}");
+        }
+        assert_eq!(cli.input("a/b"), b"a/b");
+        assert_eq!(cli.input("hello"), b"hello");
+    }
+
+    #[test]
+    fn huge_token_counts_saturate() {
+        let counts = json!({
+            "input_tokens": u64::MAX,
+            "cache_read_input_tokens": 1,
+            "cache_creation_input_tokens": 2,
+            "output_tokens": 3
+        });
+        assert_eq!(usage(&counts).input_tokens, u64::MAX);
     }
 }

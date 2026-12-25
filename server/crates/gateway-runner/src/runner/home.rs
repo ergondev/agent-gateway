@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::fcntl::{Flock, FlockArg};
@@ -43,7 +43,7 @@ impl ScratchRoot {
             .open(path.join(".lock"))?;
         let lock = Flock::lock(lock, FlockArg::LockExclusiveNonblock)
             .map_err(|(_, errno)| io::Error::from(errno))?;
-        kill_by_home(&path.join(SESSION_PREFIX));
+        let _ = kill_by_home(&path.join(SESSION_PREFIX));
         for entry in fs::read_dir(&path)? {
             let entry = entry?;
             if entry
@@ -51,7 +51,7 @@ impl ScratchRoot {
                 .as_encoded_bytes()
                 .starts_with(SESSION_PREFIX.as_bytes())
             {
-                fs::remove_dir_all(entry.path())?;
+                remove_home(&entry.path(), None)?;
             }
         }
         Ok(Self { path, _lock: lock })
@@ -62,6 +62,7 @@ impl ScratchRoot {
 #[derive(Debug)]
 pub(super) struct PrivateHome {
     path: PathBuf,
+    login_file: &'static str,
 }
 
 impl PrivateHome {
@@ -69,12 +70,12 @@ impl PrivateHome {
     pub fn create(
         root: &ScratchRoot,
         session_id: &str,
-        login_file: &str,
+        login_file: &'static str,
         login: &[u8],
     ) -> io::Result<Self> {
         let path = root.path.join(session_id);
         DirBuilder::new().mode(0o700).create(&path)?;
-        let home = Self { path };
+        let home = Self { path, login_file };
         private_dir(&home.work_dir())?;
         private_dir(&home.path.join("tmp"))?;
         let login_path = home.path.join(login_file);
@@ -126,8 +127,63 @@ impl PrivateHome {
 
 impl Drop for PrivateHome {
     fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.path) {
+        if let Err(err) = remove_home(&self.path, Some(self.login_file)) {
             tracing::error!(home = %self.path.display(), error = %err, "cannot remove a private home");
+        }
+    }
+}
+
+/// Removes a private home, deleting the login file first and restoring owner write permission on
+/// read-only subdirectories so a CLI cannot leave credentials behind.
+fn remove_home(path: &Path, login_file: Option<&str>) -> io::Result<()> {
+    if let Some(rel) = login_file {
+        let login_path = path.join(rel);
+        if let Some(parent) = login_path.parent() {
+            make_dir_writable(parent);
+        }
+        match fs::remove_file(&login_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::error!(login = %login_path.display(), error = %err, "cannot remove a login file from a private home");
+            }
+        }
+    }
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            make_tree_writable(path);
+            fs::remove_dir_all(path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn make_dir_writable(dir: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir() {
+            let mut perms = meta.permissions();
+            let mode = perms.mode();
+            if mode & 0o700 != 0o700 {
+                perms.set_mode(mode | 0o700);
+                let _ = fs::set_permissions(dir, perms);
+            }
+        }
+    }
+}
+
+fn make_tree_writable(dir: &Path) {
+    make_dir_writable(dir);
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_dir() {
+                make_tree_writable(&path);
+            }
         }
     }
 }

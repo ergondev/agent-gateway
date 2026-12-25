@@ -33,6 +33,7 @@ pub(super) struct CliProcess {
     group: Pid,
     home: PathBuf,
     stderr: JoinHandle<Vec<u8>>,
+    exited: bool,
 }
 
 /// The output of a CLI, line by line.
@@ -96,6 +97,7 @@ impl CliProcess {
             group,
             home: home.path().to_path_buf(),
             stderr: tokio::spawn(read_tail(stderr)),
+            exited: false,
         };
         let lines = Lines {
             stdout: BufReader::new(stdout),
@@ -104,27 +106,41 @@ impl CliProcess {
         Ok((process, lines))
     }
 
-    /// Ends every process of the CLI and returns the last lines of stderr.
+    /// Waits until the CLI process itself exits. Calling this more than once returns immediately.
+    pub async fn wait_exit(&mut self) {
+        if !self.exited {
+            let _ = self.child.wait().await;
+            self.exited = true;
+        }
+    }
+
+    /// Ends every process of the CLI and returns the last lines of stderr and whether all
+    /// processes matching the private home are gone.
     ///
     /// A CLI that finished its turn first gets `grace` to exit on its own, because it may still
     /// save a refreshed login.
-    pub async fn stop(mut self, finished: bool, grace: Duration) -> String {
-        let exited = finished && timeout(grace, self.child.wait()).await.is_ok();
+    pub async fn stop(mut self, finished: bool, grace: Duration) -> (String, bool) {
+        let exited = self.exited || (finished && timeout(grace, self.child.wait()).await.is_ok());
         if !exited {
             self.signal(Signal::SIGTERM);
             let _ = timeout(grace, self.child.wait()).await;
         }
         // Also ends descendants that ignored SIGTERM or outlived the CLI.
         self.signal(Signal::SIGKILL);
-        let _ = self.child.wait().await;
+        if !self.exited {
+            let _ = self.child.wait().await;
+            self.exited = true;
+        }
         let home = self.home.clone();
-        let _ = spawn_blocking(move || kill_by_home(&home)).await;
+        let all_gone = spawn_blocking(move || kill_by_home(&home))
+            .await
+            .unwrap_or(false);
         let tail = match timeout(PIPE_WAIT, &mut self.stderr).await {
             Ok(Ok(tail)) => tail,
             _ => Vec::new(),
         };
         self.stderr.abort();
-        String::from_utf8_lossy(&tail).into_owned()
+        (String::from_utf8_lossy(&tail).into_owned(), all_gone)
     }
 
     fn signal(&self, signal: Signal) {
@@ -136,23 +152,23 @@ impl CliProcess {
 impl Drop for CliProcess {
     fn drop(&mut self) {
         // `id` is empty once `stop` has collected the process.
-        if self.child.id().is_some() {
+        if !self.exited && self.child.id().is_some() {
             self.signal(Signal::SIGKILL);
-            kill_by_home(&self.home);
+            let _ = kill_by_home(&self.home);
         }
     }
 }
 
-/// Kills every process whose `HOME` starts with `home`.
+/// Kills every process whose `HOME` starts with `home`. Returns `true` when none remain.
 ///
 /// A daemon can leave the process group of its CLI, but it still has this variable. It must not live
 /// on, because it could use or refresh a login that already went to another holder.
-pub(super) fn kill_by_home(home: &Path) {
+pub(super) fn kill_by_home(home: &Path) -> bool {
     let marker = [b"HOME=", home.as_os_str().as_bytes()].concat();
     for _ in 0..SWEEP_ROUNDS {
         let found = processes_with(&marker);
         if found.is_empty() {
-            return;
+            return true;
         }
         for pid in found {
             let _ = kill(pid, Signal::SIGKILL);
@@ -160,6 +176,7 @@ pub(super) fn kill_by_home(home: &Path) {
         thread::sleep(SWEEP_PAUSE);
     }
     tracing::error!(home = %home.display(), "a process of an official CLI does not end");
+    false
 }
 
 /// Finds processes with an environment variable that starts with `marker`. Only the environment of

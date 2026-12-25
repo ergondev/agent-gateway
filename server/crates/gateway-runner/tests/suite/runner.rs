@@ -695,6 +695,8 @@ enum Health {
     Down,
     /// The connection stays open, but no answer comes.
     Hangs,
+    /// Every answer comes, but late.
+    Slow,
 }
 
 /// A store that a test can take down.
@@ -743,6 +745,10 @@ impl Outage {
             Health::Up => Ok(&self.store),
             Health::Down => Err(StoreError::Unavailable("test outage".to_string()).into()),
             Health::Hangs => std::future::pending().await,
+            Health::Slow => {
+                sleep(Duration::from_millis(100)).await;
+                Ok(&self.store)
+            }
         }
     }
 }
@@ -1055,5 +1061,113 @@ fn the_crate_has_no_http_client() {
     let manifest = include_str!("../../Cargo.toml");
     for client in ["reqwest", "ureq", "curl", "isahc", "hyper-rustls", "client"] {
         assert!(!manifest.contains(client), "{client}");
+    }
+}
+
+mod probes {
+    use super::*;
+
+    fn elapsed_error(start: Instant, events: Vec<TurnEventKind>) -> (Duration, TurnError) {
+        (start.elapsed(), error_of(events))
+    }
+
+    /// Runner finding 1 (mo-chaz2p).
+    #[tokio::test]
+    async fn p01_a_crashed_cli_with_a_helper_ends_the_turn_at_once() {
+        let test = Fixture::with("p01", CustodyConfig::default(), Duration::from_secs(12)).await;
+        let start = Instant::now();
+        let events = test.run(Engine::Grok, "crash-with-child").await;
+        let (after, error) = elapsed_error(start, events);
+        assert!(
+            after < Duration::from_secs(5),
+            "ended after {after:?} with {:?}: {}",
+            error.code,
+            error.message
+        );
+    }
+
+    /// Runner finding 2 (mo-chaz2p): the outage is longer than the lease TTL.
+    #[tokio::test]
+    async fn p02_a_refreshed_login_survives_a_long_outage() {
+        let scratch = Scratch::new("p02");
+        let (store, custody, runner) = Outage::new(&scratch, Duration::from_secs(4)).await;
+        let mut handle = runner
+            .start(turn(Engine::Claude, "refresh-and-hang"))
+            .expect("starts");
+        scratch.report("child").await;
+        store.set(Health::Down);
+        let _error = error_of(rest(&mut handle).await);
+        sleep(Duration::from_secs(8)).await;
+        store.set(Health::Up);
+        timeout(PATIENCE, runner.shutdown())
+            .await
+            .expect("the shutdown ends");
+        let issued = custody
+            .issue_lease(Engine::Claude, None, "app", None)
+            .await
+            .expect("free");
+        assert_eq!(
+            issued.login.expose(),
+            login(Engine::Claude, NEW_TOKEN).expose(),
+            "the refreshed login is lost, and the store hands out the old one"
+        );
+    }
+
+    /// Runner finding 3 (mo-chaz2p).
+    #[tokio::test]
+    async fn p08_a_read_only_directory_cannot_keep_a_login_on_disk() {
+        let scratch = Scratch::new("p08");
+        let vault = Vault::new();
+        vault.enrol(Engine::Codex, ACCOUNT, TOKEN).await;
+        let runner = Runner::new(vault.custody.clone(), scratch.config()).expect("valid");
+        let mut handle = runner
+            .start(turn(Engine::Codex, "read-only-home"))
+            .expect("starts");
+        rest(&mut handle).await;
+        runner.shutdown().await;
+        drop(runner);
+        let left = scratch.homes();
+        let again = Runner::new(vault.custody.clone(), scratch.config()).map(|_| ());
+        let _ = Command::new("chmod")
+            .args(["-R", "u+rwx"])
+            .arg(&scratch.0)
+            .status();
+        assert_eq!(left, 0, "a home stays on disk");
+        assert!(again.is_ok(), "the next runner fails: {again:?}");
+    }
+
+    /// Runner finding 5 (mo-chaz2p).
+    #[tokio::test]
+    async fn p12_absurd_token_counts_still_give_a_last_event() {
+        let test = Fixture::new("p12").await;
+        let events = test.run(Engine::Grok, "huge-usage").await;
+        let free = test.vault.can_lease(Engine::Grok, ACCOUNT).await;
+        assert!(matches!(
+            events.last(),
+            Some(TurnEventKind::Done { .. } | TurnEventKind::Error { .. })
+        ));
+        assert!(free, "the login stays leased");
+    }
+
+    /// Runner finding 4 (mo-chaz2p).
+    #[tokio::test]
+    async fn p13_a_turn_cancelled_during_the_lease_call_starts_no_cli() {
+        let scratch = Scratch::new("p13");
+        let (store, _custody, runner) = Outage::new(&scratch, Duration::from_secs(60)).await;
+        let mut started = 0;
+        for _ in 0..10 {
+            store.set(Health::Slow);
+            let mut handle = runner.start(turn(Engine::Claude, "ok")).expect("starts");
+            sleep(Duration::from_millis(30)).await;
+            handle.cancel_token().cancel();
+            let events = rest(&mut handle).await;
+            store.set(Health::Up);
+            started += usize::from(
+                events
+                    .iter()
+                    .any(|e| matches!(e, TurnEventKind::Start { .. })),
+            );
+        }
+        assert_eq!(started, 0);
     }
 }
