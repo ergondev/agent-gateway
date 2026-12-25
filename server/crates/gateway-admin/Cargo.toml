@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Versioned REST and gRPC Admin API for agent-gateway"
+description = "Versioned REST and gRPC Admin API, with an optional built-in web console, for agent-gateway"
 
 [lints]
 workspace = true

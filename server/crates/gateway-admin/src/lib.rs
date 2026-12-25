@@ -1,19 +1,20 @@
-//! Admin API of agent-gateway: REST with an OpenAPI 3.1 document, and gRPC.
+//! Admin API of agent-gateway: REST with an OpenAPI 3.1 document, gRPC, and a web console.
 //!
 //! ```
 //! # use std::{sync::Arc, time::Duration};
 //! # use gateway_admin::{AdminApi, LocalReplica, StoreAdminProvider};
-//! # use gateway_core::{AdminToken, DrainController};
+//! # use gateway_core::{AdminToken, DrainController, GatewayConfig};
 //! # use gateway_store::InMemoryStore;
-//! # let gateway_router = axum::Router::new();
+//! # let (config, gateway_router) = (GatewayConfig::default(), axum::Router::new());
 //! # let (app_store, usage_store) = (Arc::new(InMemoryStore::new()), Arc::new(InMemoryStore::new()));
 //! # let replica = LocalReplica::new("pod-1", DrainController::new(Duration::ZERO, Duration::ZERO, 1));
 //! let provider = StoreAdminProvider::new(app_store, usage_store, replica);
-//! let admin = AdminApi::new(Arc::new(provider), AdminToken::from_env());
+//! let admin = AdminApi::new(Arc::new(provider), AdminToken::from_env())
+//!     .with_ui(config.admin_ui_enabled);
 //! let app: axum::Router = gateway_router.merge(admin.router());
 //! ```
 //!
-//! This crate owns every path under `/v1/admin`. Remove `admin_router` from
+//! This crate owns every path under `/v1/admin` and `/ui`. Remove `admin_router` from
 //! `gateway-server` in the same change, because axum panics when two routers define one route.
 
 #![forbid(unsafe_code)]
@@ -29,11 +30,12 @@ mod provider;
 mod rest;
 mod service;
 mod store;
+mod ui;
 
 use std::sync::Arc;
 
 use axum::Router;
-use gateway_core::AdminToken;
+use gateway_core::{AdminToken, DEFAULT_ADMIN_UI_ENABLED};
 use tonic::service::interceptor::InterceptedService;
 
 use auth::AdminAuth;
@@ -53,6 +55,7 @@ pub use store::{LocalReplica, StoreAdminProvider, StoreUsage};
 pub struct AdminApi {
     service: Arc<AdminService>,
     auth: AdminAuth,
+    ui_enabled: bool,
 }
 
 impl AdminApi {
@@ -61,14 +64,23 @@ impl AdminApi {
         Self {
             service: Arc::new(AdminService { provider }),
             auth: AdminAuth::new(token),
+            ui_enabled: DEFAULT_ADMIN_UI_ENABLED,
         }
     }
 
-    /// REST and gRPC for one listener. It adds no fallback route.
+    /// Turns the web console on or off. Pass `GatewayConfig::admin_ui_enabled`, which reads
+    /// `ADMIN_UI_ENABLED`. The console is off by default.
+    pub fn with_ui(mut self, enabled: bool) -> Self {
+        self.ui_enabled = enabled;
+        self
+    }
+
+    /// REST, gRPC, and web console for one listener. It adds no fallback route.
     pub fn router<S: Clone + Send + Sync + 'static>(&self) -> Router<S> {
         Router::new()
             .merge(rest::router(self.service.clone(), self.auth.clone()))
             .merge(self.grpc_router())
+            .merge(ui::router(self.ui_enabled))
     }
 
     /// The gRPC service alone, for a listener of its own.

@@ -1,8 +1,9 @@
-//! Tests of the Admin API through its public entry points: REST and gRPC.
+//! Tests of the Admin API through its public entry points: REST, gRPC, and the web console.
 
 mod faults;
 mod grpc;
 mod rest;
+mod ui;
 
 use std::cell::RefCell;
 use std::io::Write;
