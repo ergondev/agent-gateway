@@ -9,7 +9,7 @@ use tokio::time::{sleep, timeout};
 use super::client_hello::{inspect, Hello};
 use super::meter::OpenTunnel;
 use super::policy::{normal_host, Allowed, TargetKind};
-use super::Limits;
+use super::TimeLimits;
 
 const BUFFER_BYTES: usize = 16 * 1024;
 
@@ -24,6 +24,10 @@ pub(super) enum TunnelError {
     HelloTimeout,
     #[error("the tunnel was idle for too long")]
     Idle,
+    #[error("the app token is no longer valid")]
+    TokenLost,
+    #[error("the tunnel reached its longest age")]
+    TooOld,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -35,7 +39,7 @@ pub(super) async fn relay(
     upstream: impl AsyncRead + AsyncWrite,
     target: &Allowed,
     tunnel: &OpenTunnel,
-    limits: &Limits,
+    limits: &TimeLimits,
 ) -> Result<(), TunnelError> {
     let (mut client_in, client_out) = split(client);
     let (upstream_in, mut upstream_out) = split(upstream);
@@ -126,10 +130,12 @@ mod tests {
 
     const HOST: &str = "api.openai.com";
 
-    fn limits() -> Limits {
-        Limits {
+    fn limits() -> TimeLimits {
+        TimeLimits {
             connect_timeout: Duration::from_millis(200),
             idle_timeout: Duration::from_millis(200),
+            token_recheck: Duration::from_secs(60),
+            max_age: None,
         }
     }
 

@@ -1,28 +1,84 @@
 //! The CONNECT proxy over real sockets.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::routing::get;
 use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use gateway_core::DrainController;
+use gateway_core::{DrainController, DrainPhase};
 use gateway_runner::{
     ConnectProxy, ConnectProxyConfig, ConnectTarget, PolicyError, TargetKind, CONNECT_SCOPE,
 };
-use gateway_store::InMemoryStore;
+use gateway_store::{
+    AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, InMemoryStore, StoreError,
+    UpsertAppTokenRequest, UpsertAppTokenResult,
+};
 use tokio::io::{copy, split, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::RwLock;
 use tokio::time::{sleep, timeout};
 
 use crate::support::app_token;
 
 const APP: &str = "app";
+const PATIENCE: Duration = Duration::from_secs(20);
+
+/// A token store whose lookups wait while a test holds `gate` for writing.
+#[derive(Default)]
+struct Tokens {
+    store: InMemoryStore,
+    gate: RwLock<()>,
+    lookups: AtomicUsize,
+}
+
+#[async_trait]
+impl AppTokenStore for Tokens {
+    async fn get_app_auth(&self, app: &str) -> Result<Option<AppTokenAuthRecord>, StoreError> {
+        self.store.get_app_auth(app).await
+    }
+
+    async fn lookup_by_token_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<AppTokenAuthRecord>, StoreError> {
+        self.lookups.fetch_add(1, Ordering::SeqCst);
+        let _open = self.gate.read().await;
+        self.store.lookup_by_token_hash(hash).await
+    }
+
+    async fn upsert_or_rotate_app(
+        &self,
+        request: UpsertAppTokenRequest,
+    ) -> Result<UpsertAppTokenResult, StoreError> {
+        self.store.upsert_or_rotate_app(request).await
+    }
+
+    async fn list_apps(&self) -> Result<Vec<AppTokenMetadata>, StoreError> {
+        self.store.list_apps().await
+    }
+
+    async fn revoke_app(&self, app: &str) -> Result<bool, StoreError> {
+        self.store.revoke_app(app).await
+    }
+}
+
+async fn wait_for(condition: impl Fn() -> bool) {
+    let poll = async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(PATIENCE, poll).await.expect("the condition holds");
+}
 
 /// A gateway with the proxy, and a model server on loopback that echoes every byte.
 struct Fixture {
     proxy: ConnectProxy,
+    tokens: Arc<Tokens>,
     drain: DrainController,
     gateway: String,
     /// `host:port` of the echo server, on the allowlist as a local model.
@@ -70,6 +126,10 @@ async fn send(gateway: &str, start_line: &str, authorization: &str) -> (TcpStrea
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(|_| {}).await
+    }
+
+    async fn with(change: impl FnOnce(&mut ConnectProxyConfig)) -> Self {
         let (echo, port) = listen().await;
         tokio::spawn(async move {
             while let Ok((stream, _)) = echo.accept().await {
@@ -88,7 +148,7 @@ impl Fixture {
             port,
             kind,
         };
-        let config = ConnectProxyConfig {
+        let mut config = ConnectProxyConfig {
             enabled: true,
             targets: vec![
                 target("127.0.0.1", port, TargetKind::LocalModel),
@@ -96,19 +156,23 @@ impl Fixture {
                 target("localhost", port, TargetKind::PaidApi),
             ],
             connect_timeout_secs: 5,
-            idle_timeout_secs: 5,
+            idle_timeout_secs: 60,
+            token_recheck_secs: Some(60),
+            ..ConnectProxyConfig::default()
         };
-        let apps = InMemoryStore::new();
-        let token = app_token(&apps, APP, &[CONNECT_SCOPE]).await;
-        let unscoped = app_token(&apps, "unscoped", &[]).await;
+        change(&mut config);
+        let tokens = Arc::new(Tokens::default());
+        let token = app_token(&tokens.store, APP, &[CONNECT_SCOPE]).await;
+        let unscoped = app_token(&tokens.store, "unscoped", &[]).await;
         let drain = DrainController::new(Duration::ZERO, Duration::ZERO, 1);
-        let proxy = ConnectProxy::new(&config, Arc::new(apps), drain.clone())
+        let proxy = ConnectProxy::new(&config, tokens.clone(), drain.clone())
             .expect("a valid allowlist")
             .expect("an enabled proxy");
         let router = Router::new().route("/ping", get(|| async { "pong" }));
         let gateway = serve(proxy.clone().mount(router)).await;
         Self {
             proxy,
+            tokens,
             drain,
             gateway,
             model: format!("127.0.0.1:{port}"),
@@ -128,14 +192,13 @@ impl Fixture {
     }
 
     async fn wait_until_closed(&self) {
-        let closed = async {
-            while self.drain.inflight_count() > 0 {
-                sleep(Duration::from_millis(5)).await;
-            }
-        };
-        timeout(Duration::from_secs(5), closed)
-            .await
-            .expect("the tunnel closes");
+        wait_for(|| self.drain.inflight_count() == 0).await;
+    }
+
+    /// Opens a tunnel to the echo server for the holder of `token`.
+    async fn open(&self, token: &str) -> (TcpStream, String) {
+        let authorization = format!("proxy-authorization: Bearer {token}\r\n");
+        self.connect(&self.model, &authorization).await
     }
 }
 
@@ -250,6 +313,122 @@ async fn a_gateway_that_is_about_to_stop_opens_no_tunnel() {
 }
 
 #[tokio::test]
+async fn a_request_that_outlasts_the_drain_opens_no_tunnel() {
+    // Once the drain waits for the request, and once it gives up on it.
+    for patience in [PATIENCE, Duration::ZERO] {
+        let gateway = Arc::new(Fixture::new().await);
+        let closed = gateway.tokens.gate.write().await;
+        let request = tokio::spawn({
+            let gateway = gateway.clone();
+            async move { gateway.connect(&gateway.model, &gateway.bearer()).await.1 }
+        });
+        wait_for(|| gateway.tokens.lookups.load(Ordering::SeqCst) == 1).await;
+        // The drain knows about the request, although its token is not checked yet.
+        assert_eq!(gateway.drain.inflight_count(), 1);
+        gateway.drain.begin_inflight_drain();
+        let given_up = !gateway.drain.wait_for_inflight(Duration::ZERO).await;
+        assert!(given_up, "the drain must wait for the request");
+        if patience.is_zero() {
+            gateway.drain.mark_stopped();
+        }
+        drop(closed);
+
+        let answer = request.await.expect("no panic");
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        assert!(answer.contains("draining"), "{answer}");
+        assert!(gateway.drain.wait_for_inflight(PATIENCE).await);
+        let totals = gateway.proxy.meter().totals(APP, &gateway.model);
+        assert_eq!((totals.opened, totals.active), (0, 0));
+        assert_ne!(gateway.drain.phase(), DrainPhase::Serving);
+    }
+}
+
+#[tokio::test]
+async fn an_app_cannot_open_more_tunnels_than_its_limit() {
+    let gateway = Fixture::with(|config| config.max_tunnels_per_app = Some(2)).await;
+    let other = app_token(&gateway.tokens.store, "other", &[CONNECT_SCOPE]).await;
+    let (first, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_second, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 429"), "{answer}");
+    assert!(answer.contains("app_tunnel_limit"), "{answer}");
+    assert_eq!(gateway.proxy.meter().refusals("app_tunnel_limit"), 1);
+    // The limit of one app does not touch another one.
+    let (_other, answer) = gateway.open(&other).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    drop(first);
+    wait_for(|| gateway.drain.inflight_count() == 2).await;
+    let (_, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[tokio::test]
+async fn all_apps_together_cannot_open_more_tunnels_than_the_limit() {
+    let gateway = Fixture::with(|config| config.max_tunnels = Some(2)).await;
+    let other = app_token(&gateway.tokens.store, "other", &[CONNECT_SCOPE]).await;
+    let (first, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (_second, answer) = gateway.open(&other).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    for token in [&gateway.token, &other] {
+        let (_, answer) = gateway.open(token).await;
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        assert!(answer.contains("\"tunnel_limit\""), "{answer}");
+    }
+    // A refused target must not keep a place.
+    drop(first);
+    wait_for(|| gateway.drain.inflight_count() == 1).await;
+    let (_, answer) = gateway.connect(&gateway.closed, &gateway.bearer()).await;
+    assert!(answer.starts_with("HTTP/1.1 502"), "{answer}");
+    let (_, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+}
+
+#[tokio::test]
+async fn a_revoked_app_loses_its_open_tunnel() {
+    let gateway = Fixture::with(|config| config.token_recheck_secs = Some(1)).await;
+    let other = app_token(&gateway.tokens.store, "other", &[CONNECT_SCOPE]).await;
+    let (mut tunnel, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let (mut kept, answer) = gateway.open(&other).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+    // A store that does not answer says nothing about the token.
+    let closed = gateway.tokens.gate.write().await;
+    let before = gateway.tokens.lookups.load(Ordering::SeqCst);
+    wait_for(|| gateway.tokens.lookups.load(Ordering::SeqCst) >= before + 4).await;
+    assert_eq!(gateway.drain.inflight_count(), 2);
+    drop(closed);
+
+    let revoked = gateway.tokens.store.revoke_app(APP).await;
+    assert!(revoked.expect("the store works"));
+    let mut byte = [0; 1];
+    let ended = timeout(PATIENCE, tunnel.read(&mut byte)).await;
+    assert!(matches!(ended.expect("the tunnel closes"), Ok(0) | Err(_)));
+    wait_for(|| gateway.drain.inflight_count() == 1).await;
+    kept.write_all(b"x").await.expect("sent");
+    kept.read_exact(&mut byte).await.expect("echoed");
+}
+
+#[tokio::test]
+async fn a_tunnel_closes_at_its_longest_age_even_while_it_is_in_use() {
+    let gateway = Fixture::with(|config| config.max_tunnel_age_secs = Some(1)).await;
+    let (mut tunnel, answer) = gateway.open(&gateway.token).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut byte = [0; 1];
+    let busy = async {
+        while tunnel.write_all(b"x").await.is_ok() && tunnel.read_exact(&mut byte).await.is_ok() {
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, busy).await.expect("the tunnel closes");
+    gateway.wait_until_closed().await;
+}
+
+#[tokio::test]
 async fn other_requests_pass_to_the_router() {
     let gateway = Fixture::new().await;
     let (_, answer) = send(&gateway.gateway, "GET /ping", "").await;
@@ -274,8 +453,13 @@ fn the_proxy_is_off_until_the_operator_enables_it() {
     for off in ["", "enabled = false", &target] {
         assert!(matches!(proxy_from(off), Ok(None)), "{off}");
     }
-    let on = proxy_from(&format!("enabled = true\n{target}"));
+    let on = proxy_from(&format!(
+        "enabled = true\ntoken_recheck_secs = 30\n{target}"
+    ));
     assert!(matches!(on, Ok(Some(_))));
+    // Without this value, an open tunnel would outlive a revoked token.
+    let unchecked = proxy_from(&format!("enabled = true\n{target}"));
+    assert!(matches!(unchecked, Err(PolicyError::NoTokenRecheck)));
     // A typing error must not pass for a setting.
     assert!(toml::from_str::<ConnectProxyConfig>("enable = true").is_err());
 }
@@ -291,9 +475,16 @@ fn a_bad_configuration_is_an_error_even_while_the_proxy_is_off() {
         let result = proxy_from(&paid_target(host));
         assert!(matches!(result, Err(PolicyError::OAuthHost(_))), "{host}");
     }
-    for limit in ["connect_timeout_secs = 0", "idle_timeout_secs = 0"] {
+    for limit in [
+        "connect_timeout_secs = 0",
+        "idle_timeout_secs = 0",
+        "token_recheck_secs = 0",
+        "max_tunnels = 0",
+        "max_tunnels_per_app = 0",
+        "max_tunnel_age_secs = 0",
+    ] {
         let result = proxy_from(limit);
-        assert!(matches!(result, Err(PolicyError::NoTimeLimit)), "{limit}");
+        assert!(matches!(result, Err(PolicyError::ZeroLimit)), "{limit}");
     }
 }
 

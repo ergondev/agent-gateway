@@ -95,8 +95,10 @@ pub enum PolicyError {
     LocalModelNotPrivate(String),
     #[error("\"{0}\" is on the allowlist twice")]
     Duplicate(String),
-    #[error("the time limits of the CONNECT proxy must not be 0")]
-    NoTimeLimit,
+    #[error("a limit of the CONNECT proxy must not be 0")]
+    ZeroLimit,
+    #[error("an enabled CONNECT proxy needs token_recheck_secs")]
+    NoTokenRecheck,
     #[error(transparent)]
     Guard(#[from] GuardError),
 }
@@ -116,6 +118,10 @@ pub(super) enum Refusal {
     BlockedAddress,
     #[error("the target cannot be reached")]
     Unreachable,
+    #[error("this app has too many open tunnels")]
+    AppTunnelLimit,
+    #[error("the gateway has too many open tunnels")]
+    TunnelLimit,
 }
 
 /// A target that passed the policy.
