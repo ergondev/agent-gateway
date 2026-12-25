@@ -66,7 +66,7 @@ fn is_loopback_host(host: &str) -> bool {
 ///
 /// Returns `Ok(true)` when TLS (`rustls` with WebPKI roots) should be used, and `Ok(false)` when
 /// plaintext (`NoTls`) is explicitly requested via `sslmode=disable` and permitted by policy.
-/// Plaintext to non-loopback hosts is rejected unless `allow_insecure_plaintext_db` is `true`.
+/// Plaintext to a `host` or `hostaddr` that is not a loopback one is rejected unless `allow_insecure_plaintext_db` is `true`.
 pub fn validate_tls_policy(
     database_url: &str,
     allow_insecure_plaintext_db: bool,
@@ -82,7 +82,8 @@ pub fn validate_tls_policy(
 
     match sslmode.as_deref() {
         Some("disable") => {
-            let mut non_loopback = false;
+            // The client connects to `hostaddr` when it is there, whatever `host` says.
+            let mut non_loopback = pg_cfg.get_hostaddrs().iter().any(|ip| !ip.is_loopback());
             for host in pg_cfg.get_hosts() {
                 match host {
                     tokio_postgres::config::Host::Tcp(h) => {

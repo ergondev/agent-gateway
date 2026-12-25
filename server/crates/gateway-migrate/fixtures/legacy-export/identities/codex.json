@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "identities": [
+    {
+      "name": "alpha",
+      "label": "must-not-appear",
+      "description": "must-not-appear",
+      "configDir": "~/must-not-appear/alpha",
+      "env": {
+        "PROFILE": "must-not-appear"
+      },
+      "aliases": [
+        "a"
+      ]
+    }
+  ]
+}
