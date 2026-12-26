@@ -400,7 +400,7 @@ static SETTLE: LazyLock<String> = LazyLock::new(|| {
              WHERE id = $1 \
                AND ( \
                    settled_at IS NULL \
-                   OR (estimated = TRUE AND status_code IS NULL{zero_usage} AND ($9 = FALSE OR $10 IS NOT NULL)) \
+                   OR (estimated = TRUE AND status_code IS NULL{zero_usage} AND ($9::BOOLEAN = FALSE OR $10::INTEGER IS NOT NULL)) \
                ) \
              FOR UPDATE \
          ), turn AS ( \
