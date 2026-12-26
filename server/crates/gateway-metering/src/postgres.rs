@@ -49,6 +49,7 @@ const EXPECTED_INDEXES: &[&str] = &[
     "idx_usage_ledger_v2_app_admitted",
     "idx_usage_ledger_v2_project_issue_admitted",
     "idx_usage_ledger_v2_session_admitted",
+    "idx_usage_ledger_v2_unsettled_admitted",
     "idx_runaway_circuit_states_session",
     "idx_runaway_circuit_states_expires",
 ];

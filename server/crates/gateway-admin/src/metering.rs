@@ -111,6 +111,7 @@ impl UsageReader for MeteringUsage {
                 let input_tokens = u64_to_i64(rollup.usage.input_tokens);
                 let output_tokens = u64_to_i64(rollup.usage.output_tokens);
                 let cached_tokens = u64_to_i64(rollup.usage.cache_read_tokens);
+                let reasoning_tokens = u64_to_i64(rollup.usage.reasoning_tokens);
                 UsageGroup {
                     key,
                     totals: UsageTotals {
@@ -118,7 +119,9 @@ impl UsageReader for MeteringUsage {
                         input_tokens,
                         output_tokens,
                         cached_tokens,
-                        total_tokens: input_tokens.saturating_add(output_tokens),
+                        reasoning_tokens,
+                        estimated_turns: rollup.estimated_turns,
+                        total_tokens: rollup.charged_tokens,
                         cost_usd_micros: rollup.cost_usd_micros,
                     },
                 }

@@ -246,6 +246,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // Cancel remaining active proxy streams so their turns settle cleanly before
                 // CircuitBreaker::drain() runs (M4).
                 stream_cancel.cancel();
+                const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
+                let settle_budget = (started + shutdown_budgets.total)
+                    .saturating_duration_since(Instant::now())
+                    .min(MAX_STREAM_SETTLE_BUDGET);
+                if settle_budget > Duration::ZERO
+                    && tokio::time::timeout(settle_budget, &mut serve)
+                        .await
+                        .is_err()
+                {
+                    warn!(
+                        settle_budget_ms = settle_budget.as_millis(),
+                        "active streams did not finish settling within bounded wait after cancel"
+                    );
+                }
             }
             started
         }

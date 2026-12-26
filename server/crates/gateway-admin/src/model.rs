@@ -353,7 +353,11 @@ pub struct UsageTotals {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cached_tokens: i64,
-    /// Input plus output tokens.
+    pub reasoning_tokens: i64,
+    /// Settled turns charged an estimate because actual usage or pricing was unavailable.
+    pub estimated_turns: i64,
+    /// Total tokens charged toward daily caps (includes input, output, cache writes, reasoning,
+    /// audio, and estimated reservations).
     pub total_tokens: i64,
     /// Cost in millionths of a US dollar.
     pub cost_usd_micros: i64,
@@ -365,6 +369,8 @@ impl UsageTotals {
         self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
         self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.estimated_turns = self.estimated_turns.saturating_add(other.estimated_turns);
         self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
         self.cost_usd_micros = self.cost_usd_micros.saturating_add(other.cost_usd_micros);
     }

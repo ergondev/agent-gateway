@@ -1212,7 +1212,7 @@ fn translate_response_body(
         |text| secrets.redact_error_text(text),
     )
     .map_err(|error| match error {
-        ProxyError::UpstreamResponse(reason) => {
+        ProxyError::UpstreamResponse(reason) | ProxyError::TranslationFailed(reason) => {
             ProxyError::UpstreamResponse(secrets.redact_error_text(&reason))
         }
         other => other,

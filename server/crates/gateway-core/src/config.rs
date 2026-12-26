@@ -684,5 +684,13 @@ fn parse_provider_list_env(name: &str, raw: &str) -> Result<Vec<ProviderKind>, C
             providers.push(provider);
         }
     }
+    if providers.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            field: name.to_string(),
+            message:
+                "expected at least one provider name; omit the variable to allow all providers"
+                    .to_string(),
+        });
+    }
     Ok(providers)
 }

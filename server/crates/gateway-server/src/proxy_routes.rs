@@ -215,6 +215,7 @@ impl Route {
             Err(error) => return proxy_error_response(state, &error),
         };
 
+        let is_count_tokens = is_gemini_count_tokens(&request.path);
         let parsed = inspect_for_metering(&request, state.config.limits.default_max_output_tokens);
         let model = parsed.model.unwrap_or_else(|| "unknown".to_string());
 
@@ -321,14 +322,18 @@ impl Route {
         let body = match answer.body {
             ProxyResponseBody::Buffered(bytes) => {
                 let report = if answer.status.is_success() {
-                    let bill = serde_json::from_slice::<Value>(&bytes)
-                        .ok()
-                        .and_then(|json| extract_usage(&json))
-                        .map(|u| token_usage_to_metering(u, answer.provider))
-                        .map_or(
-                            gateway_metering::Bill::Unknown,
-                            gateway_metering::Bill::Usage,
-                        );
+                    let bill = if is_count_tokens {
+                        gateway_metering::Bill::Nothing
+                    } else {
+                        serde_json::from_slice::<Value>(&bytes)
+                            .ok()
+                            .and_then(|json| extract_usage(&json))
+                            .map(|u| token_usage_to_metering(u, answer.provider))
+                            .map_or(
+                                gateway_metering::Bill::Unknown,
+                                gateway_metering::Bill::Usage,
+                            )
+                    };
                     TurnReport {
                         bill,
                         status_code: Some(answer.status.as_u16()),
@@ -407,15 +412,21 @@ fn preflight_body_check(body: &[u8]) -> Result<(), ProxyError> {
 
 /// Upstream timeouts, transport failures, and unreadable upstream responses may occur after the
 /// provider has already performed billable work, so they settle as `interrupted()` (charging the
-/// reservation). Errors that happen strictly before upstream execution settle as `refused()`.
+/// reservation). Errors that happen strictly before upstream execution (including pre-connect
+/// `AllUpstreamsFailed`) settle as `refused()`.
 fn report_for_proxy_error(error: &ProxyError) -> TurnReport {
     match error {
         ProxyError::UpstreamTimeout
         | ProxyError::UpstreamTransport(_)
-        | ProxyError::UpstreamResponse(_)
-        | ProxyError::AllUpstreamsFailed { .. } => TurnReport::interrupted(),
+        | ProxyError::UpstreamResponse(_) => TurnReport::interrupted(),
         _ => TurnReport::refused(error.status_code().as_u16()),
     }
+}
+
+fn is_gemini_count_tokens(path: &str) -> bool {
+    path.strip_prefix(GEMINI_MODELS_PATH)
+        .and_then(|tail| validate_gemini_model_path(tail).ok())
+        .is_some_and(|(_, action)| action == "countTokens")
 }
 
 fn inspect_for_metering(
@@ -435,16 +446,21 @@ fn inspect_for_metering(
         .and_then(Value::as_str)
         .map(str::to_string);
 
-    let output_limit = body_json
-        .as_ref()
-        .and_then(|json| extract_output_limit(json, request.source_dialect))
-        .unwrap_or(default_max_output_tokens.max(1));
-    // Honest prompt estimate (~4 bytes per token, minimum 1) + requested output limit.
-    let input_estimate = (request.body.len() as u64).div_ceil(4).max(1);
-    let estimate = Usage {
-        input_tokens: input_estimate,
-        output_tokens: output_limit,
-        ..Usage::default()
+    let estimate = if is_gemini_count_tokens(&request.path) {
+        Usage::default()
+    } else {
+        let default_floor = default_max_output_tokens.max(1);
+        let output_limit = body_json
+            .as_ref()
+            .map(|json| extract_output_limit(json, request.source_dialect, default_floor))
+            .unwrap_or(default_floor);
+        // Honest prompt estimate (~4 bytes per token, minimum 1) + requested output limit.
+        let input_estimate = (request.body.len() as u64).div_ceil(4).max(1);
+        Usage {
+            input_tokens: input_estimate,
+            output_tokens: output_limit,
+            ..Usage::default()
+        }
     };
 
     let fingerprint = body_json
@@ -459,39 +475,89 @@ fn inspect_for_metering(
     }
 }
 
+/// Parses an output-limit or multiplier JSON value conservatively so coerced floats/strings or
+/// malformed non-null values cannot be skipped in favour of a low decoy field.
+fn parse_positive_limit_value(val: &Value, floor_on_non_integer: u64) -> Option<u64> {
+    if val.is_null() {
+        return None;
+    }
+    if let Some(n) = val.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 1.0 {
+            let rounded = if f >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                f.ceil() as u64
+            };
+            return Some(rounded.max(floor_on_non_integer));
+        }
+        return Some(floor_on_non_integer);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n.max(floor_on_non_integer));
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f >= 1.0 {
+                let rounded = if f >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    f.ceil() as u64
+                };
+                return Some(rounded.max(floor_on_non_integer));
+            }
+        }
+        return Some(floor_on_non_integer);
+    }
+    Some(floor_on_non_integer)
+}
+
 /// Extracts the honest output-token upper bound for the request's dialect.
 ///
 /// Only keys valid for the dialect are inspected. When multiple valid keys are present, the
 /// maximum positive value wins so a decoy `"max_output_tokens": 0` cannot understate
-/// `"max_tokens": 100000`. Multi-choice multipliers (`n`, `candidateCount`) are applied.
-/// Returns `None` if no positive output limit is specified so the caller falls back to a
-/// conservative configured default.
-pub(crate) fn extract_output_limit(json: &Value, dialect: Option<ApiDialect>) -> Option<u64> {
+/// `"max_tokens": 100000`. Non-null non-integer values are floored at `default_max_output_tokens`
+/// so a coerced float/string cannot be skipped in favour of a small decoy. Multi-choice
+/// multipliers (`n`, `candidateCount`, `candidate_count`) always apply, including to the fallback
+/// default when no output limit key is present.
+pub(crate) fn extract_output_limit(
+    json: &Value,
+    dialect: Option<ApiDialect>,
+    default_max_output_tokens: u64,
+) -> u64 {
+    let default_floor = default_max_output_tokens.max(1);
     let max_positive =
         |vals: &[Option<u64>]| vals.iter().copied().flatten().filter(|&v| v > 0).max();
+    let parse_limit =
+        |v: Option<&Value>| v.and_then(|v| parse_positive_limit_value(v, default_floor));
+    let parse_mult = |v: Option<&Value>| v.and_then(|v| parse_positive_limit_value(v, 1));
 
     match dialect {
         Some(ApiDialect::AnthropicMessages) => {
-            max_positive(&[json.get("max_tokens").and_then(Value::as_u64)])
+            max_positive(&[parse_limit(json.get("max_tokens"))]).unwrap_or(default_floor)
         }
         Some(ApiDialect::GeminiGenerateContent) => {
             let cfg_limit = |cfg_key: &str| {
                 json.get(cfg_key).and_then(|cfg| {
                     max_positive(&[
-                        cfg.get("maxOutputTokens").and_then(Value::as_u64),
-                        cfg.get("max_output_tokens").and_then(Value::as_u64),
+                        parse_limit(cfg.get("maxOutputTokens")),
+                        parse_limit(cfg.get("max_output_tokens")),
                     ])
                 })
             };
             let base = max_positive(&[
                 cfg_limit("generationConfig"),
                 cfg_limit("generation_config"),
-            ])?;
+            ])
+            .unwrap_or(default_floor);
             let cfg_candidates = |cfg_key: &str| {
                 json.get(cfg_key).and_then(|cfg| {
                     max_positive(&[
-                        cfg.get("candidateCount").and_then(Value::as_u64),
-                        cfg.get("candidate_count").and_then(Value::as_u64),
+                        parse_mult(cfg.get("candidateCount")),
+                        parse_mult(cfg.get("candidate_count")),
                     ])
                 })
             };
@@ -500,20 +566,17 @@ pub(crate) fn extract_output_limit(json: &Value, dialect: Option<ApiDialect>) ->
                 cfg_candidates("generation_config"),
             ])
             .unwrap_or(1);
-            Some(base.saturating_mul(multiplier))
+            base.saturating_mul(multiplier)
         }
         Some(ApiDialect::OpenAiChat) | None => {
             let base = max_positive(&[
-                json.get("max_completion_tokens").and_then(Value::as_u64),
-                json.get("max_tokens").and_then(Value::as_u64),
-                json.get("max_output_tokens").and_then(Value::as_u64),
-            ])?;
-            let multiplier = json
-                .get("n")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .unwrap_or(1);
-            Some(base.saturating_mul(multiplier))
+                parse_limit(json.get("max_completion_tokens")),
+                parse_limit(json.get("max_tokens")),
+                parse_limit(json.get("max_output_tokens")),
+            ])
+            .unwrap_or(default_floor);
+            let multiplier = parse_mult(json.get("n")).filter(|&n| n > 0).unwrap_or(1);
+            base.saturating_mul(multiplier)
         }
     }
 }

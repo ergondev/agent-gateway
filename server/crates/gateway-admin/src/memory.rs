@@ -479,6 +479,7 @@ impl UsageReader for MemoryUsage {
                         cached_tokens: row.cached_tokens,
                         total_tokens: row.input_tokens.saturating_add(row.output_tokens),
                         cost_usd_micros: row.cost_usd_micros,
+                        ..UsageTotals::default()
                     };
                     (key(row), totals)
                 }),

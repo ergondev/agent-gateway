@@ -1365,3 +1365,388 @@ async fn m5_and_low_usage_range_single_bound_and_breaker_ordering_and_reason() {
         "operator trip reason must persist across ListRunawayBreakers"
     );
 }
+
+#[tokio::test]
+async fn r2_m4_serve_shutdown_settles_active_stream_without_manual_body_poll() {
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let started_clone = Arc::clone(&started);
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let mock_router = Router::new().fallback(any(move || {
+        let started = Arc::clone(&started_clone);
+        async move {
+            let body = Body::from_stream(stream::unfold(Some(started), |state| async move {
+                match state {
+                    Some(notify) => {
+                        notify.notify_one();
+                        Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            )),
+                            None,
+                        ))
+                    }
+                    None => std::future::pending().await,
+                }
+            }));
+            axum::response::Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(body)
+                .unwrap()
+        }
+    }));
+    let _upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(upstream_listener, mock_router).await;
+    });
+
+    let cfg = test_config(vec![UpstreamConfig {
+        name: "sse-openai".to_string(),
+        provider: ProviderKind::OpenAi,
+        track: Track::DirectHttp,
+        credential_kind: CredentialKind::ApiKey,
+        auth_mode: Some("api_key".to_string()),
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("http://{upstream_addr}")),
+        headers: BTreeMap::new(),
+        enabled: true,
+    }]);
+    let limits = cfg.limits.clone();
+    let state = AppState::new(cfg);
+    setup_app(&state, "r2-m4-app", APP_TOKEN, None).await;
+    let router = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = listener.local_addr().unwrap();
+    let shutdown_notify = Arc::new(Notify::new());
+    let shutdown_wait = Arc::clone(&shutdown_notify);
+    let stream_cancel = state.stream_cancel.clone();
+
+    let mut serve_fut = std::pin::pin!(gateway_server::serve::serve(
+        listener,
+        router,
+        &limits,
+        async move { shutdown_wait.notified().await },
+    ));
+
+    // Open a real TCP streaming request and do NOT poll its body to completion from the client.
+    let client_task = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+        let payload = r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#;
+        let req = format!(
+            "POST {CHAT_PATH} HTTP/1.1\r\nHost: {server_addr}\r\nAuthorization: Bearer {APP_TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+            payload.len()
+        );
+        let mut tcp = tokio::net::TcpStream::connect(server_addr).await.unwrap();
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        // Hold the TCP connection open without reading the response body until dropped.
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    });
+
+    tokio::select! {
+        () = &mut serve_fut => panic!("serve exited before shutdown"),
+        () = started.notified() => {}
+    }
+
+    // Trigger graceful shutdown, cancel active streams, and give &mut serve a bounded settle wait
+    // (mirroring main.rs).
+    shutdown_notify.notify_one();
+    stream_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), &mut serve_fut)
+        .await
+        .expect("serve must finish settling cancelled streams within 2s");
+
+    client_task.abort();
+
+    let rows = state
+        .report_ledger
+        .rows(&gateway_metering::UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].settled_at.is_some(),
+        "active stream must settle before serve returns on shutdown"
+    );
+}
+
+#[tokio::test]
+async fn r2_h3_output_limit_multiplies_default_and_blocks_non_integer_decoy() {
+    let mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+        }))
+        .into_response()
+    })
+    .await;
+
+    let mut cfg = test_config(vec![
+        mock.config("openai-local", ProviderKind::OpenAi),
+        mock.config("gemini-local", ProviderKind::Gemini),
+    ]);
+    cfg.limits.default_max_output_tokens = 4096;
+
+    // 1. OpenAI `n: 128` with no output limit must reserve 4096 * 128 = 524_288 output tokens,
+    //    exceeding a 10_000-token cap.
+    let state = AppState::new(cfg.clone());
+    setup_app(&state, "r2-h3-n", APP_TOKEN, Some(10_000)).await;
+    let router = build_router(state);
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","n":128,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 2. Gemini `candidateCount: 8` with no output limit must reserve 4096 * 8 = 32_768 output
+    //    tokens, exceeding a 10_000-token cap.
+    let state_gem = AppState::new(cfg.clone());
+    setup_app(&state_gem, "r2-h3-gem", APP_TOKEN, Some(10_000)).await;
+    let router_gem = build_router(state_gem);
+    let res = send_proxy(
+        &router_gem,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"candidateCount":8}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 3. Non-integer `max_tokens: 100000.0` or `"100000"` alongside decoy `max_output_tokens: 1`
+    //    must reserve >= 100_000 tokens, not 1.
+    for body in [
+        r#"{"model":"gpt-4o-mini","max_tokens":100000.0,"max_output_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+        r#"{"model":"gpt-4o-mini","max_tokens":"100000","max_output_tokens":1,"messages":[{"role":"user","content":"hi"}]}"#,
+    ] {
+        let state_decoy = AppState::new(cfg.clone());
+        setup_app(&state_decoy, "r2-h3-decoy", APP_TOKEN, Some(500)).await;
+        let router_decoy = build_router(state_decoy);
+        let res = send_proxy(&router_decoy, APP_TOKEN, CHAT_PATH, body, &[]).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "non-integer output limit must not be bypassed by decoy: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn r2_m3_all_upstreams_failed_refused_and_response_translation_failure_interrupted() {
+    // Part A: Closed port causes pre-connect AllUpstreamsFailed -> settled as refused (0 charged).
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+
+    let cfg_closed = test_config(vec![UpstreamConfig {
+        name: "dead-openai".to_string(),
+        provider: ProviderKind::OpenAi,
+        track: Track::DirectHttp,
+        credential_kind: CredentialKind::ApiKey,
+        auth_mode: Some("api_key".to_string()),
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("http://{closed_addr}")),
+        headers: BTreeMap::new(),
+        enabled: true,
+    }]);
+    let state_closed = AppState::new(cfg_closed);
+    setup_app(&state_closed, "r2-m3-refused", APP_TOKEN, Some(10_000)).await;
+    let router_closed = build_router(state_closed.clone());
+
+    for _ in 0..3 {
+        let res = send_proxy(
+            &router_closed,
+            APP_TOKEN,
+            CHAT_PATH,
+            r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    }
+    let rows = state_closed
+        .report_ledger
+        .rows(&gateway_metering::UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter().all(|r| r.charged_tokens == 0),
+        "pre-connect AllUpstreamsFailed must not burn daily token cap: {rows:?}"
+    );
+
+    // Part B: Post-send response translation failure returns 502 and charges reservation.
+    let bad_reply_mock = MockUpstream::start(|_| {
+        // Anthropic reply with an unsupported content block type that triggers TranslationFailed.
+        axum::Json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4",
+            "content": [{"type": "audio_blob", "data": "abc"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 10, "output_tokens": 20}
+        }))
+        .into_response()
+    })
+    .await;
+
+    let cfg_tx = test_config(vec![
+        bad_reply_mock.config("anthropic-tx", ProviderKind::Anthropic)
+    ]);
+    let state_tx = AppState::new(cfg_tx);
+    setup_app(&state_tx, "r2-m3-tx", APP_TOKEN, Some(10_000)).await;
+    let router_tx = build_router(state_tx.clone());
+
+    let res = send_proxy(
+        &router_tx,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"claude-sonnet-4","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[("x-gateway-translate", "1")],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
+    let rows_tx = state_tx
+        .report_ledger
+        .rows(&gateway_metering::UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows_tx.len(), 1);
+    assert!(
+        rows_tx[0].charged_tokens >= 50,
+        "post-send response translation failure must charge reservation, got {}",
+        rows_tx[0].charged_tokens
+    );
+}
+
+#[tokio::test]
+async fn r2_c1_gemini_count_tokens_is_free_and_does_not_burn_cap() {
+    let mock =
+        MockUpstream::start(|_| axum::Json(json!({ "totalTokens": 123 })).into_response()).await;
+
+    let cfg = test_config(vec![mock.config("gemini-local", ProviderKind::Gemini)]);
+    let state = AppState::new(cfg);
+    setup_app(&state, "r2-count-app", APP_TOKEN, Some(5_000)).await;
+    let router = build_router(state.clone());
+
+    for _ in 0..3 {
+        let res = send_proxy(
+            &router,
+            APP_TOKEN,
+            "/v1beta/models/gemini-2.5-flash:countTokens",
+            r#"{"contents":[{"parts":[{"text":"hello world"}]}]}"#,
+            &[],
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let rows = state
+        .report_ledger
+        .rows(&gateway_metering::UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter().all(|r| r.charged_tokens == 0 && !r.estimated),
+        "free countTokens calls must settle as Bill::Nothing (0 charged): {rows:?}"
+    );
+}
+
+#[tokio::test]
+async fn r2_h4_admin_usage_and_dry_run_match_live_charged_tokens() {
+    // Upstream returns 10 input + 5 output + 85 reasoning = 100 charged tokens.
+    let mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "completion_tokens_details": {"reasoning_tokens": 85}
+            }
+        }))
+        .into_response()
+    })
+    .await;
+
+    let cfg = test_config(vec![mock.config("openai-local", ProviderKind::OpenAi)]);
+    let state = AppState::new(cfg).with_admin_token(AdminToken::new(ADMIN_TOKEN));
+    setup_app(&state, "r2-h4-app", APP_TOKEN, Some(100)).await;
+    let router = build_router(state.clone());
+
+    // Live turn succeeds and charges 100 tokens (reaching the 100-token cap).
+    let res1 = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res1.status(), StatusCode::OK);
+
+    // Live second turn is rejected with 429.
+    let res2 = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Admin usage summary must report total_tokens == 100 and reasoning_tokens == 85.
+    let summary_res = send_admin(&router, Method::GET, "/v1/admin/usage/summary", None).await;
+    assert_eq!(summary_res.status(), StatusCode::OK);
+    let summary = response_json(summary_res).await;
+    assert_eq!(summary["totals"]["total_tokens"], 100);
+    assert_eq!(summary["totals"]["reasoning_tokens"], 85);
+
+    // Admin dry-run must also fail `daily_caps` to match live enforcement.
+    let dry_run = send_admin(
+        &router,
+        Method::POST,
+        "/v1/admin/dry-run/route",
+        Some(json!({
+            "app_name": "r2-h4-app",
+            "provider": "openai",
+            "model": "gpt-4o-mini"
+        })),
+    )
+    .await;
+    assert_eq!(dry_run.status(), StatusCode::OK);
+    let body = response_json(dry_run).await;
+    assert_eq!(body["outcome"], "rejected");
+    let checks = body["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "daily_caps" && c["status"] == "fail"),
+        "dry-run daily_caps must match live cap enforcement: {body}"
+    );
+}
+
+#[test]
+fn r2_blank_allowed_providers_rejected_at_config_load() {
+    for raw in ["", "   ", ",", " , , "] {
+        let mut cfg = test_config(vec![]);
+        let err = cfg
+            .apply_env_lookup(|key| match key {
+                "GATEWAY_ALLOWED_PROVIDERS" => Some(raw.to_string()),
+                _ => None,
+            })
+            .expect_err("blank GATEWAY_ALLOWED_PROVIDERS must fail");
+        assert!(
+            err.to_string().contains("GATEWAY_ALLOWED_PROVIDERS"),
+            "unexpected error for {raw:?}: {err}"
+        );
+    }
+}
