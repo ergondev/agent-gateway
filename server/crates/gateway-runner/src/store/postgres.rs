@@ -56,15 +56,22 @@ impl PostgresClassBStore {
     }
 }
 
+fn db_error(code: &SqlState, message: &str) -> ClassBError {
+    if *code == SqlState::UNIQUE_VIOLATION {
+        return StoreError::Conflict("a concurrent change won".to_string()).into();
+    }
+    if *code == SqlState::LOCK_NOT_AVAILABLE {
+        return ClassBError::NoLoginAvailable;
+    }
+    // The detail of a database error can quote row values. The code and message do not.
+    StoreError::Backend(format!("{}: {message}", code.code())).into()
+}
+
 fn pg_error(err: tokio_postgres::Error) -> ClassBError {
     let Some(db) = err.as_db_error() else {
         return StoreError::Unavailable("postgres connection failed".to_string()).into();
     };
-    if *db.code() == SqlState::UNIQUE_VIOLATION {
-        return StoreError::Conflict("a concurrent change won".to_string()).into();
-    }
-    // The detail of a database error can quote row values. The code and message do not.
-    StoreError::Backend(format!("{}: {}", db.code().code(), db.message())).into()
+    db_error(db.code(), db.message())
 }
 
 fn corrupt(column: &str) -> ClassBError {
@@ -206,6 +213,9 @@ async fn database_now(tx: &Transaction<'_>) -> Result<DateTime<Utc>, ClassBError
     Ok(row.get("now"))
 }
 
+/// Keeps named-account `FOR UPDATE` waits below `CustodyConfig::default().store_timeout` (10s).
+const NAMED_ACCOUNT_LOCK_TIMEOUT_SQL: &str = "SET LOCAL lock_timeout = '5s'";
+
 /// Leases a login in one transaction.
 async fn issue_on(
     client: &mut Client,
@@ -213,6 +223,14 @@ async fn issue_on(
 ) -> Result<(Lease, SealedLogin), ClassBError> {
     let tx = client.transaction().await.map_err(pg_error)?;
     let engine = request.engine.as_str();
+    let lock = if request.account_id.is_some() {
+        tx.batch_execute(NAMED_ACCOUNT_LOCK_TIMEOUT_SQL)
+            .await
+            .map_err(pg_error)?;
+        "FOR UPDATE"
+    } else {
+        "FOR UPDATE SKIP LOCKED"
+    };
     let row = tx
         .query_opt(
             &format!(
@@ -221,7 +239,7 @@ async fn issue_on(
                    AND (leased_until IS NULL OR leased_until <= clock_timestamp()) \
                    AND (cooldown_until IS NULL OR cooldown_until <= clock_timestamp()) \
                  ORDER BY last_leased_at NULLS FIRST, account_id \
-                 LIMIT 1 FOR UPDATE SKIP LOCKED"
+                 LIMIT 1 {lock}"
             ),
             &[&engine, &request.account_id],
         )
@@ -596,5 +614,20 @@ impl ClassBStore for PostgresClassBStore {
             .await
             .map_err(pg_error)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_not_available_maps_to_no_login_available() {
+        assert_eq!(SqlState::LOCK_NOT_AVAILABLE.code(), "55P03");
+        let err = db_error(
+            &SqlState::LOCK_NOT_AVAILABLE,
+            "canceling statement due to lock timeout",
+        );
+        assert!(matches!(err, ClassBError::NoLoginAvailable));
     }
 }

@@ -197,8 +197,32 @@ spend-when-stopped)
     ;;
 spend-and-hang) spend && start_child && wait ;;
 daemon) start_daemon && say Hello && finish ;;
+crash-with-child) start_child && exit 1 ;;
+read-only-home)
+    mkdir -p "$HOME/cache/x" && chmod 500 "$HOME/cache"
+    say Hello && finish
+    ;;
+huge-usage)
+    say Hello
+    usage='{"input_tokens":18446744073709551615,"cache_read_input_tokens":1,"output_tokens":2}'
+    finish
+    ;;
 refresh-and-hang)
     replace_token vendor-access-token-0002
     start_child && wait
+    ;;
+burst-deltas)
+    i=0
+    while [ "$i" -lt 200 ]; do
+        say "d$i "
+        i=$((i + 1))
+    done
+    spend
+    finish
+    ;;
+long-turn)
+    sleep 7
+    say Hello
+    finish
     ;;
 esac

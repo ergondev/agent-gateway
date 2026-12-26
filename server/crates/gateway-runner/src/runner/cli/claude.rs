@@ -168,7 +168,9 @@ fn usage(usage: &Value) -> SessionUsage {
     let cache_write_tokens = count(usage, "cache_creation_input_tokens");
     SessionUsage {
         // Claude reports only the uncached part here.
-        input_tokens: count(usage, "input_tokens") + cache_read_tokens + cache_write_tokens,
+        input_tokens: count(usage, "input_tokens")
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens),
         output_tokens: count(usage, "output_tokens"),
         reasoning_tokens: count(&usage["output_tokens_details"], "thinking_tokens"),
         cache_read_tokens,
@@ -315,5 +317,16 @@ mod tests {
         assert_eq!(error.code, TurnErrorCode::RateLimited);
         let wait = error.retry_after.expect("the vendor named a reset time");
         assert!((3590..=3600).contains(&wait.as_secs()));
+    }
+
+    #[test]
+    fn huge_token_counts_saturate() {
+        let counts = json!({
+            "input_tokens": u64::MAX,
+            "cache_read_input_tokens": 1,
+            "cache_creation_input_tokens": 2,
+            "output_tokens": 3
+        });
+        assert_eq!(usage(&counts).input_tokens, u64::MAX);
     }
 }

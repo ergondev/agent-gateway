@@ -63,7 +63,7 @@ pub use crypto::{
     CryptoError, MasterKey, MasterKeyring, SealedLogin, ENV_CLASS_B_MASTER_KEYS,
     ENV_CLASS_B_MASTER_KEYS_FILE,
 };
-pub use custody::{Custody, CustodyConfig, IssuedLease};
+pub use custody::{Custody, CustodyConfig, IssuedLease, RewrapReport};
 pub use engine::{Engine, UnknownEngine, CLASS_B_SCOPE_PREFIX};
 pub use error::ClassBError;
 pub use harden::harden_process;
