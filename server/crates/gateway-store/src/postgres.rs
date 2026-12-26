@@ -281,6 +281,12 @@ impl PostgresStore {
         Self { pool }
     }
 
+    /// Returns a reference to the underlying `deadpool_postgres::Pool` so other stores
+    /// (such as `PostgresPoolStore`) can share the same connection pool and TLS/timeout policy.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
     /// Creates a new `PostgresStore` pool from a Postgres connection URL with default TLS and timeout options.
     pub fn from_url(database_url: &str) -> Result<Self, StoreError> {
         Self::from_url_with_options(database_url, PostgresOptions::default())

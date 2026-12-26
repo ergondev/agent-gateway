@@ -39,6 +39,10 @@ impl Strategy {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// A group of accounts of one provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pool {
@@ -47,6 +51,8 @@ pub struct Pool {
     pub strategy: Strategy,
     /// Percent of quota USED at which an account is held back. `None` means 100.
     pub reserve_threshold_pct: Option<u8>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 impl Pool {
@@ -56,6 +62,7 @@ impl Pool {
             provider,
             strategy,
             reserve_threshold_pct: None,
+            enabled: true,
         }
     }
 
@@ -68,6 +75,47 @@ impl Pool {
             return Err(StoreError::InvalidInput(
                 "reserve_threshold_pct must be 1 to 100".to_string(),
             ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial update for an existing [`Pool`]. `None` fields remain unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolPatch {
+    pub strategy: Option<Strategy>,
+    /// `Some(None)` clears the threshold; `Some(Some(pct))` sets it; `None` leaves it unchanged.
+    pub reserve_threshold_pct: Option<Option<u8>>,
+    pub enabled: Option<bool>,
+}
+
+impl PoolPatch {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self
+            .reserve_threshold_pct
+            .flatten()
+            .is_some_and(|pct| !(1..=100).contains(&pct))
+        {
+            return Err(StoreError::InvalidInput(
+                "reserve_threshold_pct must be 1 to 100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial update for an existing [`Account`]. `None` fields remain unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountPatch {
+    pub pool: Option<String>,
+    pub priority: Option<i32>,
+    pub enabled: Option<bool>,
+}
+
+impl AccountPatch {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if let Some(ref pool) = self.pool {
+            check_name("pool name", pool)?;
         }
         Ok(())
     }
@@ -92,6 +140,10 @@ pub struct Account {
     pub engine: Option<String>,
     /// How the account signs in. It decides which [`Track`] can use the account.
     pub auth_class: CredentialKind,
+    /// Optional explicit routing track configured for this account (notably preserves track for
+    /// `CredentialKind::None` accounts that are valid on either track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
     /// The lowest number is used first.
     pub priority: i32,
     /// Share of new sessions between accounts of equal priority.
@@ -118,12 +170,25 @@ impl Account {
             provider,
             engine: None,
             auth_class,
+            track: None,
             priority: 0,
             weight: 1,
             min_remaining_pct: None,
             enabled: true,
             tags: BTreeSet::new(),
         }
+    }
+
+    /// Effective routing track for this account: uses the explicitly configured [`Self::track`]
+    /// when set, otherwise infers it from [`Self::auth_class`].
+    pub fn effective_track(&self) -> Track {
+        self.track.unwrap_or(match self.auth_class {
+            CredentialKind::OAuth => Track::OAuthOfficialSdkCli,
+            CredentialKind::ApiKey
+            | CredentialKind::Local
+            | CredentialKind::AiCloudSso
+            | CredentialKind::None => Track::DirectHttp,
+        })
     }
 
     /// Names this account, and not only its id. `None` when no store has returned it yet.
@@ -154,6 +219,15 @@ impl Account {
             return Err(StoreError::InvalidInput(
                 "min_remaining_pct must be 0 to 99".to_string(),
             ));
+        }
+        if let Some(track) = self.track {
+            if !track_allows(track, self.auth_class) {
+                return Err(StoreError::InvalidInput(format!(
+                    "track {:?} is not allowed with auth_class {}",
+                    track,
+                    self.auth_class.as_str()
+                )));
+            }
         }
         Ok(())
     }
@@ -221,6 +295,22 @@ pub struct PoolState {
     pub unreadable: Vec<String>,
 }
 
+/// A stored pool with its timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredPool {
+    pub pool: Pool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// A stored account with its live state and timestamps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredAccount {
+    pub state: AccountState,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// True when requests of `track` can use accounts of `auth_class`.
 ///
 /// An OAuth login never serves direct HTTP, and an API key never serves the official SDK or CLI
@@ -235,11 +325,12 @@ pub fn track_allows(track: Track, auth_class: CredentialKind) -> bool {
 }
 
 pub(crate) fn check_name(what: &str, value: &str) -> Result<(), StoreError> {
-    let allowed =
-        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/');
+    let allowed = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'@' | b'+')
+    };
     if value.is_empty() || value.len() > MAX_NAME_LEN || !value.bytes().all(allowed) {
         return Err(StoreError::InvalidInput(format!(
-            "{what} must be 1 to {MAX_NAME_LEN} characters of [A-Za-z0-9._:/-]"
+            "{what} must be 1 to {MAX_NAME_LEN} characters of [A-Za-z0-9._:/@+-]"
         )));
     }
     Ok(())

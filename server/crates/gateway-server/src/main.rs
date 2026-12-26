@@ -1,14 +1,19 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_core::{AdminToken, GatewayConfig};
 use gateway_metering::{CircuitBreaker, Meter, PostgresMeteringStore, PriceCatalog, RunawayLimits};
+use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
 use gateway_server::serve::serve;
 use gateway_server::{
-    build_router, drain_breaker_bounded, spawn_metering_background_tasks, AppState,
+    build_router, compute_shutdown_budgets, drain_breaker_bounded, persist_unstored_refreshes,
+    recover_unstored_refreshes, resolve_replica_id_from_env, spawn_metering_background_tasks,
+    spawn_pool_maintenance, AppState, DelegatedTokenRefresher, PoolRuntime,
+    DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use tokio::net::TcpListener;
@@ -55,6 +60,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin_ui_enabled = config.admin_ui_enabled;
     let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+    let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
+    let (effective_drain_delay, effective_drain_inflight) = shutdown_budgets.effective_http_drain(
+        Duration::from_secs(config.drain_delay_secs),
+        Duration::from_secs(config.drain_inflight_secs),
+    );
+    config.drain_delay_secs = effective_drain_delay.as_secs();
+    config.drain_inflight_secs = effective_drain_inflight.as_secs();
     let limits = config.limits.clone();
 
     let admin_token = AdminToken::from_env();
@@ -77,11 +89,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
+    let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+    let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
+    let refresher = Arc::new(DelegatedTokenRefresher::new());
+    if refresher.is_empty() {
+        info!(
+            "OAuth token refresh is inactive: no provider refresh adapters are registered yet (populated by gateway-runner integration)"
+        );
+    }
+    let unstored_fallback_path: Option<PathBuf> = std::env::var(ENV_UNSTORED_REFRESH_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
     let mut state = AppState::new(config).with_admin_token(admin_token);
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
-        info!("connected to Postgres store and applied core migrations");
+        let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
+        pg_pools.run_migrations().await?;
+        info!(
+            replica = %replica_id,
+            "connected to Postgres store and applied gateway and pool migrations"
+        );
+        if envelope_keys.is_none() {
+            warn!(
+                "GATEWAY_ENVELOPE_KEYS is not set; credential encryption and background OAuth refresh are disabled"
+            );
+        }
+        let pool_runtime =
+            PoolRuntime::from_postgres(pg_pools, replica_id.clone(), envelope_keys, refresher);
 
         // Dedicated pool for live metering admissions/settlements (M1).
         let metering_opts = PostgresOptions {
@@ -120,18 +158,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let meter = Meter::new(PriceCatalog::default(), metering_store, breaker.clone());
         state = state
             .with_stores(pg.clone(), pg)
+            .with_pool_runtime(pool_runtime)
             .with_metering(meter, breaker, report_store);
     } else {
         eprintln!(
-            "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+            "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
         );
         warn!(
-            "DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
+            "DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
         );
         let mem = Arc::new(InMemoryStore::new());
-        state = state.with_stores(mem.clone(), mem);
+        let keys = match envelope_keys {
+            Some(keys) => keys,
+            None => Arc::new(EnvelopeKeys::ephemeral()?),
+        };
+        let pool_runtime = PoolRuntime::in_memory(replica_id.clone(), Some(keys), refresher);
+        state = state
+            .with_stores(mem.clone(), mem)
+            .with_pool_runtime(pool_runtime);
     }
 
+    let refresh_manager = state.pool_runtime.refresh_manager();
+    if let (Some(manager), Some(path)) = (
+        refresh_manager.as_deref(),
+        unstored_fallback_path.as_deref(),
+    ) {
+        recover_unstored_refreshes(manager, path).await;
+    }
+
+    let shutdown_cancel = CancellationToken::new();
     let drain = state.drain.clone();
     let breaker = state.breaker.clone();
     let meter = state.meter.clone();
@@ -153,7 +208,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ABANDONED_REAP_INTERVAL,
         abandoned_after,
     );
-
+    let maintenance = spawn_pool_maintenance(
+        state.pool_runtime.affinity_store(),
+        refresh_manager.clone(),
+        DEFAULT_MAINTENANCE_INTERVAL,
+        shutdown_cancel.clone(),
+    );
     let app = build_router(state);
 
     let listener = TcpListener::bind(addr).await?;
@@ -162,33 +222,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_ui_enabled,
         upstream_count,
         shutdown_grace_secs = shutdown_grace.as_secs(),
+        shutdown_budget_secs = shutdown_budgets.total.as_secs(),
         "agent-gateway server listening"
     );
 
-    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
+    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<Instant>();
     let mut serve = std::pin::pin!(serve(
         listener,
         app,
         &limits,
-        shutdown_signal(drain, shutdown_started_tx),
+        shutdown_signal(drain, shutdown_cancel.clone(), shutdown_started_tx),
     ));
 
-    let mut shutdown_started_at = None;
-    tokio::select! {
-        () = &mut serve => {}
-        _ = shutdown_started_rx => {
-            shutdown_started_at = Some(Instant::now());
-            // Reserve a small budget for breaker drain after HTTP serving stops.
-            let http_budget = shutdown_grace.saturating_sub(MAX_BREAKER_DRAIN_BUDGET);
-            if tokio::time::timeout(http_budget, &mut serve).await.is_err() {
+    let shutdown_start = tokio::select! {
+        () = &mut serve => Instant::now(),
+        started = shutdown_started_rx => {
+            let started = started.unwrap_or_else(|_| Instant::now());
+            if tokio::time::timeout(shutdown_budgets.serve, &mut serve).await.is_err() {
                 warn!(
-                    http_budget_secs = http_budget.as_secs(),
-                    "HTTP shutdown budget exceeded with open connections; cancelling active streams"
+                    serve_budget_secs = shutdown_budgets.serve.as_secs(),
+                    "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
                 // Cancel remaining active proxy streams so their turns settle cleanly before
                 // CircuitBreaker::drain() runs (M4).
                 stream_cancel.cancel();
             }
+            started
+        }
+    };
+
+    let shutdown_deadline = shutdown_start + shutdown_budgets.total;
+    let remaining = || shutdown_deadline.saturating_duration_since(Instant::now());
+
+    let maint_budget = shutdown_budgets.maintenance.min(remaining());
+    let _ = maintenance.shutdown(maint_budget).await;
+
+    if let Some(refresh_manager) = refresh_manager {
+        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining());
+        let drained = refresh_manager.drain(drain_budget).await;
+        if !drained.unstored.is_empty() {
+            let persist_budget = remaining();
+            let report = persist_unstored_refreshes(
+                refresh_manager.as_ref(),
+                &drained.unstored,
+                persist_budget,
+                unstored_fallback_path.as_deref(),
+            )
+            .await;
+            if !report.lost.is_empty() {
+                warn!(
+                    lost_accounts = ?report.lost,
+                    stored_accounts = ?report.stored_in_pool_store,
+                    fallback_accounts = ?report.written_to_fallback,
+                    "shutdown completed with unpersisted OAuth refresh results"
+                );
+            }
+        }
+        if !drained.unfinished.is_empty() {
+            warn!(
+                unfinished_count = drained.unfinished.len(),
+                unfinished_accounts = ?drained.unfinished,
+                "OAuth refresh drain finished with unfinished in-flight refreshes"
+            );
+        } else if drained.unstored.is_empty() {
+            info!("OAuth refresh manager drained cleanly");
         }
     }
 
@@ -200,11 +297,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
 
     // Drain any in-flight breaker settlements within the remaining grace period.
-    let breaker_budget = shutdown_started_at.map_or(MAX_BREAKER_DRAIN_BUDGET, |started| {
-        shutdown_grace
-            .saturating_sub(started.elapsed())
-            .min(MAX_BREAKER_DRAIN_BUDGET)
-    });
+    let breaker_budget = remaining().min(MAX_BREAKER_DRAIN_BUDGET);
     if breaker_budget > Duration::ZERO && !drain_breaker_bounded(&breaker, breaker_budget).await {
         warn!(
             breaker_budget_secs = breaker_budget.as_secs(),
@@ -218,7 +311,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal(
     drain: gateway_core::DrainController,
-    shutdown_started_tx: oneshot::Sender<()>,
+    cancel: CancellationToken,
+    shutdown_started_tx: oneshot::Sender<Instant>,
 ) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -242,7 +336,10 @@ async fn shutdown_signal(
         _ = terminate => info!("received SIGTERM, starting 3-phase graceful drain"),
     }
 
-    let _ = shutdown_started_tx.send(());
+    // Cancel background pool maintenance immediately on signal so no new refresh/purge cycles start
+    // while HTTP connections drain.
+    cancel.cancel();
+    let _ = shutdown_started_tx.send(Instant::now());
 
     let drained_cleanly = drain.run_graceful_drain().await;
     if drained_cleanly {

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_routes;
+pub mod pools;
 pub mod proxy_routes;
 pub mod serve;
 
@@ -25,6 +26,7 @@ use gateway_core::{
 use gateway_metering::{
     CircuitBreaker, InMemoryMeteringStore, LedgerStore, Meter, PriceCatalog, RunawayLimits,
 };
+use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
@@ -34,6 +36,14 @@ use tokio_util::sync::CancellationToken;
 pub use auth_routes::{
     admin_auth_middleware, admin_router, app_auth_middleware, AuthenticatedApp, ListAppsResponse,
     RevokeAppResponse, UpsertAppBody, UpsertAppResponse,
+};
+pub use pools::{
+    compute_shutdown_budgets, persist_unstored_refreshes, recover_unstored_refreshes,
+    report_quota_headers, run_maintenance_cycle, spawn_pool_maintenance, DelegatedTokenRefresher,
+    HeaderQuotaReader, PoolMaintenanceHandle, PoolRuntime, QuotaReader, ShutdownBudgets,
+    UnstoredPersistenceReport, DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT,
+    DEFAULT_REFRESH_DRAIN_TIMEOUT, DEFAULT_UNSTORED_PERSIST_TIMEOUT, ENV_UNSTORED_REFRESH_PATH,
+    SHUTDOWN_HEADROOM,
 };
 
 #[derive(Clone)]
@@ -53,6 +63,7 @@ pub struct AppState {
     /// Cancelled during SIGTERM shutdown once the HTTP grace window elapses, aborting remaining
     /// active proxy streams cleanly before `CircuitBreaker::drain()` (M4).
     pub stream_cancel: CancellationToken,
+    pub pool_runtime: PoolRuntime,
 }
 
 impl AppState {
@@ -68,6 +79,12 @@ impl AppState {
         let deny_by_default_models = config.deny_by_default_models;
         let allowed_providers = config.allowed_providers.clone();
         let config_arc = Arc::new(config);
+        let replica_id = resolve_replica_id_from_env(config_arc.replica_id.as_deref());
+        let pool_runtime = PoolRuntime::in_memory(
+            replica_id,
+            EnvelopeKeys::ephemeral().ok().map(Arc::new),
+            Arc::new(DelegatedTokenRefresher::new()),
+        );
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
@@ -93,6 +110,7 @@ impl AppState {
             deny_by_default_models,
             allowed_providers,
             stream_cancel: CancellationToken::new(),
+            pool_runtime,
         }
     }
 
@@ -105,6 +123,12 @@ impl AppState {
         let store = Arc::new(InMemoryStore::new());
         let deny_by_default_models = config.deny_by_default_models;
         let allowed_providers = config.allowed_providers.clone();
+        let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+        let pool_runtime = PoolRuntime::in_memory(
+            replica_id,
+            EnvelopeKeys::ephemeral().ok().map(Arc::new),
+            Arc::new(DelegatedTokenRefresher::new()),
+        );
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
@@ -130,6 +154,7 @@ impl AppState {
             deny_by_default_models,
             allowed_providers,
             stream_cancel: CancellationToken::new(),
+            pool_runtime,
         }
     }
 
@@ -177,6 +202,11 @@ impl AppState {
 
     pub fn with_stream_cancel(mut self, cancel: CancellationToken) -> Self {
         self.stream_cancel = cancel;
+        self
+    }
+
+    pub fn with_pool_runtime(mut self, pool_runtime: PoolRuntime) -> Self {
+        self.pool_runtime = pool_runtime;
         self
     }
 }
@@ -237,18 +267,28 @@ pub async fn drain_breaker_bounded(breaker: &CircuitBreaker, budget: Duration) -
     tokio::time::timeout(budget, breaker.drain()).await.is_ok()
 }
 
-fn resolve_replica_id(configured: Option<&str>, hostname: Option<&str>) -> String {
+pub fn resolve_replica_id(
+    configured: Option<&str>,
+    pod_name: Option<&str>,
+    hostname: Option<&str>,
+) -> String {
     configured
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| pod_name.map(str::trim).filter(|s| !s.is_empty()))
         .or_else(|| hostname.map(str::trim).filter(|s| !s.is_empty()))
         .unwrap_or("replica-1")
         .to_string()
 }
 
-pub fn build_router(state: AppState) -> Router {
+pub fn resolve_replica_id_from_env(configured: Option<&str>) -> String {
+    let pod_name = std::env::var("POD_NAME").ok();
     let hostname = std::env::var("HOSTNAME").ok();
-    let replica_id = resolve_replica_id(state.config.replica_id.as_deref(), hostname.as_deref());
+    resolve_replica_id(configured, pod_name.as_deref(), hostname.as_deref())
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let replica_id = resolve_replica_id_from_env(state.config.replica_id.as_deref());
     let provider = gateway_admin::StoreAdminProvider::new(
         state.app_store.clone(),
         state.usage_store.clone(),
@@ -258,6 +298,7 @@ pub fn build_router(state: AppState) -> Router {
         state.allowed_providers.clone(),
         state.deny_by_default_models,
     )
+    .with_pools(state.pool_runtime.directory())
     .with_usage(Arc::new(gateway_admin::MeteringUsage::new(
         state.report_ledger.clone(),
     )))
@@ -428,7 +469,7 @@ mod tests {
     use gateway_core::GatewayConfig;
 
     #[test]
-    fn replica_id_prefers_env_then_hostname_then_default() {
+    fn replica_id_prefers_env_then_pod_name_then_hostname_then_default() {
         let mut config = GatewayConfig::default();
         config
             .apply_env_lookup(|key| match key {
@@ -438,7 +479,11 @@ mod tests {
             .unwrap();
         assert_eq!(config.replica_id.as_deref(), Some("pod-x"));
         assert_eq!(
-            resolve_replica_id(config.replica_id.as_deref(), Some("host-y")),
+            resolve_replica_id(
+                config.replica_id.as_deref(),
+                Some("pod-k8s"),
+                Some("host-y")
+            ),
             "pod-x"
         );
 
@@ -451,11 +496,22 @@ mod tests {
             .unwrap();
         assert_eq!(blank.replica_id, None);
         assert_eq!(
-            resolve_replica_id(blank.replica_id.as_deref(), Some("  host-y  ")),
+            resolve_replica_id(
+                blank.replica_id.as_deref(),
+                Some("  pod-k8s  "),
+                Some("  host-y  ")
+            ),
+            "pod-k8s"
+        );
+        assert_eq!(
+            resolve_replica_id(blank.replica_id.as_deref(), Some("   "), Some("  host-y  ")),
             "host-y"
         );
 
-        assert_eq!(resolve_replica_id(Some("  "), Some("  ")), "replica-1");
-        assert_eq!(resolve_replica_id(None, None), "replica-1");
+        assert_eq!(
+            resolve_replica_id(Some("  "), Some("  "), Some("  ")),
+            "replica-1"
+        );
+        assert_eq!(resolve_replica_id(None, None, None), "replica-1");
     }
 }

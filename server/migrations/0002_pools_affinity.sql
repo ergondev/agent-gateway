@@ -7,6 +7,22 @@
 -- Order of turns in round-robin pools. A sequence needs no clock that all replicas agree on.
 CREATE SEQUENCE IF NOT EXISTS account_turns;
 
+-- Safe additive column for pool enable/disable state. Checking `pg_attribute` first avoids taking
+-- an exclusive lock on `pools` when the column already exists.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'pools'::regclass
+          AND attname = 'enabled'
+          AND NOT attisdropped
+    ) THEN
+        ALTER TABLE pools ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT TRUE;
+    END IF;
+END
+$$;
+
 CREATE TABLE IF NOT EXISTS accounts (
     id TEXT PRIMARY KEY,
     -- An account that is deleted and created again has the same id, but another uid.
@@ -17,6 +33,9 @@ CREATE TABLE IF NOT EXISTS accounts (
     engine TEXT,
     auth_class TEXT NOT NULL
         CHECK (auth_class IN ('api_key', 'ai_cloud_sso', 'oauth', 'local', 'none')),
+    -- Explicit routing track configured for the account. NULL: inferred from auth_class.
+    track TEXT
+        CHECK (track IN ('direct_http', 'oauth_official_sdk_cli')),
     -- The lowest number is used first.
     priority INTEGER NOT NULL DEFAULT 0,
     weight INTEGER NOT NULL DEFAULT 1 CHECK (weight BETWEEN 1 AND 65535),
@@ -50,6 +69,23 @@ CREATE TABLE IF NOT EXISTS accounts (
             OR num_nonnulls(credentials_expires_at, refresh_fingerprint) = 0)
     )
 );
+
+-- Safe additive column for explicit account routing track (e.g. credential_kind = 'none' on
+-- either track). Checking `pg_attribute` first avoids taking an exclusive lock when present.
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = 'accounts'::regclass
+          AND attname = 'track'
+          AND NOT attisdropped
+    ) THEN
+        ALTER TABLE accounts ADD COLUMN track TEXT
+            CHECK (track IN ('direct_http', 'oauth_official_sdk_cli'));
+    END IF;
+END
+$$;
 
 CREATE TABLE IF NOT EXISTS account_cooldowns (
     account_id TEXT NOT NULL REFERENCES accounts (id) ON DELETE CASCADE,

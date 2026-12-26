@@ -6,3 +6,4 @@ mod common;
 mod refresh;
 mod scheduler;
 mod stores;
+mod wiring;

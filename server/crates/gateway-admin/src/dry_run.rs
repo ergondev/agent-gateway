@@ -130,9 +130,10 @@ impl AdminService {
         let now = Utc::now();
         let mut checks = Checks::default();
 
+        let app_name = set(request.app_name);
         self.check_app(
             &mut checks,
-            set(request.app_name),
+            app_name.clone(),
             &model,
             session_id.as_deref(),
             now,
@@ -198,6 +199,7 @@ impl AdminService {
             Some(Ok(provider)) => {
                 backend
                     .plan_route(&RouteQuery {
+                        app_name,
                         provider: Some(provider),
                         pool_name,
                         track: request.track,

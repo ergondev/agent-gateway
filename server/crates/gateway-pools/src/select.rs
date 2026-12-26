@@ -63,6 +63,8 @@ impl SelectRequest {
 pub enum SkipReason {
     /// The account already failed for this request.
     Excluded,
+    /// The pool that owns the account is disabled.
+    PoolDisabled,
     Disabled,
     WrongProvider,
     WrongTrack,
@@ -111,12 +113,12 @@ enum Verdict {
 
 /// Accounts that can serve `request`, and the reason for every account that cannot.
 ///
-/// The rest after a server error is only a guess of the gateway. When nothing else is left, those
-/// accounts serve anyway. Thus the gateway never makes an outage of the provider longer, and one
-/// app that causes errors cannot close the pool for the others.
-pub(crate) fn candidates<'a>(
+/// When `track_filter` is `None`, track checking is skipped (used by dry-run queries that do not
+/// specify a track).
+pub(crate) fn candidates_with_optional_track<'a>(
     pool: &'a PoolState,
     request: &SelectRequest,
+    check_track: bool,
     rules: Rules,
     now: DateTime<Utc>,
 ) -> (Vec<Candidate<'a>>, Vec<Skipped>) {
@@ -136,7 +138,15 @@ pub(crate) fn candidates<'a>(
             state,
             health: health(state, line_pct, request.model.as_deref(), rules, now),
         };
-        match judge(&pool.pool, state, line_pct, request, rules, now) {
+        let mut req_for_account;
+        let effective_req = if check_track {
+            request
+        } else {
+            req_for_account = request.clone();
+            req_for_account.track = state.account.effective_track();
+            &req_for_account
+        };
+        match judge(&pool.pool, state, line_pct, effective_req, rules, now) {
             Verdict::Open => open.push(candidate),
             Verdict::Resting => resting.push(candidate),
             Verdict::Shut(reason, until) => skipped.push(Skipped {
@@ -147,6 +157,20 @@ pub(crate) fn candidates<'a>(
         }
     }
     (if open.is_empty() { resting } else { open }, skipped)
+}
+
+/// Accounts that can serve `request`, and the reason for every account that cannot.
+///
+/// The rest after a server error is only a guess of the gateway. When nothing else is left, those
+/// accounts serve anyway. Thus the gateway never makes an outage of the provider longer, and one
+/// app that causes errors cannot close the pool for the others.
+pub(crate) fn candidates<'a>(
+    pool: &'a PoolState,
+    request: &SelectRequest,
+    rules: Rules,
+    now: DateTime<Utc>,
+) -> (Vec<Candidate<'a>>, Vec<Skipped>) {
+    candidates_with_optional_track(pool, request, true, rules, now)
 }
 
 /// Percent of quota used at which the account is held back.
@@ -179,10 +203,12 @@ fn judge(
 
     let lasting = [
         (request.exclude.contains(&account.id), SkipReason::Excluded),
+        (!pool.enabled, SkipReason::PoolDisabled),
         (!account.enabled, SkipReason::Disabled),
         (account.provider != pool.provider, SkipReason::WrongProvider),
         (
-            !track_allows(request.track, account.auth_class),
+            !track_allows(request.track, account.auth_class)
+                || account.track.is_some_and(|t| t != request.track),
             SkipReason::WrongTrack,
         ),
         (other_engine, SkipReason::WrongEngine),

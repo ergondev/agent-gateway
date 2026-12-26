@@ -2,6 +2,7 @@
 
 mod faults;
 mod grpc;
+mod postgres;
 mod rest;
 mod ui;
 

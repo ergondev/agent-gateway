@@ -29,6 +29,7 @@ pub mod grpc;
 mod memory;
 mod metering;
 mod model;
+mod pools;
 mod provider;
 mod rest;
 mod service;
@@ -51,6 +52,7 @@ pub use events::{PoolEvent, PoolEventBus, PoolEventKind};
 pub use memory::{InMemoryAdminProvider, MemoryPools, MemoryRunaway, MemoryUsage};
 pub use metering::{MeteringRunaway, MeteringUsage};
 pub use model::*;
+pub use pools::PoolsDirectory;
 pub use provider::*;
 pub use store::{LocalReplica, StoreAdminProvider, StoreUsage};
 

@@ -7,9 +7,10 @@ use gateway_store::StoreError;
 
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure, FailureKind};
-use crate::envelope::SealedCredentials;
+use crate::envelope::{Credentials, EnvelopeError, EnvelopeKeys, SealedCredentials};
 use crate::model::{
-    model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool, PoolState,
+    model_from_key, model_key, Account, AccountPatch, AccountRef, AccountState, LoginState, Pool,
+    PoolPatch, PoolState, StoredAccount, StoredPool,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 use crate::refresh_lock::{
@@ -24,6 +25,12 @@ use crate::store::{
 /// Kind, model key, and source of a quota window.
 type WindowKey = (WindowKind, String, &'static str);
 
+struct PoolEntry {
+    pool: Pool,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+}
+
 struct Entry {
     account: Account,
     /// What is known about the refresh token is not here, but in [`Inner::tokens`].
@@ -32,6 +39,8 @@ struct Entry {
     cooldowns: BTreeMap<(String, &'static str), Cooldown>,
     windows: BTreeMap<WindowKey, QuotaWindow>,
     last_turn: u64,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
 }
 
 impl Entry {
@@ -44,7 +53,7 @@ impl Entry {
 
 #[derive(Default)]
 struct Inner {
-    pools: BTreeMap<String, Pool>,
+    pools: BTreeMap<String, PoolEntry>,
     accounts: BTreeMap<String, Entry>,
     bindings: HashMap<SessionKey, Binding>,
     /// Every refresh token that was ever sent, by its fingerprint. It outlives the accounts.
@@ -142,16 +151,119 @@ impl InMemoryPoolStore {
 
 #[async_trait]
 impl PoolStore for InMemoryPoolStore {
-    async fn put_pool(&self, pool: &Pool, _now: DateTime<Utc>) -> Result<(), StoreError> {
+    async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError> {
         pool.validate()?;
-        self.write().pools.insert(pool.name.clone(), pool.clone());
+        let mut inner = self.write();
+        match inner.pools.get_mut(&pool.name) {
+            Some(entry) => {
+                entry.pool = pool.clone();
+                entry.updated_at = now;
+            }
+            None => {
+                inner.pools.insert(
+                    pool.name.clone(),
+                    PoolEntry {
+                        pool: pool.clone(),
+                        created_at: now,
+                        updated_at: now,
+                    },
+                );
+            }
+        }
         Ok(())
+    }
+
+    async fn create_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError> {
+        pool.validate()?;
+        let mut inner = self.write();
+        if inner.pools.contains_key(&pool.name) {
+            return Err(StoreError::Conflict(format!(
+                "pool {:?} already exists",
+                pool.name
+            )));
+        }
+        inner.pools.insert(
+            pool.name.clone(),
+            PoolEntry {
+                pool: pool.clone(),
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        Ok(())
+    }
+
+    async fn update_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        pool.validate()?;
+        let mut inner = self.write();
+        let Some(entry) = inner.pools.get_mut(&pool.name) else {
+            return Ok(false);
+        };
+        entry.pool = pool.clone();
+        entry.updated_at = now;
+        Ok(true)
+    }
+
+    async fn patch_pool(
+        &self,
+        name: &str,
+        patch: &PoolPatch,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        patch.validate()?;
+        let mut inner = self.write();
+        let Some(entry) = inner.pools.get_mut(name) else {
+            return Ok(false);
+        };
+        if let Some(strategy) = patch.strategy {
+            entry.pool.strategy = strategy;
+        }
+        if let Some(threshold) = patch.reserve_threshold_pct {
+            entry.pool.reserve_threshold_pct = threshold;
+        }
+        if let Some(enabled) = patch.enabled {
+            entry.pool.enabled = enabled;
+        }
+        entry.updated_at = now;
+        Ok(true)
+    }
+
+    async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
+        let inner = self.read();
+        Ok(inner
+            .pools
+            .values()
+            .map(|entry| StoredPool {
+                pool: entry.pool.clone(),
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+            })
+            .collect())
+    }
+
+    async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError> {
+        let mut inner = self.write();
+        if !inner.pools.contains_key(pool) {
+            return Ok(false);
+        }
+        let members = inner
+            .accounts
+            .values()
+            .filter(|entry| entry.account.pool == pool)
+            .count();
+        if members > 0 {
+            return Err(StoreError::Conflict(format!(
+                "pool \"{pool}\" still holds accounts ({members}); move or delete them first"
+            )));
+        }
+        inner.pools.remove(pool);
+        Ok(true)
     }
 
     async fn put_account(
         &self,
         account: &Account,
-        _now: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<Account, StoreError> {
         account.validate()?;
         let mut inner = self.write();
@@ -166,7 +278,11 @@ impl PoolStore for InMemoryPoolStore {
             Some(entry) => {
                 account.check_same_identity(&entry.account)?;
                 new.uid.clone_from(&entry.account.uid);
+                if new.track.is_none() {
+                    new.track = entry.account.track;
+                }
                 entry.account = new.clone();
+                entry.updated_at = now;
             }
             None if account.uid.is_some() => return Err(deleted_account(&account.id)),
             None => {
@@ -178,6 +294,8 @@ impl PoolStore for InMemoryPoolStore {
                     cooldowns: BTreeMap::new(),
                     windows: BTreeMap::new(),
                     last_turn: 0,
+                    created_at: now,
+                    updated_at: now,
                 };
                 inner.accounts.insert(account.id.clone(), entry);
             }
@@ -185,15 +303,205 @@ impl PoolStore for InMemoryPoolStore {
         Ok(new)
     }
 
+    async fn create_account_with_credential(
+        &self,
+        account: &Account,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError> {
+        account.validate()?;
+        let mut inner = self.write();
+        if !inner.pools.contains_key(&account.pool) {
+            return Err(StoreError::InvalidInput(format!(
+                "pool {:?} does not exist",
+                account.pool
+            )));
+        }
+        if inner.accounts.contains_key(&account.id) {
+            return Err(StoreError::Conflict(format!(
+                "account {:?} already exists",
+                account.id
+            )));
+        }
+        let next_uid = (inner.created + 1).to_string();
+        let mut new = account.clone();
+        new.uid = Some(next_uid);
+        let stored_creds = if let Some((keys, creds)) = credential {
+            let account_ref = new.reference().ok_or_else(|| {
+                StoreError::Backend(format!("new account {:?} has no uid", new.id))
+            })?;
+            let sealed = keys.seal(&account_ref, creds).map_err(|err| match err {
+                EnvelopeError::Invalid(msg) => StoreError::InvalidInput(msg.to_string()),
+                other => StoreError::Backend(format!("failed to seal credentials: {other}")),
+            })?;
+            check_kind(&account_ref, &sealed)?;
+            inner.check_not_shared(&new.id, &sealed)?;
+            let token = sealed.refresh_fingerprint.as_ref();
+            check_new_token(None, &sealed, token.and_then(|t| inner.tokens.get(t)))?;
+            Some(new_login(None, sealed, now))
+        } else {
+            None
+        };
+        inner.created += 1;
+        let entry = Entry {
+            account: new.clone(),
+            credentials: stored_creds,
+            cooldowns: BTreeMap::new(),
+            windows: BTreeMap::new(),
+            last_turn: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        inner.accounts.insert(account.id.clone(), entry);
+        Ok(new)
+    }
+
+    async fn update_account_with_credential(
+        &self,
+        account: &Account,
+        sealed: Option<&SealedCredentials>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError> {
+        account.validate()?;
+        let mut inner = self.write();
+        if !inner.pools.contains_key(&account.pool) {
+            return Err(StoreError::InvalidInput(format!(
+                "pool {:?} does not exist",
+                account.pool
+            )));
+        }
+        let Some(existing) = inner.accounts.get(&account.id) else {
+            return Ok(None);
+        };
+        account.check_same_identity(&existing.account)?;
+        let mut new = account.clone();
+        new.uid.clone_from(&existing.account.uid);
+        if new.track.is_none() {
+            new.track = existing.account.track;
+        }
+        let stored_creds = if let Some(sealed) = sealed {
+            let account_ref = new
+                .reference()
+                .ok_or_else(|| StoreError::Backend(format!("account {:?} has no uid", new.id)))?;
+            check_kind(&account_ref, sealed)?;
+            inner.check_not_shared(&new.id, sealed)?;
+            let current = existing.credentials.as_ref();
+            let token = sealed.refresh_fingerprint.as_ref();
+            check_new_token(current, sealed, token.and_then(|t| inner.tokens.get(t)))?;
+            Some(new_login(current, sealed.clone(), now))
+        } else {
+            None
+        };
+        let entry = inner.entry(&account.id)?;
+        entry.account = new.clone();
+        entry.updated_at = now;
+        if let Some(creds) = stored_creds {
+            entry.set_credentials(creds);
+        }
+        Ok(Some(new))
+    }
+
+    async fn patch_account_with_credential(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError> {
+        patch.validate()?;
+        let mut inner = self.write();
+        let Some(existing) = inner.accounts.get(account_id) else {
+            return Ok(None);
+        };
+        let mut updated = existing.account.clone();
+        if let Some(ref pool_name) = patch.pool {
+            let Some(target_pool) = inner.pools.get(pool_name) else {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" does not exist"
+                )));
+            };
+            if target_pool.pool.provider != updated.provider {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" holds {} accounts, not {} accounts",
+                    target_pool.pool.provider.as_str(),
+                    updated.provider.as_str()
+                )));
+            }
+            updated.pool = pool_name.clone();
+        }
+        if let Some(priority) = patch.priority {
+            updated.priority = priority;
+        }
+        if let Some(enabled) = patch.enabled {
+            updated.enabled = enabled;
+        }
+        let stored_creds = if let Some((keys, creds)) = credential {
+            let account_ref = updated.reference().ok_or_else(|| {
+                StoreError::Backend(format!("account {:?} has no uid", updated.id))
+            })?;
+            let sealed = keys.seal(&account_ref, creds).map_err(|err| match err {
+                EnvelopeError::Invalid(msg) => StoreError::InvalidInput(msg.to_string()),
+                other => StoreError::Backend(format!("failed to seal credentials: {other}")),
+            })?;
+            check_kind(&account_ref, &sealed)?;
+            inner.check_not_shared(&updated.id, &sealed)?;
+            let current = existing.credentials.as_ref();
+            let token = sealed.refresh_fingerprint.as_ref();
+            check_new_token(current, &sealed, token.and_then(|t| inner.tokens.get(t)))?;
+            Some(new_login(current, sealed, now))
+        } else {
+            None
+        };
+        let entry = inner.entry(account_id)?;
+        entry.account = updated.clone();
+        entry.updated_at = now;
+        if let Some(creds) = stored_creds {
+            entry.set_credentials(creds);
+        }
+        Ok(Some(updated))
+    }
+
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError> {
         let inner = self.read();
         Ok(inner.accounts.get(account_id).map(|e| e.account.clone()))
+    }
+
+    async fn list_accounts(&self, now: DateTime<Utc>) -> Result<Vec<StoredAccount>, StoreError> {
+        let inner = self.read();
+        Ok(inner
+            .accounts
+            .values()
+            .map(|entry| StoredAccount {
+                state: AccountState {
+                    account: entry.account.clone(),
+                    login: inner
+                        .login(entry)
+                        .map_or_else(LoginState::default, |login| login.login_state(now)),
+                    cooldowns: entry.cooldowns.values().cloned().collect(),
+                    windows: entry.windows.values().cloned().collect(),
+                },
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+            })
+            .collect())
     }
 
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError> {
         let mut inner = self.write();
         inner.bindings.retain(|_, b| b.account_id != account_id);
         Ok(inner.accounts.remove(account_id).is_some())
+    }
+
+    async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        let mut inner = self.write();
+        let entry = inner.entry(account_id)?;
+        let had_active = entry.cooldowns.values().any(|c| c.until > now);
+        entry.cooldowns.clear();
+        Ok(had_active)
     }
 
     async fn pool_state(
@@ -203,9 +511,10 @@ impl PoolStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Option<PoolState>, StoreError> {
         let inner = self.read();
-        let Some(pool) = inner.pools.get(pool) else {
+        let Some(pool_entry) = inner.pools.get(pool) else {
             return Ok(None);
         };
+        let pool = &pool_entry.pool;
         let accounts = inner
             .accounts
             .values()
@@ -353,6 +662,16 @@ impl PoolStore for InMemoryPoolStore {
             entry.last_turn = turn;
             id.clone()
         }))
+    }
+
+    async fn peek_next_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
+        let inner = self.read();
+        let next = inner
+            .accounts
+            .iter()
+            .filter(|(id, _)| account_ids.contains(&id.as_str()))
+            .min_by_key(|(_, entry)| entry.last_turn);
+        Ok(next.map(|(id, _)| id.clone()))
     }
 }
 
