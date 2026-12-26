@@ -1256,8 +1256,9 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
         )
         .await
         .expect_err("CHECK constraint must reject invalid mode");
-    assert!(
-        check_err.to_string().contains("check constraint")
-            || check_err.to_string().contains("model_policy_mode")
+    assert_eq!(
+        check_err.code(),
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+        "expected CHECK_VIOLATION, got {check_err:?}"
     );
 }

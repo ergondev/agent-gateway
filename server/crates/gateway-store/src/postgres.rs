@@ -604,6 +604,19 @@ impl PostgresStore {
         tx.batch_execute(INITIAL_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
+        let preserve_deny_by_default = std::env::var("GATEWAY_DENY_BY_DEFAULT_MODELS")
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                )
+            });
+        if preserve_deny_by_default {
+            tx.batch_execute("SET LOCAL agent_gateway.deny_by_default_models = 'true'")
+                .await
+                .map_err(|e| map_pg_error("migration failed", e))?;
+        }
         tx.batch_execute(MODEL_POLICY_MODE_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
