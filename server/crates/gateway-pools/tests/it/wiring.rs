@@ -441,43 +441,31 @@ async fn postgres_migration_upgrades_pools_enabled_and_accounts_track() {
         return;
     };
     db.create_first_tables().await;
-    // Simulate a pre-upgrade schema without `pools.enabled` and `accounts.track`.
+    // `0001_initial_schema.sql` created `pools` without `enabled`. Seed a legacy pool row before
+    // running migration 0002 so we verify the additive `pools.enabled` upgrade path.
     db.sql(
-        "CREATE TABLE pools (
-            name TEXT PRIMARY KEY,
-            provider TEXT NOT NULL,
-            strategy TEXT NOT NULL,
-            reserve_threshold_pct SMALLINT NOT NULL DEFAULT 80,
-            sticky_ttl_secs INTEGER NOT NULL DEFAULT 1800,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-        CREATE TABLE accounts (
-            id TEXT PRIMARY KEY,
-            uid TEXT NOT NULL UNIQUE,
-            pool_name TEXT NOT NULL REFERENCES pools(name) ON DELETE RESTRICT,
-            provider TEXT NOT NULL,
-            auth_class TEXT NOT NULL,
-            priority INTEGER NOT NULL DEFAULT 100,
-            weight INTEGER NOT NULL DEFAULT 1,
-            enabled BOOLEAN NOT NULL DEFAULT TRUE,
-            max_concurrency INTEGER NOT NULL DEFAULT 0,
-            models TEXT[] NOT NULL DEFAULT '{}',
-            last_turn BIGINT NOT NULL DEFAULT 0,
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-        );
-        INSERT INTO pools (name, provider, strategy) VALUES ('legacy-pool', 'anthropic', 'priority');",
+        "INSERT INTO pools (name, provider, strategy) VALUES ('legacy-pool', 'anthropic', 'priority');",
     )
     .await;
 
     let store = db.store();
-    store.run_migrations().await.expect("additive upgrade");
+    store
+        .run_migrations()
+        .await
+        .expect("additive pools.enabled upgrade");
 
     let pools = store.list_pools().await.unwrap();
     assert_eq!(pools.len(), 1);
     assert_eq!(pools[0].pool.name, "legacy-pool");
     assert!(pools[0].pool.enabled);
+
+    // Simulate an existing 0002 `accounts` table from before `accounts.track` was introduced, then
+    // re-run migration 0002 to verify the idempotent additive `accounts.track` upgrade block.
+    db.sql("ALTER TABLE accounts DROP COLUMN track;").await;
+    store
+        .run_migrations()
+        .await
+        .expect("additive accounts.track upgrade");
 
     let mut acc = Account::new(
         "legacy-acc",
