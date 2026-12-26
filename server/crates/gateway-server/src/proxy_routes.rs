@@ -153,14 +153,16 @@ impl Route {
         };
 
         let requested_model = extract_requested_model(self.dialect, &self.path, &body);
+        let translate_opt_in = wants_translation(&parts.headers);
         let mut candidate_accounts =
-            resolve_candidate_accounts(state, self.providers, &parts.headers).await;
+            resolve_candidate_accounts(state, self.providers, translate_opt_in, &parts.headers)
+                .await;
 
         let request = ProxyRequest {
             method: parts.method,
             path: self.path,
             query: parts.uri.query().map(str::to_string),
-            translate_opt_in: wants_translation(&parts.headers),
+            translate_opt_in,
             headers: parts.headers,
             body,
             source_dialect: self.dialect,
@@ -293,6 +295,7 @@ fn extract_requested_model(
 async fn resolve_candidate_accounts(
     state: &AppState,
     preferred_providers: &[ProviderKind],
+    translate_opt_in: bool,
     headers: &HeaderMap,
 ) -> HashMap<String, AccountRef> {
     let pinned = if state.config.allow_upstream_pinning {
@@ -312,7 +315,7 @@ async fn resolve_candidate_accounts(
         .filter(|u| u.enabled)
         .filter(|u| match pinned {
             Some(name) => u.name == name,
-            None => preferred_providers.contains(&u.provider),
+            None => translate_opt_in || preferred_providers.contains(&u.provider),
         })
         .map(|u| u.name.as_str())
         .collect();
@@ -322,8 +325,8 @@ async fn resolve_candidate_accounts(
     }
 
     let store = state.pool_runtime.pool_store();
+    let mut resolved = HashMap::with_capacity(candidate_names.len());
     let resolve = async {
-        let mut resolved = HashMap::with_capacity(candidate_names.len());
         for name in candidate_names {
             match store.account(name).await {
                 Ok(Some(account)) => {
@@ -341,15 +344,18 @@ async fn resolve_candidate_accounts(
                 }
             }
         }
-        resolved
     };
 
-    tokio::time::timeout(ACCOUNT_PRE_RESOLVE_TIMEOUT, resolve)
+    if tokio::time::timeout(ACCOUNT_PRE_RESOLVE_TIMEOUT, resolve)
         .await
-        .unwrap_or_else(|_| {
-            warn!("timed out pre-resolving pool account references before forwarding");
-            HashMap::new()
-        })
+        .is_err()
+    {
+        warn!(
+            resolved_count = resolved.len(),
+            "timed out pre-resolving pool account references before forwarding; keeping partial results"
+        );
+    }
+    resolved
 }
 
 /// Records provider quota headers asynchronously in a bounded background task so a slow pool

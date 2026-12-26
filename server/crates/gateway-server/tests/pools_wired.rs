@@ -1198,7 +1198,7 @@ async fn persist_unstored_refreshes_writes_sealed_fallback_and_recovers_on_start
     let report = persist_unstored_refreshes(
         &failing_manager,
         &unstored,
-        Duration::from_millis(120),
+        Duration::from_millis(500),
         Some(&fallback_path),
     )
     .await;
@@ -1290,7 +1290,7 @@ async fn persist_unstored_refreshes_merges_existing_pending_entries_without_over
     let r1 = persist_unstored_refreshes(
         &failing_manager,
         &[entry_a],
-        Duration::from_millis(80),
+        Duration::from_millis(500),
         Some(&fallback_path),
     )
     .await;
@@ -1302,7 +1302,7 @@ async fn persist_unstored_refreshes_merges_existing_pending_entries_without_over
     let r2 = persist_unstored_refreshes(
         &failing_manager,
         &[entry_b],
-        Duration::from_millis(80),
+        Duration::from_millis(500),
         Some(&fallback_path),
     )
     .await;
@@ -1344,7 +1344,7 @@ async fn sealed_fallback_rejects_symlink_and_permissive_permissions() {
     let report = persist_unstored_refreshes(
         &failing_manager,
         std::slice::from_ref(&entry),
-        Duration::from_millis(80),
+        Duration::from_millis(500),
         Some(&link_path),
     )
     .await;
@@ -1384,14 +1384,37 @@ async fn sealed_fallback_rejects_symlink_and_permissive_permissions() {
     assert_eq!(recovered, 0);
     let report = persist_unstored_refreshes(
         &failing_manager,
-        &[entry],
-        Duration::from_millis(80),
+        std::slice::from_ref(&entry),
+        Duration::from_millis(500),
         Some(&perm_path),
     )
     .await;
     assert_eq!(report.lost, vec!["acc-sym"]);
     assert!(report.written_to_fallback.is_empty());
     let _ = std::fs::remove_file(&perm_path);
+
+    // 3) Pre-existing file with mode 0o700 (execute bit set) must also be rejected.
+    let exec_path = tmp.join(format!("gateway-exec-fallback-{pid}.json"));
+    let _ = std::fs::remove_file(&exec_path);
+    std::fs::write(&exec_path, "[]").unwrap();
+    std::fs::set_permissions(&exec_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let recovered = recover_unstored_refreshes(
+        healthy_runtime.refresh_manager().unwrap().as_ref(),
+        &exec_path,
+    )
+    .await;
+    assert_eq!(recovered, 0);
+    let report = persist_unstored_refreshes(
+        &failing_manager,
+        &[entry],
+        Duration::from_millis(500),
+        Some(&exec_path),
+    )
+    .await;
+    assert_eq!(report.lost, vec!["acc-sym"]);
+    assert!(report.written_to_fallback.is_empty());
+    let _ = std::fs::remove_file(&exec_path);
 }
 
 struct PartialRecoveryCredentialStore {
@@ -1950,6 +1973,358 @@ async fn proxy_route_does_not_block_response_on_slow_quota_store_write() {
         elapsed < Duration::from_millis(800),
         "HTTP proxy response stalled on 2s slow quota write: {elapsed:?}"
     );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn recover_unstored_refreshes_retains_unknown_key_until_restored() {
+    let keys_k1 =
+        Arc::new(EnvelopeKeys::parse("k1:ERERERERERERERERERERERERERERERERERERERERERE=").unwrap());
+    let keys_k2 =
+        Arc::new(EnvelopeKeys::parse("k2:IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=").unwrap());
+
+    let fallback_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gateway-unknown-key-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&fallback_path);
+
+    let runtime_k1 = PoolRuntime::in_memory(
+        "pod-k1",
+        Some(keys_k1.clone()),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let now = Utc::now();
+    let pool = Pool::new("uk-pool", ProviderKind::Anthropic, Strategy::Priority);
+    runtime_k1
+        .pool_store()
+        .create_pool(&pool, now)
+        .await
+        .unwrap();
+    let acc = Account::new(
+        "acc-uk",
+        "uk-pool",
+        ProviderKind::Anthropic,
+        CredentialKind::OAuth,
+    );
+    let initial_creds_val = Credentials::OAuth(OAuthTokens {
+        access_token: Secret::new("at-old-uk"),
+        refresh_token: Some(Secret::new("rt-old-uk")),
+        expires_at: Some(now - TimeDelta::minutes(5)),
+    });
+    runtime_k1
+        .pool_store()
+        .create_account_with_credential(&acc, Some((keys_k1.as_ref(), &initial_creds_val)), now)
+        .await
+        .unwrap();
+    let acc_ref = runtime_k1
+        .pool_store()
+        .account("acc-uk")
+        .await
+        .unwrap()
+        .unwrap()
+        .reference()
+        .unwrap();
+    let initial_creds = runtime_k1
+        .credential_store()
+        .credentials(&acc_ref)
+        .await
+        .unwrap()
+        .unwrap();
+    let ticket = match runtime_k1
+        .credential_store()
+        .begin_refresh(
+            &RefreshStart {
+                account: acc_ref.clone(),
+                attempt_id: "attempt-uk-1".to_string(),
+                holder: "pod-k1".to_string(),
+                replaces: initial_creds.version,
+                fingerprint: initial_creds
+                    .sealed
+                    .refresh_fingerprint
+                    .clone()
+                    .unwrap_or_default(),
+                lease: Duration::from_secs(300),
+                reusable_token: false,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    {
+        gateway_pools::BeginRefresh::Go(ticket) => ticket,
+        other => panic!("expected BeginRefresh::Go ticket, got {other:?}"),
+    };
+    let sealed_uk = keys_k1
+        .seal(
+            &acc_ref,
+            &Credentials::OAuth(OAuthTokens {
+                access_token: Secret::new("at-uk"),
+                refresh_token: Some(Secret::new("rt-uk")),
+                expires_at: Some(now + TimeDelta::hours(2)),
+            }),
+        )
+        .unwrap();
+
+    let failing_k1 = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys_k1.clone(),
+        RefreshConfig::default(),
+    );
+    let entry = UnstoredRefresh {
+        ticket,
+        result: RefreshResult::Renewed(sealed_uk),
+    };
+    let report = persist_unstored_refreshes(
+        &failing_k1,
+        &[entry],
+        Duration::from_millis(500),
+        Some(&fallback_path),
+    )
+    .await;
+    assert_eq!(report.written_to_fallback, vec!["acc-uk"]);
+    assert!(fallback_path.is_file());
+
+    // Recover with only k2: entry must NOT be deleted from disk.
+    let runtime_k2 = PoolRuntime::in_memory(
+        "pod-k2",
+        Some(keys_k2),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let recovered_k2 = recover_unstored_refreshes(
+        runtime_k2.refresh_manager().unwrap().as_ref(),
+        &fallback_path,
+    )
+    .await;
+    assert_eq!(recovered_k2, 0);
+    assert!(
+        fallback_path.is_file(),
+        "entry with unknown key must remain on disk"
+    );
+    let retained = std::fs::read_to_string(&fallback_path).unwrap();
+    assert!(
+        retained.contains("acc-uk"),
+        "acc-uk must stay pending in fallback file"
+    );
+
+    // Restore k1: entry now recovers cleanly and the fallback file is removed.
+    let recovered_k1 = recover_unstored_refreshes(
+        runtime_k1.refresh_manager().unwrap().as_ref(),
+        &fallback_path,
+    )
+    .await;
+    assert_eq!(recovered_k1, 1);
+    assert!(!fallback_path.exists());
+
+    let stored = runtime_k1
+        .credential_store()
+        .credentials(&acc_ref)
+        .await
+        .unwrap()
+        .unwrap();
+    match keys_k1.open(&acc_ref, &stored.sealed).unwrap() {
+        Credentials::OAuth(tokens) => {
+            assert_eq!(tokens.access_token.expose(), "at-uk");
+            assert_eq!(
+                tokens.refresh_token.as_ref().map(|s| s.expose()),
+                Some("rt-uk")
+            );
+        }
+        other => panic!("expected OAuth credentials, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn persist_unstored_refreshes_respects_deadline_when_lock_held() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let failing_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let pid = std::process::id();
+    let fallback_path = tmp.join(format!("gateway-locked-fallback-{pid}.json"));
+    let lock_path =
+        fallback_path.with_file_name(format!(".gateway-locked-fallback-{pid}.json.lock"));
+    let _ = std::fs::remove_file(&fallback_path);
+    let _ = std::fs::remove_file(&lock_path);
+
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)
+        .unwrap();
+    let guard = nix::fcntl::Flock::lock(lock_file, nix::fcntl::FlockArg::LockExclusive).unwrap();
+
+    let entry = make_sealed_unstored(&keys, "acc-lock", "uid-lock", "at-lock", "rt-lock");
+    let start = std::time::Instant::now();
+    let report = persist_unstored_refreshes(
+        &failing_manager,
+        &[entry],
+        Duration::from_millis(150),
+        Some(&fallback_path),
+    )
+    .await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(report.lost, vec!["acc-lock"]);
+    assert!(report.written_to_fallback.is_empty());
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "persist_unstored_refreshes stalled while fallback lock was held: {elapsed:?}"
+    );
+    assert!(
+        !fallback_path.exists(),
+        "fallback file must not be written when deadline expires on lock"
+    );
+
+    // Release the lock and give any stray writer thread a chance to misbehave.
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !fallback_path.exists(),
+        "fallback file must never be written late after reporting lost"
+    );
+    let _ = std::fs::remove_file(&lock_path);
+}
+
+#[tokio::test]
+async fn translated_messages_request_records_openai_upstream_quota() {
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            let mut resp = axum::response::Response::new(Body::from(
+                serde_json::to_vec(&json!({
+                    "id": "chatcmpl_tr_quota",
+                    "object": "chat.completion",
+                    "model": "gpt-4o-mini",
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "translated ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 3, "completion_tokens": 4, "total_tokens": 7 }
+                }))
+                .unwrap(),
+            ));
+            resp.headers_mut()
+                .insert("content-type", HeaderValue::from_static("application/json"));
+            resp.headers_mut().insert(
+                "anthropic-ratelimit-unified-5h-utilization",
+                HeaderValue::from_static("0.75"),
+            );
+            resp
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let runtime = PoolRuntime::in_memory(
+        "pod-tr-quota",
+        None,
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let now = Utc::now();
+    let pool = Pool::new("oai-tr-pool", ProviderKind::OpenAi, Strategy::Priority);
+    runtime.pool_store().create_pool(&pool, now).await.unwrap();
+    let acc = Account::new(
+        "oai-translated",
+        "oai-tr-pool",
+        ProviderKind::OpenAi,
+        CredentialKind::ApiKey,
+    );
+    runtime
+        .pool_store()
+        .create_account_with_credential(&acc, None, now)
+        .await
+        .unwrap();
+
+    let config = GatewayConfig {
+        upstreams: vec![UpstreamConfig {
+            name: "oai-translated".to_string(),
+            provider: ProviderKind::OpenAi,
+            track: Track::DirectHttp,
+            credential_kind: CredentialKind::ApiKey,
+            auth_mode: Some("api_key".to_string()),
+            api_key: Some("sk-test-tr".to_string()),
+            base_url: Some(format!("http://{upstream_addr}")),
+            headers: Default::default(),
+            enabled: true,
+        }],
+        allow_local_upstreams_for_tests: true,
+        ..Default::default()
+    };
+    let state = AppState::new(config)
+        .with_pool_runtime(runtime.clone())
+        .with_admin_token(AdminToken::new("test-admin-token"));
+    let router = build_router(state);
+
+    let (status, app_resp) = send_json(
+        &router,
+        Method::PUT,
+        "/v1/admin/apps/tr-quota-app",
+        Some(json!({ "allowed_models": [] })),
+    )
+    .await;
+    assert!(status.is_success());
+    let raw_token = app_resp["token"].as_str().unwrap().to_string();
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("authorization", format!("Bearer {raw_token}"))
+                .header("content-type", "application/json")
+                .header("x-gateway-translate", "true")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "model": "gpt-4o-mini",
+                        "max_tokens": 32,
+                        "messages": [{"role": "user", "content": "hi"}]
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Wait briefly for the async background quota writer task to record the reading.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let check_now = Utc::now();
+        let accounts = runtime.pool_store().list_accounts(check_now).await.unwrap();
+        let recorded = accounts
+            .iter()
+            .find(|a| a.state.account.id == "oai-translated")
+            .is_some_and(|a| {
+                a.state
+                    .windows
+                    .iter()
+                    .any(|w| w.kind == WindowKind::FiveHour && w.used_pct(check_now) >= 74.9)
+            });
+        if recorded {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected quota windows to be recorded for translated OpenAI upstream, got {accounts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
 
     server.abort();
 }

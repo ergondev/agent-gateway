@@ -11,8 +11,8 @@ use chrono::{DateTime, TimeZone, Utc};
 use gateway_admin::PoolsDirectory;
 use gateway_core::ProviderKind;
 use gateway_pools::{
-    Account, AccountRef, AffinityStore, CredentialStore, EnvelopeKeys, FinishRefresh,
-    InMemoryPoolStore, OAuthRefreshManager, OAuthTokens, PoolScheduler, PoolStore,
+    Account, AccountRef, AffinityStore, CredentialStore, EnvelopeError, EnvelopeKeys,
+    FinishRefresh, InMemoryPoolStore, OAuthRefreshManager, OAuthTokens, PoolScheduler, PoolStore,
     PostgresPoolStore, QuotaReading, RefreshConfig, RefreshFailure, SchedulerConfig, Secret,
     TokenRefresher, UnstoredRefresh, WindowKind,
 };
@@ -586,8 +586,9 @@ pub async fn persist_unstored_refreshes(
             let path_owned = path.to_path_buf();
             let pending_clone = pending.clone();
             let recorded_at = Utc::now();
+            let io_deadline = deadline.into_std();
             let io_handle = tokio::task::spawn_blocking(move || {
-                merge_write_sealed_fallback(&path_owned, &pending_clone, recorded_at)
+                merge_write_sealed_fallback(&path_owned, &pending_clone, recorded_at, io_deadline)
             });
             match tokio::time::timeout(io_remaining, io_handle).await {
                 Ok(Ok(Ok(()))) => {
@@ -682,12 +683,32 @@ pub async fn recover_unstored_refreshes(
             entry.refresh.ticket.attempt_id.clone(),
         );
         if let Err(err) = manager.verify_unstored(&entry.refresh) {
-            error!(
-                account = %entry.refresh.ticket.account.id,
-                error = %err,
-                "rejecting sealed unstored OAuth refresh with invalid or tampered envelope"
-            );
-            resolved_keys.insert(key);
+            match err {
+                EnvelopeError::CannotOpen => {
+                    error!(
+                        account = %entry.refresh.ticket.account.id,
+                        error = %err,
+                        "rejecting sealed unstored OAuth refresh with damaged or tampered envelope"
+                    );
+                    resolved_keys.insert(key);
+                }
+                EnvelopeError::UnknownKey => {
+                    error!(
+                        account = %entry.refresh.ticket.account.id,
+                        error = %err,
+                        "sealed unstored OAuth refresh uses an unknown envelope key; retaining on disk until key is restored"
+                    );
+                    still_pending.push(entry);
+                }
+                _ => {
+                    error!(
+                        account = %entry.refresh.ticket.account.id,
+                        error = %err,
+                        "failed to verify sealed unstored OAuth refresh envelope; retaining on disk"
+                    );
+                    still_pending.push(entry);
+                }
+            }
             continue;
         }
 
@@ -758,7 +779,10 @@ struct FallbackLockGuard {
 #[cfg(not(unix))]
 struct FallbackLockGuard;
 
-fn acquire_fallback_lock(path: &Path) -> std::io::Result<FallbackLockGuard> {
+fn acquire_fallback_lock(
+    path: &Path,
+    deadline: Option<std::time::Instant>,
+) -> std::io::Result<FallbackLockGuard> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -787,7 +811,7 @@ fn acquire_fallback_lock(path: &Path) -> std::io::Result<FallbackLockGuard> {
                 ));
             }
         }
-        let file = std::fs::OpenOptions::new()
+        let mut file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
@@ -807,19 +831,48 @@ fn acquire_fallback_lock(path: &Path) -> std::io::Result<FallbackLockGuard> {
                 "fallback lock file has permissive permissions",
             ));
         }
-        let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
-            .map_err(|(_, errno)| std::io::Error::from_raw_os_error(errno as i32))?;
+        let lock = match deadline {
+            Some(deadline) => loop {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out acquiring sealed fallback lock before shutdown deadline",
+                    ));
+                }
+                match nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusiveNonblock) {
+                    Ok(lock) => break lock,
+                    Err((returned_file, nix::errno::Errno::EWOULDBLOCK)) => {
+                        file = returned_file;
+                        let remaining =
+                            deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "timed out acquiring sealed fallback lock before shutdown deadline",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5).min(remaining));
+                    }
+                    Err((_, errno)) => {
+                        return Err(std::io::Error::from_raw_os_error(errno as i32));
+                    }
+                }
+            },
+            None => nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+                .map_err(|(_, errno)| std::io::Error::from_raw_os_error(errno as i32))?,
+        };
         Ok(FallbackLockGuard { _lock: lock })
     }
     #[cfg(not(unix))]
     {
+        let _ = deadline;
         Ok(FallbackLockGuard)
     }
 }
 
 /// Validates an existing fallback path. Returns `Ok(false)` if the file does not exist, `Ok(true)`
-/// if it is a regular file with safe permissions (`0o600` / no group or other bits), or `Err` if
-/// it is a symlink, non-regular file, or has permissive permissions.
+/// if it is a regular file with exact `0o600` permissions, or `Err` if it is a symlink,
+/// non-regular file, or has any mode bits other than `0o600`.
 fn validate_existing_fallback_path(path: &Path) -> std::io::Result<bool> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -841,10 +894,10 @@ fn validate_existing_fallback_path(path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if (meta.mode() & 0o077) != 0 {
+        if (meta.mode() & 0o777) != 0o600 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
-                "refusing sealed fallback file with permissive permissions (expected 0600)",
+                "refusing sealed fallback file without exact 0600 permissions",
             ));
         }
     }
@@ -874,10 +927,10 @@ fn read_fallback_entries_unlocked(
                     "sealed fallback path is not a regular file",
                 ));
             }
-            if (meta.mode() & 0o077) != 0 {
+            if (meta.mode() & 0o777) != 0o600 {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "refusing sealed fallback file with permissive permissions (expected 0600)",
+                    "refusing sealed fallback file without exact 0600 permissions",
                 ));
             }
             let mut buf = Vec::new();
@@ -913,7 +966,7 @@ fn read_sealed_fallback_locked(
     if !validate_existing_fallback_path(path)? {
         return Ok(None);
     }
-    let _lock = acquire_fallback_lock(path)?;
+    let _lock = acquire_fallback_lock(path, None)?;
     read_fallback_entries_unlocked(path)
 }
 
@@ -947,8 +1000,15 @@ fn merge_write_sealed_fallback(
     path: &Path,
     new_entries: &[UnstoredRefresh],
     now: DateTime<Utc>,
+    deadline: std::time::Instant,
 ) -> std::io::Result<()> {
-    let _lock = acquire_fallback_lock(path)?;
+    let _lock = acquire_fallback_lock(path, Some(deadline))?;
+    if std::time::Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "shutdown deadline expired before reading sealed fallback file",
+        ));
+    }
     let existing = read_fallback_entries_unlocked(path)?.unwrap_or_default();
     let incoming: Vec<PersistedFallbackEntry> = new_entries
         .iter()
@@ -959,7 +1019,7 @@ fn merge_write_sealed_fallback(
         })
         .collect();
     let merged = merge_fallback_entries(existing, incoming);
-    write_fallback_entries_unlocked(path, &merged)
+    write_fallback_entries_unlocked(path, &merged, Some(deadline))
 }
 
 fn update_sealed_fallback_after_recovery(
@@ -967,7 +1027,7 @@ fn update_sealed_fallback_after_recovery(
     resolved_keys: &HashSet<(String, String)>,
     still_pending: &[PersistedFallbackEntry],
 ) -> std::io::Result<()> {
-    let _lock = acquire_fallback_lock(path)?;
+    let _lock = acquire_fallback_lock(path, None)?;
     let current = read_fallback_entries_unlocked(path)?.unwrap_or_default();
     let remaining_on_disk: Vec<PersistedFallbackEntry> = current
         .into_iter()
@@ -979,13 +1039,20 @@ fn update_sealed_fallback_after_recovery(
         })
         .collect();
     let merged = merge_fallback_entries(remaining_on_disk, still_pending.to_vec());
-    write_fallback_entries_unlocked(path, &merged)
+    write_fallback_entries_unlocked(path, &merged, None)
 }
 
 fn write_fallback_entries_unlocked(
     path: &Path,
     entries: &[PersistedFallbackEntry],
+    deadline: Option<std::time::Instant>,
 ) -> std::io::Result<()> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "shutdown deadline expired before writing sealed fallback file",
+        ));
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -1053,6 +1120,12 @@ fn write_fallback_entries_unlocked(
                 .open(&tmp_path)?;
             file.write_all(&payload)?;
             file.sync_all()?;
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "shutdown deadline expired before committing sealed fallback file",
+            ));
         }
         std::fs::rename(&tmp_path, path)?;
         Ok(())
