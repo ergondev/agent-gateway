@@ -68,6 +68,14 @@ Account pool credentials are encrypted at rest with AEAD envelope keys. Configur
 - `GATEWAY_ENVELOPE_KEYS` (or `GATEWAY_ENVELOPE_KEYS_FILE` pointing to a secret file with `0600` permissions): comma-separated key entries in `key-id:<base64-32-byte-key>` format. The first entry encrypts new credentials; all listed keys decrypt existing envelopes to support zero-downtime key rotation.
 - `GATEWAY_UNSTORED_REFRESH_PATH`: optional path to a local `0600` regular file used as an encrypted fallback queue if the database is unreachable when draining in-flight OAuth token refreshes during shutdown. Pending entries are merged atomically on write and replayed into the pool store on the next startup. On Kubernetes, set `fsGroupChangePolicy: OnRootMismatch` in the pod `securityContext` so volume remounts do not alter the `0600` file mode.
 
+### PostgreSQL TLS and Split-Owner Migrations
+
+`agent-gateway` enforces TLS (`rustls` with hostname verification) on all non-loopback PostgreSQL connections and supports private CA bundles as well as split-owner database deployments:
+
+- **Private CA pinning:** pass `sslrootcert=/path/to/ca.crt` in `DATABASE_URL` (with `sslmode=verify-full` or `sslmode=verify-ca`) or set `PGSSLROOTCERT`. When a CA file is configured, only that CA bundle is trusted (public WebPKI roots are excluded). Precedence: URL `sslrootcert` > `PGSSLROOTCERT`.
+- **Migration-only mode (`--migrate-only` or `GATEWAY_MIGRATE_ONLY=true`):** connects with the database owner credentials in `DATABASE_URL`, applies all schema migrations (0001–0004), and exits `0` without starting the HTTP server. Intended for Kubernetes PreSync / init migration Jobs.
+- **Runtime DDL-free mode (`GATEWAY_RUN_MIGRATIONS=false`):** skips startup DDL so the serving replicas can run with a least-privilege DML-only role. On startup, the server verifies database connectivity and checks that all required schema tables exist and are readable before marking `/readyz` ready. Combining `--migrate-only` / `GATEWAY_MIGRATE_ONLY=true` with `GATEWAY_RUN_MIGRATIONS=false` fails closed at startup.
+
 ## License
 
 MIT - Copyright (c) 2026 Ergon. See [LICENSE](./LICENSE).

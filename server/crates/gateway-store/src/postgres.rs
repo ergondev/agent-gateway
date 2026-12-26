@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -6,11 +7,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Manager, Pool, PoolConfig, PoolError, Runtime, Timeouts};
 use gateway_core::TokenHash;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
 use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
-use url::form_urlencoded;
 
 use crate::memory::{compute_overlap_expiry, validate_usage_event};
 use crate::traits::{
@@ -54,6 +56,9 @@ pub struct PostgresOptions {
     pub statement_timeout: Option<Duration>,
     /// Optional PostgreSQL `lock_timeout` applied to every connection in the pool.
     pub lock_timeout: Option<Duration>,
+    /// Optional PEM certificate authority bundle path for TLS verification.
+    /// Overridden by `sslrootcert` in the connection string; falls back to `PGSSLROOTCERT`.
+    pub ca_file: Option<PathBuf>,
 }
 
 impl Default for PostgresOptions {
@@ -68,6 +73,7 @@ impl Default for PostgresOptions {
             max_size: None,
             statement_timeout: None,
             lock_timeout: None,
+            ca_file: None,
         }
     }
 }
@@ -80,28 +86,272 @@ fn is_loopback_host(host: &str) -> bool {
     IpAddr::from_str(trimmed).is_ok_and(|ip| ip.is_loopback())
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Percent-decodes an RFC 3986 URL component into UTF-8 without treating `+` as a space,
+/// matching `tokio-postgres`'s URL parser.
+fn percent_decode_utf8(input: &str) -> Result<String, StoreError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).map_err(|_| {
+        StoreError::InvalidInput("invalid UTF-8 in postgres URL parameter".to_string())
+    })
+}
+
+/// Normalizes a libpq PostgreSQL connection string (URL or `key=value` form) for `tokio-postgres`.
+///
+/// - Rejects duplicate `sslmode` or `sslrootcert` parameters.
+/// - Rewrites `sslmode=verify-full` and `sslmode=verify-ca` to `sslmode=require` so `tokio-postgres`
+///   accepts standard libpq URLs while `tokio-postgres-rustls` always enforces full certificate and
+///   hostname verification (`verify-full`).
+/// - Extracts and removes `sslrootcert` (which `tokio-postgres` does not parse), returning it as a
+///   `PathBuf` so callers can load the private CA bundle into `rustls::RootCertStore`.
+/// - Preserves all unrelated query parameters byte-for-byte (no `+` rewriting).
+pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<PathBuf>), StoreError> {
+    if let Some(scheme) = ["postgres://", "postgresql://"]
+        .iter()
+        .find(|scheme| database_url.starts_with(**scheme))
+    {
+        let after_scheme = &database_url[scheme.len()..];
+        // Match `tokio-postgres`'s `UrlParser::parse_credentials`, which splits credentials at
+        // the first `@` so `?` or `/` inside passwords are never mistaken for the query start,
+        // and an `@` inside query parameters never hides the query delimiter.
+        let (after_creds, creds_offset) = match after_scheme.find('@') {
+            Some(at_idx) => {
+                let before_at = &after_scheme[..at_idx];
+                let after_at = &after_scheme[at_idx + 1..];
+                if let Some(q_before_at) = before_at.find('?') {
+                    let before_q = &before_at[..q_before_at];
+                    let after_q_before_at = &before_at[q_before_at + 1..];
+                    let host_and_path = after_at.split('?').next().unwrap_or(after_at);
+                    let looks_like_bracketed_ipv6 =
+                        before_q.starts_with('[') && before_q.ends_with(']');
+                    let looks_like_host_port =
+                        before_q.rsplit_once(':').is_some_and(|(host, port)| {
+                            !host.is_empty()
+                                && !host.contains('/')
+                                && port.bytes().all(|b| b.is_ascii_digit())
+                                && port.parse::<u16>().is_ok_and(|p| p > 0)
+                        });
+                    let looks_like_query_at = host_and_path.contains('&')
+                        || host_and_path.contains('=')
+                        || !before_q.contains(':')
+                        || before_q.contains('/')
+                        || looks_like_bracketed_ipv6
+                        || (after_q_before_at.contains('=')
+                            && (!after_at.contains('?') || looks_like_host_port));
+                    if looks_like_query_at {
+                        return Err(StoreError::InvalidInput(
+                            "ambiguous '@' in postgres URL query; percent-encode '@' as %40"
+                                .to_string(),
+                        ));
+                    }
+                }
+                (after_at, at_idx + 1)
+            }
+            None => (after_scheme, 0),
+        };
+        let Some(rel_q) = after_creds.find('?') else {
+            return Ok((database_url.to_string(), None));
+        };
+        let q_idx = scheme.len() + creds_offset + rel_q;
+        let base = &database_url[..q_idx];
+        let query = &database_url[q_idx + 1..];
+
+        let mut sslmode_count = 0usize;
+        let mut sslrootcert_count = 0usize;
+        let mut sslrootcert: Option<PathBuf> = None;
+        let mut kept_segments: Vec<&str> = Vec::new();
+
+        if !query.is_empty() {
+            for seg in query.split('&') {
+                let Some((raw_key, raw_val)) = seg.split_once('=') else {
+                    kept_segments.push(seg);
+                    continue;
+                };
+                let key = percent_decode_utf8(raw_key)?;
+                if key == "sslmode" {
+                    sslmode_count += 1;
+                    if sslmode_count > 1 {
+                        return Err(StoreError::InvalidInput(
+                            "the postgres connection string has more than one sslmode".to_string(),
+                        ));
+                    }
+                    let value = percent_decode_utf8(raw_val)?;
+                    if matches!(value.as_str(), "verify-full" | "verify-ca") {
+                        kept_segments.push("sslmode=require");
+                    } else {
+                        kept_segments.push(seg);
+                    }
+                } else if key == "sslrootcert" {
+                    sslrootcert_count += 1;
+                    if sslrootcert_count > 1 {
+                        return Err(StoreError::InvalidInput(
+                            "the postgres connection string has more than one sslrootcert"
+                                .to_string(),
+                        ));
+                    }
+                    let value = percent_decode_utf8(raw_val)?;
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() {
+                        return Err(StoreError::InvalidInput(
+                            "the postgres sslrootcert parameter must not be empty".to_string(),
+                        ));
+                    }
+                    sslrootcert = Some(PathBuf::from(trimmed));
+                } else {
+                    kept_segments.push(seg);
+                }
+            }
+        }
+
+        let normalized_url = if kept_segments.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}?{}", kept_segments.join("&"))
+        };
+        return Ok((normalized_url, sslrootcert));
+    }
+
+    normalize_keyword_connstr(database_url)
+}
+
+fn normalize_keyword_connstr(params: &str) -> Result<(String, Option<PathBuf>), StoreError> {
+    let mut sslmode_count = 0usize;
+    let mut sslrootcert_count = 0usize;
+    let mut sslrootcert: Option<PathBuf> = None;
+    let mut kept_segments: Vec<String> = Vec::new();
+    let mut chars = params.chars().peekable();
+
+    while chars.peek().is_some() {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        if chars.peek().is_none() {
+            break;
+        }
+        let mut key = String::new();
+        let mut saw_eq = false;
+        while let Some(&c) = chars.peek() {
+            if c == '=' {
+                chars.next();
+                saw_eq = true;
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        if !saw_eq {
+            return Err(StoreError::InvalidInput(
+                "invalid postgres connection string: missing '=' in parameter".to_string(),
+            ));
+        }
+        let key_trimmed = key.trim();
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+
+        let quoted = chars.next_if_eq(&'\'').is_some();
+        let mut raw_val = String::new();
+        let mut unescaped_val = String::new();
+        let mut closed_quote = !quoted;
+        if quoted {
+            raw_val.push('\'');
+        }
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    raw_val.push('\\');
+                    if let Some(next_c) = chars.next() {
+                        raw_val.push(next_c);
+                        unescaped_val.push(next_c);
+                    }
+                }
+                '\'' if quoted => {
+                    raw_val.push('\'');
+                    closed_quote = true;
+                    break;
+                }
+                c if !quoted && c.is_whitespace() => break,
+                c => {
+                    raw_val.push(c);
+                    unescaped_val.push(c);
+                }
+            }
+        }
+        if !closed_quote {
+            return Err(StoreError::InvalidInput(
+                "invalid postgres connection string: unterminated quoted value".to_string(),
+            ));
+        }
+
+        if key_trimmed == "sslmode" {
+            sslmode_count += 1;
+            if sslmode_count > 1 {
+                return Err(StoreError::InvalidInput(
+                    "the postgres connection string has more than one sslmode".to_string(),
+                ));
+            }
+            if matches!(unescaped_val.as_str(), "verify-full" | "verify-ca") {
+                kept_segments.push("sslmode=require".to_string());
+            } else {
+                kept_segments.push(format!("{key_trimmed}={raw_val}"));
+            }
+        } else if key_trimmed == "sslrootcert" {
+            sslrootcert_count += 1;
+            if sslrootcert_count > 1 {
+                return Err(StoreError::InvalidInput(
+                    "the postgres connection string has more than one sslrootcert".to_string(),
+                ));
+            }
+            let trimmed = unescaped_val.trim();
+            if trimmed.is_empty() {
+                return Err(StoreError::InvalidInput(
+                    "the postgres sslrootcert parameter must not be empty".to_string(),
+                ));
+            }
+            sslrootcert = Some(PathBuf::from(trimmed));
+        } else {
+            kept_segments.push(format!("{key_trimmed}={raw_val}"));
+        }
+    }
+
+    Ok((kept_segments.join(" "), sslrootcert))
+}
+
 /// Validates the TLS policy for a Postgres connection string, in the URL form or in the
 /// `key=value` form.
 ///
-/// Returns `Ok(true)` when TLS (`rustls` with WebPKI roots) must be used, and `Ok(false)` when
+/// Returns `Ok(true)` when TLS (`rustls`) must be used, and `Ok(false)` when
 /// plaintext (`NoTls`) is explicitly requested via `sslmode=disable` and permitted by policy.
-/// Every other `sslmode` means TLS, also `prefer`. PostgreSQL has no TLS on a Unix socket, so a
-/// connection string for one needs `sslmode=disable`.
+/// Every other `sslmode` means TLS, also `prefer`, `verify-ca`, and `verify-full`. PostgreSQL has
+/// no TLS on a Unix socket, so a connection string for one needs `sslmode=disable`.
 /// Plaintext to a `host` or `hostaddr` that is not a loopback one is rejected unless
 /// `allow_insecure_plaintext_db` is `true`.
-/// A string with more than one `sslmode` is rejected.
+/// A string with more than one `sslmode` or `sslrootcert` is rejected.
 pub fn validate_tls_policy(
     database_url: &str,
     allow_insecure_plaintext_db: bool,
 ) -> Result<bool, StoreError> {
-    let pg_cfg = tokio_postgres::Config::from_str(database_url)
+    let (normalized_url, _) = normalize_postgres_url(database_url)?;
+    let pg_cfg = tokio_postgres::Config::from_str(&normalized_url)
         .map_err(|e| StoreError::InvalidInput(format!("invalid postgres URL: {e}")))?;
 
-    if count_sslmode(database_url) > 1 {
-        return Err(StoreError::InvalidInput(
-            "the postgres connection string has more than one sslmode".to_string(),
-        ));
-    }
     // The driver decides what the string means. A second parser could read something else.
     if pg_cfg.get_ssl_mode() != SslMode::Disable {
         return Ok(true);
@@ -122,54 +372,32 @@ pub fn validate_tls_policy(
     Ok(false)
 }
 
-/// How often a connection string sets `sslmode`. The driver has already accepted the string, and it
-/// uses the last one without a warning.
-fn count_sslmode(database_url: &str) -> usize {
-    let url = ["postgres://", "postgresql://"]
-        .iter()
-        .find_map(|scheme| database_url.strip_prefix(scheme));
-    let Some(url) = url else {
-        return count_sslmode_keywords(database_url);
-    };
-    // A password can contain a question mark.
-    let after_login = url.split_once('@').map_or(url, |(_, rest)| rest);
-    let query = after_login.split_once('?').map_or("", |(_, query)| query);
-    form_urlencoded::parse(query.as_bytes())
-        .filter(|(key, _)| key == "sslmode")
-        .count()
-}
-
-/// The same for the `key=value` form. A value can be in quotes, and `\` takes the next character as
-/// it is. So a password that contains `sslmode=` does not count.
-fn count_sslmode_keywords(params: &str) -> usize {
-    let mut count = 0;
-    let mut chars = params.chars().peekable();
-    loop {
-        let key: String = chars.by_ref().take_while(|c| *c != '=').collect();
-        if key.trim() == "sslmode" {
-            count += 1;
-        }
-        while chars.next_if(|c| c.is_whitespace()).is_some() {}
-        if chars.peek().is_none() {
-            return count;
-        }
-        let quoted = chars.next_if_eq(&'\'').is_some();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => {
-                    chars.next();
-                }
-                '\'' if quoted => break,
-                c if !quoted && c.is_whitespace() => break,
-                _ => {}
-            }
-        }
-    }
-}
-
-fn build_rustls_connector() -> Result<MakeRustlsConnect, StoreError> {
+/// Builds a `tokio-postgres-rustls` TLS connector.
+///
+/// When `ca_file` is `Some`, ONLY the PEM root certificates in that file are trusted (strict CA
+/// pinning, excluding public WebPKI roots). When `ca_file` is `None`, standard WebPKI roots are
+/// trusted. Hostname and certificate verification are always enforced.
+pub fn build_rustls_connector(ca_file: Option<&Path>) -> Result<MakeRustlsConnect, StoreError> {
     let mut root_store = RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(path) = ca_file {
+        let invalid = || {
+            StoreError::InvalidInput(format!(
+                "postgres CA file {} is unreadable or contains no valid PEM certificates",
+                path.display()
+            ))
+        };
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+            .and_then(Iterator::collect)
+            .map_err(|_| invalid())?;
+        if certs.is_empty() {
+            return Err(invalid());
+        }
+        for cert in certs {
+            root_store.add(cert).map_err(|_| invalid())?;
+        }
+    } else {
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls_config = ClientConfig::builder_with_provider(provider)
@@ -180,15 +408,43 @@ fn build_rustls_connector() -> Result<MakeRustlsConnect, StoreError> {
     Ok(MakeRustlsConnect::new(tls_config))
 }
 
+/// Verifies that a Postgres pool can connect and run a read-only query, and optionally checks that
+/// every listed schema table exists and is readable (`SELECT`) by the current role.
+pub async fn verify_postgres_ready(
+    pool: &Pool,
+    required_tables: &[&str],
+) -> Result<(), StoreError> {
+    let client = pool
+        .get()
+        .await
+        .map_err(|e| StoreError::Backend(format!("failed to connect to Postgres: {e}")))?;
+    client
+        .simple_query("SELECT 1")
+        .await
+        .map_err(|e| StoreError::Backend(format!("Postgres readiness query failed: {e}")))?;
+    for table in required_tables {
+        client
+            .query(&format!("SELECT 1 FROM {table} WHERE false"), &[])
+            .await
+            .map_err(|e| {
+                StoreError::Backend(format!(
+                    "startup schema readiness check failed for table '{table}' (ensure migrations have been applied and runtime role has SELECT): {e}"
+                ))
+            })?;
+    }
+    Ok(())
+}
+
 /// Creates a connection pool after a check of the TLS policy (see [`validate_tls_policy`]), with a
 /// time limit for every step that opens, checks, or waits for a connection.
 ///
 /// All stores of the gateway create their pools here, so they follow one policy.
 pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool, StoreError> {
-    let use_tls = validate_tls_policy(database_url, options.allow_insecure_plaintext_db)?;
+    let (normalized_url, url_ca_file) = normalize_postgres_url(database_url)?;
+    let use_tls = validate_tls_policy(&normalized_url, options.allow_insecure_plaintext_db)?;
 
     let mut cfg = Config::new();
-    cfg.url = Some(database_url.to_string());
+    cfg.url = Some(normalized_url);
     cfg.connect_timeout = Some(options.connect_timeout);
     let mut pg_cfg = cfg
         .get_pg_config()
@@ -220,8 +476,16 @@ pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool
         SslMode::Disable
     });
 
+    let ca_file = url_ca_file.or_else(|| options.ca_file.clone()).or_else(|| {
+        std::env::var("PGSSLROOTCERT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+
     let manager = if use_tls {
-        Manager::new(pg_cfg, build_rustls_connector()?)
+        Manager::new(pg_cfg, build_rustls_connector(ca_file.as_deref())?)
     } else {
         Manager::new(pg_cfg, NoTls)
     };

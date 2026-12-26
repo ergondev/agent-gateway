@@ -747,3 +747,128 @@ async fn replicas_can_migrate_together() {
     }
     assert!(store.list_apps().await.expect("list_apps").is_empty());
 }
+
+#[test]
+fn normalize_postgres_url_handles_verify_full_and_sslrootcert() {
+    let url = "postgresql://agent_gateway:secret@db.example.com:5432/agent_gateway?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt&application_name=gw@pod";
+    let (normalized, ca) = gateway_store::normalize_postgres_url(url).expect("normalize URL");
+    assert_eq!(
+        ca.as_deref(),
+        Some(std::path::Path::new("/etc/postgres-ca/ca.crt"))
+    );
+    assert!(normalized.contains("sslmode=require"), "{normalized}");
+    assert!(!normalized.contains("sslrootcert"), "{normalized}");
+    assert!(
+        gateway_store::validate_tls_policy(url, false).expect("tls policy"),
+        "verify-full must enforce TLS"
+    );
+
+    let kw = "host=db.example.com port=5432 dbname=agent_gateway sslmode='verify-ca' sslrootcert='/etc/postgres-ca/ca.crt'";
+    let (normalized_kw, ca_kw) =
+        gateway_store::normalize_postgres_url(kw).expect("normalize keyword connstr");
+    assert_eq!(
+        ca_kw.as_deref(),
+        Some(std::path::Path::new("/etc/postgres-ca/ca.crt"))
+    );
+    assert!(normalized_kw.contains("sslmode=require"), "{normalized_kw}");
+    assert!(!normalized_kw.contains("sslrootcert"), "{normalized_kw}");
+    assert!(
+        gateway_store::validate_tls_policy(kw, false).expect("tls policy kw"),
+        "verify-ca must enforce TLS"
+    );
+}
+
+#[test]
+fn normalize_postgres_url_rejects_duplicates_empty_and_malformed() {
+    for bad in [
+        "postgres://db.example.com/gw?sslmode=verify-full&sslmode=disable",
+        "postgres://db.example.com/gw?sslrootcert=/a.crt&sslrootcert=/b.crt",
+        "postgres://db.example.com/gw?sslrootcert=",
+        "host=db.example.com sslmode=verify-full sslmode=disable",
+        "host=db.example.com sslrootcert='/a.crt' sslrootcert='/b.crt'",
+        "host=db.example.com sslrootcert=''",
+        "host=db.example.com sslrootcert='/unterminated",
+        "host=db.example.com straytoken",
+    ] {
+        let err = gateway_store::normalize_postgres_url(bad).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput(_)),
+            "expected InvalidInput for {bad}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials() {
+    // 1. `%20`, `+`, and `%2B` in unrelated query params are preserved byte-for-byte
+    //    (never rewritten via application/x-www-form-urlencoded).
+    let url = "postgres://u:pw@db.example.com:5432/gw?options=-c%20search_path%3Dpublic&application_name=my%20app+v1%2B2&sslmode=verify-full&sslrootcert=/etc/a+b/ca%2B1%202.crt";
+    let (normalized, ca) = gateway_store::normalize_postgres_url(url).expect("should normalize");
+    assert_eq!(
+        normalized,
+        "postgres://u:pw@db.example.com:5432/gw?options=-c%20search_path%3Dpublic&application_name=my%20app+v1%2B2&sslmode=require"
+    );
+    assert_eq!(ca, Some(std::path::PathBuf::from("/etc/a+b/ca+1 2.crt")));
+
+    // 2. Password containing `?` and `/` (or numeric prefix > u16::MAX) before `@` does not confuse query detection.
+    let pw_url = "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=verify-full&sslrootcert=/etc/ca.crt";
+    let (normalized_pw, ca_pw) =
+        gateway_store::normalize_postgres_url(pw_url).expect("should normalize");
+    assert_eq!(
+        normalized_pw,
+        "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=require"
+    );
+    assert_eq!(ca_pw, Some(std::path::PathBuf::from("/etc/ca.crt")));
+
+    let numeric_pw_url = "postgres://u:123456?sslmode=disable&y@db.example.com/d?sslmode=require";
+    let (normalized_num, ca_num) =
+        gateway_store::normalize_postgres_url(numeric_pw_url).expect("numeric pw should normalize");
+    assert_eq!(normalized_num, numeric_pw_url);
+    assert_eq!(ca_num, None);
+    assert!(gateway_store::validate_tls_policy(numeric_pw_url, false).expect("tls policy"));
+
+    // 3. URL without `/db` path, with `@` in query and `/` in sslrootcert.
+    let no_path_url =
+        "postgres://u:pw@db.example.com?application_name=gw@pod&sslmode=verify-full&sslrootcert=/etc/ca.crt";
+    let (normalized_np, ca_np) =
+        gateway_store::normalize_postgres_url(no_path_url).expect("should normalize");
+    assert_eq!(
+        normalized_np,
+        "postgres://u:pw@db.example.com?application_name=gw@pod&sslmode=require"
+    );
+    assert_eq!(ca_np, Some(std::path::PathBuf::from("/etc/ca.crt")));
+
+    // 4. Duplicate sslmode in no-path URL with `@` in query is still rejected.
+    let dup_no_path =
+        "postgres://u:pw@localhost?application_name=gw@pod&sslmode=require&sslmode=disable";
+    let err = gateway_store::normalize_postgres_url(dup_no_path).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+    // 5. Credential-less URL with raw `@` in query is rejected as ambiguous (must use `%40`).
+    for ambiguous in [
+        "postgres://db.example.com/gw?application_name=gw@pod&sslrootcert=/a&sslrootcert=/b",
+        "postgres://db.example.com:5432/gw?sslrootcert=/a@b",
+        "postgres://db.example.com:5432?sslrootcert=/a@b&sslrootcert=/c",
+        "postgres://db.example.com?application_name=gw@pod&sslrootcert=/a&sslrootcert=/b",
+        "postgres://db.example.com:5432?application_name=gw@pod?sslmode=verify-full",
+        "postgres://[2001:db8::1]?application_name=gw@pod?sslmode=verify-full",
+        "postgres://[::1]?application_name=gw@pod?sslmode=verify-full",
+    ] {
+        let err = gateway_store::normalize_postgres_url(ambiguous).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput(_)),
+            "expected InvalidInput for {ambiguous}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn create_pool_rejects_unreadable_sslrootcert() {
+    let url = "postgres://db.example.com:5432/agent_gateway?sslmode=verify-full&sslrootcert=/nonexistent/ca.crt";
+    let err = gateway_store::create_pool(url, &gateway_store::PostgresOptions::default())
+        .expect_err("missing CA file must fail");
+    assert!(
+        matches!(err, StoreError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+}
