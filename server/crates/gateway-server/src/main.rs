@@ -39,6 +39,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let admin_ui_enabled = config.admin_ui_enabled;
     let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+    let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
+    let (effective_drain_delay, effective_drain_inflight) = shutdown_budgets.effective_http_drain(
+        Duration::from_secs(config.drain_delay_secs),
+        Duration::from_secs(config.drain_inflight_secs),
+    );
+    config.drain_delay_secs = effective_drain_delay.as_secs();
+    config.drain_inflight_secs = effective_drain_inflight.as_secs();
     let limits = config.limits.clone();
 
     let admin_token = AdminToken::from_env();
@@ -121,7 +128,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         recover_unstored_refreshes(manager, path).await;
     }
 
-    let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
     let shutdown_cancel = CancellationToken::new();
     let drain = state.drain.clone();
     let maintenance = spawn_pool_maintenance(
@@ -164,23 +170,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    let remaining = || {
-        shutdown_budgets
-            .total
-            .saturating_sub(shutdown_start.elapsed())
-    };
+    let shutdown_deadline = shutdown_start + shutdown_budgets.total;
+    let remaining = || shutdown_deadline.saturating_duration_since(Instant::now());
 
     let maint_budget = shutdown_budgets.maintenance.min(remaining());
     let _ = maintenance.shutdown(maint_budget).await;
 
     if let Some(refresh_manager) = refresh_manager {
-        let drain_budget = shutdown_budgets.refresh_drain.min(remaining());
+        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining());
         let drained = refresh_manager.drain(drain_budget).await;
         if !drained.unstored.is_empty() {
-            let persist_budget = shutdown_budgets
-                .unstored_persist
-                .min(remaining())
-                .max(Duration::from_millis(250));
+            let persist_budget = remaining();
             let report = persist_unstored_refreshes(
                 refresh_manager.as_ref(),
                 &drained.unstored,

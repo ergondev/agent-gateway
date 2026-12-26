@@ -873,22 +873,30 @@ async fn proxy_route_reports_unified_quota_headers_into_pool_scheduler() {
     let resp = router.oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Verify account-wide unified 5h window was recorded with model: None.
-    let check_now = Utc::now();
-    let accounts = state
-        .pool_runtime
-        .pool_store()
-        .list_accounts(check_now)
-        .await
-        .unwrap();
-    assert_eq!(accounts.len(), 1);
-    assert!(
-        accounts[0].state.windows.iter().any(|w| {
+    // Verify account-wide unified 5h window was recorded asynchronously with model: None.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let check_now = Utc::now();
+        let accounts = state
+            .pool_runtime
+            .pool_store()
+            .list_accounts(check_now)
+            .await
+            .unwrap();
+        assert_eq!(accounts.len(), 1);
+        let recorded = accounts[0].state.windows.iter().any(|w| {
             w.kind == WindowKind::FiveHour && w.model.is_none() && w.used_pct(check_now) >= 99.9
-        }),
-        "expected account-wide 100% 5h window, got {:?}",
-        accounts[0].state.windows
-    );
+        });
+        if recorded {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected account-wide 100% 5h window, got {:?}",
+            accounts[0].state.windows
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     server.abort();
 }
@@ -1101,13 +1109,73 @@ async fn persist_unstored_refreshes_writes_sealed_fallback_and_recovers_on_start
         RefreshConfig::default(),
     );
 
+    // Prepare a healthy store with an active refresh ticket so startup recovery replays as Stored.
     let now = Utc::now();
-    let acc_ref = gateway_pools::AccountRef {
-        id: "acc-unstored".to_string(),
-        uid: "uid-unstored".to_string(),
-        provider: ProviderKind::Anthropic,
-        auth_class: CredentialKind::OAuth,
+    let healthy_runtime = PoolRuntime::in_memory(
+        "pod-recover",
+        Some(keys.clone()),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let pool = Pool::new("recover-pool", ProviderKind::Anthropic, Strategy::Priority);
+    healthy_runtime
+        .pool_store()
+        .create_pool(&pool, now)
+        .await
+        .unwrap();
+    let acc = Account::new(
+        "acc-unstored",
+        "recover-pool",
+        ProviderKind::Anthropic,
+        CredentialKind::OAuth,
+    );
+    let stored_acc = healthy_runtime
+        .pool_store()
+        .create_account_with_credential(
+            &acc,
+            Some((
+                &keys,
+                &Credentials::OAuth(OAuthTokens {
+                    access_token: Secret::new("at-old-1"),
+                    refresh_token: Some(Secret::new("rt-old-1")),
+                    expires_at: Some(now + TimeDelta::minutes(5)),
+                }),
+            )),
+            now,
+        )
+        .await
+        .unwrap();
+    let acc_ref = stored_acc.reference().unwrap();
+    let initial_creds = healthy_runtime
+        .credential_store()
+        .credentials(&acc_ref)
+        .await
+        .unwrap()
+        .unwrap();
+    let ticket = match healthy_runtime
+        .credential_store()
+        .begin_refresh(
+            &RefreshStart {
+                account: acc_ref.clone(),
+                attempt_id: "attempt-1".to_string(),
+                holder: "pod-recover".to_string(),
+                replaces: initial_creds.version,
+                fingerprint: initial_creds
+                    .sealed
+                    .refresh_fingerprint
+                    .clone()
+                    .unwrap_or_default(),
+                lease: Duration::from_secs(300),
+                reusable_token: false,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+    {
+        gateway_pools::BeginRefresh::Go(ticket) => ticket,
+        other => panic!("expected BeginRefresh::Go ticket, got {other:?}"),
     };
+
     let sealed = keys
         .seal(
             &acc_ref,
@@ -1119,12 +1187,7 @@ async fn persist_unstored_refreshes_writes_sealed_fallback_and_recovers_on_start
         )
         .unwrap();
     let unstored = vec![UnstoredRefresh {
-        ticket: RefreshTicket {
-            account: acc_ref.clone(),
-            attempt_id: "attempt-1".to_string(),
-            fingerprint: "fp-1".to_string(),
-            failures: 0,
-        },
+        ticket,
         result: RefreshResult::Renewed(sealed),
     }];
 
@@ -1149,14 +1212,744 @@ async fn persist_unstored_refreshes_writes_sealed_fallback_and_recovers_on_start
     assert!(!file_text.contains("at-fresh-1"));
     assert!(!file_text.contains("rt-fresh-1"));
 
-    // Startup recovery against a healthy store replays the file and removes it.
-    let healthy_runtime = PoolRuntime::in_memory(
-        "pod-recover",
-        Some(keys),
-        Arc::new(DelegatedTokenRefresher::new()),
-    );
+    // Startup recovery against the healthy store replays the file, stores the renewed token,
+    // and removes the fallback file.
     let healthy_manager = healthy_runtime.refresh_manager().unwrap();
     let recovered = recover_unstored_refreshes(healthy_manager.as_ref(), &fallback_path).await;
     assert_eq!(recovered, 1);
     assert!(!fallback_path.exists());
+
+    let after = healthy_runtime
+        .credential_store()
+        .credentials(&acc_ref)
+        .await
+        .unwrap()
+        .unwrap();
+    match keys.open(&acc_ref, &after.sealed).unwrap() {
+        Credentials::OAuth(tokens) => {
+            assert_eq!(tokens.access_token.expose(), "at-fresh-1");
+            assert_eq!(
+                tokens.refresh_token.as_ref().map(|s| s.expose()),
+                Some("rt-fresh-1")
+            );
+        }
+        other => panic!("expected OAuth credentials, got {other:?}"),
+    }
+}
+
+fn make_sealed_unstored(
+    keys: &EnvelopeKeys,
+    account_id: &str,
+    uid: &str,
+    access: &str,
+    refresh: &str,
+) -> UnstoredRefresh {
+    let now = Utc::now();
+    let acc_ref = gateway_pools::AccountRef {
+        id: account_id.to_string(),
+        uid: uid.to_string(),
+        provider: ProviderKind::Anthropic,
+        auth_class: CredentialKind::OAuth,
+    };
+    let sealed = keys
+        .seal(
+            &acc_ref,
+            &Credentials::OAuth(OAuthTokens {
+                access_token: Secret::new(access),
+                refresh_token: Some(Secret::new(refresh)),
+                expires_at: Some(now + TimeDelta::hours(2)),
+            }),
+        )
+        .unwrap();
+    UnstoredRefresh {
+        ticket: RefreshTicket {
+            account: acc_ref,
+            attempt_id: format!("attempt-{account_id}"),
+            fingerprint: format!("fp-{account_id}"),
+            failures: 0,
+        },
+        result: RefreshResult::Renewed(sealed),
+    }
+}
+
+#[tokio::test]
+async fn persist_unstored_refreshes_merges_existing_pending_entries_without_overwrite() {
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let failing_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let fallback_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gateway-merge-test-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&fallback_path);
+
+    // First write persists acc-A.
+    let entry_a = make_sealed_unstored(&keys, "acc-A", "uid-A", "at-A", "rt-A");
+    let r1 = persist_unstored_refreshes(
+        &failing_manager,
+        &[entry_a],
+        Duration::from_millis(80),
+        Some(&fallback_path),
+    )
+    .await;
+    assert_eq!(r1.written_to_fallback, vec!["acc-A"]);
+    assert!(r1.lost.is_empty());
+
+    // Second write persists acc-B; acc-A must NOT be erased.
+    let entry_b = make_sealed_unstored(&keys, "acc-B", "uid-B", "at-B", "rt-B");
+    let r2 = persist_unstored_refreshes(
+        &failing_manager,
+        &[entry_b],
+        Duration::from_millis(80),
+        Some(&fallback_path),
+    )
+    .await;
+    assert_eq!(r2.written_to_fallback, vec!["acc-B"]);
+    assert!(r2.lost.is_empty());
+
+    let raw = std::fs::read_to_string(&fallback_path).unwrap();
+    assert!(
+        raw.contains("acc-A"),
+        "acc-A must be preserved after acc-B write"
+    );
+    assert!(raw.contains("acc-B"), "acc-B must be present");
+    let _ = std::fs::remove_file(&fallback_path);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sealed_fallback_rejects_symlink_and_permissive_permissions() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let failing_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let tmp = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let pid = std::process::id();
+
+    // 1) Planted symlink at fallback path must be rejected without modifying the symlink target.
+    let target_file = tmp.join(format!("gateway-symlink-target-{pid}.txt"));
+    let link_path = tmp.join(format!("gateway-symlink-fallback-{pid}.json"));
+    let _ = std::fs::remove_file(&link_path);
+    std::fs::write(&target_file, "sentinel-content").unwrap();
+    symlink(&target_file, &link_path).unwrap();
+
+    let entry = make_sealed_unstored(&keys, "acc-sym", "uid-sym", "at-sym", "rt-sym");
+    let report = persist_unstored_refreshes(
+        &failing_manager,
+        std::slice::from_ref(&entry),
+        Duration::from_millis(80),
+        Some(&link_path),
+    )
+    .await;
+    assert_eq!(report.lost, vec!["acc-sym"]);
+    assert!(report.written_to_fallback.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&target_file).unwrap(),
+        "sentinel-content",
+        "symlink target must never be overwritten"
+    );
+
+    let healthy_runtime = PoolRuntime::in_memory(
+        "pod-sym",
+        Some(keys.clone()),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let recovered = recover_unstored_refreshes(
+        healthy_runtime.refresh_manager().unwrap().as_ref(),
+        &link_path,
+    )
+    .await;
+    assert_eq!(recovered, 0);
+    let _ = std::fs::remove_file(&link_path);
+    let _ = std::fs::remove_file(&target_file);
+
+    // 2) Pre-existing file with permissive 0o666 mode must be rejected on read and write.
+    let perm_path = tmp.join(format!("gateway-perm-fallback-{pid}.json"));
+    let _ = std::fs::remove_file(&perm_path);
+    std::fs::write(&perm_path, "[]").unwrap();
+    std::fs::set_permissions(&perm_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+    let recovered = recover_unstored_refreshes(
+        healthy_runtime.refresh_manager().unwrap().as_ref(),
+        &perm_path,
+    )
+    .await;
+    assert_eq!(recovered, 0);
+    let report = persist_unstored_refreshes(
+        &failing_manager,
+        &[entry],
+        Duration::from_millis(80),
+        Some(&perm_path),
+    )
+    .await;
+    assert_eq!(report.lost, vec!["acc-sym"]);
+    assert!(report.written_to_fallback.is_empty());
+    let _ = std::fs::remove_file(&perm_path);
+}
+
+struct PartialRecoveryCredentialStore {
+    inner: Arc<gateway_pools::InMemoryPoolStore>,
+    fail_account: String,
+}
+
+#[async_trait]
+impl CredentialStore for PartialRecoveryCredentialStore {
+    async fn credentials(
+        &self,
+        account: &gateway_pools::AccountRef,
+    ) -> Result<Option<gateway_pools::StoredCredentials>, StoreError> {
+        self.inner.credentials(account).await
+    }
+
+    async fn put_credentials(
+        &self,
+        account: &gateway_pools::AccountRef,
+        sealed: &gateway_pools::SealedCredentials,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        self.inner.put_credentials(account, sealed, now).await
+    }
+
+    async fn replace_envelope(
+        &self,
+        account: &gateway_pools::AccountRef,
+        version: i64,
+        envelope: &[u8],
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .replace_envelope(account, version, envelope)
+            .await
+    }
+
+    async fn begin_refresh(
+        &self,
+        start: &RefreshStart,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<gateway_pools::BeginRefresh, StoreError> {
+        self.inner.begin_refresh(start, now).await
+    }
+
+    async fn finish_refresh(
+        &self,
+        ticket: &RefreshTicket,
+        result: &RefreshResult,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<gateway_pools::FinishRefresh, StoreError> {
+        if ticket.account.id == self.fail_account {
+            return Err(StoreError::Backend("transient db error".to_string()));
+        }
+        self.inner.finish_refresh(ticket, result, now).await
+    }
+
+    async fn expiring(
+        &self,
+        before: chrono::DateTime<Utc>,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        self.inner.expiring(before, after, limit).await
+    }
+
+    async fn all_credentials(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        self.inner.all_credentials(after, limit).await
+    }
+}
+
+#[tokio::test]
+async fn recover_unstored_refreshes_drops_superseded_and_retains_transient_failures() {
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let failing_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let fallback_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "gateway-superseded-test-{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&fallback_path);
+
+    let superseded = make_sealed_unstored(&keys, "acc-superseded", "uid-sup", "at-s", "rt-s");
+    let transient = make_sealed_unstored(&keys, "acc-transient", "uid-tr", "at-t", "rt-t");
+    let report = persist_unstored_refreshes(
+        &failing_manager,
+        &[superseded, transient],
+        Duration::from_millis(80),
+        Some(&fallback_path),
+    )
+    .await;
+    assert_eq!(report.written_to_fallback.len(), 2);
+
+    // Partial store: acc-superseded hits FinishRefresh::Superseded (no active attempt in store),
+    // while acc-transient hits a transient Backend error.
+    let partial_store = Arc::new(PartialRecoveryCredentialStore {
+        inner: Arc::new(gateway_pools::InMemoryPoolStore::new()),
+        fail_account: "acc-transient".to_string(),
+    });
+    let partial_manager = OAuthRefreshManager::with_shared_keys(
+        partial_store,
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys,
+        RefreshConfig::default(),
+    );
+    let recovered = recover_unstored_refreshes(&partial_manager, &fallback_path).await;
+    assert_eq!(recovered, 0, "neither entry was newly stored");
+    assert!(
+        fallback_path.is_file(),
+        "transient failure must remain on disk"
+    );
+    let remaining = std::fs::read_to_string(&fallback_path).unwrap();
+    assert!(
+        !remaining.contains("acc-superseded"),
+        "superseded entry must be dropped cleanly"
+    );
+    assert!(
+        remaining.contains("acc-transient"),
+        "transient failure entry must be retained"
+    );
+    let _ = std::fs::remove_file(&fallback_path);
+}
+
+#[tokio::test]
+async fn recover_unstored_refreshes_rejects_tampered_envelope() {
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let failing_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let fallback_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gateway-tamper-test-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&fallback_path);
+
+    let entry = make_sealed_unstored(&keys, "acc-tamper", "uid-tamper", "at-1", "rt-1");
+    persist_unstored_refreshes(
+        &failing_manager,
+        &[entry],
+        Duration::from_millis(80),
+        Some(&fallback_path),
+    )
+    .await;
+
+    // Tamper with a byte in the sealed envelope ciphertext.
+    let mut doc: Value =
+        serde_json::from_str(&std::fs::read_to_string(&fallback_path).unwrap()).unwrap();
+    let bytes = doc["entries"][0]["refresh"]["result"]["Renewed"]["envelope"]
+        .as_array_mut()
+        .expect("envelope bytes");
+    let last = bytes.len() - 1;
+    let orig = bytes[last].as_u64().unwrap();
+    bytes[last] = json!(orig ^ 0xff);
+    std::fs::write(&fallback_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    // Recovery must reject the tampered envelope (drops corrupted entry, never replays it).
+    let healthy_runtime = PoolRuntime::in_memory(
+        "pod-tamper",
+        Some(keys),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let recovered = recover_unstored_refreshes(
+        healthy_runtime.refresh_manager().unwrap().as_ref(),
+        &fallback_path,
+    )
+    .await;
+    assert_eq!(recovered, 0);
+    assert!(!fallback_path.exists());
+}
+
+struct SlowFailingCredentialStore(Duration);
+
+#[async_trait]
+impl CredentialStore for SlowFailingCredentialStore {
+    async fn credentials(
+        &self,
+        _account: &gateway_pools::AccountRef,
+    ) -> Result<Option<gateway_pools::StoredCredentials>, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn put_credentials(
+        &self,
+        _account: &gateway_pools::AccountRef,
+        _sealed: &gateway_pools::SealedCredentials,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<i64, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn replace_envelope(
+        &self,
+        _account: &gateway_pools::AccountRef,
+        _version: i64,
+        _envelope: &[u8],
+    ) -> Result<bool, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn begin_refresh(
+        &self,
+        _start: &RefreshStart,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<gateway_pools::BeginRefresh, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn finish_refresh(
+        &self,
+        _ticket: &RefreshTicket,
+        _result: &RefreshResult,
+        _now: chrono::DateTime<Utc>,
+    ) -> Result<gateway_pools::FinishRefresh, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn expiring(
+        &self,
+        _before: chrono::DateTime<Utc>,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+
+    async fn all_credentials(
+        &self,
+        _after: Option<&str>,
+        _limit: usize,
+    ) -> Result<LoginPage, StoreError> {
+        tokio::time::sleep(self.0).await;
+        Err(StoreError::Backend("slow db".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn shutdown_budgets_align_http_drain_and_enforce_strict_persist_deadline() {
+    let b = compute_shutdown_budgets(Duration::from_secs(30));
+    let (pre_drain, inflight) =
+        b.effective_http_drain(Duration::from_secs(5), Duration::from_secs(20));
+    assert!(
+        pre_drain + inflight <= b.serve,
+        "effective HTTP drain ({pre_drain:?} + {inflight:?}) must fit within serve budget {:?}",
+        b.serve
+    );
+    // When HTTP finishes quickly, refresh drain receives the unused budget (> 2s) while still
+    // reserving `unstored_persist`.
+    let refresh_budget = b.refresh_drain_budget(Duration::from_secs(20));
+    assert!(
+        refresh_budget > Duration::from_secs(2),
+        "expected unused budget to flow to refresh drain, got {refresh_budget:?}"
+    );
+    assert_eq!(refresh_budget, Duration::from_secs(20) - b.unstored_persist);
+
+    // Strict total deadline on persist_unstored_refreshes: 5 entries against a 5s-hanging store
+    // with a 150ms total budget must finish promptly (no per-entry floor blowing past deadline).
+    let keys = Arc::new(EnvelopeKeys::ephemeral().unwrap());
+    let slow_manager = OAuthRefreshManager::with_shared_keys(
+        Arc::new(SlowFailingCredentialStore(Duration::from_secs(5))),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let entries: Vec<UnstoredRefresh> = (0..5)
+        .map(|i| {
+            make_sealed_unstored(
+                &keys,
+                &format!("acc-slow-{i}"),
+                &format!("uid-slow-{i}"),
+                "at",
+                "rt",
+            )
+        })
+        .collect();
+    let fallback_path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("gateway-deadline-test-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&fallback_path);
+
+    let start = std::time::Instant::now();
+    let report = persist_unstored_refreshes(
+        &slow_manager,
+        &entries,
+        Duration::from_millis(150),
+        Some(&fallback_path),
+    )
+    .await;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "persist_unstored_refreshes blew past 150ms budget: {elapsed:?}"
+    );
+    assert_eq!(report.written_to_fallback.len(), 5);
+    assert!(report.lost.is_empty());
+    let _ = std::fs::remove_file(&fallback_path);
+}
+
+#[tokio::test]
+async fn proxy_route_does_not_block_response_on_slow_quota_store_write() {
+    use gateway_pools::{
+        AccountPatch, Cooldown, PoolPatch, PoolState, PoolStore, QuotaLimit, QuotaReading,
+        StoredAccount, StoredPool,
+    };
+
+    struct SlowQuotaPoolStore {
+        inner: Arc<gateway_pools::InMemoryPoolStore>,
+        usage_delay: Duration,
+    }
+
+    #[async_trait]
+    impl PoolStore for SlowQuotaPoolStore {
+        async fn put_pool(
+            &self,
+            pool: &Pool,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            self.inner.put_pool(pool, now).await
+        }
+        async fn create_pool(
+            &self,
+            pool: &Pool,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            self.inner.create_pool(pool, now).await
+        }
+        async fn update_pool(
+            &self,
+            pool: &Pool,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<bool, StoreError> {
+            self.inner.update_pool(pool, now).await
+        }
+        async fn patch_pool(
+            &self,
+            name: &str,
+            patch: &PoolPatch,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<bool, StoreError> {
+            self.inner.patch_pool(name, patch, now).await
+        }
+        async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
+            self.inner.list_pools().await
+        }
+        async fn delete_pool(&self, name: &str) -> Result<bool, StoreError> {
+            self.inner.delete_pool(name).await
+        }
+        async fn put_account(
+            &self,
+            account: &Account,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Account, StoreError> {
+            self.inner.put_account(account, now).await
+        }
+        async fn create_account_with_credential(
+            &self,
+            account: &Account,
+            credential: Option<(&EnvelopeKeys, &Credentials)>,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Account, StoreError> {
+            self.inner
+                .create_account_with_credential(account, credential, now)
+                .await
+        }
+        async fn update_account_with_credential(
+            &self,
+            account: &Account,
+            sealed: Option<&gateway_pools::SealedCredentials>,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<Account>, StoreError> {
+            self.inner
+                .update_account_with_credential(account, sealed, now)
+                .await
+        }
+        async fn patch_account_with_credential(
+            &self,
+            id: &str,
+            patch: &AccountPatch,
+            credential: Option<(&EnvelopeKeys, &Credentials)>,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<Account>, StoreError> {
+            self.inner
+                .patch_account_with_credential(id, patch, credential, now)
+                .await
+        }
+        async fn account(&self, id: &str) -> Result<Option<Account>, StoreError> {
+            self.inner.account(id).await
+        }
+        async fn list_accounts(
+            &self,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Vec<StoredAccount>, StoreError> {
+            self.inner.list_accounts(now).await
+        }
+        async fn delete_account(&self, id: &str) -> Result<bool, StoreError> {
+            self.inner.delete_account(id).await
+        }
+        async fn clear_cooldown(
+            &self,
+            account_id: &str,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<bool, StoreError> {
+            self.inner.clear_cooldown(account_id, now).await
+        }
+        async fn pool_state(
+            &self,
+            pool: &str,
+            model: Option<&str>,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<PoolState>, StoreError> {
+            self.inner.pool_state(pool, model, now).await
+        }
+        async fn record_failure(
+            &self,
+            failure: &Failure,
+            policy: &CooldownPolicy,
+            now: chrono::DateTime<Utc>,
+        ) -> Result<Option<Cooldown>, StoreError> {
+            self.inner.record_failure(failure, policy, now).await
+        }
+        async fn record_success(
+            &self,
+            account: &gateway_pools::AccountRef,
+            model: Option<&str>,
+            sent_at: chrono::DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            self.inner.record_success(account, model, sent_at).await
+        }
+        async fn record_usage(
+            &self,
+            account: &gateway_pools::AccountRef,
+            model: Option<&str>,
+            tokens: i64,
+            readings: &[QuotaReading],
+            now: chrono::DateTime<Utc>,
+        ) -> Result<(), StoreError> {
+            tokio::time::sleep(self.usage_delay).await;
+            self.inner
+                .record_usage(account, model, tokens, readings, now)
+                .await
+        }
+        async fn set_limit(&self, account_id: &str, limit: &QuotaLimit) -> Result<(), StoreError> {
+            self.inner.set_limit(account_id, limit).await
+        }
+        async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
+            self.inner.take_turn(account_ids).await
+        }
+        async fn peek_next_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
+            self.inner.peek_next_turn(account_ids).await
+        }
+    }
+
+    let upstream_app = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|| async {
+            let mut resp = axum::response::Response::new(Body::from(
+                r#"{"id":"chatcmpl_slow","object":"chat.completion","choices":[]}"#,
+            ));
+            resp.headers_mut()
+                .insert("content-type", HeaderValue::from_static("application/json"));
+            resp.headers_mut().insert(
+                "anthropic-ratelimit-unified-5h-utilization",
+                HeaderValue::from_static("0.9"),
+            );
+            resp
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, upstream_app).await.unwrap();
+    });
+
+    let inner = Arc::new(gateway_pools::InMemoryPoolStore::new());
+    let slow_store = Arc::new(SlowQuotaPoolStore {
+        inner: inner.clone(),
+        usage_delay: Duration::from_secs(2),
+    });
+    let runtime = PoolRuntime::from_stores(
+        slow_store,
+        inner.clone(),
+        inner.clone(),
+        "pod-slow-quota",
+        None,
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+
+    let now = Utc::now();
+    let pool = Pool::new("slow-q-pool", ProviderKind::LocalLlm, Strategy::Priority);
+    inner.create_pool(&pool, now).await.unwrap();
+    let acc = Account::new(
+        "slow-upstream",
+        "slow-q-pool",
+        ProviderKind::LocalLlm,
+        CredentialKind::None,
+    );
+    inner
+        .create_account_with_credential(&acc, None, now)
+        .await
+        .unwrap();
+
+    let mut config = GatewayConfig::default();
+    config.upstreams.push(UpstreamConfig {
+        name: "slow-upstream".to_string(),
+        provider: ProviderKind::LocalLlm,
+        track: Track::DirectHttp,
+        credential_kind: CredentialKind::None,
+        auth_mode: None,
+        api_key: None,
+        base_url: Some(format!("http://{upstream_addr}")),
+        headers: Default::default(),
+        enabled: true,
+    });
+    let state = AppState::new(config)
+        .with_pool_runtime(runtime)
+        .with_admin_token(AdminToken::new("test-admin-token"));
+    let router = build_router(state);
+
+    let (status, app_resp) = send_json(
+        &router,
+        Method::PUT,
+        "/v1/admin/apps/slow-app",
+        Some(json!({ "allowed_models": [] })),
+    )
+    .await;
+    assert!(status.is_success());
+    let raw_token = app_resp["token"].as_str().unwrap().to_string();
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/chat/completions")
+        .header("authorization", format!("Bearer {raw_token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .unwrap();
+
+    let t0 = std::time::Instant::now();
+    let resp = router.oneshot(req).await.unwrap();
+    let elapsed = t0.elapsed();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "HTTP proxy response stalled on 2s slow quota write: {elapsed:?}"
+    );
+
+    server.abort();
 }

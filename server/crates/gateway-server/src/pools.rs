@@ -1,6 +1,6 @@
 //! Pool runtime, OAuth token refresher adapter, quota reader adapter, and background maintenance.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,12 +11,13 @@ use chrono::{DateTime, TimeZone, Utc};
 use gateway_admin::PoolsDirectory;
 use gateway_core::ProviderKind;
 use gateway_pools::{
-    Account, AccountRef, AffinityStore, CredentialStore, EnvelopeKeys, InMemoryPoolStore,
-    OAuthRefreshManager, OAuthTokens, PoolScheduler, PoolStore, PostgresPoolStore, QuotaReading,
-    RefreshConfig, RefreshFailure, SchedulerConfig, Secret, TokenRefresher, UnstoredRefresh,
-    WindowKind,
+    Account, AccountRef, AffinityStore, CredentialStore, EnvelopeKeys, FinishRefresh,
+    InMemoryPoolStore, OAuthRefreshManager, OAuthTokens, PoolScheduler, PoolStore,
+    PostgresPoolStore, QuotaReading, RefreshConfig, RefreshFailure, SchedulerConfig, Secret,
+    TokenRefresher, UnstoredRefresh, WindowKind,
 };
 use gateway_store::StoreError;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -388,6 +389,29 @@ pub struct ShutdownBudgets {
     pub unstored_persist: Duration,
 }
 
+impl ShutdownBudgets {
+    /// Aligns the HTTP pre-drain delay and in-flight drain timeout with `self.serve` so
+    /// `drain_delay + drain_inflight <= self.serve`, preventing `serve` from aborting while
+    /// `DrainController` still expects time to finish draining.
+    pub fn effective_http_drain(
+        &self,
+        drain_delay: Duration,
+        drain_inflight: Duration,
+    ) -> (Duration, Duration) {
+        let effective_delay = drain_delay.min(self.serve);
+        let max_inflight = self.serve.saturating_sub(effective_delay);
+        (effective_delay, drain_inflight.min(max_inflight))
+    }
+
+    /// Computes the refresh drain budget from the time remaining until the shared shutdown
+    /// deadline. Any unused HTTP/maintenance budget flows to refresh draining while reserving
+    /// `self.unstored_persist` for persisting unstored refresh results.
+    pub fn refresh_drain_budget(&self, remaining: Duration) -> Duration {
+        let persist_reserve = self.unstored_persist.min(remaining);
+        remaining.saturating_sub(persist_reserve)
+    }
+}
+
 /// Computes bounded shutdown phase budgets from `shutdown_grace` so the sum of all phases stays
 /// within `shutdown_grace - 5s` (e.g. `<= 25s` for Kubernetes's 30s default grace period).
 pub fn compute_shutdown_budgets(shutdown_grace: Duration) -> ShutdownBudgets {
@@ -432,9 +456,31 @@ pub struct UnstoredPersistenceReport {
     pub fallback_path: Option<PathBuf>,
 }
 
+/// Version tag for the durable sealed fallback file format.
+const FALLBACK_FORMAT_VERSION: u32 = 1;
+
+/// Maximum portion of `retry_budget` reserved for writing the sealed fallback file when the store
+/// remains unreachable.
+const FALLBACK_IO_RESERVE_MAX: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedFallback {
+    version: u32,
+    entries: Vec<PersistedFallbackEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedFallbackEntry {
+    recorded_at: DateTime<Utc>,
+    refresh: UnstoredRefresh,
+}
+
 /// Attempts bounded persistence of [`UnstoredRefresh`] results back to `PoolStore` via
 /// [`OAuthRefreshManager::resume`]. Any results that cannot be stored within `retry_budget` are
-/// written as envelope-sealed JSON to `fallback_path` when configured.
+/// merged and written as envelope-sealed JSON to `fallback_path` when configured.
+///
+/// The entire operation (store retries + fallback file I/O) is strictly bounded by `retry_budget`
+/// with no per-entry minimum floor.
 pub async fn persist_unstored_refreshes(
     manager: &OAuthRefreshManager,
     unstored: &[UnstoredRefresh],
@@ -447,17 +493,44 @@ pub async fn persist_unstored_refreshes(
     }
 
     let deadline = Instant::now() + retry_budget;
+    let fallback_reserve = if fallback_path.is_some() {
+        FALLBACK_IO_RESERVE_MAX.min(retry_budget / 2)
+    } else {
+        Duration::ZERO
+    };
+    let retry_deadline = deadline
+        .checked_sub(fallback_reserve)
+        .unwrap_or_else(Instant::now);
+
     let mut pending: Vec<UnstoredRefresh> = unstored.to_vec();
     let mut attempt = 0u32;
 
     while !pending.is_empty() {
+        let now_instant = Instant::now();
+        if now_instant >= retry_deadline {
+            break;
+        }
         attempt += 1;
         let mut next_pending = Vec::new();
-        for entry in pending {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let call_budget = remaining.max(Duration::from_millis(50));
-            match tokio::time::timeout(call_budget, manager.resume(&entry, Utc::now())).await {
-                Ok(Ok(_)) => {
+        let mut iter = pending.into_iter();
+        while let Some(entry) = iter.next() {
+            let remaining = retry_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                next_pending.push(entry);
+                next_pending.extend(iter);
+                break;
+            }
+            match tokio::time::timeout(remaining, manager.resume(&entry, Utc::now())).await {
+                Ok(Ok(FinishRefresh::Stored { .. } | FinishRefresh::Recorded)) => {
+                    report
+                        .stored_in_pool_store
+                        .push(entry.ticket.account.id.clone());
+                }
+                Ok(Ok(FinishRefresh::Superseded)) => {
+                    info!(
+                        account = %entry.ticket.account.id,
+                        "unstored OAuth refresh result was already superseded in pool store"
+                    );
                     report
                         .stored_in_pool_store
                         .push(entry.ticket.account.id.clone());
@@ -478,15 +551,17 @@ pub async fn persist_unstored_refreshes(
                         "timed out persisting unstored OAuth refresh result to pool store"
                     );
                     next_pending.push(entry);
+                    next_pending.extend(iter);
+                    break;
                 }
             }
         }
         pending = next_pending;
-        if pending.is_empty() || Instant::now() >= deadline {
+        if pending.is_empty() || Instant::now() >= retry_deadline {
             break;
         }
         let sleep_for =
-            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now()));
+            Duration::from_millis(50).min(retry_deadline.saturating_duration_since(Instant::now()));
         if !sleep_for.is_zero() {
             tokio::time::sleep(sleep_for).await;
         }
@@ -501,26 +576,53 @@ pub async fn persist_unstored_refreshes(
     }
 
     if let Some(path) = fallback_path {
-        match write_sealed_fallback(path, &pending) {
-            Ok(()) => {
-                report.written_to_fallback = pending
-                    .iter()
-                    .map(|entry| entry.ticket.account.id.clone())
-                    .collect();
-                report.fallback_path = Some(path.to_path_buf());
-                warn!(
-                    fallback_path = %path.display(),
-                    accounts = ?report.written_to_fallback,
-                    "pool store unreachable during shutdown; wrote sealed unstored OAuth refresh results to durable fallback"
-                );
-                return report;
-            }
-            Err(err) => {
-                error!(
-                    fallback_path = %path.display(),
-                    error = %err,
-                    "failed to write sealed unstored OAuth refresh results to fallback path"
-                );
+        let io_remaining = deadline.saturating_duration_since(Instant::now());
+        if io_remaining.is_zero() {
+            error!(
+                fallback_path = %path.display(),
+                "shutdown deadline exhausted before sealed fallback file could be written"
+            );
+        } else {
+            let path_owned = path.to_path_buf();
+            let pending_clone = pending.clone();
+            let recorded_at = Utc::now();
+            let io_handle = tokio::task::spawn_blocking(move || {
+                merge_write_sealed_fallback(&path_owned, &pending_clone, recorded_at)
+            });
+            match tokio::time::timeout(io_remaining, io_handle).await {
+                Ok(Ok(Ok(()))) => {
+                    report.written_to_fallback = pending
+                        .iter()
+                        .map(|entry| entry.ticket.account.id.clone())
+                        .collect();
+                    report.fallback_path = Some(path.to_path_buf());
+                    warn!(
+                        fallback_path = %path.display(),
+                        accounts = ?report.written_to_fallback,
+                        "pool store unreachable during shutdown; wrote sealed unstored OAuth refresh results to durable fallback"
+                    );
+                    return report;
+                }
+                Ok(Ok(Err(err))) => {
+                    error!(
+                        fallback_path = %path.display(),
+                        error = %err,
+                        "failed to write sealed unstored OAuth refresh results to fallback path"
+                    );
+                }
+                Ok(Err(join_err)) => {
+                    error!(
+                        fallback_path = %path.display(),
+                        error = %join_err,
+                        "sealed fallback file writer task panicked"
+                    );
+                }
+                Err(_) => {
+                    error!(
+                        fallback_path = %path.display(),
+                        "timed out writing sealed unstored OAuth refresh results to fallback path"
+                    );
+                }
             }
         }
     }
@@ -538,102 +640,428 @@ pub async fn persist_unstored_refreshes(
 }
 
 /// Replays any sealed [`UnstoredRefresh`] records left on disk by an earlier shutdown.
+///
+/// Verifies envelope authenticity before replaying, drops entries that are `Stored`, `Recorded`,
+/// or `Superseded`, and preserves entries that encounter transient store failures without
+/// overwriting newer entries written concurrently.
 pub async fn recover_unstored_refreshes(
     manager: &OAuthRefreshManager,
     fallback_path: &Path,
 ) -> usize {
-    let raw = match std::fs::read(fallback_path) {
-        Ok(raw) => raw,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(err) => {
-            warn!(
-                fallback_path = %fallback_path.display(),
-                error = %err,
-                "failed to read sealed unstored OAuth refresh fallback file"
-            );
-            return 0;
-        }
-    };
-    let entries: Vec<UnstoredRefresh> = match serde_json::from_slice(&raw) {
-        Ok(entries) => entries,
-        Err(err) => {
-            error!(
-                fallback_path = %fallback_path.display(),
-                error = %err,
-                "failed to parse sealed unstored OAuth refresh fallback file"
-            );
-            return 0;
-        }
-    };
+    let read_path = fallback_path.to_path_buf();
+    let entries =
+        match tokio::task::spawn_blocking(move || read_sealed_fallback_locked(&read_path)).await {
+            Ok(Ok(Some(entries))) => entries,
+            Ok(Ok(None)) => return 0,
+            Ok(Err(err)) => {
+                error!(
+                    fallback_path = %fallback_path.display(),
+                    error = %err,
+                    "failed to read sealed unstored OAuth refresh fallback file"
+                );
+                return 0;
+            }
+            Err(join_err) => {
+                error!(
+                    fallback_path = %fallback_path.display(),
+                    error = %join_err,
+                    "sealed fallback reader task panicked"
+                );
+                return 0;
+            }
+        };
 
     let mut recovered = 0usize;
-    let mut still_pending = Vec::new();
+    let mut superseded = 0usize;
+    let mut resolved_keys: HashSet<(String, String)> = HashSet::new();
+    let mut still_pending: Vec<PersistedFallbackEntry> = Vec::new();
+
     for entry in entries {
-        match manager.resume(&entry, Utc::now()).await {
-            Ok(_) => recovered += 1,
+        let key = (
+            entry.refresh.ticket.account.id.clone(),
+            entry.refresh.ticket.attempt_id.clone(),
+        );
+        if let Err(err) = manager.verify_unstored(&entry.refresh) {
+            error!(
+                account = %entry.refresh.ticket.account.id,
+                error = %err,
+                "rejecting sealed unstored OAuth refresh with invalid or tampered envelope"
+            );
+            resolved_keys.insert(key);
+            continue;
+        }
+
+        match manager.resume(&entry.refresh, Utc::now()).await {
+            Ok(FinishRefresh::Stored { .. } | FinishRefresh::Recorded) => {
+                recovered += 1;
+                resolved_keys.insert(key);
+            }
+            Ok(FinishRefresh::Superseded) => {
+                superseded += 1;
+                resolved_keys.insert(key);
+                info!(
+                    account = %entry.refresh.ticket.account.id,
+                    "sealed unstored OAuth refresh was superseded by newer store state; dropping"
+                );
+            }
             Err(err) => {
                 warn!(
-                    account = %entry.ticket.account.id,
+                    account = %entry.refresh.ticket.account.id,
                     error = %err,
-                    "failed to replay sealed unstored OAuth refresh result on startup"
+                    "failed to replay sealed unstored OAuth refresh result on startup; retaining on disk"
                 );
                 still_pending.push(entry);
             }
         }
     }
 
-    if still_pending.is_empty() {
-        let _ = std::fs::remove_file(fallback_path);
-    } else if let Err(err) = write_sealed_fallback(fallback_path, &still_pending) {
-        error!(
-            fallback_path = %fallback_path.display(),
-            error = %err,
-            "failed to update sealed unstored OAuth refresh fallback file after partial recovery"
-        );
+    let update_path = fallback_path.to_path_buf();
+    let pending_for_update = still_pending.clone();
+    match tokio::task::spawn_blocking(move || {
+        update_sealed_fallback_after_recovery(&update_path, &resolved_keys, &pending_for_update)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            error!(
+                fallback_path = %fallback_path.display(),
+                error = %err,
+                "failed to update sealed unstored OAuth refresh fallback file after recovery"
+            );
+        }
+        Err(join_err) => {
+            error!(
+                fallback_path = %fallback_path.display(),
+                error = %join_err,
+                "sealed fallback recovery update task panicked"
+            );
+        }
     }
-    if recovered > 0 {
+
+    if recovered > 0 || superseded > 0 {
         info!(
             recovered,
+            superseded,
             remaining = still_pending.len(),
-            "replayed sealed unstored OAuth refresh results on startup"
+            "processed sealed unstored OAuth refresh results on startup"
         );
     }
     recovered
 }
 
-fn write_sealed_fallback(path: &Path, entries: &[UnstoredRefresh]) -> std::io::Result<()> {
+#[cfg(unix)]
+struct FallbackLockGuard {
+    _lock: nix::fcntl::Flock<std::fs::File>,
+}
+
+#[cfg(not(unix))]
+struct FallbackLockGuard;
+
+fn acquire_fallback_lock(path: &Path) -> std::io::Result<FallbackLockGuard> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let payload = serde_json::to_vec_pretty(entries)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        let lock_name = format!(
+            ".{}.lock",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("unstored-refreshes")
+        );
+        let lock_path = path.with_file_name(lock_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlink or non-regular file at fallback lock path",
+                ));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing fallback lock file with permissive permissions",
+                ));
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+            .open(&lock_path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "fallback lock path is not a regular file",
+            ));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "fallback lock file has permissive permissions",
+            ));
+        }
+        let lock = nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive)
+            .map_err(|(_, errno)| std::io::Error::from_raw_os_error(errno as i32))?;
+        Ok(FallbackLockGuard { _lock: lock })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(FallbackLockGuard)
+    }
+}
+
+/// Validates an existing fallback path. Returns `Ok(false)` if the file does not exist, `Ok(true)`
+/// if it is a regular file with safe permissions (`0o600` / no group or other bits), or `Err` if
+/// it is a symlink, non-regular file, or has permissive permissions.
+fn validate_existing_fallback_path(path: &Path) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing symlink at sealed fallback path",
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing non-regular file at sealed fallback path",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (meta.mode() & 0o077) != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "refusing sealed fallback file with permissive permissions (expected 0600)",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+fn read_fallback_entries_unlocked(
+    path: &Path,
+) -> std::io::Result<Option<Vec<PersistedFallbackEntry>>> {
+    if !validate_existing_fallback_path(path)? {
+        return Ok(None);
+    }
+    let raw = {
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+                .open(path)?;
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "sealed fallback path is not a regular file",
+                ));
+            }
+            if (meta.mode() & 0o077) != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing sealed fallback file with permissive permissions (expected 0600)",
+                ));
+            }
+            let mut buf = Vec::new();
+            file.read_to_end(&mut buf)?;
+            buf
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::read(path)?
+        }
+    };
+
+    if let Ok(parsed) = serde_json::from_slice::<PersistedFallback>(&raw) {
+        return Ok(Some(parsed.entries));
+    }
+    // Backward compatibility with legacy bare `Vec<UnstoredRefresh>` fallback files.
+    let legacy: Vec<UnstoredRefresh> = serde_json::from_slice(&raw)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok(Some(
+        legacy
+            .into_iter()
+            .map(|refresh| PersistedFallbackEntry {
+                recorded_at: DateTime::<Utc>::MIN_UTC,
+                refresh,
+            })
+            .collect(),
+    ))
+}
+
+fn read_sealed_fallback_locked(
+    path: &Path,
+) -> std::io::Result<Option<Vec<PersistedFallbackEntry>>> {
+    if !validate_existing_fallback_path(path)? {
+        return Ok(None);
+    }
+    let _lock = acquire_fallback_lock(path)?;
+    read_fallback_entries_unlocked(path)
+}
+
+fn merge_fallback_entries(
+    existing: Vec<PersistedFallbackEntry>,
+    incoming: Vec<PersistedFallbackEntry>,
+) -> Vec<PersistedFallbackEntry> {
+    let mut by_account: BTreeMap<String, PersistedFallbackEntry> = BTreeMap::new();
+    for entry in existing {
+        let id = entry.refresh.ticket.account.id.clone();
+        match by_account.get(&id) {
+            Some(current) if current.recorded_at > entry.recorded_at => {}
+            _ => {
+                by_account.insert(id, entry);
+            }
+        }
+    }
+    for entry in incoming {
+        let id = entry.refresh.ticket.account.id.clone();
+        match by_account.get(&id) {
+            Some(current) if current.recorded_at > entry.recorded_at => {}
+            _ => {
+                by_account.insert(id, entry);
+            }
+        }
+    }
+    by_account.into_values().collect()
+}
+
+fn merge_write_sealed_fallback(
+    path: &Path,
+    new_entries: &[UnstoredRefresh],
+    now: DateTime<Utc>,
+) -> std::io::Result<()> {
+    let _lock = acquire_fallback_lock(path)?;
+    let existing = read_fallback_entries_unlocked(path)?.unwrap_or_default();
+    let incoming: Vec<PersistedFallbackEntry> = new_entries
+        .iter()
+        .cloned()
+        .map(|refresh| PersistedFallbackEntry {
+            recorded_at: now,
+            refresh,
+        })
+        .collect();
+    let merged = merge_fallback_entries(existing, incoming);
+    write_fallback_entries_unlocked(path, &merged)
+}
+
+fn update_sealed_fallback_after_recovery(
+    path: &Path,
+    resolved_keys: &HashSet<(String, String)>,
+    still_pending: &[PersistedFallbackEntry],
+) -> std::io::Result<()> {
+    let _lock = acquire_fallback_lock(path)?;
+    let current = read_fallback_entries_unlocked(path)?.unwrap_or_default();
+    let remaining_on_disk: Vec<PersistedFallbackEntry> = current
+        .into_iter()
+        .filter(|entry| {
+            !resolved_keys.contains(&(
+                entry.refresh.ticket.account.id.clone(),
+                entry.refresh.ticket.attempt_id.clone(),
+            ))
+        })
+        .collect();
+    let merged = merge_fallback_entries(remaining_on_disk, still_pending.to_vec());
+    write_fallback_entries_unlocked(path, &merged)
+}
+
+fn write_fallback_entries_unlocked(
+    path: &Path,
+    entries: &[PersistedFallbackEntry],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let exists = validate_existing_fallback_path(path)?;
+    if entries.is_empty() {
+        if exists {
+            let _ = std::fs::remove_file(path);
+        }
+        return Ok(());
+    }
+
+    let wrapper = PersistedFallback {
+        version: FALLBACK_FORMAT_VERSION,
+        entries: entries.to_vec(),
+    };
+    let payload = serde_json::to_vec_pretty(&wrapper)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    let mut rand_bytes = [0u8; 16];
+    getrandom::getrandom(&mut rand_bytes)
+        .map_err(|err| std::io::Error::other(format!("failed to generate temp suffix: {err}")))?;
     let tmp_name = format!(
         ".{}.tmp.{}",
         path.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unstored-refreshes"),
-        std::process::id()
+        hex::encode(rand_bytes)
     );
     let tmp_path = path.with_file_name(tmp_name);
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp_path)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
+
+    let write_res: std::io::Result<()> = (|| {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+                .open(&tmp_path)?;
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "temporary fallback file is not a regular file",
+                ));
+            }
+            if (meta.mode() & 0o777) != 0o600 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "temporary fallback file does not have 0600 permissions",
+                ));
+            }
+            file.write_all(&payload)?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&payload)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&tmp_path, &payload)?;
-    }
-    std::fs::rename(&tmp_path, path)?;
-    Ok(())
+    write_res
 }
 
 /// Handle to the background pool maintenance task (`refresh_due` and `purge`).
