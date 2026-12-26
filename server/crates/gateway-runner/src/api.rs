@@ -84,24 +84,20 @@ pub trait LeaseGate: Send + Sync {
         Ok(())
     }
 
-    /// Checks whether an existing lease may be renewed and updates the tracked expiry.
+    /// Updates the tracked expiry after custody has already committed a renewal.
     ///
-    /// Refuses when the app's circuit breaker is tripped or the lease's abort token has fired.
-    async fn renew_lease(
-        &self,
-        _lease_id: &str,
-        _app_id: &str,
-        _new_expires_at: DateTime<Utc>,
-    ) -> Result<(), LeaseDenied> {
-        Ok(())
-    }
+    /// Must be infallible: admission and abort checks run in [`LeaseGate::check_renew`] before
+    /// custody mutates the lease.
+    fn renew_lease(&self, _lease_id: &str, _app_id: &str, _new_expires_at: DateTime<Utc>) {}
 
     /// Ends tracking for a previously issued lease when it is revoked.
     fn end_lease(&self, lease_id: &str);
 
-    /// Ends tracking for any active lease belonging to `(engine, account_id)` when an operator
-    /// re-enrols the login with `end_active_lease = true`.
-    fn end_account_leases(&self, _engine: Engine, _account_id: &str) {}
+    /// Returns the currently tracked lease IDs for `(engine, account_id)` so a re-enrolment can
+    /// end only leases that existed before custody committed.
+    fn account_lease_ids(&self, _engine: Engine, _account_id: &str) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Sweeps expired entries and reconciles active leases against the backing store so
     /// cross-replica revokes and re-enrolments release tracking promptly.
@@ -280,6 +276,15 @@ async fn enrol(
     state.check_admin(&headers)?;
     let engine = parse_engine(&engine)?;
     let login = ValidatedLogin::parse(engine, &body).map_err(|err| state.fail(err))?;
+    let prior_lease_ids = if query.end_active_lease {
+        state
+            .lease_gate
+            .as_deref()
+            .map(|gate| gate.account_lease_ids(engine, &account_id))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     state
         .custody
         .enrol(&account_id, &login, query.end_active_lease)
@@ -287,7 +292,9 @@ async fn enrol(
         .map_err(|err| state.fail(err))?;
     if query.end_active_lease {
         if let Some(gate) = state.lease_gate.as_deref() {
-            gate.end_account_leases(engine, &account_id);
+            for lease_id in prior_lease_ids {
+                gate.end_lease(&lease_id);
+            }
         }
     }
     Ok(StatusCode::NO_CONTENT)
@@ -383,8 +390,7 @@ async fn renew(
         .await
         .map_err(|err| state.fail(err))?;
     if let Some(gate) = state.lease_gate.as_deref() {
-        gate.renew_lease(&lease.lease_id, &holder, lease.expires_at)
-            .await?;
+        gate.renew_lease(&lease.lease_id, &holder, lease.expires_at);
     }
     Ok(Json(LeaseResponse { lease }))
 }

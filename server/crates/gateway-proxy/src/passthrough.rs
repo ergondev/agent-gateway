@@ -1388,11 +1388,13 @@ mod tests {
         let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let secondary_addr = secondary_listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
-            if let Ok((mut stream, _)) = secondary_listener.accept().await {
-                let mut buf = [0u8; 2048];
-                let _ = stream.read(&mut buf).await;
-                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"totalTokens\":42}";
-                let _ = stream.write_all(resp.as_bytes()).await;
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = secondary_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"totalTokens\":42}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
             }
         });
 
@@ -1425,32 +1427,40 @@ mod tests {
             ..GatewayConfig::default()
         });
         let proxy = DirectHttpProxy::new(Arc::clone(&config), None).unwrap();
-        let req = ProxyRequest {
-            method: Method::POST,
-            path: "/v1beta/models/gemini-2.5-flash:countTokens".to_string(),
-            query: None,
-            headers: HeaderMap::new(),
-            body: Bytes::from_static(br#"{"contents":[]}"#),
-            source_dialect: Some(ApiDialect::GeminiGenerateContent),
-            preferred_providers: vec![ProviderKind::Gemini],
-            translate_opt_in: false,
-        };
         let allowed = ["gemini-2.5-flash".to_string()];
-        let permit = proxy
-            .admit(Caller {
-                app: "app-ct",
-                allowed_models: &allowed,
-            })
-            .await
-            .expect("admit caller");
-        let resp = proxy
-            .forward_admitted(permit, req)
-            .await
-            .expect("countTokens should fail over to secondary");
-        assert_eq!(resp.status, StatusCode::OK);
-        assert_eq!(resp.upstream_name, "gemini-secondary");
+        // Send 3 failures to match DEFAULT_5XX_FAILURE_THRESHOLD so removing the is_model_route
+        // guard would definitely cool down gemini-primary.
+        for _ in 0..3 {
+            let req = ProxyRequest {
+                method: Method::POST,
+                path: "/v1beta/models/gemini-2.5-flash:countTokens".to_string(),
+                query: None,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"contents":[]}"#),
+                source_dialect: Some(ApiDialect::GeminiGenerateContent),
+                preferred_providers: vec![ProviderKind::Gemini],
+                translate_opt_in: false,
+            };
+            let permit = proxy
+                .admit(Caller {
+                    app: "app-ct",
+                    allowed_models: &allowed,
+                })
+                .await
+                .expect("admit caller");
+            let resp = proxy
+                .forward_admitted(permit, req)
+                .await
+                .expect("countTokens should fail over to secondary");
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(resp.upstream_name, "gemini-secondary");
+        }
 
         // Primary must NOT be cooled down for a subsequent generateContent call.
+        assert!(
+            proxy.cooldowns.is_empty(),
+            "countTokens connect failures must not record any cooldowns"
+        );
         let candidates: Vec<&UpstreamConfig> = config.upstreams.iter().collect();
         let healthy = proxy.cooldowns.for_app("app-ct").select(
             &candidates,

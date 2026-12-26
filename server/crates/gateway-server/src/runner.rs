@@ -189,6 +189,7 @@ pub fn validate_class_b_shutdown_budget(
 }
 
 struct TrackedLease {
+    app_id: String,
     engine: Engine,
     account_id: String,
     expires_at: DateTime<Utc>,
@@ -223,7 +224,9 @@ impl BreakerLeaseGate {
     }
 
     pub fn active_count(&self) -> usize {
-        self.sweep_expired(Utc::now());
+        if self.store.is_none() {
+            self.sweep_expired(Utc::now());
+        }
         self.active.lock().map(|map| map.len()).unwrap_or(0)
     }
 
@@ -250,20 +253,83 @@ impl BreakerLeaseGate {
         dropped.len()
     }
 
-    /// Sweeps expired entries and reconciles remaining leases against the backing [`ClassBStore`]
-    /// so cross-replica revokes and `end_active_lease = true` re-enrolments release tracking.
-    pub async fn reconcile_leases(&self) -> usize {
-        let now = Utc::now();
-        let mut removed = self.sweep_expired(now);
+    /// Drops aborted entries and checks locally expired entries against the backing
+    /// [`ClassBStore`] before removing them so leases renewed on another replica keep tracking.
+    async fn reconcile_expired_or_aborted(&self, now: DateTime<Utc>) -> usize {
         let Some(store) = self.store.as_ref() else {
-            return removed;
+            return self.sweep_expired(now);
+        };
+        let mut to_drop = Vec::new();
+        let candidates: Vec<(String, Engine)> = match self.active.lock() {
+            Ok(mut map) => {
+                let aborted_ids: Vec<String> = map
+                    .iter()
+                    .filter(|(_, entry)| entry.running.abort_token().is_cancelled())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in aborted_ids {
+                    if let Some(entry) = map.remove(&id) {
+                        to_drop.push(entry);
+                    }
+                }
+                map.iter()
+                    .filter(|(_, entry)| entry.expires_at <= now)
+                    .map(|(id, entry)| (id.clone(), entry.engine))
+                    .collect()
+            }
+            Err(_) => return 0,
+        };
+        for (lease_id, engine) in candidates {
+            match store.find_lease(engine, &lease_id).await {
+                Ok(Some(lease)) if lease.is_live(Utc::now()) => {
+                    if let Ok(mut map) = self.active.lock() {
+                        if let Some(entry) = map.get_mut(&lease_id) {
+                            if entry.running.abort_token().is_cancelled() {
+                                if let Some(entry) = map.remove(&lease_id) {
+                                    to_drop.push(entry);
+                                }
+                            } else {
+                                entry.expires_at = entry.expires_at.max(lease.expires_at);
+                            }
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {
+                    if let Ok(mut map) = self.active.lock() {
+                        if let Some(entry) = map.remove(&lease_id) {
+                            to_drop.push(entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %lease_id,
+                        %engine,
+                        error = %err,
+                        "failed to verify expired Class B lease state; keeping tracked entry"
+                    );
+                }
+            }
+        }
+        let removed = to_drop.len();
+        drop(to_drop);
+        removed
+    }
+
+    /// Reconciles all tracked leases against the backing [`ClassBStore`] before dropping any
+    /// locally past-expiry entry so cross-replica renewals update `expires_at` instead of losing
+    /// tracking, while cross-replica revokes and `end_active_lease = true` re-enrolments release
+    /// tracking.
+    pub async fn reconcile_leases(&self) -> usize {
+        let Some(store) = self.store.as_ref() else {
+            return self.sweep_expired(Utc::now());
         };
         let tracked: Vec<(String, Engine)> = match self.active.lock() {
             Ok(map) => map
                 .iter()
                 .map(|(id, entry)| (id.clone(), entry.engine))
                 .collect(),
-            Err(_) => return removed,
+            Err(_) => return 0,
         };
         let mut to_drop = Vec::new();
         for (lease_id, engine) in tracked {
@@ -271,7 +337,13 @@ impl BreakerLeaseGate {
                 Ok(Some(lease)) if lease.is_live(Utc::now()) => {
                     if let Ok(mut map) = self.active.lock() {
                         if let Some(entry) = map.get_mut(&lease_id) {
-                            entry.expires_at = entry.expires_at.max(lease.expires_at);
+                            if entry.running.abort_token().is_cancelled() {
+                                if let Some(entry) = map.remove(&lease_id) {
+                                    to_drop.push(entry);
+                                }
+                            } else {
+                                entry.expires_at = entry.expires_at.max(lease.expires_at);
+                            }
                         }
                     }
                 }
@@ -292,7 +364,7 @@ impl BreakerLeaseGate {
                 }
             }
         }
-        removed += to_drop.len();
+        let removed = to_drop.len();
         drop(to_drop);
         removed
     }
@@ -320,12 +392,13 @@ impl BreakerLeaseGate {
         app_id: &str,
     ) -> Result<(), LeaseDenied> {
         let now = Utc::now();
-        self.sweep_expired(now);
+        // Check the target entry's abort state and owner BEFORE any sweep so an aborted lease
+        // cannot renew after a breaker reset, and one app cannot drop another app's entry.
         let aborted_entry = self.active.lock().ok().and_then(|mut map| {
-            let is_aborted = map
-                .get(lease_id)
-                .is_some_and(|entry| entry.running.abort_token().is_cancelled());
-            if is_aborted {
+            let is_owned_and_aborted = map.get(lease_id).is_some_and(|entry| {
+                entry.app_id == app_id && entry.running.abort_token().is_cancelled()
+            });
+            if is_owned_and_aborted {
                 map.remove(lease_id)
             } else {
                 None
@@ -342,11 +415,16 @@ impl BreakerLeaseGate {
         match self.breaker.check(&scope, now).await {
             Ok(()) => Ok(()),
             Err(MeteringError::Refused(refusal)) => {
-                let dropped = self
-                    .active
-                    .lock()
-                    .ok()
-                    .and_then(|mut map| map.remove(lease_id));
+                let dropped = self.active.lock().ok().and_then(|mut map| {
+                    if map
+                        .get(lease_id)
+                        .is_some_and(|entry| entry.app_id == app_id)
+                    {
+                        map.remove(lease_id)
+                    } else {
+                        None
+                    }
+                });
                 drop(dropped);
                 Err(LeaseDenied {
                     status: StatusCode::TOO_MANY_REQUESTS,
@@ -360,6 +438,7 @@ impl BreakerLeaseGate {
 }
 
 struct BreakerLeaseGuard {
+    app_id: String,
     active: Arc<Mutex<HashMap<String, TrackedLease>>>,
     running: Option<RunningTurn>,
 }
@@ -377,6 +456,7 @@ impl LeaseGuard for BreakerLeaseGuard {
                 map.insert(
                     lease_id,
                     TrackedLease {
+                        app_id: self.app_id,
                         engine,
                         account_id,
                         expires_at,
@@ -396,7 +476,7 @@ impl LeaseGate for BreakerLeaseGate {
         engine: Engine,
     ) -> Result<Box<dyn LeaseGuard>, LeaseDenied> {
         let now = Utc::now();
-        self.sweep_expired(now);
+        let _ = self.reconcile_expired_or_aborted(now).await;
         let mut nonce = [0u8; 8];
         getrandom::getrandom(&mut nonce).map_err(|err| {
             tracing::error!(error = %err, "failed to generate Class B lease tracking id");
@@ -410,6 +490,7 @@ impl LeaseGate for BreakerLeaseGate {
         let scope = Self::scope_for(app_id);
         match self.breaker.start(scope, turn_id, None, now).await {
             Ok(running) => Ok(Box::new(BreakerLeaseGuard {
+                app_id: app_id.to_string(),
                 active: Arc::clone(&self.active),
                 running: Some(running),
             })),
@@ -426,19 +507,14 @@ impl LeaseGate for BreakerLeaseGate {
         self.ensure_renewal_allowed(lease_id, app_id).await
     }
 
-    async fn renew_lease(
-        &self,
-        lease_id: &str,
-        app_id: &str,
-        new_expires_at: DateTime<Utc>,
-    ) -> Result<(), LeaseDenied> {
-        self.ensure_renewal_allowed(lease_id, app_id).await?;
+    fn renew_lease(&self, lease_id: &str, app_id: &str, new_expires_at: DateTime<Utc>) {
         if let Ok(mut map) = self.active.lock() {
             if let Some(entry) = map.get_mut(lease_id) {
-                entry.expires_at = entry.expires_at.max(new_expires_at);
+                if entry.app_id == app_id {
+                    entry.expires_at = entry.expires_at.max(new_expires_at);
+                }
             }
         }
-        Ok(())
     }
 
     fn end_lease(&self, lease_id: &str) {
@@ -450,21 +526,16 @@ impl LeaseGate for BreakerLeaseGate {
         drop(dropped);
     }
 
-    fn end_account_leases(&self, engine: Engine, account_id: &str) {
-        let mut dropped = Vec::new();
-        if let Ok(mut map) = self.active.lock() {
-            let matching_ids: Vec<String> = map
-                .iter()
-                .filter(|(_, entry)| entry.engine == engine && entry.account_id == account_id)
-                .map(|(id, _)| id.clone())
-                .collect();
-            for id in matching_ids {
-                if let Some(entry) = map.remove(&id) {
-                    dropped.push(entry);
-                }
-            }
-        }
-        drop(dropped);
+    fn account_lease_ids(&self, engine: Engine, account_id: &str) -> Vec<String> {
+        self.active
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, entry)| entry.engine == engine && entry.account_id == account_id)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     async fn reconcile(&self) {
@@ -482,6 +553,15 @@ pub fn spawn_lease_reconciler(
     interval: Duration,
     cancel: tokio_util::sync::CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
+    let interval = if interval.is_zero() {
+        tracing::warn!(
+            default_secs = LEASE_RECONCILE_INTERVAL.as_secs(),
+            "zero Class B lease reconcile interval; falling back to default"
+        );
+        LEASE_RECONCILE_INTERVAL
+    } else {
+        interval
+    };
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -491,7 +571,10 @@ pub fn spawn_lease_reconciler(
             tokio::select! {
                 () = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    gate.reconcile().await;
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = gate.reconcile() => {}
+                    }
                 }
             }
         }

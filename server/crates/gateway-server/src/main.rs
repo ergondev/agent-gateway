@@ -480,11 +480,26 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     }
 
     // Stop CircuitBreaker::watch, abandoned-reservation reaper, and lease reconciler promptly
-    // after HTTP stops.
+    // after HTTP stops, sharing a single 2s deadline before CircuitBreaker::drain.
     watch_cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
+    let background_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let watch_abort = watch_handle.abort_handle();
+    if tokio::time::timeout_at(background_deadline, watch_handle)
+        .await
+        .is_err()
+    {
+        watch_abort.abort();
+        warn!("metering background watcher timed out on shutdown; aborted");
+    }
     if let Some(reconciler_handle) = lease_reconciler {
-        let _ = tokio::time::timeout(Duration::from_secs(2), reconciler_handle).await;
+        let reconciler_abort = reconciler_handle.abort_handle();
+        if tokio::time::timeout_at(background_deadline, reconciler_handle)
+            .await
+            .is_err()
+        {
+            reconciler_abort.abort();
+            warn!("Class B lease reconciler timed out on shutdown; aborted");
+        }
     }
 
     // Drain any in-flight breaker settlements within the dedicated reserved budget.
