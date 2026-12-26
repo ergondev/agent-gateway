@@ -263,12 +263,14 @@ async fn every_forbidden_target_is_refused_with_its_reason() {
     for (target, status, code) in [
         ("auth.openai.com:443", 403, "oauth_host"),
         ("chatgpt.com:443", 403, "oauth_host"),
-        ("api.anthropic.com:443", 403, "oauth_host"),
+        ("claude.ai:443", 403, "oauth_host"),
+        ("console.anthropic.com:443", 403, "oauth_host"),
         ("oauth2.googleapis.com:443", 403, "oauth_host"),
         ("AUTH.X.AI.:443", 403, "oauth_host"),
         ("169.254.169.254:80", 403, "target_not_allowed"),
         ("[::ffff:169.254.169.254]:80", 403, "target_not_allowed"),
         ("127.0.0.1:1", 403, "target_not_allowed"),
+        ("api.anthropic.com:443", 403, "target_not_allowed"),
         ("api.openai.com:443", 403, "target_not_allowed"),
         // A paid API name that resolves to a private address, as in a DNS rebinding attack.
         (&gateway.rebound, 403, "address_blocked"),
