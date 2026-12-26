@@ -513,3 +513,166 @@ async fn an_answer_never_has_the_key_of_the_gateway() {
         assert_eq!(response.text().await.unwrap(), clean);
     }
 }
+
+#[tokio::test]
+async fn speech_stream_completes_during_inflight_drain() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let gate = Arc::new(Notify::new());
+    let gate_for_mock = Arc::clone(&gate);
+    let first = pcm(1);
+    let second = pcm(1);
+    let expected = [first.clone(), second.clone()].concat();
+
+    let mock = Mock::http(move |_| {
+        let gate = Arc::clone(&gate_for_mock);
+        let first = first.clone();
+        let second = second.clone();
+        let body = axum::body::Body::from_stream(futures_util::stream::unfold(0u8, move |step| {
+            let gate = Arc::clone(&gate);
+            let first = first.clone();
+            let second = second.clone();
+            async move {
+                match step {
+                    0 => Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(first)), 1)),
+                    1 => {
+                        gate.notified().await;
+                        Some((Ok(axum::body::Bytes::from(second)), 2))
+                    }
+                    _ => None,
+                }
+            }
+        }));
+        axum::http::Response::builder()
+            .header("content-type", "audio/pcm")
+            .body(body)
+            .unwrap()
+    })
+    .await;
+
+    let budget = Budget::unlimited();
+    let upstreams = [mock.upstream(ProviderKind::OpenAi)];
+    let gateway = gateway(&upstreams, &budget).await;
+    let mut response = gateway
+        .post("/v1/audio/speech")
+        .json(&speech("tts-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut received = Vec::new();
+    let first_chunk = response.chunk().await.unwrap().expect("first chunk");
+    received.extend_from_slice(&first_chunk);
+
+    // Enter DrainingInflight while the healthy stream is still in progress.
+    gateway.drain.begin_inflight_drain();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    gate.notify_one();
+
+    while let Some(chunk) = response.chunk().await.unwrap() {
+        received.extend_from_slice(&chunk);
+    }
+
+    assert_eq!(
+        received, expected,
+        "healthy speech stream must finish during DrainingInflight"
+    );
+    let usage = budget.usage().await;
+    assert_eq!(usage.audio_output_ms, 2_000);
+    assert_eq!(gateway.drain.inflight_count(), 0);
+}
+
+#[tokio::test]
+async fn stalled_speech_stream_settles_promptly_on_stopped() {
+    let limits = VoiceLimits {
+        idle_timeout_secs: 60,
+        response_timeout_secs: 60,
+        ..LIMITS
+    };
+    let first = pcm(1);
+    let mock = Mock::http(move |_| {
+        let first = first.clone();
+        let body = axum::body::Body::from_stream(futures_util::stream::unfold(0u8, move |step| {
+            let first = first.clone();
+            async move {
+                if step == 0 {
+                    Some((Ok::<_, std::io::Error>(axum::body::Bytes::from(first)), 1))
+                } else {
+                    std::future::pending::<()>().await;
+                    None
+                }
+            }
+        }));
+        axum::http::Response::builder()
+            .header("content-type", "audio/pcm")
+            .body(body)
+            .unwrap()
+    })
+    .await;
+
+    let budget = Budget::unlimited();
+    let upstreams = [mock.upstream(ProviderKind::OpenAi)];
+    let gateway = gateway_with(&upstreams, &budget, limits, "*").await;
+    let mut response = gateway
+        .post("/v1/audio/speech")
+        .json(&speech("tts-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.chunk().await.unwrap().expect("first chunk");
+
+    gateway.drain.mark_stopped();
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(2), budget.settled(1))
+        .await
+        .expect("stalled speech stream must settle promptly on Stopped");
+    assert_eq!(settled.len(), 1);
+    drop(response);
+    assert!(
+        gateway
+            .drain
+            .wait_for_inflight(std::time::Duration::from_secs(2))
+            .await
+    );
+}
+
+#[tokio::test]
+async fn paused_client_speech_stream_settles_promptly_on_stopped() {
+    let limits = VoiceLimits {
+        idle_timeout_secs: 60,
+        response_timeout_secs: 60,
+        ..LIMITS
+    };
+    // More than the channel and TCP socket buffers can absorb without the client reading.
+    let chunks = vec![pcm(20); 40];
+    let mock = Mock::http(move |_| chunked("audio/pcm", chunks.clone())).await;
+    let budget = Budget::unlimited();
+    let upstreams = [mock.upstream(ProviderKind::OpenAi)];
+    let gateway = gateway_with(&upstreams, &budget, limits, "*").await;
+    let response = gateway
+        .post("/v1/audio/speech")
+        .json(&speech("tts-1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Leave `response` unread so the gateway task blocks in client backpressure.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    gateway.drain.mark_stopped();
+
+    let settled = tokio::time::timeout(std::time::Duration::from_secs(2), budget.settled(1))
+        .await
+        .expect("paused client speech stream must settle promptly on Stopped");
+    assert_eq!(settled.len(), 1);
+    drop(response);
+    assert!(
+        gateway
+            .drain
+            .wait_for_inflight(std::time::Duration::from_secs(2))
+            .await
+    );
+}

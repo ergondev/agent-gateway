@@ -243,11 +243,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
                 // Cancel remaining active proxy and voice streams so their turns settle cleanly before
-                // CircuitBreaker::drain() runs (M4). `run_graceful_drain` normally enters
-                // `DrainingInflight` first; call it here as an idempotent safeguard in case `serve`
-                // timed out while `drain_delay` was still elapsing.
+                // CircuitBreaker::drain() runs (M4). Advance the drain phase to `Stopped` so hard-cancel
+                // waiters unblock immediately without regressing a controller that already stopped.
                 stream_cancel.cancel();
-                drain.begin_inflight_drain();
+                drain.mark_stopped();
                 const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
                 let settle_budget = (started + shutdown_budgets.total)
                     .saturating_duration_since(Instant::now())

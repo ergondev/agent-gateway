@@ -79,9 +79,18 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let idle_timeout = gateway.limits().idle_timeout();
     let drain = gateway.drain();
     to_the_end(async move {
-        let answer = match upstream.send(upstream_request).await {
-            Ok(answer) => answer,
-            Err(error) => {
+        let answer = tokio::select! {
+            result = upstream.send(upstream_request) => match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    account.settle(error.report()).await;
+                    return Err(error);
+                }
+            },
+            () = drain.wait_for_stopped() => {
+                let error = VoiceError::Draining {
+                    retry_after_secs: 0,
+                };
                 account.settle(error.report()).await;
                 return Err(error);
             }

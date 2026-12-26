@@ -61,10 +61,6 @@ models = ["gpt-realtime-*", "whisper-1", "tts-1*"]
 upstream = "openai"
 ```
 
-### Daily cap enforcement (fail-closed)
-
-Daily token and USD spend caps (`daily_token_cap`, `daily_usd_micros_cap`) are not yet metered on Track A direct HTTP routes. Any app configured with a non-null daily cap fails closed with HTTP `403` (`daily_cap_not_supported`) so caps cannot be bypassed silently.
-
 ### Pool credential encryption and OAuth refresh fallback
 
 Account pool credentials are encrypted at rest with AEAD envelope keys. Configure the following environment variables for production deployments:

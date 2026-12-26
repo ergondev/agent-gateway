@@ -202,7 +202,15 @@ impl Job {
                 );
                 // An error cuts the connection, so the client cannot take a part for the whole.
                 let cut = Err(io::Error::other(error.to_string()));
-                let _ = timeout(self.idle_timeout, sender.send(cut)).await;
+                if matches!(error, VoiceError::Draining { .. }) {
+                    // Never block reservation settlement on a paused client during shutdown/cancel.
+                    let _ = sender.try_send(cut);
+                } else {
+                    tokio::select! {
+                        _ = timeout(self.idle_timeout, sender.send(cut)) => {}
+                        () = self.drain.wait_for_stopped() => {}
+                    }
+                }
             }
             // The client does not wait for the ledger.
             drop(sender);
@@ -225,7 +233,7 @@ impl Job {
             let chunk = tokio::select! {
                 chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
                 () = client.closed() => return Ok(()),
-                () = self.drain.wait_for_inflight_drain() => {
+                () = self.drain.wait_for_stopped() => {
                     return Err(VoiceError::Draining {
                         retry_after_secs: 0,
                     });
@@ -245,10 +253,19 @@ impl Job {
             held.extend_from_slice(&part);
             let part = self.upstream.clean_part(&mut held, ended);
             if !part.is_empty() {
-                match timeout(self.idle_timeout, client.send(Ok(part.into()))).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Ok(()),
-                    Err(_) => return Err(VoiceError::invalid("the client does not read")),
+                tokio::select! {
+                    sent = timeout(self.idle_timeout, client.send(Ok(part.into()))) => {
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return Ok(()),
+                            Err(_) => return Err(VoiceError::invalid("the client does not read")),
+                        }
+                    }
+                    () = self.drain.wait_for_stopped() => {
+                        return Err(VoiceError::Draining {
+                            retry_after_secs: 0,
+                        });
+                    }
                 }
             }
             if ended {
