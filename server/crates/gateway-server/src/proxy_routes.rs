@@ -1,6 +1,9 @@
 //! The routes that forward requests to an upstream.
 
+use std::collections::HashMap;
 use std::error::Error;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Request, State};
@@ -9,17 +12,36 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_util::StreamExt;
 use gateway_core::ProviderKind;
+use gateway_pools::AccountRef;
 use gateway_proxy::{
     ApiDialect, Caller, ProxyError, ProxyRequest, ProxyResponseBody, HEADER_GATEWAY_TRANSLATE,
     HEADER_GATEWAY_UPSTREAM,
 };
 use http_body_util::LengthLimitError;
 use serde_json::json;
+use tokio::sync::Semaphore;
+use tracing::warn;
 
 use crate::serve::BodyTimeout;
 use crate::{AppState, AuthenticatedApp};
+
+/// Maximum time spent pre-resolving candidate account references (ID + UID) before forwarding.
+const ACCOUNT_PRE_RESOLVE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Maximum time allowed for an asynchronous background quota write.
+const ASYNC_QUOTA_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounds concurrent background quota reporting tasks so a slow store cannot accumulate unbounded
+/// tasks.
+const MAX_CONCURRENT_QUOTA_WRITES: usize = 64;
+
+fn quota_write_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_QUOTA_WRITES)))
+}
 
 const OPENAI_CHAT_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::OpenAi,
@@ -130,11 +152,17 @@ impl Route {
             Err(response) => return *response,
         };
 
+        let requested_model = extract_requested_model(self.dialect, &self.path, &body);
+        let translate_opt_in = wants_translation(&parts.headers);
+        let mut candidate_accounts =
+            resolve_candidate_accounts(state, self.providers, translate_opt_in, &parts.headers)
+                .await;
+
         let request = ProxyRequest {
             method: parts.method,
             path: self.path,
             query: parts.uri.query().map(str::to_string),
-            translate_opt_in: wants_translation(&parts.headers),
+            translate_opt_in,
             headers: parts.headers,
             body,
             source_dialect: self.dialect,
@@ -144,6 +172,10 @@ impl Route {
             Ok(answer) => answer,
             Err(error) => return proxy_error_response(state, &error),
         };
+
+        if let Some(account_ref) = candidate_accounts.remove(&answer.upstream_name) {
+            spawn_proxy_quota_report(state, account_ref, &answer.quota_headers, requested_model);
+        }
 
         let body = match answer.body {
             ProxyResponseBody::Buffered(bytes) => Body::from(bytes),
@@ -230,4 +262,152 @@ fn wants_translation(headers: &HeaderMap) -> bool {
                 "true" | "1" | "yes"
             )
         })
+}
+
+fn extract_requested_model(
+    dialect: Option<ApiDialect>,
+    path: &str,
+    body: &Bytes,
+) -> Option<String> {
+    if dialect == Some(ApiDialect::GeminiGenerateContent) {
+        if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+            let model = rest.split(':').next().unwrap_or(rest).trim();
+            if !model.is_empty() {
+                return Some(model.to_string());
+            }
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// Snapshots the `AccountRef` (ID + UID + provider + auth class) of each candidate upstream
+/// before forwarding so quota attribution uses the exact account identity selected for the
+/// request rather than doing a post-response name lookup.
+async fn resolve_candidate_accounts(
+    state: &AppState,
+    preferred_providers: &[ProviderKind],
+    translate_opt_in: bool,
+    headers: &HeaderMap,
+) -> HashMap<String, AccountRef> {
+    let pinned = if state.config.allow_upstream_pinning {
+        headers
+            .get(HEADER_GATEWAY_UPSTREAM)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+
+    let candidate_names: Vec<&str> = state
+        .config
+        .upstreams
+        .iter()
+        .filter(|u| u.enabled)
+        .filter(|u| match pinned {
+            Some(name) => u.name == name,
+            None => translate_opt_in || preferred_providers.contains(&u.provider),
+        })
+        .map(|u| u.name.as_str())
+        .collect();
+
+    if candidate_names.is_empty() {
+        return HashMap::new();
+    }
+
+    let store = state.pool_runtime.pool_store();
+    let mut resolved = HashMap::with_capacity(candidate_names.len());
+    let resolve = async {
+        for name in candidate_names {
+            match store.account(name).await {
+                Ok(Some(account)) => {
+                    if let Some(account_ref) = account.reference() {
+                        resolved.insert(name.to_string(), account_ref);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        upstream = %name,
+                        error = %err,
+                        "failed to pre-resolve pool account reference before forwarding"
+                    );
+                }
+            }
+        }
+    };
+
+    if tokio::time::timeout(ACCOUNT_PRE_RESOLVE_TIMEOUT, resolve)
+        .await
+        .is_err()
+    {
+        warn!(
+            resolved_count = resolved.len(),
+            "timed out pre-resolving pool account references before forwarding; keeping partial results"
+        );
+    }
+    resolved
+}
+
+/// Records provider quota headers asynchronously in a bounded background task so a slow pool
+/// store never stalls returning the upstream response to the caller.
+fn spawn_proxy_quota_report(
+    state: &AppState,
+    account_ref: AccountRef,
+    headers: &HeaderMap,
+    model: Option<String>,
+) {
+    let now = Utc::now();
+    let readings = state
+        .pool_runtime
+        .quota_reader()
+        .read_quota(headers, model.as_deref(), now);
+    if readings.is_empty() {
+        return;
+    }
+
+    let Ok(permit) = Arc::clone(quota_write_semaphore()).try_acquire_owned() else {
+        warn!(
+            account = %account_ref.id,
+            "dropping async quota report because background quota write queue is saturated"
+        );
+        return;
+    };
+
+    let scheduler = state.pool_runtime.scheduler().clone();
+    tokio::spawn(async move {
+        let _permit = permit;
+        match tokio::time::timeout(
+            ASYNC_QUOTA_WRITE_TIMEOUT,
+            scheduler.report_usage(&account_ref, model.as_deref(), 0, &readings, now),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(
+                    account = %account_ref.id,
+                    uid = %account_ref.uid,
+                    error = %err,
+                    "failed to report proxy quota headers to pool scheduler"
+                );
+            }
+            Err(_) => {
+                warn!(
+                    account = %account_ref.id,
+                    uid = %account_ref.uid,
+                    "timed out reporting proxy quota headers to pool scheduler"
+                );
+            }
+        }
+    });
 }

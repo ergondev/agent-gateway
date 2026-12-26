@@ -28,6 +28,7 @@ mod events;
 pub mod grpc;
 mod memory;
 mod model;
+mod pools;
 mod provider;
 mod rest;
 mod service;
@@ -49,6 +50,7 @@ pub use error::AdminError;
 pub use events::{PoolEvent, PoolEventBus, PoolEventKind};
 pub use memory::{InMemoryAdminProvider, MemoryPools, MemoryRunaway, MemoryUsage};
 pub use model::*;
+pub use pools::PoolsDirectory;
 pub use provider::*;
 pub use store::{LocalReplica, StoreAdminProvider, StoreUsage};
 

@@ -6,8 +6,11 @@ use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
-use crate::envelope::SealedCredentials;
-use crate::model::{model_key, Account, AccountRef, Pool, PoolState};
+use crate::envelope::{Credentials, EnvelopeKeys, SealedCredentials};
+use crate::model::{
+    model_key, Account, AccountPatch, AccountRef, Pool, PoolPatch, PoolState, StoredAccount,
+    StoredPool,
+};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
     BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
@@ -27,6 +30,30 @@ pub trait PoolStore: Send + Sync {
     /// Creates or changes a pool.
     async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
 
+    /// Creates a new pool atomically. Returns [`StoreError::Conflict`] if a pool with the same
+    /// name already exists.
+    async fn create_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
+
+    /// Updates an existing pool atomically. Returns `false` if the pool does not exist.
+    async fn update_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<bool, StoreError>;
+
+    /// Applies a partial update to an existing pool atomically inside a single transaction,
+    /// leaving `None` fields unchanged. Returns `false` if the pool does not exist.
+    async fn patch_pool(
+        &self,
+        name: &str,
+        patch: &PoolPatch,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
+
+    /// Lists all pools in ascending name order.
+    async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError>;
+
+    /// Deletes a pool. Returns `false` if it did not exist.
+    ///
+    /// Returns [`StoreError::Conflict`] while the pool still holds accounts.
+    async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError>;
+
     /// Creates or changes an account. Credentials, cooldowns, and quota windows stay. Returns the
     /// account as it is stored now, with its uid.
     ///
@@ -37,13 +64,64 @@ pub trait PoolStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Account, StoreError>;
 
+    /// Creates a new account and optionally seals and stores its initial credential inside a
+    /// single atomic transaction.
+    ///
+    /// Returns [`StoreError::Conflict`] if an account with the same id already exists (or if the
+    /// credential's refresh token conflicts). If credential sealing or persistence fails, the
+    /// account creation is rolled back atomically.
+    async fn create_account_with_credential(
+        &self,
+        account: &Account,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError>;
+
+    /// Updates an existing account and optionally writes its sealed credentials inside a single
+    /// atomic transaction.
+    ///
+    /// Returns `Ok(None)` if the account does not exist. If credential persistence fails, all
+    /// metadata changes are rolled back atomically.
+    async fn update_account_with_credential(
+        &self,
+        account: &Account,
+        sealed: Option<&SealedCredentials>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError>;
+
+    /// Applies a partial update to an existing account and optionally seals and writes its new
+    /// credential inside a single atomic transaction (`SELECT ... FOR UPDATE`), leaving `None`
+    /// fields unchanged so concurrent partial updates never clobber each other.
+    ///
+    /// Returns `Ok(None)` if the account does not exist.
+    async fn patch_account_with_credential(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError>;
+
     /// The account that has this id now.
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError>;
+
+    /// Lists all accounts with their live login, cooldown, and quota state, ordered by id.
+    async fn list_accounts(&self, now: DateTime<Utc>) -> Result<Vec<StoredAccount>, StoreError>;
 
     /// Deletes an account and everything that belongs to it. Returns `false` if it did not exist.
     ///
     /// Only the memory of its refresh tokens stays, so that none of them is ever sent again.
     async fn delete_account(&self, account_id: &str) -> Result<bool, StoreError>;
+
+    /// Clears all cooldowns of an account. Returns `true` if at least one active cooldown was
+    /// cleared, and `false` if none was active.
+    ///
+    /// Returns [`StoreError::InvalidInput`] when the account does not exist.
+    async fn clear_cooldown(
+        &self,
+        account_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
 
     /// The pool with its accounts, or `None` if there is no such pool.
     ///
@@ -97,6 +175,9 @@ pub trait PoolStore: Send + Sync {
     /// Gives the turn to the account that has waited longest. Returns `None` when other replicas
     /// give out turns for all of them right now.
     async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
+
+    /// Returns the id of the account that has waited longest without mutating turn state.
+    async fn peek_next_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
 }
 
 /// Some accounts with their credentials, in the order of their ids.

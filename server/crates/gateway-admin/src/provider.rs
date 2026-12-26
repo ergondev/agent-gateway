@@ -120,6 +120,7 @@ pub trait PoolDirectory: Send + Sync {
 /// One request for [`PoolDirectory::plan_route`]. Names a provider, a pool, or both.
 #[derive(Debug, Clone)]
 pub struct RouteQuery {
+    pub app_name: Option<String>,
     pub provider: Option<String>,
     pub pool_name: Option<String>,
     pub track: Option<Track>,

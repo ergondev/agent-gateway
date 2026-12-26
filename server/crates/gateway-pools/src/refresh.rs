@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use gateway_core::CredentialKind;
+use gateway_core::{CredentialKind, ProviderKind};
 use gateway_store::StoreError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -54,6 +54,19 @@ pub trait TokenRefresher: Send + Sync {
     /// The default is `false`, which is safe for every provider.
     fn reusable_token(&self, _account: &Account) -> bool {
         false
+    }
+
+    /// True when at least one provider adapter is active and able to execute token refreshes.
+    ///
+    /// Returning `false` disables active background refresh ticks so expiring OAuth logins do not
+    /// accumulate bogus failure counts or retry backoffs while no adapters are registered.
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    /// True when this refresher has an adapter configured for `provider`.
+    fn supports_provider(&self, _provider: ProviderKind) -> bool {
+        true
     }
 }
 
@@ -259,7 +272,7 @@ pub struct OAuthRefreshManager {
 struct Inner {
     store: Arc<dyn CredentialStore>,
     refresher: Arc<dyn TokenRefresher>,
-    keys: EnvelopeKeys,
+    keys: Arc<EnvelopeKeys>,
     config: RefreshConfig,
     running: Mutex<Running>,
     /// True when the gateway stops. It changes only while `running` is locked.
@@ -316,6 +329,15 @@ impl OAuthRefreshManager {
         store: Arc<dyn CredentialStore>,
         refresher: Arc<dyn TokenRefresher>,
         keys: EnvelopeKeys,
+        config: RefreshConfig,
+    ) -> Self {
+        Self::with_shared_keys(store, refresher, Arc::new(keys), config)
+    }
+
+    pub fn with_shared_keys(
+        store: Arc<dyn CredentialStore>,
+        refresher: Arc<dyn TokenRefresher>,
+        keys: Arc<EnvelopeKeys>,
         config: RefreshConfig,
     ) -> Self {
         Self {
@@ -388,6 +410,12 @@ impl OAuthRefreshManager {
     ///
     /// Every replica can call this about once a minute. It keeps logins alive that get no requests.
     pub async fn refresh_due(&self, now: DateTime<Utc>) -> Result<(), RefreshError> {
+        if !self.inner.refresher.is_active() {
+            tracing::debug!(
+                "skipping OAuth refresh_due: no active provider refresh adapters configured"
+            );
+            return Ok(());
+        }
         let (store, config) = (&self.inner.store, &self.inner.config);
         let clock = Clock::starting(now);
         let before = add(now, config.ahead.saturating_add(config.jitter));
@@ -403,6 +431,9 @@ impl OAuthRefreshManager {
                 tracing::warn!(account = %id, "a login is skipped, because this version of the gateway cannot read its account");
             }
             for (account, stored) in &page.logins {
+                if !self.inner.refresher.supports_provider(account.provider) {
+                    continue;
+                }
                 if !self.is_due(&account.id, stored, clock.now()) {
                     continue;
                 }
@@ -534,6 +565,25 @@ impl OAuthRefreshManager {
         let store = &self.inner.store;
         let stored = store.finish_refresh(&refresh.ticket, &refresh.result, now);
         Ok(self.in_time(stored).await?)
+    }
+
+    /// Verifies the cryptographic authenticity and metadata binding of a sealed
+    /// [`UnstoredRefresh`] before replaying it into the store.
+    pub fn verify_unstored(&self, refresh: &UnstoredRefresh) -> Result<(), EnvelopeError> {
+        if let RefreshResult::Renewed(sealed) = &refresh.result {
+            let credentials = self.inner.keys.open(&refresh.ticket.account, sealed)?;
+            if sealed.expires_at != credentials.expires_at() {
+                return Err(EnvelopeError::CannotOpen);
+            }
+            let expected_fp = match &credentials {
+                Credentials::OAuth(tokens) => tokens.refresh_token.as_ref().map(fingerprint),
+                Credentials::ApiKey(_) => None,
+            };
+            if sealed.refresh_fingerprint != expected_fp {
+                return Err(EnvelopeError::CannotOpen);
+            }
+        }
+        Ok(())
     }
 
     async fn load(&self, owner: &AccountRef) -> Result<StoredCredentials, RefreshError> {
