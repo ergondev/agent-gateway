@@ -662,6 +662,47 @@ impl LedgerStore for PostgresMeteringStore {
         let rows = connection.report(&sql, &conditions.params).await?;
         Ok(rows.iter().map(read_ledger_row).collect())
     }
+
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        const REAP_ABANDONED: &str = "WITH reaped AS ( \
+                UPDATE usage_ledger_v2 \
+                SET settled_at = $2, \
+                    estimated = TRUE, \
+                    cost_usd_micros = 0, \
+                    charged_tokens = 0 \
+                WHERE settled_at IS NULL \
+                  AND admitted_at < $1 \
+                RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens \
+            ), \
+            totals AS ( \
+                SELECT app_id, \
+                       ict_day, \
+                       COALESCE(SUM(reserved_usd_micros), 0)::BIGINT AS release_usd, \
+                       COALESCE(SUM(reserved_tokens), 0)::BIGINT AS release_tokens \
+                FROM reaped \
+                GROUP BY app_id, ict_day \
+            ), \
+            updated_days AS ( \
+                UPDATE app_daily_usage_ict d \
+                SET reserved_usd_micros = GREATEST(0, d.reserved_usd_micros - t.release_usd), \
+                    reserved_tokens = GREATEST(0, d.reserved_tokens - t.release_tokens), \
+                    updated_at = NOW() \
+                FROM totals t \
+                WHERE d.app_id = t.app_id \
+                  AND d.ict_day = t.ict_day \
+            ) \
+            SELECT COUNT(*)::BIGINT AS count FROM reaped";
+        let mut connection = self.connect().await?;
+        let rows = connection
+            .query(REAP_ABANDONED, &[&older_than, &now])
+            .await?;
+        let count: i64 = rows.first().map_or(0, |row| row.get("count"));
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
 }
 
 /// Adds the row of a scope. A row that another replica made first stays as it is.

@@ -289,6 +289,46 @@ impl AdminRpc for GrpcAdmin {
             ended: false,
         }))
     }
+
+    async fn list_runaway_breakers(
+        &self,
+        request: Request<proto::ListRunawayBreakersRequest>,
+    ) -> Result<Response<proto::ListRunawayBreakersResponse>, Status> {
+        let req = request.into_inner();
+        let mut breakers = self.0.list_breakers().await?;
+        if let Some(wanted) = req.tripped {
+            breakers.retain(|breaker| breaker.tripped == wanted);
+        }
+        Ok(Response::new(proto::ListRunawayBreakersResponse {
+            breakers: breakers.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn trip_runaway_breaker(
+        &self,
+        request: Request<proto::TripRunawayBreakerRequest>,
+    ) -> Result<Response<proto::TripRunawayBreakerResponse>, Status> {
+        let req = request.into_inner();
+        let breaker = self
+            .0
+            .trip_breaker(&req.scope_key, req.duration_secs, req.reason.as_deref())
+            .await?;
+        Ok(Response::new(proto::TripRunawayBreakerResponse {
+            breaker: Some(breaker.into()),
+        }))
+    }
+
+    async fn reset_runaway_breaker(
+        &self,
+        request: Request<proto::ResetRunawayBreakerRequest>,
+    ) -> Result<Response<proto::ResetRunawayBreakerResponse>, Status> {
+        let req = request.into_inner();
+        self.0.reset_breaker(&req.scope_key).await?;
+        Ok(Response::new(proto::ResetRunawayBreakerResponse {
+            scope_key: req.scope_key,
+            reset: true,
+        }))
+    }
 }
 
 impl GrpcAdmin {

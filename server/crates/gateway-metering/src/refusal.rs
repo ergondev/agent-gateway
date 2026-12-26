@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use gateway_core::ProviderKind;
 use gateway_store::StoreError;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -13,6 +14,12 @@ use crate::runaway::{Circuit, Scope};
 pub enum Refusal {
     #[error("app \"{app_id}\" may not use model \"{model}\"")]
     ModelNotAllowed { app_id: String, model: String },
+
+    #[error("app \"{app_id}\" may not use provider \"{}\"", provider.as_str())]
+    ProviderNotAllowed {
+        app_id: String,
+        provider: ProviderKind,
+    },
 
     /// An app with a spend cap needs a price for each model that it uses.
     #[error("app \"{app_id}\" has a spend cap, but {source}")]
@@ -47,6 +54,7 @@ impl Refusal {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ModelNotAllowed { .. } => "model_not_allowed",
+            Self::ProviderNotAllowed { .. } => "provider_not_allowed",
             Self::ModelNotPriced { .. } => "model_not_priced",
             Self::RequestCapReached(_) => "request_cap_reached",
             Self::ExceedsDailyCap(_) => "exceeds_daily_cap",

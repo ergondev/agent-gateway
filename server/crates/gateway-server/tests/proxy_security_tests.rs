@@ -340,31 +340,77 @@ async fn an_app_can_use_only_its_models() {
 }
 
 #[tokio::test]
-async fn an_app_with_a_daily_cap_gets_no_answer_until_the_gateway_counts_usage() {
-    let mock = Mock::json(json!({})).await;
+async fn an_app_with_a_daily_cap_is_enforced_by_metering() {
+    let mock = Mock::json(json!({
+        "usage": { "prompt_tokens": 10, "completion_tokens": 5 }
+    }))
+    .await;
     let gateway = Gateway::start(config(vec![mock.upstream("u", ProviderKind::OpenAi)])).await;
-    for (index, (tokens, micros)) in [
-        (Some(1_000_000), None),
-        (Some(0), None),
-        (None, Some(5_000_000)),
-        (None, Some(0)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let policy = Policy {
-            tokens,
-            micros,
+
+    // Zero token cap refuses any request cleanly with exceeds_daily_cap.
+    let zero_tokens = add_app(
+        &gateway.state,
+        "capped-zero-tokens",
+        Policy {
+            tokens: Some(0),
             ..OPEN
-        };
-        let token = add_app(&gateway.state, &format!("capped-{index}"), policy).await;
-        for path in [CHAT, "/v1/responses"] {
-            let response = gateway.send_as(&token, path, &[], r#"{"model":"m"}"#).await;
-            assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            assert_eq!(error_code(response).await, "daily_cap_not_supported");
-        }
+        },
+    )
+    .await;
+    for path in [CHAT, "/v1/responses"] {
+        let response = gateway
+            .send_as(&zero_tokens, path, &[], r#"{"model":"gpt-4o-mini"}"#)
+            .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(error_code(response).await, "exceeds_daily_cap");
     }
+
+    // A USD cap on an unpriced model refuses with model_not_priced.
+    let unpriced_usd = add_app(
+        &gateway.state,
+        "capped-unpriced-usd",
+        Policy {
+            micros: Some(5_000_000),
+            ..OPEN
+        },
+    )
+    .await;
+    let response = gateway
+        .send_as(&unpriced_usd, CHAT, &[], r#"{"model":"unpriced-model"}"#)
+        .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(error_code(response).await, "model_not_priced");
     assert_eq!(mock.hits(), 0);
+
+    // An app within its daily token cap succeeds until the cap is exhausted.
+    let limited = add_app(
+        &gateway.state,
+        "capped-limited-tokens",
+        Policy {
+            tokens: Some(20),
+            ..OPEN
+        },
+    )
+    .await;
+    let ok = gateway
+        .send_as(&limited, CHAT, &[], r#"{"model":"gpt-4o-mini"}"#)
+        .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(mock.hits(), 1);
+
+    // Next request needs > remaining 5 tokens, so it is refused with 429 daily_cap_reached.
+    let refused = gateway
+        .send_as(
+            &limited,
+            CHAT,
+            &[],
+            r#"{"model":"gpt-4o-mini","max_tokens":10}"#,
+        )
+        .await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key(RETRY_AFTER));
+    assert_eq!(error_code(refused).await, "daily_cap_reached");
+    assert_eq!(mock.hits(), 1);
 }
 
 #[tokio::test]
@@ -519,7 +565,7 @@ async fn a_request_body_has_a_size_limit_and_a_time_limit() {
         limits.body_read_timeout_secs = 1;
     });
     let gateway = Gateway::start(config).await;
-    let sized = |len: usize| format!(r#"{{"model":"{}"}}"#, "m".repeat(len - 12));
+    let sized = |len: usize| format!(r#"{{"model":"m","x":"{}"}}"#, "a".repeat(len - 20));
     assert_eq!(sized(1000).len(), 1000);
     let response = gateway.send(CHAT, &[], sized(1000)).await;
     assert_eq!(response.status(), StatusCode::OK);

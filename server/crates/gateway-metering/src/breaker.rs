@@ -91,14 +91,26 @@ fn circuit_open(scope: &Scope, circuit: &Circuit) -> Refusal {
 impl CircuitBreaker {
     /// Call it inside a Tokio runtime. That runtime later finishes the turns that their owner dropped.
     pub fn new(store: Arc<dyn RunawayStore>, limits: RunawayLimits) -> Self {
+        Self::with_max_concurrency(store, limits, CALLS_AT_ONCE)
+    }
+
+    /// Creates a breaker whose background retry and renewal concurrency is capped at
+    /// `max_concurrency` (at least 1). Keep this below the backing Postgres pool size so
+    /// background renewals cannot starve other work on the same pool.
+    pub fn with_max_concurrency(
+        store: Arc<dyn RunawayStore>,
+        limits: RunawayLimits,
+        max_concurrency: usize,
+    ) -> Self {
+        let cap = max_concurrency.max(1);
         Self {
             shared: Arc::new(Shared {
                 store,
                 limits,
                 running: Mutex::default(),
                 changed: Mutex::default(),
-                retries: Semaphore::new(CALLS_AT_ONCE),
-                renewals: Semaphore::new(CALLS_AT_ONCE),
+                retries: Semaphore::new(cap),
+                renewals: Semaphore::new(cap),
                 next: AtomicU64::new(0),
                 background: TaskTracker::new(),
                 runtime: Handle::current(),

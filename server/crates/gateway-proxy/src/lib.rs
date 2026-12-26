@@ -32,6 +32,7 @@ pub use passthrough::{
     ProxyResponse, ProxyResponseBody, HEADER_ALLOWLIST, HEADER_GATEWAY_TRANSLATE,
     HEADER_GATEWAY_UPSTREAM,
 };
+pub use payload::extract_usage;
 pub use pump::ByteStream;
 pub use sse::{SseInspectionStats, SseInspector, SseStreamMetrics, TokenUsage};
 pub use ssrf::{is_blocked_ip, validate_upstream_url, SsrfDnsResolver};

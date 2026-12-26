@@ -7,7 +7,7 @@ pub mod serve;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{MatchedPath, Request, State};
@@ -17,14 +17,19 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
+use chrono::Utc;
 use gateway_core::{
     normalize_http_method, AdminToken, DrainController, GatewayConfig, InflightGuard,
-    MetricsRegistry, PROMETHEUS_CONTENT_TYPE,
+    MetricsRegistry, ProviderKind, PROMETHEUS_CONTENT_TYPE,
+};
+use gateway_metering::{
+    CircuitBreaker, InMemoryMeteringStore, LedgerStore, Meter, PriceCatalog, RunawayLimits,
 };
 use gateway_proxy::DirectHttpProxy;
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
+use tokio_util::sync::CancellationToken;
 
 pub use auth_routes::{
     admin_auth_middleware, admin_router, app_auth_middleware, AuthenticatedApp, ListAppsResponse,
@@ -40,6 +45,11 @@ pub struct AppState {
     pub usage_store: Arc<dyn UsageLedgerStore>,
     pub admin_token: Option<AdminToken>,
     pub proxy: Arc<DirectHttpProxy>,
+    pub meter: Meter,
+    pub breaker: CircuitBreaker,
+    pub report_ledger: Arc<dyn LedgerStore>,
+    pub deny_by_default_models: bool,
+    pub allowed_providers: Vec<ProviderKind>,
 }
 
 impl AppState {
@@ -57,6 +67,13 @@ impl AppState {
             DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
         );
+        let metering_store = Arc::new(InMemoryMeteringStore::new());
+        let breaker = CircuitBreaker::new(metering_store.clone(), RunawayLimits::default());
+        let meter = Meter::new(
+            PriceCatalog::default(),
+            metering_store.clone(),
+            breaker.clone(),
+        );
         Self {
             config: config_arc,
             drain,
@@ -65,6 +82,11 @@ impl AppState {
             usage_store: store,
             admin_token: None,
             proxy,
+            meter,
+            breaker,
+            report_ledger: metering_store,
+            deny_by_default_models: false,
+            allowed_providers: Vec::new(),
         }
     }
 
@@ -79,6 +101,13 @@ impl AppState {
             DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
         );
+        let metering_store = Arc::new(InMemoryMeteringStore::new());
+        let breaker = CircuitBreaker::new(metering_store.clone(), RunawayLimits::default());
+        let meter = Meter::new(
+            PriceCatalog::default(),
+            metering_store.clone(),
+            breaker.clone(),
+        );
         Self {
             config,
             drain,
@@ -87,6 +116,11 @@ impl AppState {
             usage_store: store,
             admin_token: None,
             proxy,
+            meter,
+            breaker,
+            report_ledger: metering_store,
+            deny_by_default_models: false,
+            allowed_providers: Vec::new(),
         }
     }
 
@@ -109,6 +143,84 @@ impl AppState {
         self.proxy = proxy;
         self
     }
+
+    pub fn with_metering(
+        mut self,
+        meter: Meter,
+        breaker: CircuitBreaker,
+        report_ledger: Arc<dyn LedgerStore>,
+    ) -> Self {
+        self.meter = meter;
+        self.breaker = breaker;
+        self.report_ledger = report_ledger;
+        self
+    }
+
+    pub fn with_deny_by_default_models(mut self, deny: bool) -> Self {
+        self.deny_by_default_models = deny;
+        self
+    }
+
+    pub fn with_allowed_providers(mut self, providers: Vec<ProviderKind>) -> Self {
+        self.allowed_providers = providers;
+        self
+    }
+}
+
+/// Spawns the replica's `CircuitBreaker::watch` loop alongside a periodic reaper for abandoned
+/// reservations left open by crashed replicas. Both stop promptly when `cancel` is triggered.
+pub fn spawn_metering_background_tasks(
+    breaker: CircuitBreaker,
+    meter: Meter,
+    cancel: CancellationToken,
+    reap_interval: Duration,
+    abandoned_after: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let watch_cancel = cancel.clone();
+        let watch_loop = async move {
+            tokio::select! {
+                () = watch_cancel.cancelled() => {}
+                () = breaker.watch() => {}
+            }
+        };
+        let reap_cancel = cancel.clone();
+        let reap_loop = async move {
+            let mut ticker = tokio::time::interval(reap_interval.max(Duration::from_millis(50)));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick on startup unless interval elapses, or reap once cleanly.
+            loop {
+                tokio::select! {
+                    () = reap_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let now = Utc::now();
+                        let delta = chrono::TimeDelta::from_std(abandoned_after)
+                            .unwrap_or_else(|_| chrono::TimeDelta::seconds(300));
+                        let older_than = now - delta;
+                        match meter.reap_abandoned(older_than, now).await {
+                            Ok(0) => {}
+                            Ok(reaped) => {
+                                tracing::warn!(
+                                    reaped,
+                                    "reaped abandoned metering reservations from crashed replicas"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "failed to reap abandoned metering reservations");
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        tokio::join!(watch_loop, reap_loop);
+    })
+}
+
+/// Drains `CircuitBreaker` background tasks within a bounded timeout so total shutdown stays well
+/// inside Kubernetes's grace period. Returns `true` if drain finished within `budget`.
+pub async fn drain_breaker_bounded(breaker: &CircuitBreaker, budget: Duration) -> bool {
+    tokio::time::timeout(budget, breaker.drain()).await.is_ok()
 }
 
 fn resolve_replica_id(configured: Option<&str>, hostname: Option<&str>) -> String {
@@ -127,7 +239,13 @@ pub fn build_router(state: AppState) -> Router {
         state.app_store.clone(),
         state.usage_store.clone(),
         gateway_admin::LocalReplica::new(replica_id, state.drain.clone()),
-    );
+    )
+    .with_usage(Arc::new(gateway_admin::MeteringUsage::new(
+        state.report_ledger.clone(),
+    )))
+    .with_runaway(Arc::new(gateway_admin::MeteringRunaway::new(
+        state.breaker.clone(),
+    )));
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)
         .router();

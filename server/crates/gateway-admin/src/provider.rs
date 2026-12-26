@@ -198,6 +198,14 @@ pub trait RunawayControl: Send + Sync {
         session_id: Option<&str>,
     ) -> Result<Option<BreakerRecord>, AdminError>;
 
+    /// Manually trips a breaker for `duration_secs` seconds.
+    async fn trip_breaker(
+        &self,
+        scope_key: &str,
+        duration_secs: u64,
+        reason: Option<&str>,
+    ) -> Result<BreakerRecord, AdminError>;
+
     /// Clears one breaker and its counters. Returns `false` when the scope is not known.
     async fn reset_breaker(&self, scope_key: &str) -> Result<bool, AdminError>;
 }

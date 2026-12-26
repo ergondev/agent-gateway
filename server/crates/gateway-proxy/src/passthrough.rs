@@ -16,7 +16,9 @@ use http::header::{
     TRANSFER_ENCODING,
 };
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use tokio::sync::watch;
 use tokio::time::timeout_at;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use url::form_urlencoded;
 use url::Url;
@@ -31,7 +33,7 @@ use crate::pump::{
     relay, relay_with_prefix, send_all, send_prefix_and_fail, ByteStream, Filter, StreamReport,
 };
 use crate::redact::Secrets;
-use crate::sse::{SseInspector, SseStreamMetrics};
+use crate::sse::{SseInspector, SseStreamMetrics, TokenUsage};
 use crate::ssrf::{validate_upstream_url, SsrfDnsResolver};
 use crate::translate::{
     check_translation_allowed, translate_request, translate_response_with_redactor, ApiDialect,
@@ -113,6 +115,9 @@ pub struct ProxyResponse {
     pub headers: HeaderMap,
     pub body: ProxyResponseBody,
     pub upstream_name: String,
+    pub provider: ProviderKind,
+    pub model: Option<String>,
+    pub stream_usage: Option<watch::Receiver<TokenUsage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -649,11 +654,33 @@ impl DirectHttpProxy {
         self.forward_admitted(permit, req).await
     }
 
+    /// Returns the provider of the upstream(s) that would serve `req`, without sending any traffic.
+    pub fn resolve_target_provider(&self, req: &ProxyRequest) -> Result<ProviderKind, ProxyError> {
+        let candidates = self.select_upstreams(req)?;
+        candidates
+            .first()
+            .map(|upstream| upstream.provider)
+            .ok_or_else(|| ProxyError::NoMatchingUpstream {
+                route: req.path.clone(),
+            })
+    }
+
     /// Forwards a request. The response keeps the permit until its body ends.
     pub async fn forward_admitted(
         &self,
         permit: ProxyPermit,
         req: ProxyRequest,
+    ) -> Result<ProxyResponse, ProxyError> {
+        self.forward_admitted_with_abort(permit, req, None).await
+    }
+
+    /// Forwards a request with an optional cancellation token (e.g. from `Turn::aborted`) that
+    /// immediately aborts both in-flight upstream requests and active response streams.
+    pub async fn forward_admitted_with_abort(
+        &self,
+        permit: ProxyPermit,
+        req: ProxyRequest,
+        abort: Option<CancellationToken>,
     ) -> Result<ProxyResponse, ProxyError> {
         let limits = &self.config.limits;
         let deadline = tokio::time::Instant::now()
@@ -675,11 +702,23 @@ impl DirectHttpProxy {
         let healthy = cooldowns.select(&candidates, model, Instant::now());
         let mut last_status = None;
         for (index, upstream) in healthy.iter().enumerate() {
+            if abort.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                return Err(ProxyError::Aborted);
+            }
             let attempts = index + 1;
             let has_more = attempts < healthy.len();
-            let sent = timeout_at(deadline, self.send(upstream, &req, &outbound))
-                .await
-                .unwrap_or(Err(ProxyError::UpstreamTimeout));
+            let sent = match abort.as_ref() {
+                Some(token) => tokio::select! {
+                    biased;
+                    () = token.cancelled() => Err(ProxyError::Aborted),
+                    res = timeout_at(deadline, self.send(upstream, &req, &outbound)) => {
+                        res.unwrap_or(Err(ProxyError::UpstreamTimeout))
+                    }
+                },
+                None => timeout_at(deadline, self.send(upstream, &req, &outbound))
+                    .await
+                    .unwrap_or(Err(ProxyError::UpstreamTimeout)),
+            };
             let (response, secrets) = match sent {
                 Ok(sent) => sent,
                 Err(error @ ProxyError::UpstreamUnreachable) => {
@@ -741,15 +780,27 @@ impl DirectHttpProxy {
                 cooldowns.record_success(&upstream.name, model);
             }
 
+            let headers = filter_response_headers(response.headers());
+            let (body, stream_usage) = self
+                .answer(
+                    upstream,
+                    response,
+                    secrets,
+                    &outbound,
+                    model,
+                    permit,
+                    deadline,
+                    abort.clone(),
+                )
+                .await?;
             return Ok(ProxyResponse {
                 status,
-                headers: filter_response_headers(response.headers()),
+                headers,
                 upstream_name: upstream.name.clone(),
-                body: self
-                    .answer(
-                        upstream, response, secrets, &outbound, model, permit, deadline,
-                    )
-                    .await?,
+                provider: upstream.provider,
+                model: checked.model.clone(),
+                body,
+                stream_usage,
             });
         }
         Err(ProxyError::NoMatchingUpstream {
@@ -864,7 +915,8 @@ impl DirectHttpProxy {
         model: Option<&str>,
         permit: Arc<ProxyPermit>,
         deadline: tokio::time::Instant,
-    ) -> Result<ProxyResponseBody, ProxyError> {
+        abort: Option<CancellationToken>,
+    ) -> Result<(ProxyResponseBody, Option<watch::Receiver<TokenUsage>>), ProxyError> {
         if !response.status().is_success() {
             let mut body = Vec::new();
             let read = read_capped(&mut response, &mut body, MAX_ERROR_BODY_BYTES);
@@ -872,35 +924,44 @@ impl DirectHttpProxy {
             let clean = run_blocking(&permit, move |_| {
                 secrets.redact_error_body(body, is_complete, MAX_ERROR_BODY_BYTES)
             });
-            return Ok(ProxyResponseBody::Buffered(clean.await));
+            return Ok((ProxyResponseBody::Buffered(clean.await), None));
         }
 
         let kind = BodyKind::new(response.headers(), &outbound.path);
         let Some(translation) = outbound.translation else {
+            let mut stream_usage = None;
             let filter = match kind {
                 BodyKind::JsonDocument => {
-                    return self
-                        .answer_document(upstream, response, secrets, permit, deadline)
-                        .await;
+                    let body = self
+                        .answer_document(upstream, response, secrets, permit, deadline, abort)
+                        .await?;
+                    return Ok((body, None));
                 }
                 BodyKind::Events => {
+                    let (usage_tx, usage_rx) = watch::channel(TokenUsage::default());
+                    stream_usage = Some(usage_rx);
                     let report = StreamReport {
                         metrics: Arc::clone(&self.sse_metrics),
                         registry: self.registry.clone(),
                         provider: upstream.provider.as_str(),
+                        usage_tx: Some(usage_tx),
                     };
                     Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
                 }
                 BodyKind::JsonStream => Filter::Json(Box::new(JsonInspector::new(secrets))),
                 BodyKind::Other => Filter::Plain(Box::new(secrets.filter())),
             };
-            return Ok(ProxyResponseBody::Streaming(relay(
-                upstream.name.clone(),
-                response,
-                filter,
-                permit,
-                deadline,
-            )));
+            return Ok((
+                ProxyResponseBody::Streaming(relay(
+                    upstream.name.clone(),
+                    response,
+                    filter,
+                    permit,
+                    deadline,
+                    abort,
+                )),
+                stream_usage,
+            ));
         };
 
         let unusable = |reason: String| Err(ProxyError::UpstreamResponse(reason));
@@ -921,9 +982,10 @@ impl DirectHttpProxy {
             translate_response_body(body, translation, model.as_deref(), &secrets, max_bytes)
         })
         .await?;
-        Ok(ProxyResponseBody::Streaming(send_all(
-            answer, permit, deadline,
-        )))
+        Ok((
+            ProxyResponseBody::Streaming(send_all(answer, permit, deadline)),
+            None,
+        ))
     }
 
     /// Holds a JSON document until it is clear whether it is an error. The start of a larger document
@@ -935,6 +997,7 @@ impl DirectHttpProxy {
         secrets: Secrets,
         permit: Arc<ProxyPermit>,
         deadline: tokio::time::Instant,
+        abort: Option<CancellationToken>,
     ) -> Result<ProxyResponseBody, ProxyError> {
         let mut body = Vec::new();
         let read = read_capped(&mut response, &mut body, MAX_HELD_BYTES);
@@ -967,6 +1030,7 @@ impl DirectHttpProxy {
                 Filter::Json(Box::new(inspector)),
                 permit,
                 deadline,
+                abort,
             ),
             Err(error) => send_prefix_and_fail(
                 prefix.into(),

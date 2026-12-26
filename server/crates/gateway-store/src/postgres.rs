@@ -48,6 +48,12 @@ pub struct PostgresOptions {
     /// it, a connection to a host that is gone looks healthy for many minutes. A `tcp_user_timeout`
     /// in the URL wins. It has an effect only on Linux.
     pub tcp_user_timeout: Duration,
+    /// Optional cap on connections in this pool. `None` keeps deadpool's default.
+    pub max_size: Option<usize>,
+    /// Optional PostgreSQL `statement_timeout` applied to every connection in the pool.
+    pub statement_timeout: Option<Duration>,
+    /// Optional PostgreSQL `lock_timeout` applied to every connection in the pool.
+    pub lock_timeout: Option<Duration>,
 }
 
 impl Default for PostgresOptions {
@@ -59,6 +65,9 @@ impl Default for PostgresOptions {
             pool_create_timeout: DEFAULT_POOL_CREATE_TIMEOUT,
             pool_recycle_timeout: DEFAULT_POOL_RECYCLE_TIMEOUT,
             tcp_user_timeout: DEFAULT_TCP_USER_TIMEOUT,
+            max_size: None,
+            statement_timeout: None,
+            lock_timeout: None,
         }
     }
 }
@@ -187,6 +196,22 @@ pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool
     if pg_cfg.get_tcp_user_timeout().is_none() {
         pg_cfg.tcp_user_timeout(options.tcp_user_timeout);
     }
+    let mut session_opts = Vec::new();
+    if let Some(existing) = pg_cfg.get_options() {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            session_opts.push(trimmed.to_string());
+        }
+    }
+    if let Some(timeout) = options.statement_timeout {
+        session_opts.push(format!("-c statement_timeout={}", timeout.as_millis()));
+    }
+    if let Some(timeout) = options.lock_timeout {
+        session_opts.push(format!("-c lock_timeout={}", timeout.as_millis()));
+    }
+    if !session_opts.is_empty() {
+        pg_cfg.options(session_opts.join(" "));
+    }
     // The default of the driver is `prefer`. It goes on in plaintext, with the password, when the
     // server or anybody on the way says that there is no TLS.
     pg_cfg.ssl_mode(if use_tls {
@@ -200,15 +225,19 @@ pub fn create_pool(database_url: &str, options: &PostgresOptions) -> Result<Pool
     } else {
         Manager::new(pg_cfg, NoTls)
     };
+    let mut pool_cfg = PoolConfig {
+        timeouts: Timeouts {
+            wait: Some(options.pool_wait_timeout),
+            create: Some(options.pool_create_timeout),
+            recycle: Some(options.pool_recycle_timeout),
+        },
+        ..PoolConfig::default()
+    };
+    if let Some(max_size) = options.max_size {
+        pool_cfg.max_size = max_size.max(1);
+    }
     Pool::builder(manager)
-        .config(PoolConfig {
-            timeouts: Timeouts {
-                wait: Some(options.pool_wait_timeout),
-                create: Some(options.pool_create_timeout),
-                recycle: Some(options.pool_recycle_timeout),
-            },
-            ..PoolConfig::default()
-        })
+        .config(pool_cfg)
         .runtime(Runtime::Tokio1)
         .build()
         .map_err(|e| StoreError::Backend(format!("failed to create postgres pool: {e}")))

@@ -62,6 +62,9 @@ pub enum ProxyError {
 
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    #[error("request aborted")]
+    Aborted,
 }
 
 impl From<UpstreamUrlError> for ProxyError {
@@ -95,6 +98,7 @@ impl ProxyError {
             }
             Self::Config(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Self::Overloaded { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Aborted => StatusCode::TOO_MANY_REQUESTS,
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::NoMatchingUpstream { .. }
             | Self::CloudAuth(_)
@@ -142,6 +146,7 @@ impl ProxyError {
             Self::UpstreamResponse(_) => "upstream_response_error",
             Self::AllUpstreamsFailed { .. } => "all_upstreams_failed",
             Self::InvalidRequest(_) => "invalid_request",
+            Self::Aborted => "aborted",
         }
     }
 }

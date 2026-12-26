@@ -782,6 +782,42 @@ impl AdminService {
         Ok(breakers)
     }
 
+    pub(crate) async fn trip_breaker(
+        &self,
+        scope_key: &str,
+        duration_secs: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<Breaker, AdminError> {
+        const DEFAULT_TRIP_SECS: u64 = 300;
+        const MAX_TRIP_SECS: u64 = 7 * 24 * 60 * 60;
+        if scope_key.trim().is_empty() {
+            return Err(AdminError::invalid("scope_key must not be empty"));
+        }
+        let secs = duration_secs.unwrap_or(DEFAULT_TRIP_SECS);
+        if secs == 0 || secs > MAX_TRIP_SECS {
+            return Err(AdminError::invalid(format!(
+                "duration_secs must be between 1 and {MAX_TRIP_SECS}"
+            )));
+        }
+        let record = self
+            .runaway()?
+            .trip_breaker(scope_key, secs, reason)
+            .await?;
+        let now = Utc::now();
+        let breaker = Breaker::new(record, now);
+        let detail = breaker
+            .record
+            .reason
+            .clone()
+            .unwrap_or_else(|| "tripped by an admin".to_string());
+        let mut event = PoolEvent::new(PoolEventKind::RunawayTripped, detail).scope(scope_key);
+        if let Some(until) = breaker.record.tripped_until {
+            event = event.until(until);
+        }
+        self.announce("runaway.trip", scope_key, event);
+        Ok(breaker)
+    }
+
     pub(crate) async fn reset_breaker(&self, scope_key: &str) -> Result<(), AdminError> {
         if !self.runaway()?.reset_breaker(scope_key).await? {
             let safe_scope = redact_secrets(scope_key, &[]);
@@ -873,6 +909,9 @@ impl AdminService {
     }
 }
 
+/// Maximum time span allowed for a single admin usage query (90 days).
+pub const MAX_USAGE_RANGE_DAYS: i64 = 90;
+
 fn check_time_range(filter: &UsageFilter) -> Result<(), AdminError> {
     // RFC 3339 has no other years. Far beyond them, calendar arithmetic overflows and panics.
     if [filter.since, filter.until]
@@ -888,6 +927,13 @@ fn check_time_range(filter: &UsageFilter) -> Result<(), AdminError> {
         (Some(since), Some(until)) if since >= until => Err(AdminError::invalid(
             "the start time (since) must be before the end time (until)",
         )),
+        (Some(since), Some(until))
+            if until - since > chrono::TimeDelta::days(MAX_USAGE_RANGE_DAYS) =>
+        {
+            Err(AdminError::invalid(format!(
+                "the usage time range cannot exceed {MAX_USAGE_RANGE_DAYS} days"
+            )))
+        }
         _ => Ok(()),
     }
 }

@@ -159,4 +159,13 @@ pub trait LedgerStore: Send + Sync {
         after: Option<LedgerCursor>,
         limit: u32,
     ) -> Result<Vec<LedgerRow>, StoreError>;
+
+    /// Releases and settles abandoned reservations admitted before `older_than` that never
+    /// settled (for example after a replica crash), so they do not pin daily budget until
+    /// midnight ICT. Returns the number of reaped turns.
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError>;
 }

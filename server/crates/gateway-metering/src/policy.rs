@@ -1,5 +1,6 @@
 use std::fmt;
 
+use gateway_core::ProviderKind;
 use gateway_store::AppTokenAuthRecord;
 use serde::{Deserialize, Serialize};
 
@@ -38,6 +39,8 @@ pub struct AppPolicy {
     /// The meter also refuses a name that is not safe in a URL, for each app. A name that starts with `/` is one of these,
     /// so a local server that uses the path of a file as the name of its model must give the model another name.
     pub allowed_models: Vec<String>,
+    /// Allowed providers for this app. When non-empty, requests targeting any other provider are refused.
+    pub allowed_providers: Vec<ProviderKind>,
     /// Refuses every model while `allowed_models` is empty. Without it, an empty list allows every model.
     pub deny_by_default: bool,
     /// Limits for each calendar day in ICT.
@@ -54,6 +57,13 @@ impl AppPolicy {
         self.allowed_models
             .iter()
             .any(|pattern| match_model(pattern, model).is_some())
+    }
+
+    pub fn allows_provider(&self, provider: ProviderKind) -> bool {
+        if self.allowed_providers.is_empty() {
+            return true;
+        }
+        self.allowed_providers.contains(&provider)
     }
 
     pub(crate) fn limits_spend(&self) -> bool {

@@ -106,6 +106,14 @@ impl AdminDataProvider for StoreAdminProvider {
     fn events(&self) -> &PoolEventBus {
         &self.events
     }
+
+    fn model_allowed(&self, allowed_models: &[String], model: &str) -> bool {
+        gateway_metering::AppPolicy {
+            allowed_models: allowed_models.to_vec(),
+            ..Default::default()
+        }
+        .allows_model(model)
+    }
 }
 
 /// Days that one `day` breakdown may cover, because [`StoreUsage`] runs one query for each day.

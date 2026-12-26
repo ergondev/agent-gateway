@@ -56,7 +56,7 @@ pub async fn connect(router: &Router, tokens: &[&str]) -> Client {
 }
 
 /// Calls every RPC and returns how each one failed.
-async fn failures(client: &mut Client) -> [Option<Code>; 7] {
+async fn failures(client: &mut Client) -> [Option<Code>; 10] {
     [
         client
             .get_overview(proto::GetOverviewRequest::default())
@@ -86,6 +86,18 @@ async fn failures(client: &mut Client) -> [Option<Code>; 7] {
             .watch_pool_events(proto::WatchPoolEventsRequest::default())
             .await
             .err(),
+        client
+            .list_runaway_breakers(proto::ListRunawayBreakersRequest::default())
+            .await
+            .err(),
+        client
+            .trip_runaway_breaker(proto::TripRunawayBreakerRequest::default())
+            .await
+            .err(),
+        client
+            .reset_runaway_breaker(proto::ResetRunawayBreakerRequest::default())
+            .await
+            .err(),
     ]
     .map(|status| {
         assert!(!format!("{status:?}").contains(TOKEN));
@@ -106,14 +118,14 @@ async fn every_call_needs_the_admin_token() {
     ];
     for (tokens, code) in wrong {
         let mut client = connect(&gateway.router, tokens).await;
-        assert_eq!(failures(&mut client).await, [Some(code); 7], "{tokens:?}");
+        assert_eq!(failures(&mut client).await, [Some(code); 10], "{tokens:?}");
     }
 
     let unset = AdminApi::new(gateway.provider.clone(), None).router();
     let mut client = connect(&unset, &[TOKEN]).await;
     assert_eq!(
         failures(&mut client).await,
-        [Some(Code::FailedPrecondition); 7]
+        [Some(Code::FailedPrecondition); 10]
     );
 }
 

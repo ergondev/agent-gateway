@@ -197,6 +197,31 @@ impl LedgerStore for InMemoryMeteringStore {
         rows.truncate(limit as usize);
         Ok(rows)
     }
+
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut ledger = lock(&self.ledger);
+        let mut reaped = 0u64;
+        let Ledger { rows, days, .. } = &mut *ledger;
+        for row in rows.iter_mut() {
+            if row.settled_at.is_none() && row.admitted_at < older_than {
+                let day_key = (row.app_id.clone(), row.ict_day);
+                if let Some(day) = days.get_mut(&day_key) {
+                    day.reserved = day.reserved.above(reserved(row));
+                }
+                row.settled_at = Some(now);
+                row.estimated = true;
+                row.cost_usd_micros = Some(0);
+                row.charged_tokens = 0;
+                row.status_code = None;
+                reaped += 1;
+            }
+        }
+        Ok(reaped)
+    }
 }
 
 impl InMemoryMeteringStore {

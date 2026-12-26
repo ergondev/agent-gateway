@@ -37,7 +37,7 @@ pub(crate) fn is_error_payload(json: &Value) -> bool {
 }
 
 /// Reads the usage of a complete payload.
-pub(crate) fn extract_usage(json: &Value) -> Option<TokenUsage> {
+pub fn extract_usage(json: &Value) -> Option<TokenUsage> {
     // OpenAI, and the last events of Anthropic. The first event of Anthropic has it in `message`, and
     // the last event of the Responses API has it in `response`. Gemini has its own name for it.
     let inside = |parent: &str| json.get(parent).and_then(|object| object.get("usage"));
