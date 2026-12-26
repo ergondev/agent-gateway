@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_routes;
+pub mod mcp;
 pub mod pools;
 pub mod proxy_routes;
 pub mod runner;
@@ -370,6 +371,10 @@ pub fn build_router(state: AppState) -> Router {
                 app_auth_middleware,
             ));
         router = router.merge(voice);
+    }
+    if let Some(mcp_server) = mcp::build_mcp_server(&state).expect("failed to initialize McpServer")
+    {
+        router = router.merge(mcp_server.router());
     }
     let router = router
         .layer(middleware::from_fn_with_state(
