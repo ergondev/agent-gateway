@@ -2,7 +2,7 @@
 
 use std::future::Future;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -24,6 +24,7 @@ use crate::error::VoiceError;
 use crate::gateway::Caller;
 use crate::upstream::Upstream;
 use crate::usage::{self, millis, Kind};
+use gateway_core::DrainController;
 
 /// Reads a request body. A client that sends it slowly would keep its slot for any time without the
 /// limit.
@@ -183,6 +184,7 @@ pub(crate) struct Job {
     pub(crate) scanner: Scanner,
     /// Longest wait for a client that does not read.
     pub(crate) idle_timeout: Duration,
+    pub(crate) drain: DrainController,
 }
 
 impl Job {
@@ -191,6 +193,8 @@ impl Job {
     /// A task of its own reads the upstream, so that the use counts when the client goes away.
     pub(crate) fn body(mut self, mut answer: reqwest::Response) -> Body {
         let (sender, receiver) = mpsc::channel(1);
+        let terminal_error = Arc::new(Mutex::new(None));
+        let terminal_error_tx = Arc::clone(&terminal_error);
         tokio::spawn(async move {
             if let Err(error) = self.forward(&mut answer, &sender).await {
                 tracing::warn!(
@@ -199,17 +203,29 @@ impl Job {
                     "a voice answer stopped early"
                 );
                 // An error cuts the connection, so the client cannot take a part for the whole.
-                let cut = Err(io::Error::other(error.to_string()));
-                let _ = timeout(self.idle_timeout, sender.send(cut)).await;
+                // Store it outside the bounded data channel so settlement never waits on client
+                // reads and a resumed client always sees the error instead of a clean EOF.
+                let cut = io::Error::other(error.to_string());
+                *terminal_error_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(cut);
             }
             // The client does not wait for the ledger.
             drop(sender);
             self.account.settle(served(self.usage)).await;
+            drop(self.caller);
         });
-        Body::from_stream(stream::unfold(receiver, |mut receiver| async move {
-            let part = receiver.recv().await?;
-            Some((part, receiver))
-        }))
+        Body::from_stream(stream::unfold(
+            (receiver, Some(terminal_error)),
+            |(mut receiver, terminal_error)| async move {
+                if let Some(part) = receiver.recv().await {
+                    return Some((part, (receiver, terminal_error)));
+                }
+                let err = terminal_error
+                    .and_then(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+                err.map(|err| (Err(err), (receiver, None)))
+            },
+        ))
     }
 
     async fn forward(
@@ -221,8 +237,14 @@ impl Job {
         let mut is_error = false;
         loop {
             let chunk = tokio::select! {
-                chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
+                biased;
+                () = self.drain.wait_for_stopped() => {
+                    return Err(VoiceError::Draining {
+                        retry_after_secs: 0,
+                    });
+                }
                 () = client.closed() => return Ok(()),
+                chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
             };
             let ended = chunk.is_none();
             let part = match chunk {
@@ -238,10 +260,20 @@ impl Job {
             held.extend_from_slice(&part);
             let part = self.upstream.clean_part(&mut held, ended);
             if !part.is_empty() {
-                match timeout(self.idle_timeout, client.send(Ok(part.into()))).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(_)) => return Ok(()),
-                    Err(_) => return Err(VoiceError::invalid("the client does not read")),
+                tokio::select! {
+                    biased;
+                    () = self.drain.wait_for_stopped() => {
+                        return Err(VoiceError::Draining {
+                            retry_after_secs: 0,
+                        });
+                    }
+                    sent = timeout(self.idle_timeout, client.send(Ok(part.into()))) => {
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => return Ok(()),
+                            Err(_) => return Err(VoiceError::invalid("the client does not read")),
+                        }
+                    }
                 }
             }
             if ended {

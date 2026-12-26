@@ -24,9 +24,9 @@ pub use auth::{
 
 pub use config::{
     ClassBConfig, ConnectProxySettings, ConnectTargetSetting, CredentialKind, GatewayConfig,
-    LimitsConfig, ProviderKind, Track, UpstreamConfig, DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR,
-    DEFAULT_DRAIN_DELAY_SECS, DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS,
-    DEFAULT_SHUTDOWN_GRACE_SECS,
+    LimitsConfig, ProviderKind, Track, UpstreamConfig, VoiceConfig, VoiceLimitsConfig,
+    VoiceRouteConfig, DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR, DEFAULT_DRAIN_DELAY_SECS,
+    DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS, DEFAULT_SHUTDOWN_GRACE_SECS,
 };
 pub use drain::{DrainController, DrainPhase, InflightGuard};
 pub use error::{ConfigError, GuardError};

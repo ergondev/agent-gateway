@@ -185,6 +185,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     }
 
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
+    // Validate VoiceGateway construction (API keys, headers, base URLs) before running
+    // database migrations so invalid voice configs fail cleanly instead of panicking in
+    // build_router.
+    gateway_server::voice::build_voice_gateway(&state)?;
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
@@ -322,15 +326,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     let runner = state.runner.clone();
     let stream_cancel = state.stream_cancel.clone();
     let watch_cancel = CancellationToken::new();
-    // Keep abandonment threshold well past total upstream + request/response timeouts so live
-    // slow turns are not reaped prematurely (M2).
-    let abandoned_after = Duration::from_secs(
-        u64::from(limits.upstream_total_timeout_secs)
-            .saturating_add(u64::from(limits.body_read_timeout_secs))
-            .saturating_add(u64::from(limits.response_write_timeout_secs))
-            .saturating_add(300),
-    )
-    .max(Duration::from_secs(600));
+    // Keep abandonment threshold well past total upstream + request/response timeouts and the
+    // configured voice max_session_secs so live slow turns and voice sessions are not reaped
+    // prematurely (M2 / B1).
+    let abandoned_after = abandoned_after_for_config(&state.config);
     let watch_handle = spawn_metering_background_tasks(
         breaker.clone(),
         meter,
@@ -366,7 +365,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         listener,
         app,
         &limits,
-        shutdown_signal(drain, shutdown_cancel.clone(), shutdown_started_tx),
+        shutdown_signal(drain.clone(), shutdown_cancel.clone(), shutdown_started_tx),
     ));
 
     let runner_budget_on_signal = runner_shutdown_budget
@@ -391,9 +390,11 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                     serve_budget_secs = serve_budget.as_secs(),
                     "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
-                // Cancel remaining active proxy streams so their turns settle cleanly before
-                // CircuitBreaker::drain() runs (M4).
+                // Cancel remaining active proxy and voice streams so their turns settle cleanly before
+                // CircuitBreaker::drain() runs (M4). Advance the drain phase to `Stopped` so hard-cancel
+                // waiters unblock immediately without regressing a controller that already stopped.
                 stream_cancel.cancel();
+                drain.mark_stopped();
                 const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
                 let settle_budget = serve_deadline
                     .saturating_duration_since(Instant::now())
@@ -554,5 +555,90 @@ async fn shutdown_signal(
         info!("graceful drain completed with zero inflight requests");
     } else {
         warn!("graceful drain timed out with inflight requests remaining");
+    }
+}
+
+fn abandoned_after_for_config(config: &GatewayConfig) -> Duration {
+    let text_timeout_secs = u64::from(config.limits.upstream_total_timeout_secs)
+        .saturating_add(u64::from(config.limits.body_read_timeout_secs))
+        .saturating_add(u64::from(config.limits.response_write_timeout_secs));
+    let voice_timeout_secs = config
+        .voice
+        .as_ref()
+        .map_or(0, |voice| voice.limits.max_session_secs);
+    Duration::from_secs(
+        text_timeout_secs
+            .max(voice_timeout_secs)
+            .saturating_add(300),
+    )
+    .max(Duration::from_secs(600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gateway_core::{VoiceConfig, VoiceLimitsConfig};
+
+    fn test_voice_limits(max_session_secs: u64) -> VoiceLimitsConfig {
+        VoiceLimitsConfig {
+            max_request_bytes: 65_536,
+            max_upload_bytes: 1_048_576,
+            max_response_bytes: 1_048_576,
+            max_frame_bytes: 65_536,
+            max_message_bytes: 65_536,
+            max_concurrent: 16,
+            max_concurrent_per_app: 4,
+            connect_timeout_secs: 5,
+            response_timeout_secs: 30,
+            idle_timeout_secs: 60,
+            request_timeout_secs: 30,
+            max_session_secs,
+            max_messages_per_second: 50,
+            budget_step_secs: 5,
+        }
+    }
+
+    #[test]
+    fn abandoned_after_covers_voice_max_session_secs() {
+        let mut config = GatewayConfig::default();
+        config.limits.upstream_total_timeout_secs = 60;
+        config.limits.body_read_timeout_secs = 30;
+        config.limits.response_write_timeout_secs = 30;
+        config.voice = Some(VoiceConfig {
+            limits: test_voice_limits(7_200),
+            routes: Vec::new(),
+            public_headers: Vec::new(),
+        });
+
+        assert_eq!(
+            abandoned_after_for_config(&config),
+            Duration::from_secs(7_200 + 300)
+        );
+    }
+
+    #[test]
+    fn abandoned_after_uses_text_budget_when_larger_and_floors_at_600s() {
+        let mut config = GatewayConfig::default();
+        config.limits.upstream_total_timeout_secs = 600;
+        config.limits.body_read_timeout_secs = 60;
+        config.limits.response_write_timeout_secs = 60;
+        config.voice = Some(VoiceConfig {
+            limits: test_voice_limits(120),
+            routes: Vec::new(),
+            public_headers: Vec::new(),
+        });
+        assert_eq!(
+            abandoned_after_for_config(&config),
+            Duration::from_secs(600 + 60 + 60 + 300)
+        );
+
+        config.limits.upstream_total_timeout_secs = 30;
+        config.limits.body_read_timeout_secs = 10;
+        config.limits.response_write_timeout_secs = 10;
+        config.voice = None;
+        assert_eq!(
+            abandoned_after_for_config(&config),
+            Duration::from_secs(600)
+        );
     }
 }

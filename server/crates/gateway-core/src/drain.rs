@@ -49,6 +49,7 @@ struct DrainInner {
     phase: AtomicU8,
     inflight: AtomicU64,
     zero_notify: Notify,
+    phase_notify: Notify,
     drain_delay: Duration,
     drain_inflight: Duration,
     retry_after_secs: u64,
@@ -68,6 +69,7 @@ impl DrainController {
                 phase: AtomicU8::new(DrainPhase::Serving as u8),
                 inflight: AtomicU64::new(0),
                 zero_notify: Notify::new(),
+                phase_notify: Notify::new(),
                 drain_delay,
                 drain_inflight,
                 retry_after_secs,
@@ -107,19 +109,47 @@ impl DrainController {
     pub fn begin_readiness_drain(&self) {
         self.inner
             .phase
-            .store(DrainPhase::DrainingReadiness as u8, Ordering::SeqCst);
+            .fetch_max(DrainPhase::DrainingReadiness as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
     }
 
     pub fn begin_inflight_drain(&self) {
         self.inner
             .phase
-            .store(DrainPhase::DrainingInflight as u8, Ordering::SeqCst);
+            .fetch_max(DrainPhase::DrainingInflight as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
     }
 
     pub fn mark_stopped(&self) {
         self.inner
             .phase
             .store(DrainPhase::Stopped as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
+    }
+
+    /// Waits until the drain controller enters `DrainingInflight` or `Stopped`.
+    pub async fn wait_for_inflight_drain(&self) {
+        loop {
+            let notified = self.inner.phase_notify.notified();
+            if matches!(
+                self.phase(),
+                DrainPhase::DrainingInflight | DrainPhase::Stopped
+            ) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until the drain controller enters `Stopped`.
+    pub async fn wait_for_stopped(&self) {
+        loop {
+            let notified = self.inner.phase_notify.notified();
+            if matches!(self.phase(), DrainPhase::Stopped) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Waits for inflight requests to reach zero, up to `timeout`.
@@ -169,5 +199,57 @@ impl Drop for InflightGuard {
         if prev == 1 {
             self.inner.zero_notify.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn drain_phase_transitions_are_monotonic() {
+        let drain = DrainController::new(Duration::ZERO, Duration::from_secs(5), 1);
+        assert_eq!(drain.phase(), DrainPhase::Serving);
+
+        drain.begin_readiness_drain();
+        assert_eq!(drain.phase(), DrainPhase::DrainingReadiness);
+
+        drain.begin_inflight_drain();
+        assert_eq!(drain.phase(), DrainPhase::DrainingInflight);
+
+        // Earlier phase calls must never regress.
+        drain.begin_readiness_drain();
+        assert_eq!(drain.phase(), DrainPhase::DrainingInflight);
+
+        drain.mark_stopped();
+        assert_eq!(drain.phase(), DrainPhase::Stopped);
+
+        drain.begin_inflight_drain();
+        assert_eq!(drain.phase(), DrainPhase::Stopped);
+
+        drain.begin_readiness_drain();
+        assert_eq!(drain.phase(), DrainPhase::Stopped);
+    }
+
+    #[tokio::test]
+    async fn wait_for_stopped_ignores_inflight_drain() {
+        let drain = DrainController::new(Duration::ZERO, Duration::from_secs(5), 1);
+        let waiter = drain.clone();
+        let task = tokio::spawn(async move {
+            waiter.wait_for_stopped().await;
+        });
+
+        drain.begin_inflight_drain();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !task.is_finished(),
+            "wait_for_stopped must not resolve during DrainingInflight"
+        );
+
+        drain.mark_stopped();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("wait_for_stopped must resolve on Stopped")
+            .unwrap();
     }
 }

@@ -30,9 +30,10 @@ use crate::AppState;
 /// Accepts HTTP/1.1 and HTTP/2 (prior-knowledge h2c) connections until `shutdown` is ready, and
 /// then waits until the open requests end.
 ///
-/// Supporting both protocols on the same listener allows REST and gRPC traffic to share one port.
-/// `axum::serve` has no time limits. Protocol upgrades are enabled for the allowlisted `CONNECT`
-/// proxy; regular routes never request an upgrade.
+/// Supporting both protocols on the same listener allows REST, gRPC, and WebSocket voice traffic
+/// to share one port. `axum::serve` has no time limits. Protocol upgrades are enabled for
+/// WebSocket voice sessions and the allowlisted `CONNECT` proxy; regular routes never request an
+/// upgrade.
 pub async fn serve<L: Listener>(
     mut listener: L,
     app: Router,

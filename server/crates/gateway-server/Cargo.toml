@@ -22,6 +22,7 @@ gateway-pools = { path = "../gateway-pools" }
 gateway-proxy = { path = "../gateway-proxy" }
 gateway-runner = { path = "../gateway-runner" }
 gateway-store = { path = "../gateway-store" }
+gateway-voice = { path = "../gateway-voice" }
 getrandom.workspace = true
 hex.workspace = true
 http-body.workspace = true
@@ -44,5 +45,6 @@ async-trait.workspace = true
 http-body-util.workspace = true
 prost-types.workspace = true
 tempfile = "3"
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 tonic = { workspace = true, features = ["channel"] }
 tower = { version = "0.5", features = ["util"] }

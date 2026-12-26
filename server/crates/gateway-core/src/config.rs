@@ -406,6 +406,138 @@ impl LimitsConfig {
     }
 }
 
+/// Optional voice and speech configuration in `GatewayConfig`.
+///
+/// Mirrors `gateway_voice::VoiceConfig` so `gateway-core` does not depend on `gateway-voice`.
+/// None of the limits have defaults; every limit must be explicitly configured by the operator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceConfig {
+    pub limits: VoiceLimitsConfig,
+    /// First route that matches the model and supports the operation serves the request.
+    pub routes: Vec<VoiceRouteConfig>,
+    /// Upstream header names whose values are not secret and must not be scrubbed.
+    #[serde(default)]
+    pub public_headers: Vec<String>,
+}
+
+/// Maps model name patterns (optional trailing `*`) to a configured upstream name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceRouteConfig {
+    pub models: Vec<String>,
+    pub upstream: String,
+}
+
+/// Explicit limits for voice HTTP and WebSocket routes. None have hardcoded defaults.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VoiceLimitsConfig {
+    pub max_request_bytes: usize,
+    pub max_upload_bytes: usize,
+    pub max_response_bytes: usize,
+    pub max_frame_bytes: usize,
+    pub max_message_bytes: usize,
+    pub max_concurrent: usize,
+    pub max_concurrent_per_app: usize,
+    pub connect_timeout_secs: u64,
+    pub response_timeout_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub request_timeout_secs: u64,
+    pub max_session_secs: u64,
+    pub max_messages_per_second: u64,
+    pub budget_step_secs: u64,
+}
+
+impl VoiceLimitsConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, value) in [
+            ("max_request_bytes", self.max_request_bytes as u64),
+            ("max_upload_bytes", self.max_upload_bytes as u64),
+            ("max_response_bytes", self.max_response_bytes as u64),
+            ("max_frame_bytes", self.max_frame_bytes as u64),
+            ("max_message_bytes", self.max_message_bytes as u64),
+            ("max_concurrent", self.max_concurrent as u64),
+            ("max_concurrent_per_app", self.max_concurrent_per_app as u64),
+            ("connect_timeout_secs", self.connect_timeout_secs),
+            ("response_timeout_secs", self.response_timeout_secs),
+            ("idle_timeout_secs", self.idle_timeout_secs),
+            ("request_timeout_secs", self.request_timeout_secs),
+            ("max_session_secs", self.max_session_secs),
+            ("max_messages_per_second", self.max_messages_per_second),
+            ("budget_step_secs", self.budget_step_secs),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("voice.limits.{name}"),
+                    message: "must be more than 0".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VoiceConfig {
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        toml::from_str(input)
+            .map_err(|e| ConfigError::TomlParse(format_toml_parse_error(input, &e)))
+    }
+
+    pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
+        serde_json::from_str(input).map_err(|e| ConfigError::JsonParse(format_json_parse_error(&e)))
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => Self::from_json_str(&contents),
+            _ => Self::from_toml_str(&contents),
+        }
+    }
+
+    pub fn validate(&self, upstreams: &[UpstreamConfig]) -> Result<(), ConfigError> {
+        self.limits.validate()?;
+        for route in &self.routes {
+            let upstream = upstreams
+                .iter()
+                .find(|u| u.name == route.upstream)
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    field: "voice.routes.upstream".to_string(),
+                    message: format!("upstream \"{}\" does not exist", route.upstream),
+                })?;
+            if upstream.track != Track::DirectHttp {
+                return Err(ConfigError::InvalidValue {
+                    field: "voice.routes.upstream".to_string(),
+                    message: format!(
+                        "upstream \"{}\" needs its official SDK or CLI",
+                        route.upstream
+                    ),
+                });
+            }
+            if !matches!(
+                upstream.provider,
+                ProviderKind::OpenAi
+                    | ProviderKind::LocalLlm
+                    | ProviderKind::Basalt
+                    | ProviderKind::Deepgram
+                    | ProviderKind::ElevenLabs
+                    | ProviderKind::Gemini
+            ) {
+                return Err(ConfigError::InvalidValue {
+                    field: "voice.routes.upstream".to_string(),
+                    message: format!("upstream \"{}\" has no voice API", route.upstream),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_bind_addr() -> String {
     DEFAULT_BIND_ADDR.to_string()
 }
@@ -450,6 +582,10 @@ pub struct GatewayConfig {
     pub retry_after_secs: u64,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// Optional voice and speech configuration (TTS, STT, voice design, realtime WebSocket relay).
+    /// When omitted, voice routes are not mounted. No limits have hardcoded defaults.
+    #[serde(default)]
+    pub voice: Option<VoiceConfig>,
     /// Lets each app select an upstream by name with the `x-gateway-upstream` header.
     #[serde(default)]
     pub allow_upstream_pinning: bool,
@@ -543,6 +679,7 @@ impl Default for GatewayConfig {
             drain_inflight_secs: default_drain_inflight_secs(),
             retry_after_secs: default_retry_after_secs(),
             limits: LimitsConfig::default(),
+            voice: None,
             allow_upstream_pinning: false,
             allowed_providers: Vec::new(),
             deny_by_default_models: false,
@@ -678,6 +815,12 @@ impl GatewayConfig {
                 &raw,
             )?);
         }
+        if let Some(path) = get("GATEWAY_VOICE_CONFIG_PATH") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                self.voice = Some(VoiceConfig::from_file(trimmed)?);
+            }
+        }
         Ok(())
     }
 
@@ -710,7 +853,11 @@ impl GatewayConfig {
         }
 
         self.limits.validate()?;
-        self.validate_upstreams()
+        self.validate_upstreams()?;
+        if let Some(voice) = &self.voice {
+            voice.validate(&self.upstreams)?;
+        }
+        Ok(())
     }
 
     pub fn validate_upstreams(&self) -> Result<(), ConfigError> {

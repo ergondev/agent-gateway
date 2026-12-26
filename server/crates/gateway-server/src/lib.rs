@@ -5,6 +5,7 @@ pub mod pools;
 pub mod proxy_routes;
 pub mod runner;
 pub mod serve;
+pub mod voice;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -358,6 +359,17 @@ pub fn build_router(state: AppState) -> Router {
         .with_state(state.clone());
     if let Some(class_b_state) = class_b {
         router = router.merge(class_b_router(class_b_state));
+    }
+    if let Some(voice_gateway) =
+        voice::build_voice_gateway(&state).expect("failed to initialize VoiceGateway")
+    {
+        let voice = voice_gateway
+            .router()
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                app_auth_middleware,
+            ));
+        router = router.merge(voice);
     }
     let router = router
         .layer(middleware::from_fn_with_state(
