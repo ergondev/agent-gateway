@@ -5,8 +5,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_pools::{
-    Account as PoolAccount, AffinityStore, CredentialStore, Credentials, DryRunRequest,
-    EnvelopeError, EnvelopeKeys, Pool as GatewayPool, PoolScheduler, PoolStore,
+    Account as PoolAccount, AccountPatch, AffinityStore, CredentialStore, Credentials,
+    DryRunRequest, EnvelopeKeys, Pool as GatewayPool, PoolPatch, PoolScheduler, PoolStore,
     Secret as PoolSecret, SelectError, SkipReason as PoolSkipReason, StoredAccount, StoredPool,
     Strategy,
 };
@@ -73,16 +73,6 @@ impl PoolsDirectory {
         })
     }
 
-    fn seal_api_key(
-        &self,
-        account_ref: &gateway_pools::AccountRef,
-        secret: &crate::model::Secret,
-    ) -> Result<gateway_pools::SealedCredentials, AdminError> {
-        let keys = self.require_envelope_keys()?;
-        let creds = Credentials::ApiKey(PoolSecret::new(secret.expose().to_string()));
-        keys.seal(account_ref, &creds).map_err(map_envelope_error)
-    }
-
     async fn check_pool_membership(
         &self,
         provider: gateway_core::ProviderKind,
@@ -106,10 +96,6 @@ impl PoolsDirectory {
             Some(_) => Ok(()),
         }
     }
-}
-
-fn map_envelope_error(err: EnvelopeError) -> AdminError {
-    AdminError::Backend(format!("failed to seal credentials: {err}"))
 }
 
 fn parse_strategy(raw: &str) -> Result<Strategy, AdminError> {
@@ -243,20 +229,12 @@ impl PoolDirectory for PoolsDirectory {
             .reserve_threshold_pct
             .map(to_pool_threshold)
             .transpose()?;
-        let Some(state) = self.store.pool_state(name, None, now).await? else {
-            return Err(AdminError::NotFound(format!("pool \"{name}\" not found")));
+        let patch = PoolPatch {
+            strategy: parsed_strategy,
+            reserve_threshold_pct: parsed_threshold,
+            enabled: change.enabled,
         };
-        let mut pool = state.pool;
-        if let Some(strategy) = parsed_strategy {
-            pool.strategy = strategy;
-        }
-        if let Some(threshold) = parsed_threshold {
-            pool.reserve_threshold_pct = threshold;
-        }
-        if let Some(enabled) = change.enabled {
-            pool.enabled = enabled;
-        }
-        if !self.store.update_pool(&pool, now).await? {
+        if !self.store.patch_pool(name, &patch, now).await? {
             return Err(AdminError::NotFound(format!("pool \"{name}\" not found")));
         }
         Ok(())
@@ -317,34 +295,38 @@ impl PoolDirectory for PoolsDirectory {
 
     async fn update_account(&self, id: &str, change: AccountChange) -> Result<(), AdminError> {
         let now = Utc::now();
-        let Some(mut existing) = self.store.account(id).await? else {
-            return Err(AdminError::NotFound(format!("account \"{id}\" not found")));
+        let keys = if change.credential.is_some() {
+            Some(self.require_envelope_keys()?)
+        } else {
+            None
         };
-        let existing_ref = existing.reference().ok_or_else(|| {
-            AdminError::Backend(format!("stored account {:?} has no uid", existing.id))
-        })?;
-        let sealed = change
+        let creds = change
             .credential
             .as_ref()
-            .map(|secret| self.seal_api_key(&existing_ref, secret))
-            .transpose()?;
-        if let Some(ref pool_name) = change.pool_name {
-            self.check_pool_membership(existing.provider, pool_name, now)
-                .await?;
-            existing.pool = pool_name.clone();
-        }
-        if let Some(priority) = change.priority {
-            existing.priority = priority;
-        }
-        if let Some(enabled) = change.enabled {
-            existing.enabled = enabled;
-        }
-        if self
+            .map(|secret| Credentials::ApiKey(PoolSecret::new(secret.expose().to_string())));
+        let credential_pair = match (keys, creds.as_ref()) {
+            (Some(keys), Some(creds)) => Some((keys.as_ref(), creds)),
+            _ => None,
+        };
+        let patch = AccountPatch {
+            pool: change.pool_name,
+            priority: change.priority,
+            enabled: change.enabled,
+        };
+        let updated = self
             .store
-            .update_account_with_credential(&existing, sealed.as_ref(), now)
-            .await?
-            .is_none()
-        {
+            .patch_account_with_credential(id, &patch, credential_pair, now)
+            .await
+            .map_err(|err| match err {
+                gateway_store::StoreError::InvalidInput(msg) if msg.contains("does not exist") => {
+                    AdminError::invalid_code("unknown_pool", msg)
+                }
+                gateway_store::StoreError::InvalidInput(msg) if msg.contains("accounts, not ") => {
+                    AdminError::invalid_code("provider_mismatch", msg)
+                }
+                other => other.into(),
+            })?;
+        if updated.is_none() {
             return Err(AdminError::NotFound(format!("account \"{id}\" not found")));
         }
         Ok(())

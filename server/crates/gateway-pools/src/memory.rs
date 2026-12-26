@@ -9,8 +9,8 @@ use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure, FailureKind};
 use crate::envelope::{Credentials, EnvelopeError, EnvelopeKeys, SealedCredentials};
 use crate::model::{
-    model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool, PoolState,
-    StoredAccount, StoredPool,
+    model_from_key, model_key, Account, AccountPatch, AccountRef, AccountState, LoginState, Pool,
+    PoolPatch, PoolState, StoredAccount, StoredPool,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};
 use crate::refresh_lock::{
@@ -204,6 +204,30 @@ impl PoolStore for InMemoryPoolStore {
         Ok(true)
     }
 
+    async fn patch_pool(
+        &self,
+        name: &str,
+        patch: &PoolPatch,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        patch.validate()?;
+        let mut inner = self.write();
+        let Some(entry) = inner.pools.get_mut(name) else {
+            return Ok(false);
+        };
+        if let Some(strategy) = patch.strategy {
+            entry.pool.strategy = strategy;
+        }
+        if let Some(threshold) = patch.reserve_threshold_pct {
+            entry.pool.reserve_threshold_pct = threshold;
+        }
+        if let Some(enabled) = patch.enabled {
+            entry.pool.enabled = enabled;
+        }
+        entry.updated_at = now;
+        Ok(true)
+    }
+
     async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
         let inner = self.read();
         Ok(inner
@@ -254,6 +278,9 @@ impl PoolStore for InMemoryPoolStore {
             Some(entry) => {
                 account.check_same_identity(&entry.account)?;
                 new.uid.clone_from(&entry.account.uid);
+                if new.track.is_none() {
+                    new.track = entry.account.track;
+                }
                 entry.account = new.clone();
                 entry.updated_at = now;
             }
@@ -372,6 +399,66 @@ impl PoolStore for InMemoryPoolStore {
             entry.set_credentials(creds);
         }
         Ok(Some(new))
+    }
+
+    async fn patch_account_with_credential(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError> {
+        patch.validate()?;
+        let mut inner = self.write();
+        let Some(existing) = inner.accounts.get(account_id) else {
+            return Ok(None);
+        };
+        let mut updated = existing.account.clone();
+        if let Some(ref pool_name) = patch.pool {
+            let Some(target_pool) = inner.pools.get(pool_name) else {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" does not exist"
+                )));
+            };
+            if target_pool.pool.provider != updated.provider {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" holds {} accounts, not {} accounts",
+                    target_pool.pool.provider.as_str(),
+                    updated.provider.as_str()
+                )));
+            }
+            updated.pool = pool_name.clone();
+        }
+        if let Some(priority) = patch.priority {
+            updated.priority = priority;
+        }
+        if let Some(enabled) = patch.enabled {
+            updated.enabled = enabled;
+        }
+        let stored_creds = if let Some((keys, creds)) = credential {
+            let account_ref = updated.reference().ok_or_else(|| {
+                StoreError::Backend(format!("account {:?} has no uid", updated.id))
+            })?;
+            let sealed = keys.seal(&account_ref, creds).map_err(|err| match err {
+                EnvelopeError::Invalid(msg) => StoreError::InvalidInput(msg.to_string()),
+                other => StoreError::Backend(format!("failed to seal credentials: {other}")),
+            })?;
+            check_kind(&account_ref, &sealed)?;
+            inner.check_not_shared(&updated.id, &sealed)?;
+            let current = existing.credentials.as_ref();
+            let token = sealed.refresh_fingerprint.as_ref();
+            check_new_token(current, &sealed, token.and_then(|t| inner.tokens.get(t)))?;
+            Some(new_login(current, sealed, now))
+        } else {
+            None
+        };
+        let entry = inner.entry(account_id)?;
+        entry.account = updated.clone();
+        entry.updated_at = now;
+        if let Some(creds) = stored_creds {
+            entry.set_credentials(creds);
+        }
+        Ok(Some(updated))
     }
 
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError> {

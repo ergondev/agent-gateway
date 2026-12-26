@@ -7,7 +7,10 @@ use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::{Credentials, EnvelopeKeys, SealedCredentials};
-use crate::model::{model_key, Account, AccountRef, Pool, PoolState, StoredAccount, StoredPool};
+use crate::model::{
+    model_key, Account, AccountPatch, AccountRef, Pool, PoolPatch, PoolState, StoredAccount,
+    StoredPool,
+};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
     BeginRefresh, FinishRefresh, RefreshResult, RefreshStart, RefreshTicket, StoredCredentials,
@@ -33,6 +36,15 @@ pub trait PoolStore: Send + Sync {
 
     /// Updates an existing pool atomically. Returns `false` if the pool does not exist.
     async fn update_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<bool, StoreError>;
+
+    /// Applies a partial update to an existing pool atomically inside a single transaction,
+    /// leaving `None` fields unchanged. Returns `false` if the pool does not exist.
+    async fn patch_pool(
+        &self,
+        name: &str,
+        patch: &PoolPatch,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError>;
 
     /// Lists all pools in ascending name order.
     async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError>;
@@ -74,6 +86,19 @@ pub trait PoolStore: Send + Sync {
         &self,
         account: &Account,
         sealed: Option<&SealedCredentials>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError>;
+
+    /// Applies a partial update to an existing account and optionally seals and writes its new
+    /// credential inside a single atomic transaction (`SELECT ... FOR UPDATE`), leaving `None`
+    /// fields unchanged so concurrent partial updates never clobber each other.
+    ///
+    /// Returns `Ok(None)` if the account does not exist.
+    async fn patch_account_with_credential(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
         now: DateTime<Utc>,
     ) -> Result<Option<Account>, StoreError>;
 

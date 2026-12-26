@@ -7,9 +7,9 @@ use std::time::Duration;
 use chrono::TimeDelta;
 use gateway_core::{CredentialKind, ProviderKind, Track};
 use gateway_pools::{
-    Account, Binding, CooldownPolicy, Credentials, DryRunRequest, EnvelopeKeys, Failure,
-    FailureKind, OAuthTokens, Pool, PoolScheduler, PoolStore, SchedulerConfig, Secret,
-    SelectRequest, SessionKey, Strategy,
+    Account, AccountPatch, AffinityStore, Binding, CooldownPolicy, Credentials, DryRunRequest,
+    EnvelopeKeys, Failure, FailureKind, OAuthTokens, Pool, PoolPatch, PoolScheduler, PoolStore,
+    SchedulerConfig, Secret, SelectRequest, SessionKey, Strategy,
 };
 use gateway_store::StoreError;
 
@@ -22,7 +22,10 @@ on_every_store!(
     failed_credential_write_rolls_back_account_create_and_update_atomically,
     dry_run_round_robin_matches_live_select_without_mutating_turns,
     dry_run_sticky_affinity_uses_real_app_name_matching_live_select,
+    dry_run_affinity_failure_matches_live_select,
     credential_free_account_preserves_configured_track,
+    put_account_preserves_existing_track_when_none,
+    concurrent_patch_account_and_pool_preserve_both_updates,
     list_pools_delete_pool_list_accounts_and_clear_cooldown,
 );
 
@@ -518,4 +521,277 @@ async fn postgres_unreadable_provider_account_warns_and_deletes_by_id() {
     // delete_account deletes by ID regardless of provider parseability, unblocking delete_pool.
     assert!(store.delete_account(&bad_acc_id).await.unwrap());
     assert!(store.delete_pool(&pool_name).await.unwrap());
+}
+
+#[tokio::test]
+async fn postgres_unreadable_pool_and_account_rows_warn_and_delete() {
+    let Some(db) = Database::with_tables().await else {
+        return;
+    };
+    capture_logs();
+    let store = db.store();
+    let good_pool = unique("good-pool");
+    let bad_pool = unique("bad-pool");
+    let bad_acc = unique("bad-acc");
+
+    store
+        .create_pool(
+            &Pool::new(&good_pool, ProviderKind::Anthropic, Strategy::Priority),
+            at(0),
+        )
+        .await
+        .unwrap();
+
+    // Insert a retired/unreadable pool row and an unreadable account row directly via SQL.
+    db.sql(&format!(
+        "INSERT INTO pools (name, provider, strategy, enabled) \
+         VALUES ('{bad_pool}', 'retired_provider_v99', 'unknown_strategy_v99', true)"
+    ))
+    .await;
+    db.sql(&format!(
+        "INSERT INTO accounts (id, uid, pool_name, provider, auth_class) \
+         VALUES ('{bad_acc}', 'uid-{bad_acc}', '{bad_pool}', 'retired_provider_v99', 'api_key')"
+    ))
+    .await;
+
+    // list_pools must skip the unreadable pool row with a warning and still return healthy pools.
+    let pools = store.list_pools().await.unwrap();
+    assert!(pools.iter().any(|p| p.pool.name == good_pool));
+    assert!(pools.iter().all(|p| p.pool.name != bad_pool));
+    assert!(
+        logs().contains(&bad_pool),
+        "expected tracing::warn! containing unreadable pool name {bad_pool}"
+    );
+
+    // list_accounts must skip the unreadable account row without failing.
+    let accounts = store.list_accounts(at(0)).await.unwrap();
+    assert!(accounts.iter().all(|a| a.state.account.id != bad_acc));
+
+    // Pool delete is blocked until the unreadable account is deleted by ID.
+    assert!(matches!(
+        store.delete_pool(&bad_pool).await,
+        Err(StoreError::Conflict(_))
+    ));
+    assert!(store.delete_account(&bad_acc).await.unwrap());
+    assert!(store.delete_pool(&bad_pool).await.unwrap());
+}
+
+struct FailingAffinityStore;
+
+#[async_trait::async_trait]
+impl AffinityStore for FailingAffinityStore {
+    async fn binding(
+        &self,
+        _key: &SessionKey,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Binding>, StoreError> {
+        Err(StoreError::Backend("affinity backend unavailable".into()))
+    }
+
+    async fn bind(
+        &self,
+        _key: &SessionKey,
+        _expected: Option<&str>,
+        _binding: &Binding,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Binding, StoreError> {
+        Err(StoreError::Backend("affinity backend unavailable".into()))
+    }
+
+    async fn purge(&self, _now: chrono::DateTime<chrono::Utc>) -> Result<u64, StoreError> {
+        Err(StoreError::Backend("affinity backend unavailable".into()))
+    }
+}
+
+async fn dry_run_affinity_failure_matches_live_select(store: Arc<dyn Store>) {
+    let keys = EnvelopeKeys::ephemeral().unwrap();
+    for (pool_name, strategy) in [
+        ("aff-fail-rr", Strategy::RoundRobin),
+        ("aff-fail-lu", Strategy::LeastUsed),
+    ] {
+        let pool = Pool::new(pool_name, ProviderKind::Anthropic, strategy);
+        store.create_pool(&pool, at(0)).await.unwrap();
+        for (id, prio) in [(format!("{pool_name}-1"), 1), (format!("{pool_name}-2"), 2)] {
+            let mut acc = Account::new(
+                &id,
+                pool_name,
+                ProviderKind::Anthropic,
+                CredentialKind::ApiKey,
+            );
+            acc.priority = prio;
+            let cred = Credentials::ApiKey(Secret::new(format!("sk-{id}")));
+            store
+                .create_account_with_credential(&acc, Some((&keys, &cred)), at(0))
+                .await
+                .unwrap();
+        }
+
+        let scheduler = PoolScheduler::new(
+            store.clone(),
+            Arc::new(FailingAffinityStore),
+            SchedulerConfig::default(),
+        );
+        let dry = scheduler
+            .dry_run(
+                &DryRunRequest {
+                    pool: pool_name.to_string(),
+                    app: "app-aff".to_string(),
+                    track: Some(Track::DirectHttp),
+                    model: None,
+                    session: Some("sess-broken".to_string()),
+                    request_id: format!("dry-{pool_name}"),
+                },
+                at(10),
+            )
+            .await
+            .unwrap();
+        let mut live_req = SelectRequest::new(
+            pool_name,
+            "app-aff",
+            Track::DirectHttp,
+            format!("live-{pool_name}"),
+        );
+        live_req.session = Some("sess-broken".to_string());
+        let live = scheduler.select(&live_req, at(10)).await.unwrap();
+
+        assert_eq!(
+            dry.selected.as_ref().unwrap().account.id,
+            live.account.id,
+            "dry_run must match live select on affinity failure for {strategy:?}"
+        );
+        assert!(!dry.selected.as_ref().unwrap().sticky);
+        assert!(!live.sticky);
+    }
+}
+
+async fn put_account_preserves_existing_track_when_none(store: Arc<dyn Store>) {
+    let pool = Pool::new(
+        "track-put-pool",
+        ProviderKind::Anthropic,
+        Strategy::Priority,
+    );
+    store.create_pool(&pool, at(0)).await.unwrap();
+
+    let mut acc = Account::new(
+        "track-put-acc",
+        "track-put-pool",
+        ProviderKind::Anthropic,
+        CredentialKind::None,
+    );
+    acc.track = Some(Track::OAuthOfficialSdkCli);
+    store
+        .create_account_with_credential(&acc, None, at(0))
+        .await
+        .unwrap();
+
+    let mut updated = Account::new(
+        "track-put-acc",
+        "track-put-pool",
+        ProviderKind::Anthropic,
+        CredentialKind::None,
+    );
+    updated.priority = 9;
+    updated.track = None;
+    let stored = store.put_account(&updated, at(1)).await.unwrap();
+    assert_eq!(stored.priority, 9);
+    assert_eq!(
+        stored.track,
+        Some(Track::OAuthOfficialSdkCli),
+        "put_account with track=None must preserve existing track"
+    );
+}
+
+async fn concurrent_patch_account_and_pool_preserve_both_updates(store: Arc<dyn Store>) {
+    for round in 0..10 {
+        let pool_name = format!("conc-pool-{round}");
+        let acc_id = format!("conc-acc-{round}");
+        let pool = Pool::new(&pool_name, ProviderKind::Anthropic, Strategy::Priority);
+        store.create_pool(&pool, at(0)).await.unwrap();
+        let acc = Account::new(
+            &acc_id,
+            &pool_name,
+            ProviderKind::Anthropic,
+            CredentialKind::None,
+        );
+        store
+            .create_account_with_credential(&acc, None, at(0))
+            .await
+            .unwrap();
+
+        // Race enabled=false against priority=42 on the same account.
+        let acc_results = together(2, |i| {
+            let store = store.clone();
+            let acc_id = acc_id.clone();
+            async move {
+                let patch = if i == 0 {
+                    AccountPatch {
+                        enabled: Some(false),
+                        ..AccountPatch::default()
+                    }
+                } else {
+                    AccountPatch {
+                        priority: Some(42),
+                        ..AccountPatch::default()
+                    }
+                };
+                store
+                    .patch_account_with_credential(&acc_id, &patch, None, at(10))
+                    .await
+            }
+        })
+        .await;
+        for r in acc_results {
+            assert!(r.unwrap().is_some(), "account patch round {round} failed");
+        }
+        let final_acc = store.account(&acc_id).await.unwrap().unwrap();
+        assert!(
+            !final_acc.enabled,
+            "round {round}: enabled=false was clobbered by concurrent priority update"
+        );
+        assert_eq!(
+            final_acc.priority, 42,
+            "round {round}: priority=42 was clobbered by concurrent enabled=false update"
+        );
+
+        // Race enabled=false against reserve_threshold_pct=Some(65) on the same pool.
+        let pool_results = together(2, |i| {
+            let store = store.clone();
+            let pool_name = pool_name.clone();
+            async move {
+                let patch = if i == 0 {
+                    PoolPatch {
+                        enabled: Some(false),
+                        ..PoolPatch::default()
+                    }
+                } else {
+                    PoolPatch {
+                        reserve_threshold_pct: Some(Some(65)),
+                        ..PoolPatch::default()
+                    }
+                };
+                store.patch_pool(&pool_name, &patch, at(10)).await
+            }
+        })
+        .await;
+        for r in pool_results {
+            assert!(r.unwrap(), "pool patch round {round} failed");
+        }
+        let final_pool = store
+            .list_pools()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|p| p.pool.name == pool_name)
+            .unwrap()
+            .pool;
+        assert!(
+            !final_pool.enabled,
+            "round {round}: pool enabled=false was clobbered"
+        );
+        assert_eq!(
+            final_pool.reserve_threshold_pct,
+            Some(65),
+            "round {round}: pool reserve_threshold_pct was clobbered"
+        );
+    }
 }

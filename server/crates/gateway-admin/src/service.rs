@@ -555,13 +555,20 @@ impl AdminService {
     }
 
     pub(crate) async fn delete_account(&self, id: &str) -> Result<(), AdminError> {
-        // Look up the pool for event metadata when readable, but still delete by ID if the row is
-        // unreadable (for example, an unknown/retired provider) so it cannot permanently block
-        // pool deletion.
+        // Look up the pool for event metadata when readable, but still delete by ID if the row
+        // or its pool is unreadable (for example, an unknown/retired provider) so it cannot
+        // permanently block account or pool deletion.
         let pool_name = match self.get_account(id).await {
             Ok(account) => Some(account.record.pool_name),
             Err(AdminError::NotFound(_)) => None,
-            Err(err) => return Err(err),
+            Err(err) => {
+                tracing::warn!(
+                    account = %id,
+                    error = %err,
+                    "failed to read account metadata before delete; proceeding with delete by id"
+                );
+                None
+            }
         };
         self.pools()?.delete_account(id).await?;
         let mut event =

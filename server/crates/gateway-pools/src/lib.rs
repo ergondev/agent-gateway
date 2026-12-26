@@ -57,8 +57,8 @@ pub use envelope::{
 };
 pub use memory::InMemoryPoolStore;
 pub use model::{
-    track_allows, Account, AccountRef, AccountState, LoginState, Pool, PoolState, StoredAccount,
-    StoredPool, Strategy, MAX_MODEL_LEN, MAX_NAME_LEN,
+    track_allows, Account, AccountPatch, AccountRef, AccountState, LoginState, Pool, PoolPatch,
+    PoolState, StoredAccount, StoredPool, Strategy, MAX_MODEL_LEN, MAX_NAME_LEN,
 };
 pub use postgres::PostgresPoolStore;
 pub use quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow, WindowKind};

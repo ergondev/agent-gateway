@@ -253,7 +253,7 @@ impl PoolScheduler {
         let spread = key
             .as_ref()
             .map_or(request.request_id.as_str(), SessionKey::as_str);
-        let (selected, selected_id) = if let Some(Some(bound)) = &known {
+        let (selected, selected_id) = if let (Some(_), Some(Some(bound))) = (&key, &known) {
             if let Some(own) = open.iter().find(|c| c.state.account.id == bound.account_id) {
                 (
                     Some(selection(own, true)),
@@ -266,6 +266,19 @@ impl PoolScheduler {
                     chosen.map(|c| c.state.account.id.clone()),
                 )
             }
+        } else if key.is_some() && known.is_none() {
+            // Match live `select()` fallback when the affinity store fails or times out: hash
+            // deterministically with a steady strategy instead of advancing turns or using live
+            // quota ordering.
+            let steady = match state.pool.strategy {
+                Strategy::LeastUsed => Strategy::Priority,
+                other => other,
+            };
+            let chosen = pick(steady, &open, spread);
+            (
+                chosen.map(|c| selection(c, false)),
+                chosen.map(|c| c.state.account.id.clone()),
+            )
         } else {
             let chosen = self.peek_choose(state.pool.strategy, &open, spread).await;
             (

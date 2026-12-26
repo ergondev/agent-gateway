@@ -567,6 +567,25 @@ impl OAuthRefreshManager {
         Ok(self.in_time(stored).await?)
     }
 
+    /// Verifies the cryptographic authenticity and metadata binding of a sealed
+    /// [`UnstoredRefresh`] before replaying it into the store.
+    pub fn verify_unstored(&self, refresh: &UnstoredRefresh) -> Result<(), EnvelopeError> {
+        if let RefreshResult::Renewed(sealed) = &refresh.result {
+            let credentials = self.inner.keys.open(&refresh.ticket.account, sealed)?;
+            if sealed.expires_at != credentials.expires_at() {
+                return Err(EnvelopeError::CannotOpen);
+            }
+            let expected_fp = match &credentials {
+                Credentials::OAuth(tokens) => tokens.refresh_token.as_ref().map(fingerprint),
+                Credentials::ApiKey(_) => None,
+            };
+            if sealed.refresh_fingerprint != expected_fp {
+                return Err(EnvelopeError::CannotOpen);
+            }
+        }
+        Ok(())
+    }
+
     async fn load(&self, owner: &AccountRef) -> Result<StoredCredentials, RefreshError> {
         let found = self.in_time(self.inner.store.credentials(owner)).await?;
         found.ok_or(RefreshError::NoCredentials)

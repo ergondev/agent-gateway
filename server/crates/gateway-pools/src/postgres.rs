@@ -13,8 +13,8 @@ use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
 use crate::envelope::{Credentials, EnvelopeError, EnvelopeKeys, SealedCredentials};
 use crate::model::{
-    from_name, model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool,
-    PoolState, StoredAccount, StoredPool,
+    from_name, model_from_key, model_key, Account, AccountPatch, AccountRef, AccountState,
+    LoginState, Pool, PoolPatch, PoolState, StoredAccount, StoredPool,
 };
 use crate::quota::{QuotaLimit, QuotaReading, QuotaUse, QuotaWindow};
 use crate::refresh_lock::{
@@ -287,6 +287,48 @@ impl PoolStore for PostgresPoolStore {
         Ok(!rows.is_empty())
     }
 
+    async fn patch_pool(
+        &self,
+        name: &str,
+        patch: &PoolPatch,
+        now: DateTime<Utc>,
+    ) -> Result<bool, StoreError> {
+        patch.validate()?;
+        let strategy = patch.strategy.map(|s| s.as_str());
+        let set_threshold = patch.reserve_threshold_pct.is_some();
+        let threshold = patch.reserve_threshold_pct.flatten().map(i32::from);
+        let tx = self.transaction(Purpose::Write).await?;
+        let locked = tx
+            .query("SELECT 1 FROM pools WHERE name = $1 FOR UPDATE", &[&name])
+            .await
+            .map_err(|e| e.during("patch_pool"))?;
+        if locked.is_empty() {
+            return Ok(false);
+        }
+        let rows = tx
+            .query(
+                "UPDATE pools \
+                 SET strategy = COALESCE($2, strategy), \
+                     reserve_threshold_pct = CASE WHEN $3 THEN $4 ELSE reserve_threshold_pct END, \
+                     enabled = COALESCE($5, enabled), \
+                     updated_at = $6 \
+                 WHERE name = $1 \
+                 RETURNING 1",
+                &[
+                    &name,
+                    &strategy,
+                    &set_threshold,
+                    &threshold,
+                    &patch.enabled,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|e| e.during("patch_pool"))?;
+        tx.commit().await.map_err(|e| e.during("patch_pool"))?;
+        Ok(!rows.is_empty())
+    }
+
     async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
         let rows = self
             .one(
@@ -297,22 +339,23 @@ impl PoolStore for PostgresPoolStore {
                 &[],
             )
             .await?;
-        rows.iter()
-            .map(|row| {
-                let reserve: Option<i32> = get(row, "reserve_threshold_pct")?;
-                Ok(StoredPool {
-                    pool: Pool {
-                        name: get(row, "name")?,
-                        provider: named(row, "provider")?,
-                        strategy: named(row, "strategy")?,
-                        reserve_threshold_pct: reserve.map(|pct| pct.clamp(1, 100) as u8),
-                        enabled: get(row, "enabled")?,
-                    },
-                    created_at: get(row, "created_at")?,
-                    updated_at: get(row, "updated_at")?,
-                })
-            })
-            .collect()
+        let mut pools = Vec::with_capacity(rows.len());
+        for row in &rows {
+            match stored_pool_from(row) {
+                Ok(pool) => pools.push(pool),
+                Err(error) => {
+                    let pool_name: String = row
+                        .try_get("name")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        pool = %pool_name,
+                        %error,
+                        "skipping unreadable pool row in list_pools"
+                    );
+                }
+            }
+        }
+        Ok(pools)
     }
 
     async fn delete_pool(&self, pool: &str) -> Result<bool, StoreError> {
@@ -531,6 +574,104 @@ impl PoolStore for PostgresPoolStore {
             if let Some(fingerprint) = &sealed.refresh_fingerprint {
                 let token = lock_token(&tx, fingerprint).await?;
                 check_new_token(current.as_ref(), sealed, token.as_ref())?;
+            }
+        }
+        commit(tx).await?;
+        Ok(Some(stored))
+    }
+
+    async fn patch_account_with_credential(
+        &self,
+        account_id: &str,
+        patch: &AccountPatch,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError> {
+        patch.validate()?;
+        let purpose = if credential.is_some() {
+            Purpose::Credentials
+        } else {
+            Purpose::Write
+        };
+        let tx = self.transaction(purpose).await?;
+        let locked = tx
+            .query(
+                &format!("SELECT {ACCOUNT_COLUMNS} FROM accounts a WHERE a.id = $1 FOR UPDATE"),
+                &[&account_id],
+            )
+            .await
+            .map_err(|e| e.during("patch_account_with_credential"))?;
+        let Some(row) = locked.first() else {
+            return Ok(None);
+        };
+        let existing = account_from(row)?;
+        if let Some(ref pool_name) = patch.pool {
+            let pool_rows = tx
+                .query("SELECT provider FROM pools WHERE name = $1", &[pool_name])
+                .await
+                .map_err(|e| e.during("patch_account_with_credential"))?;
+            let Some(pool_row) = pool_rows.first() else {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" does not exist"
+                )));
+            };
+            let pool_provider: gateway_core::ProviderKind = named(pool_row, "provider")?;
+            if pool_provider != existing.provider {
+                return Err(StoreError::InvalidInput(format!(
+                    "pool \"{pool_name}\" holds {} accounts, not {} accounts",
+                    pool_provider.as_str(),
+                    existing.provider.as_str()
+                )));
+            }
+        }
+        let rows = tx
+            .query(
+                &format!(
+                    "UPDATE accounts AS a \
+                     SET pool_name = COALESCE($2, a.pool_name), \
+                         priority = COALESCE($3, a.priority), \
+                         enabled = COALESCE($4, a.enabled), \
+                         updated_at = $5 \
+                     WHERE a.id = $1 \
+                     RETURNING {ACCOUNT_COLUMNS}"
+                ),
+                &[
+                    &account_id,
+                    &patch.pool,
+                    &patch.priority,
+                    &patch.enabled,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|e| {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
+                    StoreError::InvalidInput(format!(
+                        "pool {:?} does not exist",
+                        patch.pool.as_deref().unwrap_or(&existing.pool)
+                    ))
+                } else {
+                    e.during("patch_account_with_credential")
+                }
+            })?;
+        let stored = account_from(only(&rows, "patch_account_with_credential")?)?;
+        if let Some((keys, creds)) = credential {
+            let account_ref = stored.reference().ok_or_else(|| {
+                StoreError::Backend(format!("account {:?} has no uid", stored.id))
+            })?;
+            let sealed = keys.seal(&account_ref, creds).map_err(|err| match err {
+                EnvelopeError::Invalid(msg) => StoreError::InvalidInput(msg.to_string()),
+                other => StoreError::Backend(format!("failed to seal credentials: {other}")),
+            })?;
+            check_kind(&account_ref, &sealed)?;
+            let (_, current) = login(&tx, &account_ref)
+                .await?
+                .ok_or_else(|| deleted_account(account_id))?;
+            let stored_creds = new_login(current.as_ref(), sealed.clone(), now);
+            write_credentials(&tx, &stored.id, &stored_creds).await?;
+            if let Some(fingerprint) = &sealed.refresh_fingerprint {
+                let token = lock_token(&tx, fingerprint).await?;
+                check_new_token(current.as_ref(), &sealed, token.as_ref())?;
             }
         }
         commit(tx).await?;
@@ -1439,6 +1580,21 @@ fn account_state_from(row: &Row, now: DateTime<Utc>) -> Result<AccountState, Sto
         },
         cooldowns: Vec::new(),
         windows: Vec::new(),
+    })
+}
+
+fn stored_pool_from(row: &Row) -> Result<StoredPool, StoreError> {
+    let reserve: Option<i32> = get(row, "reserve_threshold_pct")?;
+    Ok(StoredPool {
+        pool: Pool {
+            name: get(row, "name")?,
+            provider: named(row, "provider")?,
+            strategy: named(row, "strategy")?,
+            reserve_threshold_pct: reserve.map(|pct| pct.clamp(1, 100) as u8),
+            enabled: get(row, "enabled")?,
+        },
+        created_at: get(row, "created_at")?,
+        updated_at: get(row, "updated_at")?,
     })
 }
 

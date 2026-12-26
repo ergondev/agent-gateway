@@ -36,8 +36,11 @@ protox.workspace = true
 tonic-prost-build.workspace = true
 
 [dev-dependencies]
+deadpool-postgres.workspace = true
+getrandom.workspace = true
 http-body-util = "0.1"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "test-util", "time"] }
+tokio-postgres.workspace = true
 tonic = { workspace = true, features = ["channel"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber.workspace = true

@@ -80,6 +80,47 @@ impl Pool {
     }
 }
 
+/// Partial update for an existing [`Pool`]. `None` fields remain unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PoolPatch {
+    pub strategy: Option<Strategy>,
+    /// `Some(None)` clears the threshold; `Some(Some(pct))` sets it; `None` leaves it unchanged.
+    pub reserve_threshold_pct: Option<Option<u8>>,
+    pub enabled: Option<bool>,
+}
+
+impl PoolPatch {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if self
+            .reserve_threshold_pct
+            .flatten()
+            .is_some_and(|pct| !(1..=100).contains(&pct))
+        {
+            return Err(StoreError::InvalidInput(
+                "reserve_threshold_pct must be 1 to 100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Partial update for an existing [`Account`]. `None` fields remain unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AccountPatch {
+    pub pool: Option<String>,
+    pub priority: Option<i32>,
+    pub enabled: Option<bool>,
+}
+
+impl AccountPatch {
+    pub(crate) fn validate(&self) -> Result<(), StoreError> {
+        if let Some(ref pool) = self.pool {
+            check_name("pool name", pool)?;
+        }
+        Ok(())
+    }
+}
+
 /// One login or key of a provider.
 ///
 /// Provider and auth class never change after the account is created. Otherwise stored credentials
