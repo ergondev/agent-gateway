@@ -1509,7 +1509,7 @@ async fn recover_unstored_refreshes_drops_superseded_and_retains_transient_failu
     let report = persist_unstored_refreshes(
         &failing_manager,
         &[superseded, transient],
-        Duration::from_millis(80),
+        Duration::from_millis(500),
         Some(&fallback_path),
     )
     .await;
@@ -1562,7 +1562,7 @@ async fn recover_unstored_refreshes_rejects_tampered_envelope() {
     persist_unstored_refreshes(
         &failing_manager,
         &[entry],
-        Duration::from_millis(80),
+        Duration::from_millis(500),
         Some(&fallback_path),
     )
     .await;
