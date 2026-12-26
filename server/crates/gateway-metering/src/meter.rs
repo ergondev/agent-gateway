@@ -9,7 +9,7 @@ use crate::breaker::{CircuitBreaker, Clock, RunningTurn};
 use crate::day::IctDay;
 use crate::ledger::{Attribution, LedgerStore, NewTurn, Receipt};
 use crate::policy::{is_model_name, AppPolicy, CapReached, Caps, Charge};
-use crate::pricing::{PriceCatalog, PriceError};
+use crate::pricing::{LivePriceCatalog, PriceCatalog, PriceError};
 use crate::refusal::{MeteringError, Refusal};
 use crate::runaway::{Fingerprint, Outcome};
 use crate::usage::Usage;
@@ -17,7 +17,7 @@ use crate::usage::Usage;
 /// Admits turns under the policy of their app, and records what they use.
 #[derive(Clone)]
 pub struct Meter {
-    prices: Arc<PriceCatalog>,
+    prices: LivePriceCatalog,
     ledger: Arc<dyn LedgerStore>,
     breaker: CircuitBreaker,
 }
@@ -94,11 +94,23 @@ impl Meter {
         ledger: Arc<dyn LedgerStore>,
         breaker: CircuitBreaker,
     ) -> Self {
+        Self::with_live_prices(LivePriceCatalog::new(prices), ledger, breaker)
+    }
+
+    pub fn with_live_prices(
+        prices: LivePriceCatalog,
+        ledger: Arc<dyn LedgerStore>,
+        breaker: CircuitBreaker,
+    ) -> Self {
         Self {
-            prices: Arc::new(prices),
+            prices,
             ledger,
             breaker,
         }
+    }
+
+    pub fn prices(&self) -> &LivePriceCatalog {
+        &self.prices
     }
 
     pub fn ledger(&self) -> &dyn LedgerStore {
@@ -240,7 +252,8 @@ impl Meter {
         next: &Usage,
     ) -> Result<Charge, Refusal> {
         let mut total = ended.clone();
-        total.add(&self.prices, turn, next);
+        let prices = self.prices.current();
+        total.add(&prices, turn, next);
         check_price(policy, &turn.app_id, total.unpriced)?;
         match policy.request.refuse_turn(Charge::default(), total.charge) {
             Some(reached) => Err(Refusal::RequestCapReached(reached)),
@@ -385,7 +398,8 @@ impl Turn {
     /// request only.
     pub fn add_request(&mut self, usage: &Usage) {
         let turn = &mut self.reservation;
-        turn.ended.add(&self.meter.prices, &turn.attribution, usage);
+        let prices = self.meter.prices.current();
+        turn.ended.add(&prices, &turn.attribution, usage);
         turn.expected = turn.expected.max(turn.ended.charge);
         self.running.assume(turn.expected);
     }
@@ -426,7 +440,8 @@ impl Turn {
             meter,
             ..
         } = self;
-        let receipt = reservation.receipt(&report, &meter.prices, now);
+        let prices = meter.prices.current();
+        let receipt = reservation.receipt(&report, &prices, now);
         let used = match report.bill {
             // The receipt estimates only the measures that have a cap.
             Bill::Unknown => reservation.expected,
