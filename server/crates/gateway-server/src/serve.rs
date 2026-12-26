@@ -30,8 +30,8 @@ use crate::AppState;
 /// Accepts HTTP/1.1 and HTTP/2 (prior-knowledge h2c) connections until `shutdown` is ready, and
 /// then waits until the open requests end.
 ///
-/// Supporting both protocols on the same listener allows REST and gRPC traffic to share one port.
-/// `axum::serve` has no time limits. Protocol upgrades are off, because no route needs them.
+/// Supporting both protocols on the same listener allows REST, gRPC, and WebSocket voice traffic
+/// to share one port. `axum::serve` has no time limits.
 pub async fn serve<L: Listener>(
     mut listener: L,
     app: Router,
@@ -72,7 +72,7 @@ pub async fn serve<L: Listener>(
         let http = http.clone();
         let watcher = connections.watcher();
         tokio::spawn(async move {
-            let connection = http.serve_connection(stream, service);
+            let connection = http.serve_connection_with_upgrades(stream, service);
             let aborted = async move {
                 while !*abort_rx.borrow_and_update() {
                     if abort_rx.changed().await.is_err() {

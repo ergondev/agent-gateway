@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::audio::{elevenlabs_clock, AudioClock, RawAudio};
-use crate::budget::VoiceUsage;
+use crate::budget::{VoiceBill, VoiceUsage};
 use crate::error::VoiceError;
 use crate::gateway::{to_the_end, Operation, VoiceGateway};
 use crate::stream::{read_json, respond, EventScanner, Job, Scanner};
@@ -77,13 +77,27 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         .await?;
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
+    let drain = gateway.drain();
     to_the_end(async move {
-        let answer = match upstream.send(upstream_request).await {
-            Ok(answer) => answer,
-            Err(error) => {
-                account.settle(error.report()).await;
+        let answer = tokio::select! {
+            biased;
+            () = drain.wait_for_stopped() => {
+                let error = VoiceError::Draining {
+                    retry_after_secs: 0,
+                };
+                // The provider may have already received and billed the in-flight POST.
+                let mut report = error.report();
+                report.bill = VoiceBill::Unknown;
+                account.settle(report).await;
                 return Err(error);
             }
+            result = upstream.send(upstream_request) => match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    account.settle(error.report()).await;
+                    return Err(error);
+                }
+            },
         };
         let content_type = content_type(&answer);
         let scanner = match Content::of(&content_type) {
@@ -105,6 +119,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             usage,
             scanner,
             idle_timeout,
+            drain,
         };
         Ok(respond(content_type, job.body(answer)))
     })

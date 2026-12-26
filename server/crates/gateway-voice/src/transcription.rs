@@ -192,6 +192,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         .await?;
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
+    let drain = gateway.drain();
     to_the_end(async move {
         let (caller, valid) =
             match Upload::validate_deep(audio_for_validation, caller, file_format).await {
@@ -227,6 +228,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
                 usage,
                 scanner: Scanner::Events(scanner),
                 idle_timeout,
+                drain,
             };
             return Ok(respond(content_type, job.body(answer)));
         }

@@ -4,6 +4,7 @@ pub mod auth_routes;
 pub mod pools;
 pub mod proxy_routes;
 pub mod serve;
+pub mod voice;
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -312,22 +313,34 @@ pub fn build_router(state: AppState) -> Router {
         state.clone(),
         app_auth_middleware,
     ));
-    Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/meta", get(meta))
         .merge(admin)
         .merge(proxy)
+        .with_state(state.clone());
+    if let Some(voice_gateway) =
+        voice::build_voice_gateway(&state).expect("failed to initialize VoiceGateway")
+    {
+        let voice = voice_gateway
+            .router()
+            .route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                app_auth_middleware,
+            ));
+        router = router.merge(voice);
+    }
+    router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             serve::limit_body_time,
         ))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            state,
             track_inflight_and_metrics,
         ))
-        .with_state(state)
 }
 
 struct GuardedBody {

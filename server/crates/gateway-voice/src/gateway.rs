@@ -182,6 +182,10 @@ impl VoiceGateway {
         )
     }
 
+    pub(crate) fn drain(&self) -> DrainController {
+        self.inner.drain.clone()
+    }
+
     /// Admits a short request. The process serves these until it stops to wait for them.
     pub(crate) fn admit(&self, request: &Request) -> Result<Caller, VoiceError> {
         self.admit_unless(self.must_close_sessions(), request)
