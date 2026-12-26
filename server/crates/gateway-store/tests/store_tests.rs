@@ -747,3 +747,64 @@ async fn replicas_can_migrate_together() {
     }
     assert!(store.list_apps().await.expect("list_apps").is_empty());
 }
+
+#[test]
+fn normalize_postgres_url_handles_verify_full_and_sslrootcert() {
+    let url = "postgresql://agent_gateway:secret@pg-rw.databases.svc:5432/agent_gateway?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt&application_name=gw@pod";
+    let (normalized, ca) = gateway_store::normalize_postgres_url(url).expect("normalize URL");
+    assert_eq!(
+        ca.as_deref(),
+        Some(std::path::Path::new("/etc/postgres-ca/ca.crt"))
+    );
+    assert!(normalized.contains("sslmode=require"), "{normalized}");
+    assert!(!normalized.contains("sslrootcert"), "{normalized}");
+    assert!(
+        gateway_store::validate_tls_policy(url, false).expect("tls policy"),
+        "verify-full must enforce TLS"
+    );
+
+    let kw = "host=pg-rw.databases.svc port=5432 dbname=agent_gateway sslmode='verify-ca' sslrootcert='/etc/postgres-ca/ca.crt'";
+    let (normalized_kw, ca_kw) =
+        gateway_store::normalize_postgres_url(kw).expect("normalize keyword connstr");
+    assert_eq!(
+        ca_kw.as_deref(),
+        Some(std::path::Path::new("/etc/postgres-ca/ca.crt"))
+    );
+    assert!(normalized_kw.contains("sslmode=require"), "{normalized_kw}");
+    assert!(!normalized_kw.contains("sslrootcert"), "{normalized_kw}");
+    assert!(
+        gateway_store::validate_tls_policy(kw, false).expect("tls policy kw"),
+        "verify-ca must enforce TLS"
+    );
+}
+
+#[test]
+fn normalize_postgres_url_rejects_duplicates_empty_and_malformed() {
+    for bad in [
+        "postgres://db.example.com/gw?sslmode=verify-full&sslmode=disable",
+        "postgres://db.example.com/gw?sslrootcert=/a.crt&sslrootcert=/b.crt",
+        "postgres://db.example.com/gw?sslrootcert=",
+        "host=db.example.com sslmode=verify-full sslmode=disable",
+        "host=db.example.com sslrootcert='/a.crt' sslrootcert='/b.crt'",
+        "host=db.example.com sslrootcert=''",
+        "host=db.example.com sslrootcert='/unterminated",
+        "host=db.example.com straytoken",
+    ] {
+        let err = gateway_store::normalize_postgres_url(bad).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput(_)),
+            "expected InvalidInput for {bad}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn create_pool_rejects_unreadable_sslrootcert() {
+    let url = "postgres://db.example.com:5432/agent_gateway?sslmode=verify-full&sslrootcert=/nonexistent/ca.crt";
+    let err = gateway_store::create_pool(url, &gateway_store::PostgresOptions::default())
+        .expect_err("missing CA file must fail");
+    assert!(
+        matches!(err, StoreError::InvalidInput(_)),
+        "expected InvalidInput, got {err:?}"
+    );
+}

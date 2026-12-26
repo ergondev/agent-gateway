@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_store::validate_tls_policy;
+use gateway_store::{normalize_postgres_url, validate_tls_policy};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
@@ -27,10 +27,22 @@ pub struct ConnectOptions {
 
 /// Connects to `url`. The error never quotes the URL, because it can hold a password.
 pub async fn connect(url: &str, options: &ConnectOptions) -> Result<Client, MigrateError> {
-    let mut config = Config::from_str(url)
+    let (normalized_url, url_ca_file) =
+        normalize_postgres_url(url).map_err(|err| MigrateError::Config(err.to_string()))?;
+    let mut config = Config::from_str(&normalized_url)
         .map_err(|_| MigrateError::Config("a Postgres URL is not valid".to_string()))?;
-    let use_tls = validate_tls_policy(url, options.allow_insecure_plaintext_db)
+    let use_tls = validate_tls_policy(&normalized_url, options.allow_insecure_plaintext_db)
         .map_err(|err| MigrateError::Config(err.to_string()))?;
+    let mut effective_options = options.clone();
+    if effective_options.ca_file.is_none() {
+        effective_options.ca_file = url_ca_file.or_else(|| {
+            std::env::var("PGSSLROOTCERT")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    }
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(CONNECT_TIMEOUT);
     }
@@ -47,7 +59,7 @@ pub async fn connect(url: &str, options: &ConnectOptions) -> Result<Client, Migr
         // The client default is to continue in plaintext when the server has no TLS.
         config.ssl_mode(SslMode::Require);
         let (client, connection) = config
-            .connect(tls_connector(options)?)
+            .connect(tls_connector(&effective_options)?)
             .await
             .map_err(failed)?;
         // A lost connection shows up as an error of the next query.

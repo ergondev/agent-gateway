@@ -50,6 +50,8 @@ struct StartupEnv {
     addr: SocketAddr,
     admin_token: Option<AdminToken>,
     database_url: Option<String>,
+    run_migrations: bool,
+    migrate_only: bool,
     replica_id: String,
     envelope_keys: Option<Arc<EnvelopeKeys>>,
     class_b_keys: Option<Arc<gateway_runner::MasterKeyring>>,
@@ -57,10 +59,50 @@ struct StartupEnv {
     runner_shutdown_budget: Option<Duration>,
 }
 
+fn parse_bool_str(name: &str, raw: &str, default: bool) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" => Ok(default),
+        "true" | "1" | "yes" => Ok(true),
+        "false" | "0" | "no" => Ok(false),
+        other => Err(format!("invalid boolean value for {name}: {other:?}")),
+    }
+}
+
+fn parse_bool_env_flag(name: &str, default: bool) -> Result<bool, Box<dyn std::error::Error>> {
+    match std::env::var(name) {
+        Ok(raw) => Ok(parse_bool_str(name, &raw, default)?),
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(err) => Err(format!("failed to read {name}: {err}").into()),
+    }
+}
+
+fn parse_cli_migrate_only(args: &[String]) -> Result<bool, String> {
+    let mut cli_migrate_only = false;
+    for arg in args {
+        if arg == "--migrate-only" {
+            cli_migrate_only = true;
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        }
+    }
+    Ok(cli_migrate_only)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First, before any env read or thread creation, prevent same-user processes from reading
     // `/proc/<pid>/environ` or gateway memory.
     harden_process()?;
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_migrate_only = parse_cli_migrate_only(&args)?;
+    let migrate_only = cli_migrate_only || parse_bool_env_flag("GATEWAY_MIGRATE_ONLY", false)?;
+    let run_migrations = parse_bool_env_flag("GATEWAY_RUN_MIGRATIONS", true)?;
+    if migrate_only && !run_migrations {
+        return Err(
+            "conflicting configuration: --migrate-only / GATEWAY_MIGRATE_ONLY=true cannot be combined with GATEWAY_RUN_MIGRATIONS=false"
+                .into(),
+        );
+    }
 
     // Load all environment variables and remove inline secrets strictly single-threaded, BEFORE
     // building the Tokio runtime or spawning any worker threads.
@@ -86,11 +128,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if migrate_only && database_url.is_none() {
+        return Err("refusing to run --migrate-only without DATABASE_URL".into());
+    }
     let has_track_a_upstreams = config
         .upstreams
         .iter()
         .any(|u| u.enabled && u.track == gateway_core::Track::DirectHttp);
-    if has_track_a_upstreams && database_url.is_none() && admin_token.is_none() {
+    if !migrate_only && has_track_a_upstreams && database_url.is_none() && admin_token.is_none() {
         return Err(
             "refusing to start: Track A direct_http upstreams are configured without app auth (set DATABASE_URL or GATEWAY_ADMIN_TOKEN)"
                 .into(),
@@ -105,9 +150,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env_filter(env_filter)
         .try_init();
 
-    let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
-    let class_b_keys = load_class_b_keyring(config.class_b.enabled)?;
-    let runner_shutdown_budget = if config.class_b.enabled {
+    let envelope_keys = if migrate_only {
+        None
+    } else {
+        EnvelopeKeys::from_env()?.map(Arc::new)
+    };
+    let class_b_keys = if migrate_only {
+        None
+    } else {
+        load_class_b_keyring(config.class_b.enabled)?
+    };
+    let runner_shutdown_budget = if !migrate_only && config.class_b.enabled {
         let runner_config = runner_config_from_settings(&config.class_b)?;
         let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
         Some(validate_class_b_shutdown_budget(
@@ -132,6 +185,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         addr,
         admin_token,
         database_url,
+        run_migrations,
+        migrate_only,
         replica_id,
         envelope_keys,
         class_b_keys,
@@ -157,12 +212,34 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         addr,
         admin_token,
         database_url,
+        run_migrations,
+        migrate_only,
         replica_id,
         envelope_keys,
         class_b_keys,
         unstored_fallback_path,
         runner_shutdown_budget,
     } = startup;
+
+    if migrate_only {
+        let database_url = database_url.ok_or("DATABASE_URL is required for --migrate-only")?;
+        let pg = Arc::new(PostgresStore::from_url(&database_url)?);
+        pg.run_migrations().await?;
+        let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
+        pg_pools.run_migrations().await?;
+        let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
+        pg_class_b.run_migrations().await?;
+        let metering_store = Arc::new(
+            PostgresMeteringStore::from_pool(pg.pool().clone())
+                .with_answer_timeout(METERING_ANSWER_TIMEOUT),
+        );
+        metering_store.run_migrations().await?;
+        info!(
+            replica = %replica_id,
+            "applied all gateway migrations (0001-0004) in migrate-only mode"
+        );
+        return Ok(());
+    }
 
     let admin_ui_enabled = config.admin_ui_enabled;
     let upstream_count = config.enabled_upstream_count();
@@ -191,15 +268,22 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     gateway_server::voice::build_voice_gateway(&state)?;
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
-        pg.run_migrations().await?;
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
-        pg_pools.run_migrations().await?;
         let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
-        pg_class_b.run_migrations().await?;
-        info!(
-            replica = %replica_id,
-            "connected to Postgres store and applied gateway, pool, and Class B migrations"
-        );
+        if run_migrations {
+            pg.run_migrations().await?;
+            pg_pools.run_migrations().await?;
+            pg_class_b.run_migrations().await?;
+            info!(
+                replica = %replica_id,
+                "connected to Postgres store and applied gateway, pool, and Class B migrations"
+            );
+        } else {
+            info!(
+                replica = %replica_id,
+                "connected to Postgres store with GATEWAY_RUN_MIGRATIONS=false (skipping startup DDL)"
+            );
+        }
         if envelope_keys.is_none() {
             warn!(
                 "GATEWAY_ENVELOPE_KEYS is not set; credential encryption and background OAuth refresh are disabled"
@@ -220,8 +304,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             PostgresMeteringStore::from_pool(metering_pool)
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
         );
-        metering_store.run_migrations().await?;
-        info!("applied metering migration 0004");
+        if run_migrations {
+            metering_store.run_migrations().await?;
+            info!("applied metering migration 0004");
+        }
 
         // Separate small pool strictly for read-only admin usage reports (H2 / PR #14 M1).
         let report_opts = PostgresOptions {
@@ -640,5 +726,22 @@ mod tests {
             abandoned_after_for_config(&config),
             Duration::from_secs(600)
         );
+    }
+
+    #[test]
+    fn parse_bool_str_and_cli_migrate_only_work() {
+        assert!(parse_bool_str("TEST_FLAG", "", true).unwrap());
+        assert!(!parse_bool_str("TEST_FLAG", "", false).unwrap());
+        assert!(parse_bool_str("TEST_FLAG", "true", false).unwrap());
+        assert!(parse_bool_str("TEST_FLAG", "1", false).unwrap());
+        assert!(parse_bool_str("TEST_FLAG", "YES", false).unwrap());
+        assert!(!parse_bool_str("TEST_FLAG", "false", true).unwrap());
+        assert!(!parse_bool_str("TEST_FLAG", "0", true).unwrap());
+        assert!(!parse_bool_str("TEST_FLAG", "No", true).unwrap());
+        assert!(parse_bool_str("TEST_FLAG", "maybe", true).is_err());
+
+        assert!(!parse_cli_migrate_only(&[]).unwrap());
+        assert!(parse_cli_migrate_only(&["--migrate-only".to_string()]).unwrap());
+        assert!(parse_cli_migrate_only(&["--unknown".to_string()]).is_err());
     }
 }
