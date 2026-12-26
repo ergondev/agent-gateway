@@ -56,15 +56,22 @@ impl PostgresClassBStore {
     }
 }
 
+fn db_error(code: &SqlState, message: &str) -> ClassBError {
+    if *code == SqlState::UNIQUE_VIOLATION {
+        return StoreError::Conflict("a concurrent change won".to_string()).into();
+    }
+    if *code == SqlState::LOCK_NOT_AVAILABLE {
+        return ClassBError::NoLoginAvailable;
+    }
+    // The detail of a database error can quote row values. The code and message do not.
+    StoreError::Backend(format!("{}: {message}", code.code())).into()
+}
+
 fn pg_error(err: tokio_postgres::Error) -> ClassBError {
     let Some(db) = err.as_db_error() else {
         return StoreError::Unavailable("postgres connection failed".to_string()).into();
     };
-    if *db.code() == SqlState::UNIQUE_VIOLATION {
-        return StoreError::Conflict("a concurrent change won".to_string()).into();
-    }
-    // The detail of a database error can quote row values. The code and message do not.
-    StoreError::Backend(format!("{}: {}", db.code().code(), db.message())).into()
+    db_error(db.code(), db.message())
 }
 
 fn corrupt(column: &str) -> ClassBError {
@@ -607,5 +614,20 @@ impl ClassBStore for PostgresClassBStore {
             .await
             .map_err(pg_error)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_not_available_maps_to_no_login_available() {
+        assert_eq!(SqlState::LOCK_NOT_AVAILABLE.code(), "55P03");
+        let err = db_error(
+            &SqlState::LOCK_NOT_AVAILABLE,
+            "canceling statement due to lock timeout",
+        );
+        assert!(matches!(err, ClassBError::NoLoginAvailable));
     }
 }

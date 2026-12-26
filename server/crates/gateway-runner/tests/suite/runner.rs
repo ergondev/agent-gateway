@@ -1207,4 +1207,66 @@ mod probes {
             );
         }
     }
+
+    #[tokio::test]
+    async fn slow_consumer_receives_all_buffered_deltas_after_fast_exit() {
+        let test = Fixture::new("burst-deltas").await;
+        let mut handle = test
+            .runner
+            .start(turn(Engine::Claude, "burst-deltas"))
+            .expect("starts");
+        let mut deltas = 0usize;
+        let mut saw_done = false;
+        while let Some(event) = handle.next().await {
+            sleep(Duration::from_millis(15)).await;
+            match event.kind {
+                TurnEventKind::TextDelta { .. } => deltas += 1,
+                TurnEventKind::Done { .. } => saw_done = true,
+                TurnEventKind::Error { error } => {
+                    panic!("unexpected error after {deltas} deltas: {}", error.message);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(deltas, 200);
+        assert!(saw_done);
+    }
+
+    #[tokio::test]
+    async fn no_refresh_lease_return_retries_after_turn_longer_than_default_ttl() {
+        let scratch = Scratch::new("long-turn-return");
+        let (store, custody, runner) = Outage::new(&scratch, Duration::from_secs(6)).await;
+        let mut handle = runner
+            .start(turn(Engine::Claude, "long-turn"))
+            .expect("starts");
+        // Wait until the turn is about to finish (longer than 6s default TTL), then cause a brief outage.
+        sleep(Duration::from_millis(6500)).await;
+        store.set(Health::Down);
+        let events = rest(&mut handle).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, TurnEventKind::Done { .. })),
+            "expected turn to finish with Done: {events:?}"
+        );
+        // Outage ends after the turn finished; retry deadline was measured from turn end, not lease start.
+        sleep(Duration::from_millis(1500)).await;
+        store.set(Health::Up);
+        timeout(Duration::from_secs(5), runner.shutdown())
+            .await
+            .expect("shutdown completes after lease return retry");
+        let leased = custody
+            .issue_lease(Engine::Claude, None, "probe", None)
+            .await
+            .expect("lease was returned after store recovery");
+        custody
+            .revoke_lease(
+                Engine::Claude,
+                &leased.lease.lease_id,
+                &Revoker::Holder("probe".to_string()),
+                None,
+            )
+            .await
+            .expect("probe lease released");
+    }
 }

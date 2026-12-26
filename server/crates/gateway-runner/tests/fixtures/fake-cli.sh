@@ -211,4 +211,18 @@ refresh-and-hang)
     replace_token vendor-access-token-0002
     start_child && wait
     ;;
+burst-deltas)
+    i=0
+    while [ "$i" -lt 200 ]; do
+        say "d$i "
+        i=$((i + 1))
+    done
+    spend
+    finish
+    ;;
+long-turn)
+    sleep 7
+    say Hello
+    finish
+    ;;
 esac
