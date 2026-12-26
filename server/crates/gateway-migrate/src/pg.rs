@@ -2,16 +2,11 @@
 
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_store::{normalize_postgres_url, validate_tls_policy};
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::CertificateDer;
-use rustls::{ClientConfig, RootCertStore};
+use gateway_store::{build_rustls_connector, normalize_postgres_url, validate_tls_policy};
 use tokio_postgres::config::SslMode;
 use tokio_postgres::{Client, Config, NoTls};
-use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{describe_pg_error, MigrateError};
 
@@ -19,10 +14,25 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Default)]
 pub struct ConnectOptions {
-    /// PEM file with extra trusted root certificates, for a database with a private authority.
+    /// PEM file with exclusive trusted root certificates for a database with a private authority.
+    /// When unset (and no URL `sslrootcert` or `PGSSLROOTCERT` is provided), public WebPKI roots
+    /// are used.
     pub ca_file: Option<PathBuf>,
     /// Allows `sslmode=disable` to a `host` or `hostaddr` that is not a loopback one.
     pub allow_insecure_plaintext_db: bool,
+}
+
+fn resolve_ca_file(
+    url_ca_file: Option<PathBuf>,
+    option_ca_file: Option<&PathBuf>,
+    env_ca_file: Option<String>,
+) -> Option<PathBuf> {
+    url_ca_file.or_else(|| option_ca_file.cloned()).or_else(|| {
+        env_ca_file
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    })
 }
 
 /// Connects to `url`. The error never quotes the URL, because it can hold a password.
@@ -33,16 +43,11 @@ pub async fn connect(url: &str, options: &ConnectOptions) -> Result<Client, Migr
         .map_err(|_| MigrateError::Config("a Postgres URL is not valid".to_string()))?;
     let use_tls = validate_tls_policy(&normalized_url, options.allow_insecure_plaintext_db)
         .map_err(|err| MigrateError::Config(err.to_string()))?;
-    let mut effective_options = options.clone();
-    if effective_options.ca_file.is_none() {
-        effective_options.ca_file = url_ca_file.or_else(|| {
-            std::env::var("PGSSLROOTCERT")
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-        });
-    }
+    let effective_ca = resolve_ca_file(
+        url_ca_file,
+        options.ca_file.as_ref(),
+        std::env::var("PGSSLROOTCERT").ok(),
+    );
     if config.get_connect_timeout().is_none() {
         config.connect_timeout(CONNECT_TIMEOUT);
     }
@@ -58,10 +63,9 @@ pub async fn connect(url: &str, options: &ConnectOptions) -> Result<Client, Migr
     if use_tls {
         // The client default is to continue in plaintext when the server has no TLS.
         config.ssl_mode(SslMode::Require);
-        let (client, connection) = config
-            .connect(tls_connector(&effective_options)?)
-            .await
-            .map_err(failed)?;
+        let connector = build_rustls_connector(effective_ca.as_deref())
+            .map_err(|err| MigrateError::Config(err.to_string()))?;
+        let (client, connection) = config.connect(connector).await.map_err(failed)?;
         // A lost connection shows up as an error of the next query.
         tokio::spawn(connection);
         Ok(client)
@@ -72,37 +76,33 @@ pub async fn connect(url: &str, options: &ConnectOptions) -> Result<Client, Migr
     }
 }
 
-fn tls_connector(options: &ConnectOptions) -> Result<MakeRustlsConnect, MigrateError> {
-    let mut roots = RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(path) = &options.ca_file {
-        let unreadable =
-            || MigrateError::Config(format!("{} is not a PEM certificate file", path.display()));
-        let certificates: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
-            .and_then(Iterator::collect)
-            .map_err(|_| unreadable())?;
-        if certificates.is_empty() {
-            return Err(unreadable());
-        }
-        for certificate in certificates {
-            roots.add(certificate).map_err(|_| unreadable())?;
-        }
-    }
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|err| MigrateError::Config(format!("cannot set up TLS: {err}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(MakeRustlsConnect::new(config))
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    #[test]
+    fn resolve_ca_file_matches_gateway_store_precedence() {
+        let url_ca = PathBuf::from("/from/url/ca.crt");
+        let opt_ca = PathBuf::from("/from/opt/ca.crt");
+        let env_ca = "/from/env/ca.crt".to_string();
+
+        assert_eq!(
+            resolve_ca_file(Some(url_ca.clone()), Some(&opt_ca), Some(env_ca.clone())),
+            Some(url_ca)
+        );
+        assert_eq!(
+            resolve_ca_file(None, Some(&opt_ca), Some(env_ca.clone())),
+            Some(opt_ca)
+        );
+        assert_eq!(
+            resolve_ca_file(None, None, Some(env_ca)),
+            Some(PathBuf::from("/from/env/ca.crt"))
+        );
+        assert_eq!(resolve_ca_file(None, None, Some("   ".to_string())), None);
+        assert_eq!(resolve_ca_file(None, None, None), None);
+    }
 
     #[tokio::test]
     async fn plaintext_to_a_remote_host_is_refused_before_a_connection() {

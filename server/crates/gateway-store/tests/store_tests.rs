@@ -799,6 +799,46 @@ fn normalize_postgres_url_rejects_duplicates_empty_and_malformed() {
 }
 
 #[test]
+fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials() {
+    // 1. `%20`, `+`, and `%2B` in unrelated query params are preserved byte-for-byte
+    //    (never rewritten via application/x-www-form-urlencoded).
+    let url = "postgres://u:pw@db.example.com:5432/gw?options=-c%20search_path%3Dpublic&application_name=my%20app+v1%2B2&sslmode=verify-full&sslrootcert=/etc/a+b/ca%2B1%202.crt";
+    let (normalized, ca) = gateway_store::normalize_postgres_url(url).expect("should normalize");
+    assert_eq!(
+        normalized,
+        "postgres://u:pw@db.example.com:5432/gw?options=-c%20search_path%3Dpublic&application_name=my%20app+v1%2B2&sslmode=require"
+    );
+    assert_eq!(ca, Some(std::path::PathBuf::from("/etc/a+b/ca+1 2.crt")));
+
+    // 2. Password containing `?` and `/` before `@` does not confuse query detection.
+    let pw_url = "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=verify-full&sslrootcert=/etc/ca.crt";
+    let (normalized_pw, ca_pw) =
+        gateway_store::normalize_postgres_url(pw_url).expect("should normalize");
+    assert_eq!(
+        normalized_pw,
+        "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=require"
+    );
+    assert_eq!(ca_pw, Some(std::path::PathBuf::from("/etc/ca.crt")));
+
+    // 3. URL without `/db` path, with `@` in query and `/` in sslrootcert.
+    let no_path_url =
+        "postgres://u:pw@db.example.com?application_name=gw@pod&sslmode=verify-full&sslrootcert=/etc/ca.crt";
+    let (normalized_np, ca_np) =
+        gateway_store::normalize_postgres_url(no_path_url).expect("should normalize");
+    assert_eq!(
+        normalized_np,
+        "postgres://u:pw@db.example.com?application_name=gw@pod&sslmode=require"
+    );
+    assert_eq!(ca_np, Some(std::path::PathBuf::from("/etc/ca.crt")));
+
+    // 4. Duplicate sslmode in no-path URL with `@` in query is still rejected.
+    let dup_no_path =
+        "postgres://u:pw@localhost?application_name=gw@pod&sslmode=require&sslmode=disable";
+    let err = gateway_store::normalize_postgres_url(dup_no_path).unwrap_err();
+    assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+}
+
+#[test]
 fn create_pool_rejects_unreadable_sslrootcert() {
     let url = "postgres://db.example.com:5432/agent_gateway?sslmode=verify-full&sslrootcert=/nonexistent/ca.crt";
     let err = gateway_store::create_pool(url, &gateway_store::PostgresOptions::default())

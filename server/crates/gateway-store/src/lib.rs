@@ -6,7 +6,8 @@ pub mod traits;
 
 pub use memory::InMemoryStore;
 pub use postgres::{
-    create_pool, normalize_postgres_url, validate_tls_policy, PostgresOptions, PostgresStore,
+    build_rustls_connector, create_pool, normalize_postgres_url, validate_tls_policy,
+    verify_postgres_ready, PostgresOptions, PostgresStore,
 };
 pub use traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,

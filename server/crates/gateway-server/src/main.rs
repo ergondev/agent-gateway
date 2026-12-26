@@ -64,7 +64,9 @@ fn parse_bool_str(name: &str, raw: &str, default: bool) -> Result<bool, String> 
         "" => Ok(default),
         "true" | "1" | "yes" => Ok(true),
         "false" | "0" | "no" => Ok(false),
-        other => Err(format!("invalid boolean value for {name}: {other:?}")),
+        _ => Err(format!(
+            "invalid boolean value for {name} (expected true, false, 1, 0, yes, or no)"
+        )),
     }
 }
 
@@ -81,12 +83,42 @@ fn parse_cli_migrate_only(args: &[String]) -> Result<bool, String> {
     for arg in args {
         if arg == "--migrate-only" {
             cli_migrate_only = true;
+        } else if arg.starts_with('-') {
+            let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+            return Err(format!(
+                "unknown argument {flag} (only --migrate-only is supported)"
+            ));
         } else {
-            return Err(format!("unknown argument: {arg}"));
+            return Err(
+                "unknown positional argument (only --migrate-only is supported)".to_string(),
+            );
         }
     }
     Ok(cli_migrate_only)
 }
+
+const REQUIRED_SCHEMA_TABLES: &[&str] = &[
+    // 0001_initial_schema.sql
+    "app_tokens",
+    "pools",
+    "provider_accounts",
+    "usage_ledger",
+    "runaway_state",
+    // 0002_pools_affinity.sql
+    "accounts",
+    "account_cooldowns",
+    "account_quota_windows",
+    "session_affinity",
+    "refresh_token_uses",
+    // 0003_classb_leases.sql
+    "encrypted_credentials",
+    "class_b_leases",
+    "runner_sessions",
+    // 0004_metering_runaway.sql
+    "usage_ledger_v2",
+    "app_daily_usage_ict",
+    "runaway_circuit_states",
+];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // First, before any env read or thread creation, prevent same-user processes from reading
@@ -279,9 +311,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 "connected to Postgres store and applied gateway, pool, and Class B migrations"
             );
         } else {
+            gateway_store::verify_postgres_ready(pg.pool(), REQUIRED_SCHEMA_TABLES).await?;
             info!(
                 replica = %replica_id,
-                "connected to Postgres store with GATEWAY_RUN_MIGRATIONS=false (skipping startup DDL)"
+                "verified Postgres connectivity and schema with GATEWAY_RUN_MIGRATIONS=false (skipping startup DDL)"
             );
         }
         if envelope_keys.is_none() {
@@ -300,6 +333,9 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             ..PostgresOptions::default()
         };
         let metering_pool = create_pool(&database_url, &metering_opts)?;
+        if !run_migrations {
+            gateway_store::verify_postgres_ready(&metering_pool, &[]).await?;
+        }
         let metering_store = Arc::new(
             PostgresMeteringStore::from_pool(metering_pool)
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
@@ -738,10 +774,23 @@ mod tests {
         assert!(!parse_bool_str("TEST_FLAG", "false", true).unwrap());
         assert!(!parse_bool_str("TEST_FLAG", "0", true).unwrap());
         assert!(!parse_bool_str("TEST_FLAG", "No", true).unwrap());
-        assert!(parse_bool_str("TEST_FLAG", "maybe", true).is_err());
+        let bad_bool_err = parse_bool_str("TEST_FLAG", "super-secret-value", true).unwrap_err();
+        assert!(
+            !bad_bool_err.contains("super-secret-value"),
+            "{bad_bool_err}"
+        );
 
         assert!(!parse_cli_migrate_only(&[]).unwrap());
         assert!(parse_cli_migrate_only(&["--migrate-only".to_string()]).unwrap());
-        assert!(parse_cli_migrate_only(&["--unknown".to_string()]).is_err());
+
+        let bad_flag_err =
+            parse_cli_migrate_only(&["--database-url=postgres://u:hunter2@h/db".to_string()])
+                .unwrap_err();
+        assert!(bad_flag_err.contains("--database-url"), "{bad_flag_err}");
+        assert!(!bad_flag_err.contains("hunter2"), "{bad_flag_err}");
+
+        let bad_pos_err =
+            parse_cli_migrate_only(&["postgres://u:hunter2@h/db".to_string()]).unwrap_err();
+        assert!(!bad_pos_err.contains("hunter2"), "{bad_pos_err}");
     }
 }
