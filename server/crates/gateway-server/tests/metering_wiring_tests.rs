@@ -100,6 +100,7 @@ async fn setup_app(state: &AppState, name: &str, token: &str, daily_token_cap: O
             overlap_secs: 60,
             rotate: false,
             force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Denylist),
             allowed_models: Some(Vec::new()),
             daily_token_cap: Some(daily_token_cap),
             daily_usd_micros_cap: Some(None),
@@ -344,9 +345,25 @@ async fn store_error_and_policy_refusals_never_leak_internal_details() {
     let body = response_json(res).await;
     assert_eq!(body["error"]["code"], "provider_not_allowed");
 
-    // 3. PR #14 L3: deny_by_default_models enforced when allowlist is empty.
+    // 3. Empty allowlist mode denies all models by default.
     let state_l3 = AppState::new(cfg).with_deny_by_default_models(true);
-    setup_app(&state_l3, "l3-app", APP_TOKEN, None).await;
+    state_l3
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "l3-app".to_string(),
+            new_token_hash: hash_token(APP_TOKEN),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
+            allowed_models: Some(Vec::new()),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: Utc::now(),
+        })
+        .await
+        .expect("register allowlist app");
     let router_l3 = build_router(state_l3);
     let res = send_proxy(
         &router_l3,
@@ -1092,7 +1109,23 @@ async fn m1_config_policy_defaults_enforced_identically_on_proxy_and_admin_dry_r
     .expect("env overrides apply");
 
     let state = AppState::new(cfg).with_admin_token(AdminToken::new(ADMIN_TOKEN));
-    setup_app(&state, "m1-app", APP_TOKEN, None).await;
+    state
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "m1-app".to_string(),
+            new_token_hash: hash_token(APP_TOKEN),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
+            allowed_models: Some(Vec::new()),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: Utc::now(),
+        })
+        .await
+        .expect("register m1 app");
     let router = build_router(state.clone());
 
     // Live proxy refuses openai due to GATEWAY_ALLOWED_PROVIDERS=anthropic.
@@ -1818,7 +1851,7 @@ async fn r3_h4_dry_run_daily_caps_counts_active_reservations() {
             tokens: Some(75),
             usd_micros: None,
         },
-        ..gateway_metering::AppPolicy::default()
+        ..gateway_metering::AppPolicy::allow_all()
     };
     let active_turn = state
         .meter

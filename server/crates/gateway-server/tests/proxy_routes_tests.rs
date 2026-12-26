@@ -66,6 +66,7 @@ async fn seed_app_token(state: &AppState) -> String {
             rotate: false,
             overlap_secs: 60,
             force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Denylist),
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,

@@ -5,6 +5,8 @@ CREATE TABLE IF NOT EXISTS app_tokens (
     current_token_hash TEXT NOT NULL,
     previous_token_hash TEXT,
     previous_expires_at TIMESTAMPTZ,
+    model_policy_mode TEXT NOT NULL DEFAULT 'allowlist'
+        CHECK (model_policy_mode IN ('allowlist', 'denylist')),
     allowed_models TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
     daily_token_cap BIGINT CHECK (daily_token_cap IS NULL OR daily_token_cap >= 0),
     daily_usd_micros_cap BIGINT CHECK (daily_usd_micros_cap IS NULL OR daily_usd_micros_cap >= 0),

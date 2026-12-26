@@ -84,6 +84,7 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
         }
 
         let policy = AppPolicy {
+            model_policy_mode: app.model_policy_mode,
             allowed_models: app.allowed_models.clone(),
             allowed_providers: self.allowed_providers.clone(),
             deny_by_default: self.deny_by_default_models,

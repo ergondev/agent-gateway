@@ -111,6 +111,7 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
             overlap_secs: 300,
             rotate: false,
             force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
             allowed_models: Some(vec!["gpt-*".to_string()]),
             daily_token_cap: Some(Some(50_000)),
             daily_usd_micros_cap: Some(Some(1_000_000)),
@@ -190,6 +191,10 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
         body["result"]["structuredContent"]["policy"]["daily_token_cap"],
         50_000
     );
+    assert_eq!(
+        body["result"]["structuredContent"]["policy"]["model_policy_mode"],
+        "allowlist"
+    );
 
     // 4. gateway_dry_run allowed model vs denied model
     let resp = app
@@ -217,6 +222,37 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = read_json(resp).await;
     assert_eq!(body["result"]["structuredContent"]["allowed"], true);
+
+    // 4b. gateway_dry_run denied model in allowlist mode
+    let resp = app
+        .clone()
+        .oneshot(post_mcp(
+            "gateway.local",
+            "e2e-mcp-token",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "gateway_dry_run",
+                    "arguments": {
+                        "app_id": "alpha",
+                        "provider": "openai",
+                        "model": "grok-3",
+                        "estimated_tokens": 100
+                    }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["result"]["structuredContent"]["allowed"], false);
+    assert_eq!(
+        body["result"]["structuredContent"]["reasons"][0],
+        "model_not_in_allowlist"
+    );
 
     // 5. Cross-tenant denial app:beta
     let resp = app

@@ -139,6 +139,11 @@ async fn setup_app(
             overlap_secs: 60,
             rotate: false,
             force: false,
+            model_policy_mode: Some(if allowed_models.is_empty() {
+                gateway_core::ModelPolicyMode::Denylist
+            } else {
+                gateway_core::ModelPolicyMode::Allowlist
+            }),
             allowed_models: Some(allowed_models),
             daily_token_cap: Some(daily_token_cap),
             daily_usd_micros_cap: Some(None),
@@ -312,9 +317,25 @@ async fn voice_enforces_global_and_per_app_allowlist_parity() {
     setup_app(&state_provider, "prov-app", APP_TOKEN, Vec::new(), None).await;
     assert_ws_forbidden(state_provider, "provider_not_allowed").await;
 
-    // 2. Global deny_by_default_models blocks app with empty allowed_models.
+    // 2. Empty allowlist mode blocks all models by default.
     let state_deny = AppState::new(cfg.clone()).with_deny_by_default_models(true);
-    setup_app(&state_deny, "deny-app", APP_TOKEN, Vec::new(), None).await;
+    state_deny
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "deny-app".to_string(),
+            new_token_hash: hash_token(APP_TOKEN),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
+            allowed_models: Some(Vec::new()),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now: Utc::now(),
+        })
+        .await
+        .expect("register deny-app");
     assert_ws_forbidden(state_deny, "model_not_allowed").await;
 
     // 3. Per-app allowed_models blocks unpermitted model.

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use gateway_core::ProviderKind;
+use gateway_core::{ModelPolicyMode, ProviderKind};
 use gateway_store::StoreError;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -9,11 +9,26 @@ use crate::policy::CapReached;
 use crate::pricing::PriceError;
 use crate::runaway::{Circuit, Scope};
 
+fn format_model_not_allowed(app_id: &str, model: &str, mode: ModelPolicyMode) -> String {
+    match mode {
+        ModelPolicyMode::Allowlist => {
+            format!("app \"{app_id}\" may not use model \"{model}\" (not matched by allowlist)")
+        }
+        ModelPolicyMode::Denylist => {
+            format!("app \"{app_id}\" may not use model \"{model}\" (blocked by denylist)")
+        }
+    }
+}
+
 /// Why the gateway does not start a turn, or stops one.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Refusal {
-    #[error("app \"{app_id}\" may not use model \"{model}\"")]
-    ModelNotAllowed { app_id: String, model: String },
+    #[error("{}", format_model_not_allowed(app_id, model, *mode))]
+    ModelNotAllowed {
+        app_id: String,
+        model: String,
+        mode: ModelPolicyMode,
+    },
 
     #[error("app \"{app_id}\" may not use provider \"{}\"", provider.as_str())]
     ProviderNotAllowed {
@@ -218,14 +233,22 @@ mod tests {
         let refusal = Refusal::ModelNotAllowed {
             app_id: "billing".into(),
             model: "m".into(),
+            mode: ModelPolicyMode::Allowlist,
         };
         let expected = json!({
             "code": "model_not_allowed",
-            "message": "app \"billing\" may not use model \"m\"",
+            "message": "app \"billing\" may not use model \"m\" (not matched by allowlist)",
             "resets_at": null,
             "retry_after_secs": null,
         });
         assert_eq!(refusal.to_json(at("2026-12-25T03:00:00Z")), expected);
         assert_eq!(refusal.http_status(), 403);
+
+        let denied = Refusal::ModelNotAllowed {
+            app_id: "billing".into(),
+            model: "grok-3".into(),
+            mode: ModelPolicyMode::Denylist,
+        };
+        assert!(denied.to_string().contains("blocked by denylist"));
     }
 }

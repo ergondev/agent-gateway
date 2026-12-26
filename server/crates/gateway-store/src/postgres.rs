@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use deadpool_postgres::{Config, Manager, Pool, PoolConfig, PoolError, Runtime, Timeouts};
-use gateway_core::TokenHash;
+use gateway_core::{ModelPolicyMode, TokenHash};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use rustls::{ClientConfig, RootCertStore};
@@ -18,7 +18,7 @@ use crate::memory::{compute_overlap_expiry, validate_usage_event};
 use crate::traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,
     UpsertAppTokenResult, UsageEvent, UsageLedgerStore, UsageQueryFilter, UsageSummaryRollup,
-    INITIAL_SCHEMA_SQL,
+    INITIAL_SCHEMA_SQL, MODEL_POLICY_MODE_SCHEMA_SQL,
 };
 
 /// Default timeout for establishing a Postgres TCP/TLS connection.
@@ -583,33 +583,45 @@ impl PostgresStore {
         tx.batch_execute(INITIAL_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.batch_execute(MODEL_POLICY_MODE_SCHEMA_SQL)
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
         tx.commit()
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
         Ok(())
     }
 
-    fn row_to_auth_record(row: &Row) -> AppTokenAuthRecord {
+    fn parse_model_policy_mode(row: &Row) -> Result<ModelPolicyMode, StoreError> {
+        let raw: String = row.get("model_policy_mode");
+        ModelPolicyMode::from_str(&raw).map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    fn row_to_auth_record(row: &Row) -> Result<AppTokenAuthRecord, StoreError> {
         let current_hash: String = row.get("current_token_hash");
         let previous_hash: Option<String> = row.get("previous_token_hash");
-        AppTokenAuthRecord {
+        let model_policy_mode = Self::parse_model_policy_mode(row)?;
+        Ok(AppTokenAuthRecord {
             app_name: row.get("app_name"),
             current_token_hash: TokenHash::from_hex(current_hash),
             previous_token_hash: previous_hash.map(TokenHash::from_hex),
             previous_expires_at: row.get("previous_expires_at"),
+            model_policy_mode,
             allowed_models: row.get("allowed_models"),
             daily_token_cap: row.get("daily_token_cap"),
             daily_usd_micros_cap: row.get("daily_usd_micros_cap"),
             enabled: row.get("enabled"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
-        }
+        })
     }
 
-    fn row_to_metadata(row: &Row) -> AppTokenMetadata {
+    fn row_to_metadata(row: &Row) -> Result<AppTokenMetadata, StoreError> {
         let has_previous_token: bool = row.get("has_previous_token");
-        AppTokenMetadata {
+        let model_policy_mode = Self::parse_model_policy_mode(row)?;
+        Ok(AppTokenMetadata {
             app_name: row.get("app_name"),
+            model_policy_mode,
             allowed_models: row.get("allowed_models"),
             daily_token_cap: row.get("daily_token_cap"),
             daily_usd_micros_cap: row.get("daily_usd_micros_cap"),
@@ -618,7 +630,7 @@ impl PostgresStore {
             previous_expires_at: row.get("previous_expires_at"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
-        }
+        })
     }
 }
 
@@ -629,15 +641,15 @@ impl AppTokenStore for PostgresStore {
         let row = client
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
-                        allowed_models, daily_token_cap, daily_usd_micros_cap, enabled, \
-                        created_at, updated_at \
+                        model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
+                        enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE app_name = $1",
                 &[&app_name],
             )
             .await
             .map_err(|e| map_pg_error("get_app_auth failed", e))?;
-        Ok(row.as_ref().map(Self::row_to_auth_record))
+        row.as_ref().map(Self::row_to_auth_record).transpose()
     }
 
     async fn lookup_by_token_hash(
@@ -648,8 +660,8 @@ impl AppTokenStore for PostgresStore {
         let row = client
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
-                        allowed_models, daily_token_cap, daily_usd_micros_cap, enabled, \
-                        created_at, updated_at \
+                        model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
+                        enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE current_token_hash = $1 OR previous_token_hash = $1 \
                  LIMIT 1",
@@ -657,7 +669,7 @@ impl AppTokenStore for PostgresStore {
             )
             .await
             .map_err(|e| map_pg_error("lookup_by_token_hash failed", e))?;
-        Ok(row.as_ref().map(Self::row_to_auth_record))
+        row.as_ref().map(Self::row_to_auth_record).transpose()
     }
 
     async fn upsert_or_rotate_app(
@@ -672,6 +684,7 @@ impl AppTokenStore for PostgresStore {
             .await
             .map_err(|e| map_pg_error("transaction start failed", e))?;
 
+        let init_model_policy_mode = req.model_policy_mode.unwrap_or_default().as_str();
         let init_allowed_models = req.allowed_models.clone().unwrap_or_default();
         let init_daily_token_cap = req.daily_token_cap.flatten();
         let init_daily_usd_micros_cap = req.daily_usd_micros_cap.flatten();
@@ -682,18 +695,19 @@ impl AppTokenStore for PostgresStore {
             .query_one(
                 "INSERT INTO app_tokens ( \
                      app_name, current_token_hash, previous_token_hash, \
-                     previous_expires_at, allowed_models, daily_token_cap, \
+                     previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
                      daily_usd_micros_cap, enabled, created_at, updated_at \
-                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $7) \
+                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $8) \
                  ON CONFLICT (app_name) DO UPDATE \
                  SET updated_at = app_tokens.updated_at \
                  RETURNING app_name, current_token_hash, previous_token_hash, \
-                           previous_expires_at, allowed_models, daily_token_cap, \
+                           previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
                            daily_usd_micros_cap, enabled, created_at, updated_at, \
                            (xmax = 0) AS inserted",
                 &[
                     &req.app_name,
                     &req.new_token_hash.as_str(),
+                    &init_model_policy_mode,
                     &init_allowed_models,
                     &init_daily_token_cap,
                     &init_daily_usd_micros_cap,
@@ -706,10 +720,10 @@ impl AppTokenStore for PostgresStore {
 
         let inserted: bool = row.get("inserted");
         let (created, rotated, metadata) = if inserted {
-            let record = Self::row_to_auth_record(&row);
+            let record = Self::row_to_auth_record(&row)?;
             (true, false, record.to_metadata())
         } else {
-            let current_record = Self::row_to_auth_record(&row);
+            let current_record = Self::row_to_auth_record(&row)?;
 
             let (next_current_hash, next_prev_hash, next_prev_expires) = if req.rotate {
                 let has_active_overlap = current_record.previous_token_hash.is_some()
@@ -744,6 +758,10 @@ impl AppTokenStore for PostgresStore {
                 )
             };
 
+            let model_policy_mode = req
+                .model_policy_mode
+                .unwrap_or(current_record.model_policy_mode)
+                .as_str();
             let allowed_models = req.allowed_models.unwrap_or(current_record.allowed_models);
             let daily_token_cap = match req.daily_token_cap {
                 Some(cap) => cap,
@@ -761,13 +779,14 @@ impl AppTokenStore for PostgresStore {
                      SET current_token_hash = $2, \
                          previous_token_hash = $3, \
                          previous_expires_at = $4, \
-                         allowed_models = $5, \
-                         daily_token_cap = $6, \
-                         daily_usd_micros_cap = $7, \
-                         enabled = $8, \
-                         updated_at = $9 \
+                         model_policy_mode = $5, \
+                         allowed_models = $6, \
+                         daily_token_cap = $7, \
+                         daily_usd_micros_cap = $8, \
+                         enabled = $9, \
+                         updated_at = $10 \
                      WHERE app_name = $1 \
-                     RETURNING app_name, allowed_models, daily_token_cap, \
+                     RETURNING app_name, model_policy_mode, allowed_models, daily_token_cap, \
                                daily_usd_micros_cap, enabled, \
                                (previous_token_hash IS NOT NULL) AS has_previous_token, \
                                previous_expires_at, created_at, updated_at",
@@ -776,6 +795,7 @@ impl AppTokenStore for PostgresStore {
                         &next_current_hash,
                         &next_prev_hash,
                         &next_prev_expires,
+                        &model_policy_mode,
                         &allowed_models,
                         &daily_token_cap,
                         &daily_usd_micros_cap,
@@ -785,7 +805,7 @@ impl AppTokenStore for PostgresStore {
                 )
                 .await
                 .map_err(|e| map_pg_error("update app_tokens failed", e))?;
-            (false, req.rotate, Self::row_to_metadata(&updated))
+            (false, req.rotate, Self::row_to_metadata(&updated)?)
         };
 
         tx.commit()
@@ -804,6 +824,7 @@ impl AppTokenStore for PostgresStore {
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
         let client = self.pool.get().await.map_err(map_pool_error)?;
+        let init_model_policy_mode = req.model_policy_mode.unwrap_or_default().as_str();
         let init_allowed_models = req.allowed_models.unwrap_or_default();
         let init_daily_token_cap = req.daily_token_cap.flatten();
         let init_daily_usd_micros_cap = req.daily_usd_micros_cap.flatten();
@@ -813,16 +834,17 @@ impl AppTokenStore for PostgresStore {
             .query_opt(
                 "INSERT INTO app_tokens ( \
                      app_name, current_token_hash, previous_token_hash, \
-                     previous_expires_at, allowed_models, daily_token_cap, \
+                     previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
                      daily_usd_micros_cap, enabled, created_at, updated_at \
-                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $7) \
+                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $8) \
                  ON CONFLICT (app_name) DO NOTHING \
                  RETURNING app_name, current_token_hash, previous_token_hash, \
-                           previous_expires_at, allowed_models, daily_token_cap, \
+                           previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
                            daily_usd_micros_cap, enabled, created_at, updated_at",
                 &[
                     &req.app_name,
                     &req.new_token_hash.as_str(),
+                    &init_model_policy_mode,
                     &init_allowed_models,
                     &init_daily_token_cap,
                     &init_daily_usd_micros_cap,
@@ -838,7 +860,7 @@ impl AppTokenStore for PostgresStore {
                 req.app_name
             )));
         };
-        let record = Self::row_to_auth_record(&row);
+        let record = Self::row_to_auth_record(&row)?;
         Ok(UpsertAppTokenResult {
             created: true,
             rotated: false,
@@ -860,8 +882,8 @@ impl AppTokenStore for PostgresStore {
         let row = tx
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
-                        allowed_models, daily_token_cap, daily_usd_micros_cap, enabled, \
-                        created_at, updated_at \
+                        model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
+                        enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE app_name = $1 \
                  FOR UPDATE",
@@ -872,7 +894,7 @@ impl AppTokenStore for PostgresStore {
         let Some(row) = row else {
             return Ok(None);
         };
-        let current_record = Self::row_to_auth_record(&row);
+        let current_record = Self::row_to_auth_record(&row)?;
 
         let (next_current_hash, next_prev_hash, next_prev_expires) = if req.rotate {
             let has_active_overlap = current_record.previous_token_hash.is_some()
@@ -906,6 +928,10 @@ impl AppTokenStore for PostgresStore {
             )
         };
 
+        let model_policy_mode = req
+            .model_policy_mode
+            .unwrap_or(current_record.model_policy_mode)
+            .as_str();
         let allowed_models = req.allowed_models.unwrap_or(current_record.allowed_models);
         let daily_token_cap = match req.daily_token_cap {
             Some(cap) => cap,
@@ -923,13 +949,14 @@ impl AppTokenStore for PostgresStore {
                  SET current_token_hash = $2, \
                      previous_token_hash = $3, \
                      previous_expires_at = $4, \
-                     allowed_models = $5, \
-                     daily_token_cap = $6, \
-                     daily_usd_micros_cap = $7, \
-                     enabled = $8, \
-                     updated_at = $9 \
+                     model_policy_mode = $5, \
+                     allowed_models = $6, \
+                     daily_token_cap = $7, \
+                     daily_usd_micros_cap = $8, \
+                     enabled = $9, \
+                     updated_at = $10 \
                  WHERE app_name = $1 \
-                 RETURNING app_name, allowed_models, daily_token_cap, \
+                 RETURNING app_name, model_policy_mode, allowed_models, daily_token_cap, \
                            daily_usd_micros_cap, enabled, \
                            (previous_token_hash IS NOT NULL) AS has_previous_token, \
                            previous_expires_at, created_at, updated_at",
@@ -938,6 +965,7 @@ impl AppTokenStore for PostgresStore {
                     &next_current_hash,
                     &next_prev_hash,
                     &next_prev_expires,
+                    &model_policy_mode,
                     &allowed_models,
                     &daily_token_cap,
                     &daily_usd_micros_cap,
@@ -955,7 +983,7 @@ impl AppTokenStore for PostgresStore {
         Ok(Some(UpsertAppTokenResult {
             created: false,
             rotated: req.rotate,
-            metadata: Self::row_to_metadata(&updated),
+            metadata: Self::row_to_metadata(&updated)?,
         }))
     }
 
@@ -963,8 +991,9 @@ impl AppTokenStore for PostgresStore {
         let client = self.pool.get().await.map_err(map_pool_error)?;
         let rows = client
             .query(
-                "SELECT app_name, allowed_models, daily_token_cap, daily_usd_micros_cap, \
-                        enabled, (previous_token_hash IS NOT NULL) AS has_previous_token, \
+                "SELECT app_name, model_policy_mode, allowed_models, daily_token_cap, \
+                        daily_usd_micros_cap, enabled, \
+                        (previous_token_hash IS NOT NULL) AS has_previous_token, \
                         previous_expires_at, created_at, updated_at \
                  FROM app_tokens \
                  ORDER BY app_name ASC",
@@ -972,7 +1001,7 @@ impl AppTokenStore for PostgresStore {
             )
             .await
             .map_err(|e| map_pg_error("list_apps failed", e))?;
-        Ok(rows.iter().map(Self::row_to_metadata).collect())
+        rows.iter().map(Self::row_to_metadata).collect()
     }
 
     async fn revoke_app(&self, app_name: &str) -> Result<bool, StoreError> {

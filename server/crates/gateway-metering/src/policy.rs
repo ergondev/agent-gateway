@@ -1,6 +1,6 @@
 use std::fmt;
 
-use gateway_core::ProviderKind;
+use gateway_core::{ModelPolicyMode, ProviderKind};
 use gateway_store::AppTokenAuthRecord;
 use serde::{Deserialize, Serialize};
 
@@ -34,14 +34,19 @@ pub(crate) fn is_model_name(model: &str) -> bool {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppPolicy {
-    /// Model names. A final `*` matches every name with that prefix. A list that is not empty refuses all other models.
+    /// How `allowed_models` is interpreted (`allowlist` by default, or `denylist`).
+    ///
+    /// In `allowlist` mode, an empty list denies all models. In `denylist` mode, an empty list
+    /// allows all models.
+    pub model_policy_mode: ModelPolicyMode,
+    /// Model names or trailing `*` prefixes. Interpreted according to `model_policy_mode`.
     ///
     /// The meter also refuses a name that is not safe in a URL, for each app. A name that starts with `/` is one of these,
     /// so a local server that uses the path of a file as the name of its model must give the model another name.
     pub allowed_models: Vec<String>,
     /// Allowed providers for this app. When non-empty, requests targeting any other provider are refused.
     pub allowed_providers: Vec<ProviderKind>,
-    /// Refuses every model while `allowed_models` is empty. Without it, an empty list allows every model.
+    /// Deprecated and ignored in favor of `model_policy_mode`. Kept for config deserialization compatibility.
     pub deny_by_default: bool,
     /// Limits for each calendar day in ICT.
     pub daily: Caps,
@@ -50,13 +55,17 @@ pub struct AppPolicy {
 }
 
 impl AppPolicy {
-    pub fn allows_model(&self, model: &str) -> bool {
-        if self.allowed_models.is_empty() {
-            return !self.deny_by_default;
+    /// Returns a policy that allows every model (`denylist` with empty pattern list) and has no caps.
+    pub fn allow_all() -> Self {
+        Self {
+            model_policy_mode: ModelPolicyMode::Denylist,
+            ..Self::default()
         }
-        self.allowed_models
-            .iter()
-            .any(|pattern| match_model(pattern, model).is_some())
+    }
+
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.model_policy_mode
+            .allows_model(&self.allowed_models, model)
     }
 
     pub fn allows_provider(&self, provider: ProviderKind) -> bool {
@@ -71,10 +80,11 @@ impl AppPolicy {
     }
 }
 
-/// Takes the allowlist and the daily caps. The app record has no field for `deny_by_default` and `request`.
+/// Takes the model policy mode, pattern list, and daily caps from the app auth record.
 impl From<&AppTokenAuthRecord> for AppPolicy {
     fn from(app: &AppTokenAuthRecord) -> Self {
         Self {
+            model_policy_mode: app.model_policy_mode,
             allowed_models: app.allowed_models.clone(),
             daily: Caps {
                 usd_micros: app.daily_usd_micros_cap,
@@ -205,17 +215,17 @@ impl Caps {
 mod tests {
     use super::*;
 
-    fn policy(models: &[&str], deny_by_default: bool) -> AppPolicy {
+    fn policy(models: &[&str], mode: ModelPolicyMode) -> AppPolicy {
         AppPolicy {
+            model_policy_mode: mode,
             allowed_models: models.iter().map(|m| m.to_string()).collect(),
-            deny_by_default,
             ..AppPolicy::default()
         }
     }
 
     #[test]
     fn the_allowlist_takes_exact_names_and_prefixes() {
-        let listed = policy(&["claude-opus-5-6", "gpt-6*"], false);
+        let listed = policy(&["claude-opus-5-6", "gpt-6*"], ModelPolicyMode::Allowlist);
         for (model, allowed) in [
             ("claude-opus-5-6", true),
             ("claude-opus-5-6-20261201", false),
@@ -229,9 +239,21 @@ mod tests {
         ] {
             assert_eq!(listed.allows_model(model), allowed, "{model}");
         }
-        assert!(policy(&["*"], true).allows_model("anything"));
+        assert!(policy(&["*"], ModelPolicyMode::Allowlist).allows_model("anything"));
         // A star that is not at the end is part of the name, so the pattern stays strict.
-        assert!(!policy(&["claude-*-5"], false).allows_model("claude-opus-5"));
+        assert!(!policy(&["claude-*-5"], ModelPolicyMode::Allowlist).allows_model("claude-opus-5"));
+    }
+
+    #[test]
+    fn the_denylist_blocks_matching_models_and_empty_allows_all() {
+        assert!(policy(&[], ModelPolicyMode::Denylist).allows_model("any-model"));
+        assert!(AppPolicy::allow_all().allows_model("any-model"));
+
+        let blocked = policy(&["grok-*", "legacy-model"], ModelPolicyMode::Denylist);
+        assert!(!blocked.allows_model("grok-3"));
+        assert!(!blocked.allows_model("legacy-model"));
+        assert!(blocked.allows_model("gpt-5"));
+        assert!(blocked.allows_model("claude-opus-5-6"));
     }
 
     #[test]
@@ -275,11 +297,12 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_allowlist_follows_the_default() {
-        assert!(policy(&[], false).allows_model("any-model"));
-        assert!(!policy(&[], true).allows_model("any-model"));
-        // The default does not weaken a list.
-        assert!(!policy(&["a"], false).allows_model("b"));
+    fn an_empty_allowlist_denies_all_models() {
+        assert!(!policy(&[], ModelPolicyMode::Allowlist).allows_model("any-model"));
+        assert!(!AppPolicy::default().allows_model("any-model"));
+        assert!(policy(&[], ModelPolicyMode::Denylist).allows_model("any-model"));
+        // A non-empty allowlist still refuses unmatched models.
+        assert!(!policy(&["a"], ModelPolicyMode::Allowlist).allows_model("b"));
     }
 
     #[test]

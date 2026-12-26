@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Utc};
 use gateway_core::{
-    redact_secrets, validate_app_name, AppToken, CredentialKind, ProviderKind, Track,
-    UpstreamConfig, DEFAULT_ROTATION_OVERLAP_SECS,
+    redact_secrets, validate_app_name, AppToken, CredentialKind, ModelPolicyMode, ProviderKind,
+    Track, UpstreamConfig, DEFAULT_ROTATION_OVERLAP_SECS,
 };
 use gateway_store::UpsertAppTokenRequest;
 use serde::de::IntoDeserializer;
@@ -135,7 +135,11 @@ pub(crate) struct UpsertApp {
     pub overlap_secs: Option<u64>,
     /// Rotates even when an earlier overlap window is still open.
     pub force: Option<bool>,
-    /// Models that the app may use. An empty list allows every model.
+    /// How `allowed_models` is interpreted (`allowlist` or `denylist`).
+    #[schema(value_type = Option<schema::ModelPolicyMode>)]
+    pub model_policy_mode: Option<ModelPolicyMode>,
+    /// Model patterns (exact or trailing `*`). In `allowlist` mode, empty denies all models; in
+    /// `denylist` mode, empty allows all models.
     pub allowed_models: Option<Vec<String>>,
     /// Tokens for each ICT day. Null removes the cap.
     #[serde(default, deserialize_with = "nullable")]
@@ -644,6 +648,7 @@ impl AdminService {
             overlap_secs,
             rotate: body.rotate.unwrap_or(false),
             force: body.force.unwrap_or(false),
+            model_policy_mode: body.model_policy_mode,
             allowed_models: body.allowed_models,
             daily_token_cap: body.daily_token_cap,
             daily_usd_micros_cap: body.daily_usd_micros_cap,

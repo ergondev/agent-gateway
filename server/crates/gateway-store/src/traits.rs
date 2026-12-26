@@ -2,12 +2,16 @@ use std::fmt;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use gateway_core::TokenHash;
+use gateway_core::{ModelPolicyMode, TokenHash};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// SQL schema migration bundled with the store crate.
 pub const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_initial_schema.sql");
+
+/// Idempotent SQL migration adding `app_tokens.model_policy_mode`.
+pub const MODEL_POLICY_MODE_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0005_app_model_policy_mode.sql");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -30,6 +34,8 @@ pub enum StoreError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppTokenMetadata {
     pub app_name: String,
+    #[serde(default)]
+    pub model_policy_mode: ModelPolicyMode,
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
@@ -47,6 +53,7 @@ pub struct AppTokenAuthRecord {
     pub current_token_hash: TokenHash,
     pub previous_token_hash: Option<TokenHash>,
     pub previous_expires_at: Option<DateTime<Utc>>,
+    pub model_policy_mode: ModelPolicyMode,
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
@@ -62,6 +69,7 @@ impl fmt::Debug for AppTokenAuthRecord {
             .field("current_token_hash", &self.current_token_hash)
             .field("previous_token_hash", &self.previous_token_hash)
             .field("previous_expires_at", &self.previous_expires_at)
+            .field("model_policy_mode", &self.model_policy_mode)
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
@@ -76,6 +84,7 @@ impl AppTokenAuthRecord {
     pub fn to_metadata(&self) -> AppTokenMetadata {
         AppTokenMetadata {
             app_name: self.app_name.clone(),
+            model_policy_mode: self.model_policy_mode,
             allowed_models: self.allowed_models.clone(),
             daily_token_cap: self.daily_token_cap,
             daily_usd_micros_cap: self.daily_usd_micros_cap,
@@ -100,6 +109,7 @@ pub struct UpsertAppTokenRequest {
     pub rotate: bool,
     /// When `true`, permits rotating an existing app even if a previous overlap token is still active.
     pub force: bool,
+    pub model_policy_mode: Option<ModelPolicyMode>,
     pub allowed_models: Option<Vec<String>>,
     pub daily_token_cap: Option<Option<i64>>,
     pub daily_usd_micros_cap: Option<Option<i64>>,
@@ -115,6 +125,7 @@ impl fmt::Debug for UpsertAppTokenRequest {
             .field("overlap_secs", &self.overlap_secs)
             .field("rotate", &self.rotate)
             .field("force", &self.force)
+            .field("model_policy_mode", &self.model_policy_mode)
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)

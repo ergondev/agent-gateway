@@ -155,6 +155,7 @@ impl Route {
         // The permit comes before the body, so that requests in the queue use almost no memory.
         let caller = Caller {
             app: &app.app_name,
+            model_policy_mode: app.model_policy_mode,
             allowed_models: &app.allowed_models,
         };
         let permit = match state.proxy.admit(caller).await {
@@ -225,6 +226,7 @@ impl Route {
         }
 
         let policy = AppPolicy {
+            model_policy_mode: app.model_policy_mode,
             allowed_models: app.allowed_models.clone(),
             allowed_providers: state.allowed_providers.clone(),
             deny_by_default: state.deny_by_default_models,

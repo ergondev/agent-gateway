@@ -693,12 +693,12 @@ async fn admin_dry_run_propagates_real_app_name_and_preserves_credential_free_tr
         .await
         .unwrap();
 
-    // Create app "billing-svc" so app policy checks pass (empty allowed_models permits all models).
+    // Create app "billing-svc" so app policy checks pass (empty denylist permits all models).
     let (status, _) = send_json(
         &app,
         Method::PUT,
         "/v1/admin/apps/billing-svc",
-        Some(json!({ "allowed_models": [] })),
+        Some(json!({ "model_policy_mode": "denylist", "allowed_models": [] })),
     )
     .await;
     assert!(
@@ -851,6 +851,7 @@ async fn proxy_route_reports_unified_quota_headers_into_pool_scheduler() {
         Method::PUT,
         "/v1/admin/apps/proxy-app",
         Some(json!({
+            "model_policy_mode": "denylist",
             "allowed_models": []
         })),
     )
@@ -1949,7 +1950,7 @@ async fn proxy_route_does_not_block_response_on_slow_quota_store_write() {
         &router,
         Method::PUT,
         "/v1/admin/apps/slow-app",
-        Some(json!({ "allowed_models": [] })),
+        Some(json!({ "model_policy_mode": "denylist", "allowed_models": [] })),
     )
     .await;
     assert!(status.is_success());
@@ -2274,7 +2275,7 @@ async fn translated_messages_request_records_openai_upstream_quota() {
         &router,
         Method::PUT,
         "/v1/admin/apps/tr-quota-app",
-        Some(json!({ "allowed_models": [] })),
+        Some(json!({ "model_policy_mode": "denylist", "allowed_models": [] })),
     )
     .await;
     assert!(status.is_success());

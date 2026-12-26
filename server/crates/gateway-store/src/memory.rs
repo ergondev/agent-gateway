@@ -129,6 +129,9 @@ impl AppTokenStore for InMemoryStore {
                     }
                 }
 
+                if let Some(mode) = req.model_policy_mode {
+                    existing.model_policy_mode = mode;
+                }
                 if let Some(models) = req.allowed_models {
                     existing.allowed_models = models;
                 }
@@ -155,6 +158,7 @@ impl AppTokenStore for InMemoryStore {
                     current_token_hash: req.new_token_hash,
                     previous_token_hash: None,
                     previous_expires_at: None,
+                    model_policy_mode: req.model_policy_mode.unwrap_or_default(),
                     allowed_models: req.allowed_models.unwrap_or_default(),
                     daily_token_cap: req.daily_token_cap.flatten(),
                     daily_usd_micros_cap: req.daily_usd_micros_cap.flatten(),
@@ -189,6 +193,7 @@ impl AppTokenStore for InMemoryStore {
             current_token_hash: req.new_token_hash,
             previous_token_hash: None,
             previous_expires_at: None,
+            model_policy_mode: req.model_policy_mode.unwrap_or_default(),
             allowed_models: req.allowed_models.unwrap_or_default(),
             daily_token_cap: req.daily_token_cap.flatten(),
             daily_usd_micros_cap: req.daily_usd_micros_cap.flatten(),
@@ -234,6 +239,9 @@ impl AppTokenStore for InMemoryStore {
                 existing.previous_token_hash = None;
                 existing.previous_expires_at = None;
             }
+        }
+        if let Some(mode) = req.model_policy_mode {
+            existing.model_policy_mode = mode;
         }
         if let Some(models) = req.allowed_models {
             existing.allowed_models = models;

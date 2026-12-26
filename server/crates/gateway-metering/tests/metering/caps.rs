@@ -35,7 +35,7 @@ on_each_store!(
 fn daily(usd_micros: Option<i64>, tokens: Option<i64>) -> AppPolicy {
     AppPolicy {
         daily: Caps { usd_micros, tokens },
-        ..AppPolicy::default()
+        ..AppPolicy::allow_all()
     }
 }
 
@@ -435,7 +435,7 @@ async fn one_request_has_its_own_cap(replicas: Replicas) {
             usd_micros: Some(100),
             tokens: Some(1_000),
         },
-        ..AppPolicy::default()
+        ..AppPolicy::allow_all()
     };
     let refused = refusal(meter.admit(text("s", 51), &policy, morning()).await);
     assert_eq!(refused.code(), "request_cap_reached");
@@ -462,16 +462,17 @@ async fn only_allowed_models_reach_the_ledger(replicas: Replicas) {
         (refused.code(), refused.http_status()),
         ("model_not_allowed", 403)
     );
-    let deny = AppPolicy {
-        deny_by_default: true,
-        ..AppPolicy::default()
-    };
+    let deny = AppPolicy::default();
     let refused = refusal(meter.admit(text("s", 1), &deny, morning()).await);
     assert_eq!(refused.code(), "model_not_allowed");
     // Postgres cannot store this name, so it must not reach the ledger of an app that allows every model.
     let mut request = text("s", 1);
     request.attribution.model = "claude-\0".into();
-    let refused = refusal(meter.admit(request, &AppPolicy::default(), morning()).await);
+    let refused = refusal(
+        meter
+            .admit(request, &AppPolicy::allow_all(), morning())
+            .await,
+    );
     assert_eq!(refused.code(), "model_not_allowed");
     assert_eq!(rows(&*replicas[0]).await, []);
 
@@ -510,7 +511,7 @@ async fn a_capped_app_cannot_use_a_model_without_a_price(replicas: Replicas) {
 
     // An absurd estimate of an app without caps does not fill its totals.
     let huge = meter
-        .admit(text("s", u64::MAX), &AppPolicy::default(), morning())
+        .admit(text("s", u64::MAX), &AppPolicy::allow_all(), morning())
         .await
         .unwrap();
     let day = IctDay::of(morning());
@@ -551,7 +552,7 @@ async fn a_failover_changes_what_the_turn_pays(replicas: Replicas) {
     );
 
     // The model of the new provider has no price, so a spend cap would not see what it uses.
-    let no_cap = AppPolicy::default();
+    let no_cap = AppPolicy::allow_all();
     for (policy, provider, cost) in [(&policy, "anthropic", Some(8)), (&no_cap, "openai", None)] {
         let turn = meter.admit(text("s", 10), policy, morning()).await;
         let mut turn = turn.unwrap();
@@ -654,6 +655,7 @@ async fn an_agent_run_that_stops_pays_for_the_requests_that_ended(replicas: Repl
 async fn a_failover_cannot_leave_the_allowlist(replicas: Replicas) {
     let meter = meter(&replicas[0], &no_limits());
     let policy = AppPolicy {
+        model_policy_mode: gateway_core::ModelPolicyMode::Allowlist,
         allowed_models: vec!["claude-opus-*".into()],
         ..daily(Some(1_000), None)
     };
@@ -714,7 +716,9 @@ async fn a_use_without_a_price_does_not_hide_the_rest(replicas: Replicas) {
     ] {
         let mut request = text("s", 1);
         request.attribution.model = model.into();
-        let turn = meter.admit(request, &AppPolicy::default(), morning()).await;
+        let turn = meter
+            .admit(request, &AppPolicy::allow_all(), morning())
+            .await;
         let end = TurnReport::answered(usage);
         turn.unwrap().settle(end, morning()).await.unwrap();
         let row = &rows(&*replicas[0]).await[0];

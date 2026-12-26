@@ -540,9 +540,7 @@ function openApps(page) {
         ['App', '', (a) => h('strong', null, a.app_name)],
         ['State', '', (a) => [state(a.enabled ? 'enabled' : 'disabled'),
           isRotating(a) && help('Old token ends ', time(a.previous_expires_at))]],
-        ['Models', '', (a) => (a.allowed_models.length
-          ? h('div', { class: 'row tags' }, a.allowed_models.map((model) => h('span', { class: 'tag' }, model)))
-          : 'Every model')],
+        ['Models', '', (a) => renderAppModelPolicy(a)],
         ['Tokens today', 'cap', (a) => capUse('Token cap', today(a)?.total_tokens, a.daily_token_cap, number)],
         ['Spend today', 'cap', (a) => capUse('Spend cap', today(a)?.cost_usd_micros, a.daily_usd_micros_cap, usd)],
         ['Actions', 'actions', (a) => [
@@ -592,15 +590,63 @@ function rotateToken(app) {
   });
 }
 
+function renderAppModelPolicy(app) {
+  const mode = app.model_policy_mode ?? 'allowlist';
+  const patterns = app.allowed_models ?? [];
+  if (mode === 'denylist') {
+    if (patterns.length === 0) {
+      return h('span', { class: 'tag' }, 'Allow all');
+    }
+    return h('div', { class: 'row tags' }, [
+      h('span', { class: 'tag' }, 'Denylist'),
+      ...patterns.map((model) => h('span', { class: 'tag' }, model)),
+    ]);
+  }
+  if (patterns.length === 0) {
+    return h('span', { class: 'tag' }, 'None allowed');
+  }
+  return h('div', { class: 'row tags' }, [
+    h('span', { class: 'tag' }, 'Allowlist'),
+    ...patterns.map((model) => h('span', { class: 'tag' }, model)),
+  ]);
+}
+
 function editApp(app) {
   const name = () => app?.app_name;
+  const initialMode = app?.model_policy_mode ?? 'allowlist';
+  const modeSelect = h('select', { name: 'model_policy_mode' }, [
+    h('option', { value: 'allowlist', selected: initialMode === 'allowlist' }, 'Whitelist (Allowlist)'),
+    h('option', { value: 'denylist', selected: initialMode === 'denylist' }, 'Blacklist (Denylist)'),
+  ]);
+  const modelsInput = h('textarea', { name: 'models', rows: 4, spellcheck: 'false' }, app?.allowed_models.join('\n'));
+  const modelsLabel = h('span', null, '');
+  const modelsHelp = h('span', null, '');
+  const updateModeCopy = () => {
+    if (modeSelect.value === 'denylist') {
+      modelsLabel.textContent = 'Blocked models';
+      modelsHelp.textContent = 'One pattern on each line (exact or trailing *). Empty allows every model.';
+    } else {
+      modelsLabel.textContent = 'Allowed models';
+      modelsHelp.textContent = 'One pattern on each line (exact or trailing *). Empty denies every model.';
+    }
+  };
+  modeSelect.addEventListener('change', updateModeCopy);
+  updateModeCopy();
+
+  const allowAllBtn = button('allow-all-models', 'Allow all models', () => {
+    modeSelect.value = 'denylist';
+    modelsInput.value = '';
+    updateModeCopy();
+  }, 'quiet');
+
   openForm({
     title: app ? `Edit app ${name()}` : 'Add app',
     action: app ? 'Save app' : 'Add app',
     fields: [
       !app && field('Name', input('name', { required: true, maxlength: 64 })),
-      field('Allowed models', h('textarea', { name: 'models', rows: 4, spellcheck: 'false' }, app?.allowed_models.join('\n')),
-        'One model on each line. Empty allows every model.'),
+      field('Model policy mode', h('div', { class: 'row' }, [modeSelect, allowAllBtn]),
+        'New apps default to Allowlist with no models assigned (all models denied).'),
+      h('label', { class: 'field' }, [modelsLabel, modelsInput, h('span', { class: 'help' }, modelsHelp)]),
       field('Daily token cap', input('tokens', { type: 'number', min: 0, step: 1, value: app?.daily_token_cap }), 'Empty means no cap.'),
       field('Daily spend cap in US dollars', input('usd', {
         type: 'number', min: 0, step: 'any', value: app?.daily_usd_micros_cap === null ? null : app && app.daily_usd_micros_cap / 1e6,
@@ -613,6 +659,7 @@ function editApp(app) {
         method: 'PUT',
         body: {
           ...(app ? { must_exist: true } : { create_only: true }),
+          model_policy_mode: form.get('model_policy_mode'),
           allowed_models: form.get('models').split('\n').map((line) => line.trim()).filter(Boolean),
           daily_token_cap: optionalNumber(form.get('tokens')),
           daily_usd_micros_cap: dollars === null ? null : Math.round(dollars * 1e6),
@@ -869,7 +916,7 @@ function ledgerPanel(ledger, params) {
 // ---------------------------------------------------------------- Dry run
 
 const CHECKS = {
-  app: 'App', model_allowlist: 'Model allowlist', runaway_guard: 'Runaway guard', daily_caps: 'Daily caps',
+  app: 'App', model_allowlist: 'Model policy', runaway_guard: 'Runaway guard', daily_caps: 'Daily caps',
   pool: 'Pool', provider: 'Provider', accounts: 'Accounts',
 };
 const CHECK_ICONS = { pass: ['check', 'live'], fail: ['stop', 'critical'], skipped: ['dash', 'muted'] };

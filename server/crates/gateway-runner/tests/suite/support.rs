@@ -146,6 +146,7 @@ pub async fn app_token(store: &InMemoryStore, name: &str, scopes: &[&str]) -> St
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(scopes.iter().map(|scope| (*scope).to_string()).collect()),
             daily_token_cap: None,
             daily_usd_micros_cap: None,

@@ -23,6 +23,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: Some(Some(100_000)),
             daily_usd_micros_cap: None,
@@ -43,6 +44,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string(), "gpt-5-mini".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -72,6 +74,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -97,6 +100,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -126,6 +130,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: true,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -170,6 +175,7 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -187,6 +193,7 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
                 overlap_secs: bad_overlap,
                 rotate: true,
                 force: true,
+                model_policy_mode: None,
                 allowed_models: None,
                 daily_token_cap: None,
                 daily_usd_micros_cap: None,
@@ -497,6 +504,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 60,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -516,6 +524,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -535,6 +544,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -563,6 +573,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 60,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -871,4 +882,84 @@ fn create_pool_rejects_unreadable_sslrootcert() {
         matches!(err, StoreError::InvalidInput(_)),
         "expected InvalidInput, got {err:?}"
     );
+}
+
+#[tokio::test]
+async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
+    let store = InMemoryStore::new();
+    let now = Utc::now();
+    let h1 = gateway_core::TokenHash::from_hex("1".repeat(64));
+    let h2 = gateway_core::TokenHash::from_hex("2".repeat(64));
+
+    // Brand-new app defaults to Allowlist with empty allowed_models.
+    let created = store
+        .create_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h1,
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+    assert!(created.metadata.allowed_models.is_empty());
+
+    // Switch to Denylist.
+    let switched = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h2.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Denylist),
+            allowed_models: Some(vec!["grok-*".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        switched.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+    assert_eq!(switched.metadata.allowed_models, vec!["grok-*"]);
+
+    // Partial update with model_policy_mode = None preserves Denylist.
+    let preserved = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h2,
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: Some(Some(500)),
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+    assert_eq!(preserved.metadata.allowed_models, vec!["grok-*"]);
+    assert_eq!(preserved.metadata.daily_token_cap, Some(500));
 }

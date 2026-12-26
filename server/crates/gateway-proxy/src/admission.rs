@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gateway_core::LimitsConfig;
+use gateway_core::{LimitsConfig, ModelPolicyMode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ProxyError;
@@ -13,7 +13,9 @@ use crate::error::ProxyError;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Caller<'a> {
     pub app: &'a str,
-    /// The models that the app can use. An entry can end with `*`. An empty list allows all models.
+    /// How `allowed_models` is interpreted (`allowlist` or `denylist`).
+    pub model_policy_mode: ModelPolicyMode,
+    /// Model patterns (exact or trailing `*`). Interpreted according to `model_policy_mode`.
     pub allowed_models: &'a [String],
 }
 
@@ -22,6 +24,7 @@ pub struct Caller<'a> {
 #[derive(Debug)]
 pub struct ProxyPermit {
     app: String,
+    model_policy_mode: ModelPolicyMode,
     allowed_models: Vec<String>,
     _app_slot: Option<OwnedSemaphorePermit>,
     _slot: OwnedSemaphorePermit,
@@ -32,37 +35,34 @@ impl ProxyPermit {
         &self.app
     }
 
-    /// Checks all models that a request names. An app with a list of models must name one.
+    /// Checks all models that a request names.
+    ///
+    /// In `allowlist` mode, an empty list denies every model and a request must name one.
+    /// In `denylist` mode, an empty list allows every model.
     pub(crate) fn check_models<'m>(
         &self,
         models: impl IntoIterator<Item = &'m str>,
     ) -> Result<(), ProxyError> {
-        if self.allowed_models.is_empty() {
+        if self.model_policy_mode == ModelPolicyMode::Denylist && self.allowed_models.is_empty() {
             return Ok(());
         }
         let mut names_a_model = false;
         for model in models {
             names_a_model = true;
-            if !self.allows(model) {
+            if !self
+                .model_policy_mode
+                .allows_model(&self.allowed_models, model)
+            {
                 return Err(ProxyError::ModelNotAllowed(format!("the model {model:?}")));
             }
         }
-        if names_a_model {
+        if names_a_model || self.model_policy_mode == ModelPolicyMode::Denylist {
             Ok(())
         } else {
             Err(ProxyError::ModelNotAllowed(
                 "a request without a model".to_string(),
             ))
         }
-    }
-
-    fn allows(&self, model: &str) -> bool {
-        self.allowed_models
-            .iter()
-            .any(|allowed| match allowed.strip_suffix('*') {
-                Some(prefix) => model.starts_with(prefix),
-                None => model == allowed,
-            })
     }
 }
 
@@ -99,6 +99,7 @@ impl Admission {
             let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
             Some(ProxyPermit {
                 app: caller.app.to_string(),
+                model_policy_mode: caller.model_policy_mode,
                 allowed_models: caller.allowed_models.to_vec(),
                 _app_slot: app_slot,
                 _slot: slot,

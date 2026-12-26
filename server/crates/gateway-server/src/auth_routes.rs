@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_core::{
     has_valid_app_token_shape, hash_token, parse_bearer_token, validate_app_name,
-    verify_admin_token, verify_app_token_hashes, AdminAuthResult, AppToken, RequestAttribution,
-    TokenVerification, DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
-    HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
+    verify_admin_token, verify_app_token_hashes, AdminAuthResult, AppToken, ModelPolicyMode,
+    RequestAttribution, TokenVerification, DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT,
+    HEADER_GATEWAY_ISSUE, HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
 };
 use gateway_store::{AppTokenMetadata, StoreError, UpsertAppTokenRequest};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use crate::AppState;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedApp {
     pub app_name: String,
+    pub model_policy_mode: ModelPolicyMode,
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
@@ -48,6 +49,8 @@ pub struct UpsertAppBody {
     #[serde(default)]
     pub force: Option<bool>,
     #[serde(default)]
+    pub model_policy_mode: Option<ModelPolicyMode>,
+    #[serde(default)]
     pub allowed_models: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_token_cap: Option<Option<i64>>,
@@ -66,6 +69,7 @@ pub struct UpsertAppResponse {
     pub rotated: bool,
     pub overlap_secs: u64,
     pub previous_expires_at: Option<DateTime<Utc>>,
+    pub model_policy_mode: ModelPolicyMode,
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
@@ -83,6 +87,7 @@ impl fmt::Debug for UpsertAppResponse {
             .field("rotated", &self.rotated)
             .field("overlap_secs", &self.overlap_secs)
             .field("previous_expires_at", &self.previous_expires_at)
+            .field("model_policy_mode", &self.model_policy_mode)
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
@@ -317,6 +322,7 @@ pub async fn app_auth_middleware(
 
     req.extensions_mut().insert(AuthenticatedApp {
         app_name: record.app_name,
+        model_policy_mode: record.model_policy_mode,
         allowed_models: record.allowed_models,
         daily_token_cap: record.daily_token_cap,
         daily_usd_micros_cap: record.daily_usd_micros_cap,
@@ -426,6 +432,7 @@ async fn upsert_or_rotate_app(
             overlap_secs,
             rotate,
             force,
+            model_policy_mode: payload.model_policy_mode,
             allowed_models: payload.allowed_models,
             daily_token_cap: payload.daily_token_cap,
             daily_usd_micros_cap: payload.daily_usd_micros_cap,
@@ -460,6 +467,7 @@ async fn upsert_or_rotate_app(
             rotated: result.rotated,
             overlap_secs: response_overlap_secs,
             previous_expires_at: result.metadata.previous_expires_at,
+            model_policy_mode: result.metadata.model_policy_mode,
             allowed_models: result.metadata.allowed_models,
             daily_token_cap: result.metadata.daily_token_cap,
             daily_usd_micros_cap: result.metadata.daily_usd_micros_cap,
