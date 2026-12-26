@@ -1075,15 +1075,19 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
             "-l",
             dir.join("pg.log").to_str().unwrap(),
             "-o",
-            &format!("-h 127.0.0.1 -p {port} -k {}", dir.display()),
+            &format!(
+                "-c listen_addresses=127.0.0.1 -c port={port} -c unix_socket_directories='' \
+                 -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
+            ),
             "start",
         ])
         .output()
         .expect("pg_ctl start");
     assert!(
         start.status.success(),
-        "pg_ctl start failed: {}",
-        String::from_utf8_lossy(&start.stderr)
+        "pg_ctl start failed: {}\nlog:\n{}",
+        String::from_utf8_lossy(&start.stderr),
+        std::fs::read_to_string(dir.join("pg.log")).unwrap_or_default()
     );
     struct Cleanup(PathBuf, PathBuf);
     impl Drop for Cleanup {
