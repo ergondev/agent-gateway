@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use tokio_postgres::NoTls;
 use tower::ServiceExt;
 
-use crate::TOKEN;
+use crate::{paid_account, TOKEN};
 
 struct PgServer {
     bin: PathBuf,
@@ -275,20 +275,14 @@ async fn postgres_rest_unreadable_pool_and_account_do_not_break_admin_api() {
         .await;
     assert_eq!(status, StatusCode::CREATED);
 
-    let (status, _) = harness
+    let (status, body) = harness
         .call(
             "POST",
             "/accounts",
-            Some(json!({
-                "id": "good-acc",
-                "pool": "good-pool",
-                "provider": "anthropic",
-                "auth_class": "none",
-                "priority": 1
-            })),
+            Some(paid_account("good-acc", "good-pool", 1)),
         )
         .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::CREATED, "create good-acc: {body}");
 
     // Seed BOTH an unreadable pool row (retired provider + unknown strategy) and an unreadable
     // account row in that retired pool directly in PostgreSQL.
@@ -356,29 +350,23 @@ async fn postgres_rest_concurrent_partial_updates_preserve_both_fields() {
             .await;
         assert_eq!(status, StatusCode::CREATED);
 
-        let (status, _) = harness
+        let (status, body) = harness
             .call(
                 "POST",
                 "/accounts",
-                Some(json!({
-                    "id": acc_id,
-                    "pool": pool_name,
-                    "provider": "anthropic",
-                    "auth_class": "none",
-                    "priority": 1
-                })),
+                Some(paid_account(&acc_id, &pool_name, 1)),
             )
             .await;
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(status, StatusCode::CREATED, "create {acc_id}: {body}");
 
-        // Concurrent account PATCH: enabled=false vs priority=99.
+        // Concurrent account PUT: enabled=false vs priority=99.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let h1 = harness.clone();
         let b1 = barrier.clone();
         let path1 = format!("/accounts/{acc_id}");
         let t1 = tokio::spawn(async move {
             b1.wait().await;
-            h1.call("PATCH", &path1, Some(json!({ "enabled": false })))
+            h1.call("PUT", &path1, Some(json!({ "enabled": false })))
                 .await
         });
         let h2 = harness.clone();
@@ -386,13 +374,13 @@ async fn postgres_rest_concurrent_partial_updates_preserve_both_fields() {
         let path2 = format!("/accounts/{acc_id}");
         let t2 = tokio::spawn(async move {
             b2.wait().await;
-            h2.call("PATCH", &path2, Some(json!({ "priority": 99 })))
+            h2.call("PUT", &path2, Some(json!({ "priority": 99 })))
                 .await
         });
         let (s1, body1) = t1.await.unwrap();
         let (s2, body2) = t2.await.unwrap();
-        assert_eq!(s1, StatusCode::OK, "round {round} enabled patch: {body1}");
-        assert_eq!(s2, StatusCode::OK, "round {round} priority patch: {body2}");
+        assert_eq!(s1, StatusCode::OK, "round {round} enabled update: {body1}");
+        assert_eq!(s2, StatusCode::OK, "round {round} priority update: {body2}");
 
         let (status, body) = harness.call("GET", "/accounts", None).await;
         assert_eq!(status, StatusCode::OK);
@@ -402,17 +390,25 @@ async fn postgres_rest_concurrent_partial_updates_preserve_both_fields() {
             .iter()
             .find(|a| a["id"] == acc_id)
             .expect("account present");
-        assert_eq!(acc["enabled"], json!(false), "round {round}: enabled lost");
-        assert_eq!(acc["priority"], json!(99), "round {round}: priority lost");
+        assert_eq!(
+            acc["status"],
+            json!("disabled"),
+            "round {round}: enabled lost: {acc}"
+        );
+        assert_eq!(
+            acc["priority"],
+            json!(99),
+            "round {round}: priority lost: {acc}"
+        );
 
-        // Concurrent pool PATCH: enabled=false vs reserve_threshold_pct=60.
+        // Concurrent pool PUT: enabled=false vs reserve_threshold_pct=60.
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let h1 = harness.clone();
         let b1 = barrier.clone();
         let ppath1 = format!("/pools/{pool_name}");
         let t1 = tokio::spawn(async move {
             b1.wait().await;
-            h1.call("PATCH", &ppath1, Some(json!({ "enabled": false })))
+            h1.call("PUT", &ppath1, Some(json!({ "enabled": false })))
                 .await
         });
         let h2 = harness.clone();
@@ -420,12 +416,8 @@ async fn postgres_rest_concurrent_partial_updates_preserve_both_fields() {
         let ppath2 = format!("/pools/{pool_name}");
         let t2 = tokio::spawn(async move {
             b2.wait().await;
-            h2.call(
-                "PATCH",
-                &ppath2,
-                Some(json!({ "reserve_threshold_pct": 60 })),
-            )
-            .await
+            h2.call("PUT", &ppath2, Some(json!({ "reserve_threshold_pct": 60 })))
+                .await
         });
         let (s1, body1) = t1.await.unwrap();
         let (s2, body2) = t2.await.unwrap();
@@ -441,14 +433,14 @@ async fn postgres_rest_concurrent_partial_updates_preserve_both_fields() {
             .find(|p| p["name"] == pool_name)
             .expect("pool present");
         assert_eq!(
-            pool["enabled"],
-            json!(false),
-            "round {round}: pool enabled lost"
+            pool["status"],
+            json!("disabled"),
+            "round {round}: pool enabled lost: {pool}"
         );
         assert_eq!(
             pool["reserve_threshold_pct"],
             json!(60),
-            "round {round}: pool reserve_threshold_pct lost"
+            "round {round}: pool reserve_threshold_pct lost: {pool}"
         );
     }
 }
