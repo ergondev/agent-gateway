@@ -1262,13 +1262,10 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
         "expected CHECK_VIOLATION, got {check_err:?}"
     );
 
-    // Separate schema: verify run_migrations_with(true) preserves legacy empty-list apps
+    // Separate database: verify run_migrations_with(true) preserves legacy empty-list apps
     // in allowlist (deny-all) mode instead of backfilling them to denylist.
     client
-        .batch_execute(
-            "CREATE DATABASE legacy_deny_by_default; \
-             GRANT ALL PRIVILEGES ON DATABASE legacy_deny_by_default TO gateway;",
-        )
+        .execute("CREATE DATABASE legacy_deny_by_default", &[])
         .await
         .unwrap();
     let deny_url = format!(
