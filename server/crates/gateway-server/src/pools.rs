@@ -1,6 +1,7 @@
 //! Pool runtime, OAuth token refresher adapter, quota reader adapter, and background maintenance.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,23 +13,39 @@ use gateway_core::ProviderKind;
 use gateway_pools::{
     Account, AccountRef, AffinityStore, CredentialStore, EnvelopeKeys, InMemoryPoolStore,
     OAuthRefreshManager, OAuthTokens, PoolScheduler, PoolStore, PostgresPoolStore, QuotaReading,
-    RefreshConfig, RefreshFailure, SchedulerConfig, Secret, TokenRefresher, WindowKind,
+    RefreshConfig, RefreshFailure, SchedulerConfig, Secret, TokenRefresher, UnstoredRefresh,
+    WindowKind,
 };
 use gateway_store::StoreError;
-use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, info, warn};
 
 /// Default interval between pool background maintenance runs (`refresh_due` and `purge`).
 pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Headroom kept below `shutdown_grace_secs` so shutdown finishes before Kubernetes SIGKILL.
+pub const SHUTDOWN_HEADROOM: Duration = Duration::from_secs(5);
+
+/// Default time budget for stopping the background pool maintenance task on shutdown.
+pub const DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Default time budget for draining in-flight OAuth token refreshes on shutdown.
-pub const DEFAULT_REFRESH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_REFRESH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default time budget for retrying persistence of unstored sealed refresh results on shutdown.
+pub const DEFAULT_UNSTORED_PERSIST_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Optional file path where sealed [`UnstoredRefresh`] records are persisted if the pool store is
+/// unreachable during shutdown.
+pub const ENV_UNSTORED_REFRESH_PATH: &str = "GATEWAY_UNSTORED_REFRESH_PATH";
 
 /// Dispatches OAuth token refreshes to per-provider official SDK/CLI adapters.
 ///
-/// No raw HTTP calls to OAuth endpoints are made here. Providers without a registered official
-/// adapter fail safely with `RefreshFailure::not_sent` so refresh tokens are never consumed.
+/// No raw HTTP calls to OAuth endpoints are made here. When no provider adapters are registered,
+/// [`TokenRefresher::is_active`] returns `false` so background maintenance skips active refresh
+/// execution without incrementing failure counts or scheduling bogus retries.
 #[derive(Default)]
 pub struct DelegatedTokenRefresher {
     providers: HashMap<ProviderKind, Arc<dyn TokenRefresher>>,
@@ -47,6 +64,14 @@ impl DelegatedTokenRefresher {
         self.providers.insert(provider, refresher);
         self
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    pub fn has_provider(&self, provider: ProviderKind) -> bool {
+        self.providers.contains_key(&provider)
+    }
 }
 
 #[async_trait]
@@ -62,6 +87,14 @@ impl TokenRefresher for DelegatedTokenRefresher {
             ));
         };
         adapter.refresh(account, refresh_token).await
+    }
+
+    fn is_active(&self) -> bool {
+        !self.providers.is_empty()
+    }
+
+    fn supports_provider(&self, provider: ProviderKind) -> bool {
+        self.providers.contains_key(&provider)
     }
 }
 
@@ -126,7 +159,8 @@ impl QuotaReader for HeaderQuotaReader {
             }
         }
 
-        // Unified utilization headers (0.0..=1.0 ratio).
+        // Unified utilization headers (0.0..=1.0 ratio) are account-wide across all models, so
+        // store them under `model: None` to hold back the account for every model at 100%.
         let ratio_specs = [
             (
                 WindowKind::FiveHour,
@@ -140,13 +174,13 @@ impl QuotaReader for HeaderQuotaReader {
             ),
         ];
         for (kind, ratio_header, reset_header) in ratio_specs {
-            if readings.iter().any(|r| r.kind == kind) {
+            if readings.iter().any(|r| r.kind == kind && r.model.is_none()) {
                 continue;
             }
             if let Some(ratio) = parse_f64_header(headers, ratio_header) {
                 readings.push(QuotaReading {
                     kind,
-                    model: model.map(str::to_string),
+                    model: None,
                     used_pct: (ratio * 100.0).clamp(0.0, 100.0),
                     resets_at: parse_timestamp_header(headers, reset_header),
                 });
@@ -344,60 +378,342 @@ pub async fn run_maintenance_cycle(
     }
 }
 
+/// Bounded phase budgets that keep total shutdown within the pod termination grace period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownBudgets {
+    pub total: Duration,
+    pub serve: Duration,
+    pub maintenance: Duration,
+    pub refresh_drain: Duration,
+    pub unstored_persist: Duration,
+}
+
+/// Computes bounded shutdown phase budgets from `shutdown_grace` so the sum of all phases stays
+/// within `shutdown_grace - 5s` (e.g. `<= 25s` for Kubernetes's 30s default grace period).
+pub fn compute_shutdown_budgets(shutdown_grace: Duration) -> ShutdownBudgets {
+    let total = shutdown_grace
+        .saturating_sub(SHUTDOWN_HEADROOM)
+        .max(Duration::from_secs(1));
+    let post_serve_target = DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT
+        .saturating_add(DEFAULT_REFRESH_DRAIN_TIMEOUT)
+        .saturating_add(DEFAULT_UNSTORED_PERSIST_TIMEOUT);
+    if total <= post_serve_target {
+        let serve = total / 2;
+        let remaining = total.saturating_sub(serve);
+        let maintenance = remaining / 3;
+        let refresh_drain = remaining / 3;
+        let unstored_persist = remaining
+            .saturating_sub(maintenance)
+            .saturating_sub(refresh_drain);
+        return ShutdownBudgets {
+            total,
+            serve,
+            maintenance,
+            refresh_drain,
+            unstored_persist,
+        };
+    }
+    let serve = total.saturating_sub(post_serve_target);
+    ShutdownBudgets {
+        total,
+        serve,
+        maintenance: DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT,
+        refresh_drain: DEFAULT_REFRESH_DRAIN_TIMEOUT,
+        unstored_persist: DEFAULT_UNSTORED_PERSIST_TIMEOUT,
+    }
+}
+
+/// Outcome of persisting sealed unstored OAuth refresh results during shutdown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnstoredPersistenceReport {
+    pub stored_in_pool_store: Vec<String>,
+    pub written_to_fallback: Vec<String>,
+    pub lost: Vec<String>,
+    pub fallback_path: Option<PathBuf>,
+}
+
+/// Attempts bounded persistence of [`UnstoredRefresh`] results back to `PoolStore` via
+/// [`OAuthRefreshManager::resume`]. Any results that cannot be stored within `retry_budget` are
+/// written as envelope-sealed JSON to `fallback_path` when configured.
+pub async fn persist_unstored_refreshes(
+    manager: &OAuthRefreshManager,
+    unstored: &[UnstoredRefresh],
+    retry_budget: Duration,
+    fallback_path: Option<&Path>,
+) -> UnstoredPersistenceReport {
+    let mut report = UnstoredPersistenceReport::default();
+    if unstored.is_empty() {
+        return report;
+    }
+
+    let deadline = Instant::now() + retry_budget;
+    let mut pending: Vec<UnstoredRefresh> = unstored.to_vec();
+    let mut attempt = 0u32;
+
+    while !pending.is_empty() {
+        attempt += 1;
+        let mut next_pending = Vec::new();
+        for entry in pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let call_budget = remaining.max(Duration::from_millis(50));
+            match tokio::time::timeout(call_budget, manager.resume(&entry, Utc::now())).await {
+                Ok(Ok(_)) => {
+                    report
+                        .stored_in_pool_store
+                        .push(entry.ticket.account.id.clone());
+                }
+                Ok(Err(err)) => {
+                    warn!(
+                        account = %entry.ticket.account.id,
+                        attempt,
+                        error = %err,
+                        "failed to persist unstored OAuth refresh result to pool store"
+                    );
+                    next_pending.push(entry);
+                }
+                Err(_) => {
+                    warn!(
+                        account = %entry.ticket.account.id,
+                        attempt,
+                        "timed out persisting unstored OAuth refresh result to pool store"
+                    );
+                    next_pending.push(entry);
+                }
+            }
+        }
+        pending = next_pending;
+        if pending.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        let sleep_for =
+            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now()));
+        if !sleep_for.is_zero() {
+            tokio::time::sleep(sleep_for).await;
+        }
+    }
+
+    if pending.is_empty() {
+        info!(
+            stored_count = report.stored_in_pool_store.len(),
+            "persisted all unstored OAuth refresh results to pool store during shutdown"
+        );
+        return report;
+    }
+
+    if let Some(path) = fallback_path {
+        match write_sealed_fallback(path, &pending) {
+            Ok(()) => {
+                report.written_to_fallback = pending
+                    .iter()
+                    .map(|entry| entry.ticket.account.id.clone())
+                    .collect();
+                report.fallback_path = Some(path.to_path_buf());
+                warn!(
+                    fallback_path = %path.display(),
+                    accounts = ?report.written_to_fallback,
+                    "pool store unreachable during shutdown; wrote sealed unstored OAuth refresh results to durable fallback"
+                );
+                return report;
+            }
+            Err(err) => {
+                error!(
+                    fallback_path = %path.display(),
+                    error = %err,
+                    "failed to write sealed unstored OAuth refresh results to fallback path"
+                );
+            }
+        }
+    }
+
+    report.lost = pending
+        .iter()
+        .map(|entry| entry.ticket.account.id.clone())
+        .collect();
+    error!(
+        lost_accounts = ?report.lost,
+        env_var = ENV_UNSTORED_REFRESH_PATH,
+        "unable to persist sealed unstored OAuth refresh results before exit; configure durable fallback path or re-authenticate affected accounts"
+    );
+    report
+}
+
+/// Replays any sealed [`UnstoredRefresh`] records left on disk by an earlier shutdown.
+pub async fn recover_unstored_refreshes(
+    manager: &OAuthRefreshManager,
+    fallback_path: &Path,
+) -> usize {
+    let raw = match std::fs::read(fallback_path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
+        Err(err) => {
+            warn!(
+                fallback_path = %fallback_path.display(),
+                error = %err,
+                "failed to read sealed unstored OAuth refresh fallback file"
+            );
+            return 0;
+        }
+    };
+    let entries: Vec<UnstoredRefresh> = match serde_json::from_slice(&raw) {
+        Ok(entries) => entries,
+        Err(err) => {
+            error!(
+                fallback_path = %fallback_path.display(),
+                error = %err,
+                "failed to parse sealed unstored OAuth refresh fallback file"
+            );
+            return 0;
+        }
+    };
+
+    let mut recovered = 0usize;
+    let mut still_pending = Vec::new();
+    for entry in entries {
+        match manager.resume(&entry, Utc::now()).await {
+            Ok(_) => recovered += 1,
+            Err(err) => {
+                warn!(
+                    account = %entry.ticket.account.id,
+                    error = %err,
+                    "failed to replay sealed unstored OAuth refresh result on startup"
+                );
+                still_pending.push(entry);
+            }
+        }
+    }
+
+    if still_pending.is_empty() {
+        let _ = std::fs::remove_file(fallback_path);
+    } else if let Err(err) = write_sealed_fallback(fallback_path, &still_pending) {
+        error!(
+            fallback_path = %fallback_path.display(),
+            error = %err,
+            "failed to update sealed unstored OAuth refresh fallback file after partial recovery"
+        );
+    }
+    if recovered > 0 {
+        info!(
+            recovered,
+            remaining = still_pending.len(),
+            "replayed sealed unstored OAuth refresh results on startup"
+        );
+    }
+    recovered
+}
+
+fn write_sealed_fallback(path: &Path, entries: &[UnstoredRefresh]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = serde_json::to_vec_pretty(entries)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unstored-refreshes"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, &payload)?;
+    }
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
 /// Handle to the background pool maintenance task (`refresh_due` and `purge`).
 pub struct PoolMaintenanceHandle {
-    shutdown_tx: watch::Sender<bool>,
+    cancel: CancellationToken,
     join_handle: JoinHandle<()>,
 }
 
 impl PoolMaintenanceHandle {
-    /// Signals the maintenance loop to stop and waits up to `timeout` for it to exit cleanly.
-    pub async fn shutdown(self, timeout: Duration) {
-        let _ = self.shutdown_tx.send(true);
-        if tokio::time::timeout(timeout, self.join_handle)
-            .await
-            .is_err()
-        {
-            warn!(
-                timeout_secs = timeout.as_secs(),
-                "pool maintenance task did not stop within timeout"
-            );
+    /// Signals the maintenance loop to stop, waits up to `timeout` for it to exit cleanly, and
+    /// aborts the task on timeout so no delayed maintenance work can keep running after `shutdown`
+    /// returns.
+    pub async fn shutdown(mut self, timeout: Duration) -> bool {
+        self.cancel.cancel();
+        match tokio::time::timeout(timeout, &mut self.join_handle).await {
+            Ok(Ok(())) => true,
+            Ok(Err(err)) => {
+                warn!(error = %err, "pool maintenance task exited with error");
+                false
+            }
+            Err(_) => {
+                warn!(
+                    timeout_secs = timeout.as_secs(),
+                    "pool maintenance task did not stop within timeout; aborting"
+                );
+                self.join_handle.abort();
+                let _ = self.join_handle.await;
+                false
+            }
         }
     }
 }
 
-/// Spawns a background task that runs `purge` and `refresh_due` every `interval` until shut down.
+/// Spawns a background task that runs `purge` and `refresh_due` every `interval` until `cancel`
+/// is triggered or [`PoolMaintenanceHandle::shutdown`] is called.
 pub fn spawn_pool_maintenance(
     affinity: Arc<dyn AffinityStore>,
     refresh_manager: Option<Arc<OAuthRefreshManager>>,
     interval: Duration,
+    cancel: CancellationToken,
 ) -> PoolMaintenanceHandle {
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let task_cancel = cancel.clone();
     let join_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         // Consume the immediate first tick so maintenance starts one interval after boot.
-        ticker.tick().await;
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => {
+                debug!("pool maintenance task cancelled before first tick");
+                return;
+            }
+            _ = ticker.tick() => {}
+        }
         loop {
             tokio::select! {
-                _ = ticker.tick() => {
-                    run_maintenance_cycle(
-                        affinity.as_ref(),
-                        refresh_manager.as_deref(),
-                        Utc::now(),
-                    ).await;
+                biased;
+                _ = task_cancel.cancelled() => {
+                    debug!("pool maintenance task stopping");
+                    break;
                 }
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        debug!("pool maintenance task stopping");
-                        break;
+                _ = ticker.tick() => {
+                    tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => {
+                            debug!("pool maintenance cycle cancelled by shutdown");
+                            break;
+                        }
+                        _ = run_maintenance_cycle(
+                            affinity.as_ref(),
+                            refresh_manager.as_deref(),
+                            Utc::now(),
+                        ) => {}
                     }
                 }
             }
         }
     });
     PoolMaintenanceHandle {
-        shutdown_tx,
+        cancel,
         join_handle,
     }
 }

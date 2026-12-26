@@ -33,9 +33,12 @@ pub use auth_routes::{
     RevokeAppResponse, UpsertAppBody, UpsertAppResponse,
 };
 pub use pools::{
+    compute_shutdown_budgets, persist_unstored_refreshes, recover_unstored_refreshes,
     report_quota_headers, run_maintenance_cycle, spawn_pool_maintenance, DelegatedTokenRefresher,
-    HeaderQuotaReader, PoolMaintenanceHandle, PoolRuntime, QuotaReader,
-    DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_REFRESH_DRAIN_TIMEOUT,
+    HeaderQuotaReader, PoolMaintenanceHandle, PoolRuntime, QuotaReader, ShutdownBudgets,
+    UnstoredPersistenceReport, DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT,
+    DEFAULT_REFRESH_DRAIN_TIMEOUT, DEFAULT_UNSTORED_PERSIST_TIMEOUT, ENV_UNSTORED_REFRESH_PATH,
+    SHUTDOWN_HEADROOM,
 };
 
 #[derive(Clone)]

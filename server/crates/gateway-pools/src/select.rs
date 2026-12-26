@@ -143,10 +143,7 @@ pub(crate) fn candidates_with_optional_track<'a>(
             request
         } else {
             req_for_account = request.clone();
-            req_for_account.track = match state.account.auth_class {
-                CredentialKind::OAuth => Track::OAuthOfficialSdkCli,
-                _ => Track::DirectHttp,
-            };
+            req_for_account.track = state.account.effective_track();
             &req_for_account
         };
         match judge(&pool.pool, state, line_pct, effective_req, rules, now) {
@@ -210,7 +207,8 @@ fn judge(
         (!account.enabled, SkipReason::Disabled),
         (account.provider != pool.provider, SkipReason::WrongProvider),
         (
-            !track_allows(request.track, account.auth_class),
+            !track_allows(request.track, account.auth_class)
+                || account.track.is_some_and(|t| t != request.track),
             SkipReason::WrongTrack,
         ),
         (other_engine, SkipReason::WrongEngine),

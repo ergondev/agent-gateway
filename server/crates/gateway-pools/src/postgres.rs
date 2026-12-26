@@ -11,7 +11,7 @@ use tokio_postgres::Row;
 
 use crate::affinity::{AffinityStore, Binding, SessionKey};
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
-use crate::envelope::SealedCredentials;
+use crate::envelope::{Credentials, EnvelopeError, EnvelopeKeys, SealedCredentials};
 use crate::model::{
     from_name, model_from_key, model_key, Account, AccountRef, AccountState, LoginState, Pool,
     PoolState, StoredAccount, StoredPool,
@@ -36,7 +36,7 @@ const DELETE_BATCH: i64 = 1000;
 const FORGIVEN_BATCH: i64 = 100;
 
 const ACCOUNT_COLUMNS: &str = "a.id, a.uid, a.pool_name, a.provider, a.engine, a.auth_class, \
-     a.priority, a.weight, a.min_remaining_pct, a.enabled, a.tags";
+     a.track, a.priority, a.weight, a.min_remaining_pct, a.enabled, a.tags";
 
 /// How the refreshes of a login went, and what is known about its refresh token.
 const REFRESH_COLUMNS: &str = "a.credentials_expires_at, a.refresh_fingerprint, \
@@ -225,6 +225,68 @@ impl PoolStore for PostgresPoolStore {
         Ok(())
     }
 
+    async fn create_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError> {
+        pool.validate()?;
+        let rows = self
+            .db
+            .run(
+                Purpose::Write,
+                [(
+                    "INSERT INTO pools (name, provider, strategy, reserve_threshold_pct, enabled, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $6) \
+                     ON CONFLICT (name) DO NOTHING \
+                     RETURNING 1",
+                    &[
+                        &pool.name,
+                        &pool.provider.as_str(),
+                        &pool.strategy.as_str(),
+                        &pool.reserve_threshold_pct.map(i32::from),
+                        &pool.enabled,
+                        &now,
+                    ],
+                )],
+            )
+            .await
+            .map_err(|e| {
+                if e.is(&SqlState::UNIQUE_VIOLATION) {
+                    StoreError::Conflict(format!("pool {:?} already exists", pool.name))
+                } else {
+                    e.during("create_pool")
+                }
+            })?;
+        if rows[0].is_empty() {
+            return Err(StoreError::Conflict(format!(
+                "pool {:?} already exists",
+                pool.name
+            )));
+        }
+        Ok(())
+    }
+
+    async fn update_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<bool, StoreError> {
+        pool.validate()?;
+        let rows = self
+            .one(
+                Purpose::Write,
+                "update_pool",
+                "UPDATE pools \
+                 SET provider = $2, strategy = $3, reserve_threshold_pct = $4, \
+                     enabled = $5, updated_at = $6 \
+                 WHERE name = $1 \
+                 RETURNING 1",
+                &[
+                    &pool.name,
+                    &pool.provider.as_str(),
+                    &pool.strategy.as_str(),
+                    &pool.reserve_threshold_pct.map(i32::from),
+                    &pool.enabled,
+                    &now,
+                ],
+            )
+            .await?;
+        Ok(!rows.is_empty())
+    }
+
     async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError> {
         let rows = self
             .one(
@@ -280,15 +342,18 @@ impl PoolStore for PostgresPoolStore {
     ) -> Result<Account, StoreError> {
         account.validate()?;
         let tags: Vec<&str> = account.tags.iter().map(String::as_str).collect();
+        let track = account.track.map(track_as_str);
         let tx = self.transaction(Purpose::Write).await?;
         let rows = tx
             .query(
                 &format!(
                     "INSERT INTO accounts AS a (id, pool_name, provider, engine, auth_class, \
-                         priority, weight, min_remaining_pct, enabled, tags, created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) \
+                         track, priority, weight, min_remaining_pct, enabled, tags, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
                      ON CONFLICT (id) DO UPDATE SET pool_name = EXCLUDED.pool_name, \
-                         engine = EXCLUDED.engine, priority = EXCLUDED.priority, \
+                         engine = EXCLUDED.engine, \
+                         track = COALESCE(EXCLUDED.track, a.track), \
+                         priority = EXCLUDED.priority, \
                          weight = EXCLUDED.weight, \
                          min_remaining_pct = EXCLUDED.min_remaining_pct, \
                          enabled = EXCLUDED.enabled, tags = EXCLUDED.tags, \
@@ -301,6 +366,7 @@ impl PoolStore for PostgresPoolStore {
                     &account.provider.as_str(),
                     &account.engine,
                     &account.auth_class.as_str(),
+                    &track,
                     &account.priority,
                     &i32::from(account.weight),
                     &account.min_remaining_pct.map(i32::from),
@@ -323,6 +389,152 @@ impl PoolStore for PostgresPoolStore {
         account.check_same_identity(&stored)?;
         tx.commit().await.map_err(|e| e.during("put_account"))?;
         Ok(stored)
+    }
+
+    async fn create_account_with_credential(
+        &self,
+        account: &Account,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError> {
+        account.validate()?;
+        let tags: Vec<&str> = account.tags.iter().map(String::as_str).collect();
+        let track = account.track.map(track_as_str);
+        let purpose = if credential.is_some() {
+            Purpose::Credentials
+        } else {
+            Purpose::Write
+        };
+        let tx = self.transaction(purpose).await?;
+        let rows = tx
+            .query(
+                &format!(
+                    "INSERT INTO accounts AS a (id, pool_name, provider, engine, auth_class, \
+                         track, priority, weight, min_remaining_pct, enabled, tags, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12) \
+                     ON CONFLICT (id) DO NOTHING \
+                     RETURNING {ACCOUNT_COLUMNS}"
+                ),
+                &[
+                    &account.id,
+                    &account.pool,
+                    &account.provider.as_str(),
+                    &account.engine,
+                    &account.auth_class.as_str(),
+                    &track,
+                    &account.priority,
+                    &i32::from(account.weight),
+                    &account.min_remaining_pct.map(i32::from),
+                    &account.enabled,
+                    &tags,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|e| {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
+                    StoreError::InvalidInput(format!("pool {:?} does not exist", account.pool))
+                } else if e.is(&SqlState::UNIQUE_VIOLATION) {
+                    StoreError::Conflict(format!("account {:?} already exists", account.id))
+                } else {
+                    e.during("create_account_with_credential")
+                }
+            })?;
+        let Some(row) = rows.first() else {
+            return Err(StoreError::Conflict(format!(
+                "account {:?} already exists",
+                account.id
+            )));
+        };
+        let stored = account_from(row)?;
+        if let Some((keys, creds)) = credential {
+            let account_ref = stored.reference().ok_or_else(|| {
+                StoreError::Backend(format!("new account {:?} has no uid", stored.id))
+            })?;
+            let sealed = keys.seal(&account_ref, creds).map_err(|err| match err {
+                EnvelopeError::Invalid(msg) => StoreError::InvalidInput(msg.to_string()),
+                other => StoreError::Backend(format!("failed to seal credentials: {other}")),
+            })?;
+            check_kind(&account_ref, &sealed)?;
+            let stored_creds = new_login(None, sealed.clone(), now);
+            write_credentials(&tx, &stored.id, &stored_creds).await?;
+            if let Some(fingerprint) = &sealed.refresh_fingerprint {
+                let token = lock_token(&tx, fingerprint).await?;
+                check_new_token(None, &sealed, token.as_ref())?;
+            }
+        }
+        commit(tx).await?;
+        Ok(stored)
+    }
+
+    async fn update_account_with_credential(
+        &self,
+        account: &Account,
+        sealed: Option<&SealedCredentials>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError> {
+        account.validate()?;
+        let tags: Vec<&str> = account.tags.iter().map(String::as_str).collect();
+        let track = account.track.map(track_as_str);
+        let purpose = if sealed.is_some() {
+            Purpose::Credentials
+        } else {
+            Purpose::Write
+        };
+        let tx = self.transaction(purpose).await?;
+        let rows = tx
+            .query(
+                &format!(
+                    "UPDATE accounts AS a \
+                     SET pool_name = $2, engine = $3, track = COALESCE($4, a.track), \
+                         priority = $5, weight = $6, min_remaining_pct = $7, \
+                         enabled = $8, tags = $9, updated_at = $10 \
+                     WHERE a.id = $1 \
+                     RETURNING {ACCOUNT_COLUMNS}"
+                ),
+                &[
+                    &account.id,
+                    &account.pool,
+                    &account.engine,
+                    &track,
+                    &account.priority,
+                    &i32::from(account.weight),
+                    &account.min_remaining_pct.map(i32::from),
+                    &account.enabled,
+                    &tags,
+                    &now,
+                ],
+            )
+            .await
+            .map_err(|e| {
+                if e.is(&SqlState::FOREIGN_KEY_VIOLATION) {
+                    StoreError::InvalidInput(format!("pool {:?} does not exist", account.pool))
+                } else {
+                    e.during("update_account_with_credential")
+                }
+            })?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let stored = account_from(row)?;
+        account.check_same_identity(&stored)?;
+        if let Some(sealed) = sealed {
+            let account_ref = stored.reference().ok_or_else(|| {
+                StoreError::Backend(format!("account {:?} has no uid", stored.id))
+            })?;
+            check_kind(&account_ref, sealed)?;
+            let (_, current) = login(&tx, &account_ref)
+                .await?
+                .ok_or_else(|| deleted_account(&account.id))?;
+            let stored_creds = new_login(current.as_ref(), sealed.clone(), now);
+            write_credentials(&tx, &stored.id, &stored_creds).await?;
+            if let Some(fingerprint) = &sealed.refresh_fingerprint {
+                let token = lock_token(&tx, fingerprint).await?;
+                check_new_token(current.as_ref(), sealed, token.as_ref())?;
+            }
+        }
+        commit(tx).await?;
+        Ok(Some(stored))
     }
 
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError> {
@@ -354,8 +566,19 @@ impl PoolStore for PostgresPoolStore {
 
         let mut stored = BTreeMap::<String, StoredAccount>::new();
         for row in &accounts {
-            let Ok(state) = account_state_from(row, now) else {
-                continue;
+            let state = match account_state_from(row, now) {
+                Ok(state) => state,
+                Err(error) => {
+                    let account_id: String = row
+                        .try_get("id")
+                        .unwrap_or_else(|_| "<unknown>".to_string());
+                    tracing::warn!(
+                        account = %account_id,
+                        %error,
+                        "skipping unreadable account row in list_accounts"
+                    );
+                    continue;
+                }
             };
             let id = state.account.id.clone();
             stored.insert(
@@ -483,7 +706,12 @@ impl PoolStore for PostgresPoolStore {
                 Ok(state) => {
                     states.insert(id, state);
                 }
-                Err(_) => {
+                Err(error) => {
+                    tracing::warn!(
+                        account = %id,
+                        %error,
+                        "skipping unreadable account row in pool_state"
+                    );
                     unreadable.insert(id);
                 }
             }
@@ -746,6 +974,22 @@ impl PoolStore for PostgresPoolStore {
                              ORDER BY last_turn, id COLLATE \"C\" LIMIT 1 \
                              FOR NO KEY UPDATE SKIP LOCKED) \
                  RETURNING id",
+                &[&account_ids],
+            )
+            .await?;
+        rows.first().map(|row| get(row, "id")).transpose()
+    }
+
+    async fn peek_next_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError> {
+        if account_ids.is_empty() {
+            return Ok(None);
+        }
+        let rows = self
+            .one(
+                Purpose::Read,
+                "peek_next_turn",
+                "SELECT id FROM accounts WHERE id = ANY($1) \
+                 ORDER BY last_turn, id COLLATE \"C\" LIMIT 1",
                 &[&account_ids],
             )
             .await?;
@@ -1147,8 +1391,19 @@ async fn write_token(
     Ok(())
 }
 
+fn track_as_str(track: gateway_core::Track) -> &'static str {
+    match track {
+        gateway_core::Track::DirectHttp => "direct_http",
+        gateway_core::Track::OAuthOfficialSdkCli => "oauth_official_sdk_cli",
+    }
+}
+
 fn account_from(row: &Row) -> Result<Account, StoreError> {
     let min_remaining_pct: Option<i32> = get(row, "min_remaining_pct")?;
+    let track_raw: Option<&str> = get(row, "track")?;
+    let track = track_raw
+        .map(|name| from_name(name).ok_or_else(|| unknown_name("track", name)))
+        .transpose()?;
     Ok(Account {
         id: get(row, "id")?,
         uid: Some(get(row, "uid")?),
@@ -1156,6 +1411,7 @@ fn account_from(row: &Row) -> Result<Account, StoreError> {
         provider: named(row, "provider")?,
         engine: get(row, "engine")?,
         auth_class: named(row, "auth_class")?,
+        track,
         priority: get(row, "priority")?,
         weight: small(get(row, "weight")?, "weight")?,
         min_remaining_pct: min_remaining_pct

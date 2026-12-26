@@ -108,9 +108,39 @@ pub enum ProxyResponseBody {
     Streaming(ByteStream),
 }
 
+const QUOTA_RESPONSE_HEADERS: &[&str] = &[
+    "x-quota-5h-used-pct",
+    "x-quota-5h-resets-at",
+    "x-quota-day-used-pct",
+    "x-quota-day-resets-at",
+    "x-quota-7d-used-pct",
+    "x-quota-7d-resets-at",
+    "x-quota-month-used-pct",
+    "x-quota-month-resets-at",
+    "anthropic-ratelimit-unified-5h-utilization",
+    "anthropic-ratelimit-unified-5h-reset",
+    "anthropic-ratelimit-unified-7d-utilization",
+    "anthropic-ratelimit-unified-7d-reset",
+];
+
+fn extract_quota_headers(upstream_headers: &HeaderMap) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    for &name in QUOTA_RESPONSE_HEADERS {
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            if let Some(value) = upstream_headers.get(&header_name) {
+                out.insert(header_name, value.clone());
+            }
+        }
+    }
+    out
+}
+
 pub struct ProxyResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
+    /// Internal-only provider quota/ratelimit headers extracted from the upstream response before
+    /// caller-facing header filtering. Never forwarded to the caller.
+    pub quota_headers: HeaderMap,
     pub body: ProxyResponseBody,
     pub upstream_name: String,
 }
@@ -744,6 +774,7 @@ impl DirectHttpProxy {
             return Ok(ProxyResponse {
                 status,
                 headers: filter_response_headers(response.headers()),
+                quota_headers: extract_quota_headers(response.headers()),
                 upstream_name: upstream.name.clone(),
                 body: self
                     .answer(

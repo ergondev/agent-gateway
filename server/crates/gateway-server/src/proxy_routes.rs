@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_util::StreamExt;
 use gateway_core::ProviderKind;
 use gateway_proxy::{
@@ -17,7 +18,9 @@ use gateway_proxy::{
 };
 use http_body_util::LengthLimitError;
 use serde_json::json;
+use tracing::warn;
 
+use crate::pools::report_quota_headers;
 use crate::serve::BodyTimeout;
 use crate::{AppState, AuthenticatedApp};
 
@@ -130,6 +133,8 @@ impl Route {
             Err(response) => return *response,
         };
 
+        let requested_model = extract_requested_model(self.dialect, &self.path, &body);
+
         let request = ProxyRequest {
             method: parts.method,
             path: self.path,
@@ -144,6 +149,14 @@ impl Route {
             Ok(answer) => answer,
             Err(error) => return proxy_error_response(state, &error),
         };
+
+        record_proxy_quota_headers(
+            state,
+            &answer.upstream_name,
+            &answer.quota_headers,
+            requested_model.as_deref(),
+        )
+        .await;
 
         let body = match answer.body {
             ProxyResponseBody::Buffered(bytes) => Body::from(bytes),
@@ -230,4 +243,74 @@ fn wants_translation(headers: &HeaderMap) -> bool {
                 "true" | "1" | "yes"
             )
         })
+}
+
+fn extract_requested_model(
+    dialect: Option<ApiDialect>,
+    path: &str,
+    body: &Bytes,
+) -> Option<String> {
+    if dialect == Some(ApiDialect::GeminiGenerateContent) {
+        if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+            let model = rest.split(':').next().unwrap_or(rest).trim();
+            if !model.is_empty() {
+                return Some(model.to_string());
+            }
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string)
+        })
+}
+
+async fn record_proxy_quota_headers(
+    state: &AppState,
+    upstream_name: &str,
+    headers: &HeaderMap,
+    model: Option<&str>,
+) {
+    let now = Utc::now();
+    let reader = state.pool_runtime.quota_reader();
+    if reader.read_quota(headers, model, now).is_empty() {
+        return;
+    }
+    let account = match state.pool_runtime.pool_store().account(upstream_name).await {
+        Ok(Some(account)) => account,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(
+                upstream = %upstream_name,
+                error = %err,
+                "failed to look up pool account for proxy quota header reporting"
+            );
+            return;
+        }
+    };
+    let Some(account_ref) = account.reference() else {
+        return;
+    };
+    if let Err(err) = report_quota_headers(
+        state.pool_runtime.scheduler(),
+        &account_ref,
+        reader.as_ref(),
+        headers,
+        model,
+        0,
+        now,
+    )
+    .await
+    {
+        warn!(
+            account = %account_ref.id,
+            error = %err,
+            "failed to report proxy quota headers to pool scheduler"
+        );
+    }
 }

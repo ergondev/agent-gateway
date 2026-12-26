@@ -1,20 +1,22 @@
 #![forbid(unsafe_code)]
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gateway_core::{AdminToken, GatewayConfig};
 use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
 use gateway_server::serve::serve;
 use gateway_server::{
-    build_router, resolve_replica_id_from_env, spawn_pool_maintenance, AppState,
-    DelegatedTokenRefresher, PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL,
-    DEFAULT_REFRESH_DRAIN_TIMEOUT,
+    build_router, compute_shutdown_budgets, persist_unstored_refreshes, recover_unstored_refreshes,
+    resolve_replica_id_from_env, spawn_pool_maintenance, AppState, DelegatedTokenRefresher,
+    PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
 };
 use gateway_store::{InMemoryStore, PostgresStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -62,6 +64,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
     let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
     let refresher = Arc::new(DelegatedTokenRefresher::new());
+    if refresher.is_empty() {
+        info!(
+            "OAuth token refresh is inactive: no provider refresh adapters are registered yet (populated by gateway-runner integration)"
+        );
+    }
+    let unstored_fallback_path: Option<PathBuf> = std::env::var(ENV_UNSTORED_REFRESH_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
 
     let mut state = AppState::new(config).with_admin_token(admin_token);
     if let Some(database_url) = database_url {
@@ -101,13 +113,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_pool_runtime(pool_runtime);
     }
 
+    let refresh_manager = state.pool_runtime.refresh_manager();
+    if let (Some(manager), Some(path)) = (
+        refresh_manager.as_deref(),
+        unstored_fallback_path.as_deref(),
+    ) {
+        recover_unstored_refreshes(manager, path).await;
+    }
+
+    let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
+    let shutdown_cancel = CancellationToken::new();
     let drain = state.drain.clone();
     let maintenance = spawn_pool_maintenance(
         state.pool_runtime.affinity_store(),
-        state.pool_runtime.refresh_manager(),
+        refresh_manager.clone(),
         DEFAULT_MAINTENANCE_INTERVAL,
+        shutdown_cancel.clone(),
     );
-    let refresh_manager = state.pool_runtime.refresh_manager();
     let app = build_router(state);
 
     let listener = TcpListener::bind(addr).await?;
@@ -116,46 +138,72 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         admin_ui_enabled,
         upstream_count,
         shutdown_grace_secs = shutdown_grace.as_secs(),
+        shutdown_budget_secs = shutdown_budgets.total.as_secs(),
         "agent-gateway server listening"
     );
 
-    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<()>();
+    let (shutdown_started_tx, shutdown_started_rx) = oneshot::channel::<Instant>();
     let mut serve = std::pin::pin!(serve(
         listener,
         app,
         &limits,
-        shutdown_signal(drain, shutdown_started_tx),
+        shutdown_signal(drain, shutdown_cancel.clone(), shutdown_started_tx),
     ));
 
-    tokio::select! {
-        () = &mut serve => {}
-        _ = shutdown_started_rx => {
-            if tokio::time::timeout(shutdown_grace, &mut serve).await.is_err() {
+    let shutdown_start = tokio::select! {
+        () = &mut serve => Instant::now(),
+        started = shutdown_started_rx => {
+            let started = started.unwrap_or_else(|_| Instant::now());
+            if tokio::time::timeout(shutdown_budgets.serve, &mut serve).await.is_err() {
                 warn!(
-                    shutdown_grace_secs = shutdown_grace.as_secs(),
-                    "shutdown grace period exceeded with open connections; forcing exit"
+                    serve_budget_secs = shutdown_budgets.serve.as_secs(),
+                    "HTTP shutdown budget exceeded with open connections; proceeding to pool cleanup"
+                );
+            }
+            started
+        }
+    };
+
+    let remaining = || {
+        shutdown_budgets
+            .total
+            .saturating_sub(shutdown_start.elapsed())
+    };
+
+    let maint_budget = shutdown_budgets.maintenance.min(remaining());
+    let _ = maintenance.shutdown(maint_budget).await;
+
+    if let Some(refresh_manager) = refresh_manager {
+        let drain_budget = shutdown_budgets.refresh_drain.min(remaining());
+        let drained = refresh_manager.drain(drain_budget).await;
+        if !drained.unstored.is_empty() {
+            let persist_budget = shutdown_budgets
+                .unstored_persist
+                .min(remaining())
+                .max(Duration::from_millis(250));
+            let report = persist_unstored_refreshes(
+                refresh_manager.as_ref(),
+                &drained.unstored,
+                persist_budget,
+                unstored_fallback_path.as_deref(),
+            )
+            .await;
+            if !report.lost.is_empty() {
+                warn!(
+                    lost_accounts = ?report.lost,
+                    stored_accounts = ?report.stored_in_pool_store,
+                    fallback_accounts = ?report.written_to_fallback,
+                    "shutdown completed with unpersisted OAuth refresh results"
                 );
             }
         }
-    }
-
-    maintenance.shutdown(Duration::from_secs(5)).await;
-    if let Some(refresh_manager) = refresh_manager {
-        let drained = refresh_manager.drain(DEFAULT_REFRESH_DRAIN_TIMEOUT).await;
-        if !drained.unfinished.is_empty() || !drained.unstored.is_empty() {
-            let unstored_accounts: Vec<&str> = drained
-                .unstored
-                .iter()
-                .map(|entry| entry.ticket.account.id.as_str())
-                .collect();
+        if !drained.unfinished.is_empty() {
             warn!(
                 unfinished_count = drained.unfinished.len(),
                 unfinished_accounts = ?drained.unfinished,
-                unstored_count = drained.unstored.len(),
-                ?unstored_accounts,
-                "OAuth refresh drain finished with pending or unstored refreshes"
+                "OAuth refresh drain finished with unfinished in-flight refreshes"
             );
-        } else {
+        } else if drained.unstored.is_empty() {
             info!("OAuth refresh manager drained cleanly");
         }
     }
@@ -166,7 +214,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn shutdown_signal(
     drain: gateway_core::DrainController,
-    shutdown_started_tx: oneshot::Sender<()>,
+    cancel: CancellationToken,
+    shutdown_started_tx: oneshot::Sender<Instant>,
 ) {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
@@ -190,7 +239,10 @@ async fn shutdown_signal(
         _ = terminate => info!("received SIGTERM, starting 3-phase graceful drain"),
     }
 
-    let _ = shutdown_started_tx.send(());
+    // Cancel background pool maintenance immediately on signal so no new refresh/purge cycles start
+    // while HTTP connections drain.
+    cancel.cancel();
+    let _ = shutdown_started_tx.send(Instant::now());
 
     let drained_cleanly = drain.run_graceful_drain().await;
     if drained_cleanly {

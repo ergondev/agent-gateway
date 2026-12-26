@@ -260,14 +260,14 @@ impl PoolScheduler {
                     Some(own.state.account.id.clone()),
                 )
             } else {
-                let chosen = pick(state.pool.strategy, &open, spread);
+                let chosen = self.peek_choose(state.pool.strategy, &open, spread).await;
                 (
                     chosen.map(|c| selection(c, false)),
                     chosen.map(|c| c.state.account.id.clone()),
                 )
             }
         } else {
-            let chosen = pick(state.pool.strategy, &open, spread);
+            let chosen = self.peek_choose(state.pool.strategy, &open, spread).await;
             (
                 chosen.map(|c| selection(c, false)),
                 chosen.map(|c| c.state.account.id.clone()),
@@ -420,6 +420,27 @@ impl PoolScheduler {
         call: impl Future<Output = Result<T, StoreError>>,
     ) -> Result<T, StoreError> {
         in_time(self.config.store_timeout, call).await
+    }
+
+    async fn peek_choose<'c, 'a>(
+        &self,
+        strategy: Strategy,
+        open: &'c [Candidate<'a>],
+        key: &str,
+    ) -> Option<&'c Candidate<'a>> {
+        if strategy == Strategy::RoundRobin && !open.is_empty() {
+            let ids: Vec<&str> = open.iter().map(|c| c.state.account.id.as_str()).collect();
+            let turn = self.in_time(self.pools.peek_next_turn(&ids)).await;
+            let turn = turn.unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not peek turn for a round-robin pool");
+                None
+            });
+            let next = turn.and_then(|id| open.iter().find(|c| c.state.account.id == id));
+            if next.is_some() {
+                return next;
+            }
+        }
+        pick(strategy, open, key)
     }
 
     async fn choose<'c, 'a>(

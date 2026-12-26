@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use gateway_core::{CredentialKind, Track};
 use gateway_pools::{
     Account as PoolAccount, AffinityStore, CredentialStore, Credentials, DryRunRequest,
     EnvelopeError, EnvelopeKeys, Pool as GatewayPool, PoolScheduler, PoolStore,
@@ -147,16 +146,6 @@ fn from_pool_threshold(pct: Option<u8>) -> Option<i32> {
     pct.map(i32::from)
 }
 
-fn track_for_auth_class(auth_class: CredentialKind) -> Track {
-    match auth_class {
-        CredentialKind::OAuth => Track::OAuthOfficialSdkCli,
-        CredentialKind::ApiKey
-        | CredentialKind::Local
-        | CredentialKind::AiCloudSso
-        | CredentialKind::None => Track::DirectHttp,
-    }
-}
-
 fn to_pool_record(stored: StoredPool) -> PoolRecord {
     PoolRecord {
         name: stored.pool.name,
@@ -191,10 +180,11 @@ fn to_account_record(stored: StoredAccount, now: DateTime<Utc>) -> AccountRecord
             resets_at: w.resets_at,
         })
         .collect();
+    let track = account.effective_track();
     AccountRecord {
         id: account.id,
         provider: account.provider.as_str().to_string(),
-        track: track_for_auth_class(account.auth_class),
+        track,
         credential_kind: account.auth_class,
         pool_name: account.pool,
         priority: account.priority,
@@ -239,21 +229,10 @@ impl PoolDirectory for PoolsDirectory {
         let provider = parse_provider(&pool.provider)?;
         let strategy = parse_strategy(&pool.strategy)?;
         let reserve_threshold_pct = to_pool_threshold(pool.reserve_threshold_pct)?;
-        if self
-            .store
-            .pool_state(&pool.name, None, now)
-            .await?
-            .is_some()
-        {
-            return Err(AdminError::Conflict(format!(
-                "pool \"{}\" already exists",
-                pool.name
-            )));
-        }
         let mut gateway_pool = GatewayPool::new(&pool.name, provider, strategy);
         gateway_pool.reserve_threshold_pct = reserve_threshold_pct;
         gateway_pool.enabled = pool.enabled;
-        self.store.put_pool(&gateway_pool, now).await?;
+        self.store.create_pool(&gateway_pool, now).await?;
         Ok(())
     }
 
@@ -277,7 +256,9 @@ impl PoolDirectory for PoolsDirectory {
         if let Some(enabled) = change.enabled {
             pool.enabled = enabled;
         }
-        self.store.put_pool(&pool, now).await?;
+        if !self.store.update_pool(&pool, now).await? {
+            return Err(AdminError::NotFound(format!("pool \"{name}\" not found")));
+        }
         Ok(())
     }
 
@@ -301,18 +282,14 @@ impl PoolDirectory for PoolsDirectory {
     async fn create_account(&self, account: NewAccount) -> Result<(), AdminError> {
         let now = Utc::now();
         let provider = parse_provider(&account.provider)?;
-        if self.store.account(&account.id).await?.is_some() {
-            return Err(AdminError::Conflict(format!(
-                "account \"{}\" already exists",
-                account.id
-            )));
-        }
         self.check_pool_membership(provider, &account.pool_name, now)
             .await?;
 
-        if account.credential.is_some() {
-            self.require_envelope_keys()?;
-        }
+        let keys = if account.credential.is_some() {
+            Some(self.require_envelope_keys()?)
+        } else {
+            None
+        };
 
         let mut pool_account = PoolAccount::new(
             &account.id,
@@ -320,30 +297,21 @@ impl PoolDirectory for PoolsDirectory {
             provider,
             account.credential_kind,
         );
+        pool_account.track = Some(account.track);
         pool_account.priority = account.priority;
         pool_account.enabled = account.enabled;
 
-        let stored = self.store.put_account(&pool_account, now).await?;
-        if let Some(secret) = account.credential.as_ref() {
-            let account_ref = stored.reference().ok_or_else(|| {
-                AdminError::Backend(format!("stored account {:?} has no uid", stored.id))
-            })?;
-            let sealed = match self.seal_api_key(&account_ref, secret) {
-                Ok(sealed) => sealed,
-                Err(err) => {
-                    let _ = self.store.delete_account(&account.id).await;
-                    return Err(err);
-                }
-            };
-            if let Err(err) = self
-                .credentials
-                .put_credentials(&account_ref, &sealed, now)
-                .await
-            {
-                let _ = self.store.delete_account(&account.id).await;
-                return Err(err.into());
-            }
-        }
+        let creds = account
+            .credential
+            .as_ref()
+            .map(|secret| Credentials::ApiKey(PoolSecret::new(secret.expose().to_string())));
+        let credential_pair = match (keys, creds.as_ref()) {
+            (Some(keys), Some(creds)) => Some((keys.as_ref(), creds)),
+            _ => None,
+        };
+        self.store
+            .create_account_with_credential(&pool_account, credential_pair, now)
+            .await?;
         Ok(())
     }
 
@@ -371,14 +339,13 @@ impl PoolDirectory for PoolsDirectory {
         if let Some(enabled) = change.enabled {
             existing.enabled = enabled;
         }
-        let stored = self.store.put_account(&existing, now).await?;
-        if let Some(sealed) = sealed {
-            let account_ref = stored.reference().ok_or_else(|| {
-                AdminError::Backend(format!("stored account {:?} has no uid", stored.id))
-            })?;
-            self.credentials
-                .put_credentials(&account_ref, &sealed, now)
-                .await?;
+        if self
+            .store
+            .update_account_with_credential(&existing, sealed.as_ref(), now)
+            .await?
+            .is_none()
+        {
+            return Err(AdminError::NotFound(format!("account \"{id}\" not found")));
         }
         Ok(())
     }
@@ -429,10 +396,14 @@ impl PoolDirectory for PoolsDirectory {
         let mut reason = String::new();
         let mut winner_found = false;
 
+        let app_name = query
+            .app_name
+            .clone()
+            .unwrap_or_else(|| "admin-dry-run".to_string());
         for pool in target_pools {
             let req = DryRunRequest {
                 pool: pool.name.clone(),
-                app: "admin-dry-run".to_string(),
+                app: app_name.clone(),
                 track: query.track,
                 model: model.clone(),
                 session: query.session_id.clone(),
@@ -474,11 +445,12 @@ impl PoolDirectory for PoolsDirectory {
                     .map(map_skip_reason)
                     .into_iter()
                     .collect();
+                let candidate_track = candidate.account.effective_track();
                 candidates.push(RouteCandidate {
                     account_id: candidate.account.id,
                     pool_name: candidate.account.pool,
                     provider: candidate.account.provider.as_str().to_string(),
-                    track: track_for_auth_class(candidate.account.auth_class),
+                    track: candidate_track,
                     priority: candidate.account.priority,
                     eligible: candidate.eligible,
                     selected: is_selected,

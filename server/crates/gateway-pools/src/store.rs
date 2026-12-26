@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
 
 use crate::cooldown::{Cooldown, CooldownPolicy, Failure};
-use crate::envelope::SealedCredentials;
+use crate::envelope::{Credentials, EnvelopeKeys, SealedCredentials};
 use crate::model::{model_key, Account, AccountRef, Pool, PoolState, StoredAccount, StoredPool};
 use crate::quota::{QuotaLimit, QuotaReading};
 use crate::refresh_lock::{
@@ -27,6 +27,13 @@ pub trait PoolStore: Send + Sync {
     /// Creates or changes a pool.
     async fn put_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
 
+    /// Creates a new pool atomically. Returns [`StoreError::Conflict`] if a pool with the same
+    /// name already exists.
+    async fn create_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<(), StoreError>;
+
+    /// Updates an existing pool atomically. Returns `false` if the pool does not exist.
+    async fn update_pool(&self, pool: &Pool, now: DateTime<Utc>) -> Result<bool, StoreError>;
+
     /// Lists all pools in ascending name order.
     async fn list_pools(&self) -> Result<Vec<StoredPool>, StoreError>;
 
@@ -44,6 +51,31 @@ pub trait PoolStore: Send + Sync {
         account: &Account,
         now: DateTime<Utc>,
     ) -> Result<Account, StoreError>;
+
+    /// Creates a new account and optionally seals and stores its initial credential inside a
+    /// single atomic transaction.
+    ///
+    /// Returns [`StoreError::Conflict`] if an account with the same id already exists (or if the
+    /// credential's refresh token conflicts). If credential sealing or persistence fails, the
+    /// account creation is rolled back atomically.
+    async fn create_account_with_credential(
+        &self,
+        account: &Account,
+        credential: Option<(&EnvelopeKeys, &Credentials)>,
+        now: DateTime<Utc>,
+    ) -> Result<Account, StoreError>;
+
+    /// Updates an existing account and optionally writes its sealed credentials inside a single
+    /// atomic transaction.
+    ///
+    /// Returns `Ok(None)` if the account does not exist. If credential persistence fails, all
+    /// metadata changes are rolled back atomically.
+    async fn update_account_with_credential(
+        &self,
+        account: &Account,
+        sealed: Option<&SealedCredentials>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Account>, StoreError>;
 
     /// The account that has this id now.
     async fn account(&self, account_id: &str) -> Result<Option<Account>, StoreError>;
@@ -118,6 +150,9 @@ pub trait PoolStore: Send + Sync {
     /// Gives the turn to the account that has waited longest. Returns `None` when other replicas
     /// give out turns for all of them right now.
     async fn take_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
+
+    /// Returns the id of the account that has waited longest without mutating turn state.
+    async fn peek_next_turn(&self, account_ids: &[&str]) -> Result<Option<String>, StoreError>;
 }
 
 /// Some accounts with their credentials, in the order of their ids.

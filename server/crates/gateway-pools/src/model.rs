@@ -99,6 +99,10 @@ pub struct Account {
     pub engine: Option<String>,
     /// How the account signs in. It decides which [`Track`] can use the account.
     pub auth_class: CredentialKind,
+    /// Optional explicit routing track configured for this account (notably preserves track for
+    /// `CredentialKind::None` accounts that are valid on either track).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track: Option<Track>,
     /// The lowest number is used first.
     pub priority: i32,
     /// Share of new sessions between accounts of equal priority.
@@ -125,12 +129,25 @@ impl Account {
             provider,
             engine: None,
             auth_class,
+            track: None,
             priority: 0,
             weight: 1,
             min_remaining_pct: None,
             enabled: true,
             tags: BTreeSet::new(),
         }
+    }
+
+    /// Effective routing track for this account: uses the explicitly configured [`Self::track`]
+    /// when set, otherwise infers it from [`Self::auth_class`].
+    pub fn effective_track(&self) -> Track {
+        self.track.unwrap_or(match self.auth_class {
+            CredentialKind::OAuth => Track::OAuthOfficialSdkCli,
+            CredentialKind::ApiKey
+            | CredentialKind::Local
+            | CredentialKind::AiCloudSso
+            | CredentialKind::None => Track::DirectHttp,
+        })
     }
 
     /// Names this account, and not only its id. `None` when no store has returned it yet.
@@ -161,6 +178,15 @@ impl Account {
             return Err(StoreError::InvalidInput(
                 "min_remaining_pct must be 0 to 99".to_string(),
             ));
+        }
+        if let Some(track) = self.track {
+            if !track_allows(track, self.auth_class) {
+                return Err(StoreError::InvalidInput(format!(
+                    "track {:?} is not allowed with auth_class {}",
+                    track,
+                    self.auth_class.as_str()
+                )));
+            }
         }
         Ok(())
     }

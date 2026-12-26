@@ -555,15 +555,21 @@ impl AdminService {
     }
 
     pub(crate) async fn delete_account(&self, id: &str) -> Result<(), AdminError> {
-        let account = self.get_account(id).await?;
+        // Look up the pool for event metadata when readable, but still delete by ID if the row is
+        // unreadable (for example, an unknown/retired provider) so it cannot permanently block
+        // pool deletion.
+        let pool_name = match self.get_account(id).await {
+            Ok(account) => Some(account.record.pool_name),
+            Err(AdminError::NotFound(_)) => None,
+            Err(err) => return Err(err),
+        };
         self.pools()?.delete_account(id).await?;
-        self.announce(
-            "account.delete",
-            id,
-            PoolEvent::new(PoolEventKind::AccountDeleted, "deleted by an admin")
-                .pool(account.record.pool_name)
-                .account(id),
-        );
+        let mut event =
+            PoolEvent::new(PoolEventKind::AccountDeleted, "deleted by an admin").account(id);
+        if let Some(pool_name) = pool_name {
+            event = event.pool(pool_name);
+        }
+        self.announce("account.delete", id, event);
         Ok(())
     }
 
