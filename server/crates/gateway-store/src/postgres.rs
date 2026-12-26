@@ -143,6 +143,8 @@ pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<Path
                     let before_q = &before_at[..q_before_at];
                     let after_q_before_at = &before_at[q_before_at + 1..];
                     let host_and_path = after_at.split('?').next().unwrap_or(after_at);
+                    let looks_like_bracketed_ipv6 =
+                        before_q.starts_with('[') && before_q.ends_with(']');
                     let looks_like_host_port =
                         before_q.rsplit_once(':').is_some_and(|(host, port)| {
                             !host.is_empty()
@@ -154,6 +156,7 @@ pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<Path
                         || host_and_path.contains('=')
                         || !before_q.contains(':')
                         || before_q.contains('/')
+                        || looks_like_bracketed_ipv6
                         || (after_q_before_at.contains('=')
                             && (!after_at.contains('?') || looks_like_host_port));
                     if looks_like_query_at {

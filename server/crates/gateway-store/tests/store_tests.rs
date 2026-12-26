@@ -851,6 +851,8 @@ fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials(
         "postgres://db.example.com:5432?sslrootcert=/a@b&sslrootcert=/c",
         "postgres://db.example.com?application_name=gw@pod&sslrootcert=/a&sslrootcert=/b",
         "postgres://db.example.com:5432?application_name=gw@pod?sslmode=verify-full",
+        "postgres://[2001:db8::1]?application_name=gw@pod?sslmode=verify-full",
+        "postgres://[::1]?application_name=gw@pod?sslmode=verify-full",
     ] {
         let err = gateway_store::normalize_postgres_url(ambiguous).unwrap_err();
         assert!(
