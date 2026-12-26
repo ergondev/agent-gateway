@@ -810,7 +810,7 @@ fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials(
     );
     assert_eq!(ca, Some(std::path::PathBuf::from("/etc/a+b/ca+1 2.crt")));
 
-    // 2. Password containing `?` and `/` before `@` does not confuse query detection.
+    // 2. Password containing `?` and `/` (or numeric prefix > u16::MAX) before `@` does not confuse query detection.
     let pw_url = "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=verify-full&sslrootcert=/etc/ca.crt";
     let (normalized_pw, ca_pw) =
         gateway_store::normalize_postgres_url(pw_url).expect("should normalize");
@@ -819,6 +819,13 @@ fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials(
         "postgres://u:1234?SECRET/x@db.example.com:5432/gw?sslmode=require"
     );
     assert_eq!(ca_pw, Some(std::path::PathBuf::from("/etc/ca.crt")));
+
+    let numeric_pw_url = "postgres://u:123456?sslmode=disable&y@db.example.com/d?sslmode=require";
+    let (normalized_num, ca_num) =
+        gateway_store::normalize_postgres_url(numeric_pw_url).expect("numeric pw should normalize");
+    assert_eq!(normalized_num, numeric_pw_url);
+    assert_eq!(ca_num, None);
+    assert!(gateway_store::validate_tls_policy(numeric_pw_url, false).expect("tls policy"));
 
     // 3. URL without `/db` path, with `@` in query and `/` in sslrootcert.
     let no_path_url =

@@ -144,8 +144,11 @@ pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<Path
                     let after_q_before_at = &before_at[q_before_at + 1..];
                     let host_and_path = after_at.split('?').next().unwrap_or(after_at);
                     let looks_like_host_port =
-                        before_q.rsplit_once(':').is_some_and(|(_, port)| {
-                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        before_q.rsplit_once(':').is_some_and(|(host, port)| {
+                            !host.is_empty()
+                                && !host.contains('/')
+                                && port.bytes().all(|b| b.is_ascii_digit())
+                                && port.parse::<u16>().is_ok_and(|p| p > 0)
                         });
                     let looks_like_query_at = host_and_path.contains('&')
                         || host_and_path.contains('=')
