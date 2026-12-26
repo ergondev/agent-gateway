@@ -8,6 +8,7 @@ pub mod error;
 pub mod guard;
 pub mod metrics;
 pub mod net;
+pub mod route_class;
 
 pub use attribution::{
     sanitize_attribution_value, validate_app_name, AttributionError, RequestAttribution,
@@ -22,10 +23,10 @@ pub use auth::{
 };
 
 pub use config::{
-    CredentialKind, GatewayConfig, LimitsConfig, ProviderKind, Track, UpstreamConfig, VoiceConfig,
-    VoiceLimitsConfig, VoiceRouteConfig, DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR,
-    DEFAULT_DRAIN_DELAY_SECS, DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS,
-    DEFAULT_SHUTDOWN_GRACE_SECS,
+    ClassBConfig, ConnectProxySettings, ConnectTargetSetting, CredentialKind, GatewayConfig,
+    LimitsConfig, ProviderKind, Track, UpstreamConfig, VoiceConfig, VoiceLimitsConfig,
+    VoiceRouteConfig, DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR, DEFAULT_DRAIN_DELAY_SECS,
+    DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS, DEFAULT_SHUTDOWN_GRACE_SECS,
 };
 pub use drain::{DrainController, DrainPhase, InflightGuard};
 pub use error::{ConfigError, GuardError};
@@ -46,3 +47,4 @@ pub use net::{
     address_scope, check_upstream_url, is_localhost_name, is_metadata_hostname, AddressScope,
     UpstreamUrlError,
 };
+pub use route_class::{RouteClass, UnsafePath};

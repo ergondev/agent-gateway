@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
@@ -22,7 +23,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
-use axum::{Json, Router};
+use axum::Json;
+use axum::Router;
+use chrono::{DateTime, Utc};
 use gateway_core::{
     assert_oauth_track_allowed, parse_bearer_token, verify_admin_token, AdminAuthResult,
     AdminToken, MetricsRegistry, OAuthGuardInput,
@@ -43,6 +46,77 @@ use crate::login::ValidatedLogin;
 /// Room for the JSON around a login file.
 const BODY_OVERHEAD_BYTES: usize = 16 * 1024;
 
+/// Error returned by a [`LeaseGate`] when a lease request must be refused before a login leaves
+/// custody.
+#[derive(Debug, Clone)]
+pub struct LeaseDenied {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<LeaseDenied> for ApiError {
+    fn from(denied: LeaseDenied) -> Self {
+        Self::new(denied.status, denied.code, denied.message)
+    }
+}
+
+/// Optional admission and live-tracking hook run by the Class B lease API.
+///
+/// The server wires this to `CircuitBreaker::start` so tripped apps are refused before any login
+/// leaves custody and live leases remain tracked until revoked.
+#[async_trait]
+pub trait LeaseGate: Send + Sync {
+    /// Checks and starts tracking a pending lease for `(app_id, engine)`.
+    ///
+    /// Returns a guard that keeps the lease tracked until either [`LeaseGuard::attach_lease`]
+    /// transfers ownership to the issued `lease_id` or the guard is dropped.
+    async fn start_lease(
+        &self,
+        app_id: &str,
+        engine: Engine,
+    ) -> Result<Box<dyn LeaseGuard>, LeaseDenied>;
+
+    /// Checks whether an existing lease may be renewed before the store extends it.
+    ///
+    /// Refuses when the app's circuit breaker is tripped or the lease's abort token has fired.
+    async fn check_renew(&self, _lease_id: &str, _app_id: &str) -> Result<(), LeaseDenied> {
+        Ok(())
+    }
+
+    /// Updates the tracked expiry after custody has already committed a renewal.
+    ///
+    /// Must be infallible: admission and abort checks run in [`LeaseGate::check_renew`] before
+    /// custody mutates the lease.
+    fn renew_lease(&self, _lease_id: &str, _app_id: &str, _new_expires_at: DateTime<Utc>) {}
+
+    /// Ends tracking for a previously issued lease when it is revoked.
+    fn end_lease(&self, lease_id: &str);
+
+    /// Returns the currently tracked lease IDs for `(engine, account_id)` so a re-enrolment can
+    /// end only leases that existed before custody committed.
+    fn account_lease_ids(&self, _engine: Engine, _account_id: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Sweeps expired entries and reconciles active leases against the backing store so
+    /// cross-replica revokes and re-enrolments release tracking promptly.
+    async fn reconcile(&self) {}
+}
+
+/// Handle returned by [`LeaseGate::start_lease`] representing an in-flight or issued lease.
+pub trait LeaseGuard: Send + Sync {
+    /// Binds this tracked lease to the issued `lease_id`, account, and expiry so it stays tracked
+    /// until revoked, expired, or superseded.
+    fn attach_lease(
+        self: Box<Self>,
+        lease_id: String,
+        engine: Engine,
+        account_id: String,
+        expires_at: DateTime<Utc>,
+    );
+}
+
 /// Shared state of the Class B routes.
 #[derive(Clone)]
 pub struct ClassBState {
@@ -50,6 +124,7 @@ pub struct ClassBState {
     pub app_tokens: Arc<dyn AppTokenStore>,
     pub admin_token: Option<AdminToken>,
     pub metrics: Arc<MetricsRegistry>,
+    pub lease_gate: Option<Arc<dyn LeaseGate>>,
 }
 
 /// Builds the Class B router. Every answer carries `Cache-Control: no-store`.
@@ -201,11 +276,27 @@ async fn enrol(
     state.check_admin(&headers)?;
     let engine = parse_engine(&engine)?;
     let login = ValidatedLogin::parse(engine, &body).map_err(|err| state.fail(err))?;
+    let prior_lease_ids = if query.end_active_lease {
+        state
+            .lease_gate
+            .as_deref()
+            .map(|gate| gate.account_lease_ids(engine, &account_id))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     state
         .custody
         .enrol(&account_id, &login, query.end_active_lease)
         .await
         .map_err(|err| state.fail(err))?;
+    if query.end_active_lease {
+        if let Some(gate) = state.lease_gate.as_deref() {
+            for lease_id in prior_lease_ids {
+                gate.end_lease(&lease_id);
+            }
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -231,6 +322,11 @@ async fn issue(
     let engine = parse_engine(&engine)?;
     let holder = state.holder(&headers, engine).await?;
     let body: IssueBody = parse_body(&body)?;
+    // Check and register with the runaway circuit breaker BEFORE any login leaves custody.
+    let lease_guard = match state.lease_gate.as_deref() {
+        Some(gate) => Some(gate.start_lease(&holder, engine).await?),
+        None => None,
+    };
     let issued = state
         .custody
         .issue_lease(
@@ -242,6 +338,14 @@ async fn issue(
         .await
         .map_err(|err| state.fail(err))?;
     let login = issued.login.to_value().map_err(|err| state.fail(err))?;
+    if let Some(guard) = lease_guard {
+        guard.attach_lease(
+            issued.lease.lease_id.clone(),
+            issued.lease.engine,
+            issued.lease.account_id.clone(),
+            issued.lease.expires_at,
+        );
+    }
     let response = IssueResponse {
         lease: issued.lease,
         login,
@@ -271,6 +375,9 @@ async fn renew(
     let holder = state.holder(&headers, engine).await?;
     let body: RenewBody = parse_body(&body)?;
     let login = updated_login(&state, engine, body.login.as_ref())?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.check_renew(&lease_id, &holder).await?;
+    }
     let lease = state
         .custody
         .renew_lease(
@@ -282,6 +389,9 @@ async fn renew(
         )
         .await
         .map_err(|err| state.fail(err))?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.renew_lease(&lease.lease_id, &holder, lease.expires_at);
+    }
     Ok(Json(LeaseResponse { lease }))
 }
 
@@ -339,6 +449,9 @@ async fn end_lease(
         .revoke_lease(engine, lease_id, revoker, login)
         .await
         .map_err(|err| state.fail(err))?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.end_lease(&revoked.lease.lease_id);
+    }
     Ok(Json(RevokeResponse {
         lease: revoked.lease,
         login_stored: revoked.login_stored,

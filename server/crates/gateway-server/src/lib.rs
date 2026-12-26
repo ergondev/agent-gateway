@@ -3,6 +3,7 @@
 pub mod auth_routes;
 pub mod pools;
 pub mod proxy_routes;
+pub mod runner;
 pub mod serve;
 pub mod voice;
 
@@ -29,6 +30,7 @@ use gateway_metering::{
 };
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
+use gateway_runner::{class_b_router, ClassBState, ConnectProxy, Runner};
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
@@ -45,6 +47,14 @@ pub use pools::{
     UnstoredPersistenceReport, DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT,
     DEFAULT_REFRESH_DRAIN_TIMEOUT, DEFAULT_UNSTORED_PERSIST_TIMEOUT, ENV_UNSTORED_REFRESH_PATH,
     SHUTDOWN_HEADROOM,
+};
+pub use runner::{
+    build_class_b_runtime, build_connect_proxy, classify_and_judge_cooldown,
+    custody_config_from_settings, load_class_b_keyring, report_pool_failure_for_route,
+    runner_binaries_from_config, runner_config_from_settings, scope_for_class_b_turn,
+    shutdown_runner_bounded, spawn_lease_reconciler, start_runner_turn, to_connect_proxy_config,
+    validate_class_b_shutdown_budget, BreakerLeaseGate, RouteCooldownError, RouteFailureReport,
+    RunnerTurnError, RunnerWiringError, LEASE_RECONCILE_INTERVAL, RUNNER_SHUTDOWN_OVERHEAD,
 };
 
 #[derive(Clone)]
@@ -65,6 +75,9 @@ pub struct AppState {
     /// active proxy streams cleanly before `CircuitBreaker::drain()` (M4).
     pub stream_cancel: CancellationToken,
     pub pool_runtime: PoolRuntime,
+    pub class_b: Option<ClassBState>,
+    pub runner: Option<Runner>,
+    pub connect_proxy: Option<ConnectProxy>,
 }
 
 impl AppState {
@@ -112,6 +125,9 @@ impl AppState {
             allowed_providers,
             stream_cancel: CancellationToken::new(),
             pool_runtime,
+            class_b: None,
+            runner: None,
+            connect_proxy: None,
         }
     }
 
@@ -156,6 +172,9 @@ impl AppState {
             allowed_providers,
             stream_cancel: CancellationToken::new(),
             pool_runtime,
+            class_b: None,
+            runner: None,
+            connect_proxy: None,
         }
     }
 
@@ -208,6 +227,21 @@ impl AppState {
 
     pub fn with_pool_runtime(mut self, pool_runtime: PoolRuntime) -> Self {
         self.pool_runtime = pool_runtime;
+        self
+    }
+
+    pub fn with_class_b(mut self, class_b: ClassBState) -> Self {
+        self.class_b = Some(class_b);
+        self
+    }
+
+    pub fn with_runner(mut self, runner: Runner) -> Self {
+        self.runner = Some(runner);
+        self
+    }
+
+    pub fn with_connect_proxy(mut self, connect_proxy: ConnectProxy) -> Self {
+        self.connect_proxy = Some(connect_proxy);
         self
     }
 }
@@ -313,6 +347,8 @@ pub fn build_router(state: AppState) -> Router {
         state.clone(),
         app_auth_middleware,
     ));
+    let class_b = state.class_b.clone();
+    let connect_proxy = state.connect_proxy.clone();
     let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
@@ -321,6 +357,9 @@ pub fn build_router(state: AppState) -> Router {
         .merge(admin)
         .merge(proxy)
         .with_state(state.clone());
+    if let Some(class_b_state) = class_b {
+        router = router.merge(class_b_router(class_b_state));
+    }
     if let Some(voice_gateway) =
         voice::build_voice_gateway(&state).expect("failed to initialize VoiceGateway")
     {
@@ -332,7 +371,7 @@ pub fn build_router(state: AppState) -> Router {
             ));
         router = router.merge(voice);
     }
-    router
+    let router = router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             serve::limit_body_time,
@@ -340,7 +379,11 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn_with_state(
             state,
             track_inflight_and_metrics,
-        ))
+        ));
+    match connect_proxy {
+        Some(proxy) => proxy.mount(router),
+        None => router,
+    }
 }
 
 struct GuardedBody {

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use gateway_core::{
     assert_direct_http_allowed, contains_oauth_credential, is_retired_provider,
     percent_decode_fully, CredentialKind, GatewayConfig, GuardError, MetricsRegistry,
-    OAuthGuardInput, ProviderKind, Track, UpstreamConfig,
+    OAuthGuardInput, ProviderKind, RouteClass, Track, UpstreamConfig,
 };
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER,
@@ -729,6 +729,10 @@ impl DirectHttpProxy {
 
         let app = permit.app().to_string();
         let cooldowns = self.cooldowns.for_app(&app);
+        let is_model_route = matches!(
+            RouteClass::classify(req.method.as_str(), &req.path),
+            Ok(RouteClass::Model)
+        );
         let healthy = cooldowns.select(&candidates, model, Instant::now());
         let mut last_status = None;
         for (index, upstream) in healthy.iter().enumerate() {
@@ -752,7 +756,9 @@ impl DirectHttpProxy {
             let (response, secrets) = match sent {
                 Ok(sent) => sent,
                 Err(error @ ProxyError::UpstreamUnreachable) => {
-                    cooldowns.record_connect_failure(&upstream.name, Instant::now());
+                    if is_model_route {
+                        cooldowns.record_connect_failure(&upstream.name, Instant::now());
+                    }
                     if has_more {
                         continue;
                     }
@@ -765,10 +771,12 @@ impl DirectHttpProxy {
                 // The upstream can have the request already. Another attempt could pay a second time for
                 // the same answer, so the caller must decide.
                 Err(error) => {
-                    if matches!(
-                        error,
-                        ProxyError::UpstreamTimeout | ProxyError::UpstreamTransport(_)
-                    ) {
+                    if is_model_route
+                        && matches!(
+                            error,
+                            ProxyError::UpstreamTimeout | ProxyError::UpstreamTransport(_)
+                        )
+                    {
                         let status = error.status_code().as_u16();
                         cooldowns.record_status(
                             &upstream.name,
@@ -784,29 +792,38 @@ impl DirectHttpProxy {
 
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                let retry_after = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok());
-                let cooldown = cooldowns.record_status(
-                    &upstream.name,
-                    model,
-                    status.as_u16(),
-                    retry_after,
-                    Instant::now(),
-                );
-                debug!(
-                    upstream = %upstream.name,
-                    status = status.as_u16(),
-                    cooldown_secs = cooldown.as_secs(),
-                    has_more,
-                    "upstream returned an error status"
-                );
-                if has_more && should_failover_status(status.as_u16()) {
-                    last_status = Some(status.as_u16());
-                    continue;
+                if is_model_route {
+                    let retry_after = response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    let cooldown = cooldowns.record_status(
+                        &upstream.name,
+                        model,
+                        status.as_u16(),
+                        retry_after,
+                        Instant::now(),
+                    );
+                    debug!(
+                        upstream = %upstream.name,
+                        status = status.as_u16(),
+                        cooldown_secs = cooldown.as_secs(),
+                        has_more,
+                        "upstream returned an error status"
+                    );
+                    if has_more && should_failover_status(status.as_u16()) {
+                        last_status = Some(status.as_u16());
+                        continue;
+                    }
+                } else {
+                    debug!(
+                        upstream = %upstream.name,
+                        status = status.as_u16(),
+                        path = %req.path,
+                        "non-model upstream returned an error status; skipping cooldown and failover"
+                    );
                 }
-            } else if status.is_success() {
+            } else if status.is_success() && is_model_route {
                 cooldowns.record_success(&upstream.name, model);
             }
 
@@ -1353,5 +1370,105 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
         assert!(err.to_string().contains("32 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn count_tokens_connect_failure_does_not_cool_down_upstream() {
+        use std::collections::BTreeMap;
+
+        use gateway_core::{CredentialKind, Track};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Bind and immediately drop so the primary address refuses connections deterministically.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((mut stream, _)) = secondary_listener.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"totalTokens\":42}";
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let config = Arc::new(GatewayConfig {
+            upstreams: vec![
+                UpstreamConfig {
+                    name: "gemini-primary".to_string(),
+                    provider: ProviderKind::Gemini,
+                    track: Track::DirectHttp,
+                    credential_kind: CredentialKind::ApiKey,
+                    auth_mode: None,
+                    api_key: Some("fake-paid-gemini-key-1".to_string()),
+                    base_url: Some(format!("http://{primary_addr}")),
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                },
+                UpstreamConfig {
+                    name: "gemini-secondary".to_string(),
+                    provider: ProviderKind::Gemini,
+                    track: Track::DirectHttp,
+                    credential_kind: CredentialKind::ApiKey,
+                    auth_mode: None,
+                    api_key: Some("fake-paid-gemini-key-2".to_string()),
+                    base_url: Some(format!("http://{secondary_addr}")),
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                },
+            ],
+            allow_local_upstreams_for_tests: true,
+            ..GatewayConfig::default()
+        });
+        let proxy = DirectHttpProxy::new(Arc::clone(&config), None).unwrap();
+        let allowed = ["gemini-2.5-flash".to_string()];
+        // Send 3 failures to match DEFAULT_5XX_FAILURE_THRESHOLD so removing the is_model_route
+        // guard would definitely cool down gemini-primary.
+        for _ in 0..3 {
+            let req = ProxyRequest {
+                method: Method::POST,
+                path: "/v1beta/models/gemini-2.5-flash:countTokens".to_string(),
+                query: None,
+                headers: HeaderMap::new(),
+                body: Bytes::from_static(br#"{"contents":[]}"#),
+                source_dialect: Some(ApiDialect::GeminiGenerateContent),
+                preferred_providers: vec![ProviderKind::Gemini],
+                translate_opt_in: false,
+            };
+            let permit = proxy
+                .admit(Caller {
+                    app: "app-ct",
+                    allowed_models: &allowed,
+                })
+                .await
+                .expect("admit caller");
+            let resp = proxy
+                .forward_admitted(permit, req)
+                .await
+                .expect("countTokens should fail over to secondary");
+            assert_eq!(resp.status, StatusCode::OK);
+            assert_eq!(resp.upstream_name, "gemini-secondary");
+        }
+
+        // Primary must NOT be cooled down for a subsequent generateContent call.
+        assert!(
+            proxy.cooldowns.is_empty(),
+            "countTokens connect failures must not record any cooldowns"
+        );
+        let candidates: Vec<&UpstreamConfig> = config.upstreams.iter().collect();
+        let healthy = proxy.cooldowns.for_app("app-ct").select(
+            &candidates,
+            Some("gemini-2.5-flash"),
+            Instant::now(),
+        );
+        assert_eq!(healthy[0].name, "gemini-primary");
+        assert_eq!(healthy[1].name, "gemini-secondary");
+        let _ = server_task.await;
     }
 }

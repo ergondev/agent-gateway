@@ -26,6 +26,7 @@
 //!     app_tokens: app_tokens.clone(),
 //!     admin_token: gateway_core::AdminToken::from_env(),
 //!     metrics: Arc::default(),
+//!     lease_gate: None,
 //! };
 //! let router = host.merge(class_b_router(state));
 //! let router = match ConnectProxy::new(&connect_proxy, app_tokens, drain)? {
@@ -54,7 +55,7 @@ mod runner;
 mod secret;
 mod store;
 
-pub use api::{class_b_router, ClassBState};
+pub use api::{class_b_router, ClassBState, LeaseDenied, LeaseGate, LeaseGuard};
 pub use connect::{
     ConnectProxy, ConnectProxyConfig, ConnectTarget, PolicyError, TargetKind, TunnelMeter,
     TunnelTotals, CONNECT_SCOPE,
