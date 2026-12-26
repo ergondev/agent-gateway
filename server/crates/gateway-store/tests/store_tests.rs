@@ -750,7 +750,7 @@ async fn replicas_can_migrate_together() {
 
 #[test]
 fn normalize_postgres_url_handles_verify_full_and_sslrootcert() {
-    let url = "postgresql://agent_gateway:secret@pg-rw.databases.svc:5432/agent_gateway?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt&application_name=gw@pod";
+    let url = "postgresql://agent_gateway:secret@db.example.com:5432/agent_gateway?sslmode=verify-full&sslrootcert=/etc/postgres-ca/ca.crt&application_name=gw@pod";
     let (normalized, ca) = gateway_store::normalize_postgres_url(url).expect("normalize URL");
     assert_eq!(
         ca.as_deref(),
@@ -763,7 +763,7 @@ fn normalize_postgres_url_handles_verify_full_and_sslrootcert() {
         "verify-full must enforce TLS"
     );
 
-    let kw = "host=pg-rw.databases.svc port=5432 dbname=agent_gateway sslmode='verify-ca' sslrootcert='/etc/postgres-ca/ca.crt'";
+    let kw = "host=db.example.com port=5432 dbname=agent_gateway sslmode='verify-ca' sslrootcert='/etc/postgres-ca/ca.crt'";
     let (normalized_kw, ca_kw) =
         gateway_store::normalize_postgres_url(kw).expect("normalize keyword connstr");
     assert_eq!(
@@ -836,6 +836,20 @@ fn normalize_postgres_url_preserves_query_bytes_and_handles_special_credentials(
         "postgres://u:pw@localhost?application_name=gw@pod&sslmode=require&sslmode=disable";
     let err = gateway_store::normalize_postgres_url(dup_no_path).unwrap_err();
     assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+    // 5. Credential-less URL with raw `@` in query is rejected as ambiguous (must use `%40`).
+    for ambiguous in [
+        "postgres://db.example.com/gw?application_name=gw@pod&sslrootcert=/a&sslrootcert=/b",
+        "postgres://db.example.com:5432/gw?sslrootcert=/a@b",
+        "postgres://db.example.com:5432?sslrootcert=/a@b&sslrootcert=/c",
+        "postgres://db.example.com?application_name=gw@pod&sslrootcert=/a&sslrootcert=/b",
+    ] {
+        let err = gateway_store::normalize_postgres_url(ambiguous).unwrap_err();
+        assert!(
+            matches!(err, StoreError::InvalidInput(_)),
+            "expected InvalidInput for {ambiguous}, got {err:?}"
+        );
+    }
 }
 
 #[test]

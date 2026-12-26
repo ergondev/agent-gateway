@@ -136,7 +136,25 @@ pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<Path
         // the first `@` so `?` or `/` inside passwords are never mistaken for the query start,
         // and an `@` inside query parameters never hides the query delimiter.
         let (after_creds, creds_offset) = match after_scheme.find('@') {
-            Some(at_idx) => (&after_scheme[at_idx + 1..], at_idx + 1),
+            Some(at_idx) => {
+                let before_at = &after_scheme[..at_idx];
+                let after_at = &after_scheme[at_idx + 1..];
+                if let Some(q_before_at) = before_at.find('?') {
+                    let host_and_path = after_at.split('?').next().unwrap_or(after_at);
+                    let looks_like_query_at = host_and_path.contains('&')
+                        || host_and_path.contains('=')
+                        || !before_at[..q_before_at].contains(':')
+                        || before_at[..q_before_at].contains('/')
+                        || (!after_at.contains('?') && before_at[q_before_at + 1..].contains('='));
+                    if looks_like_query_at {
+                        return Err(StoreError::InvalidInput(
+                            "ambiguous '@' in postgres URL query; percent-encode '@' as %40"
+                                .to_string(),
+                        ));
+                    }
+                }
+                (after_at, at_idx + 1)
+            }
             None => (after_scheme, 0),
         };
         let Some(rel_q) = after_creds.find('?') else {

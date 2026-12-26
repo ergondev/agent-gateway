@@ -74,24 +74,19 @@ fn parse_bool_env_flag(name: &str, default: bool) -> Result<bool, Box<dyn std::e
     match std::env::var(name) {
         Ok(raw) => Ok(parse_bool_str(name, &raw, default)?),
         Err(std::env::VarError::NotPresent) => Ok(default),
-        Err(err) => Err(format!("failed to read {name}: {err}").into()),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("invalid non-UTF-8 boolean value for {name}").into())
+        }
     }
 }
 
-fn parse_cli_migrate_only(args: &[String]) -> Result<bool, String> {
+fn parse_cli_migrate_only(args: &[std::ffi::OsString]) -> Result<bool, String> {
     let mut cli_migrate_only = false;
     for arg in args {
         if arg == "--migrate-only" {
             cli_migrate_only = true;
-        } else if arg.starts_with('-') {
-            let flag = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
-            return Err(format!(
-                "unknown argument {flag} (only --migrate-only is supported)"
-            ));
         } else {
-            return Err(
-                "unknown positional argument (only --migrate-only is supported)".to_string(),
-            );
+            return Err("unknown argument (only --migrate-only is supported)".to_string());
         }
     }
     Ok(cli_migrate_only)
@@ -125,7 +120,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `/proc/<pid>/environ` or gateway memory.
     harden_process()?;
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let cli_migrate_only = parse_cli_migrate_only(&args)?;
     let migrate_only = cli_migrate_only || parse_bool_env_flag("GATEWAY_MIGRATE_ONLY", false)?;
     let run_migrations = parse_bool_env_flag("GATEWAY_RUN_MIGRATIONS", true)?;
@@ -781,16 +776,29 @@ mod tests {
         );
 
         assert!(!parse_cli_migrate_only(&[]).unwrap());
-        assert!(parse_cli_migrate_only(&["--migrate-only".to_string()]).unwrap());
+        assert!(parse_cli_migrate_only(&[std::ffi::OsString::from("--migrate-only")]).unwrap());
 
-        let bad_flag_err =
-            parse_cli_migrate_only(&["--database-url=postgres://u:hunter2@h/db".to_string()])
-                .unwrap_err();
-        assert!(bad_flag_err.contains("--database-url"), "{bad_flag_err}");
+        let bad_flag_err = parse_cli_migrate_only(&[std::ffi::OsString::from(
+            "--database-url=postgres://u:hunter2@h/db",
+        )])
+        .unwrap_err();
         assert!(!bad_flag_err.contains("hunter2"), "{bad_flag_err}");
 
+        let bad_short_err =
+            parse_cli_migrate_only(&[std::ffi::OsString::from("-phunter2")]).unwrap_err();
+        assert!(!bad_short_err.contains("hunter2"), "{bad_short_err}");
+
         let bad_pos_err =
-            parse_cli_migrate_only(&["postgres://u:hunter2@h/db".to_string()]).unwrap_err();
+            parse_cli_migrate_only(&[std::ffi::OsString::from("postgres://u:hunter2@h/db")])
+                .unwrap_err();
         assert!(!bad_pos_err.contains("hunter2"), "{bad_pos_err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(b"--x=hunter2\xff".to_vec());
+            let err = parse_cli_migrate_only(&[non_utf8]).unwrap_err();
+            assert!(!err.contains("hunter2"), "{err}");
+        }
     }
 }
