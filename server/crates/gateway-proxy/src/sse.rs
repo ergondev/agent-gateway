@@ -17,13 +17,28 @@ pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
 }
 
 impl TokenUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+            && self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.reasoning_tokens.is_none()
+    }
+
     pub(crate) fn merge(&mut self, other: &TokenUsage) {
         self.input_tokens = other.input_tokens.or(self.input_tokens);
         self.output_tokens = other.output_tokens.or(self.output_tokens);
         self.total_tokens = other.total_tokens.or(self.total_tokens);
+        self.cache_read_tokens = other.cache_read_tokens.or(self.cache_read_tokens);
+        self.cache_write_tokens = other.cache_write_tokens.or(self.cache_write_tokens);
+        self.reasoning_tokens = other.reasoning_tokens.or(self.reasoning_tokens);
     }
 }
 

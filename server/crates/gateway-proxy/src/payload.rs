@@ -63,10 +63,35 @@ fn read_usage(object: &Value) -> TokenUsage {
             .iter()
             .find_map(|name| object.get(name).and_then(Value::as_u64))
     };
+    let read_nested = |parents: &[&str], key: &str| {
+        parents.iter().find_map(|parent| {
+            object
+                .get(parent)
+                .and_then(|sub| sub.get(key))
+                .and_then(Value::as_u64)
+        })
+    };
+    let cache_read_tokens =
+        read(&["cache_read_input_tokens", "cachedContentTokenCount"]).or_else(|| {
+            read_nested(
+                &["prompt_tokens_details", "input_tokens_details"],
+                "cached_tokens",
+            )
+        });
+    let cache_write_tokens = read(&["cache_creation_input_tokens"]);
+    let reasoning_tokens = read(&["thoughtsTokenCount"]).or_else(|| {
+        read_nested(
+            &["completion_tokens_details", "output_tokens_details"],
+            "reasoning_tokens",
+        )
+    });
     TokenUsage {
         input_tokens: read(&["prompt_tokens", "input_tokens", "promptTokenCount"]),
         output_tokens: read(&["completion_tokens", "output_tokens", "candidatesTokenCount"]),
         total_tokens: read(&["total_tokens", "totalTokenCount"]),
+        cache_read_tokens,
+        cache_write_tokens,
+        reasoning_tokens,
     }
 }
 
@@ -221,6 +246,10 @@ impl JsonInspector {
             is_large: false,
             is_error: false,
         }
+    }
+
+    pub fn usage(&self) -> &TokenUsage {
+        self.scanner.usage()
     }
 
     pub fn push(&mut self, part: &[u8]) -> Vec<u8> {

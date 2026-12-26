@@ -932,10 +932,9 @@ impl DirectHttpProxy {
             let mut stream_usage = None;
             let filter = match kind {
                 BodyKind::JsonDocument => {
-                    let body = self
+                    return self
                         .answer_document(upstream, response, secrets, permit, deadline, abort)
-                        .await?;
-                    return Ok((body, None));
+                        .await;
                 }
                 BodyKind::Events => {
                     let (usage_tx, usage_rx) = watch::channel(TokenUsage::default());
@@ -948,7 +947,11 @@ impl DirectHttpProxy {
                     };
                     Filter::Events(Box::new(SseInspector::with_secrets(secrets)), report)
                 }
-                BodyKind::JsonStream => Filter::Json(Box::new(JsonInspector::new(secrets))),
+                BodyKind::JsonStream => {
+                    let (usage_tx, usage_rx) = watch::channel(TokenUsage::default());
+                    stream_usage = Some(usage_rx);
+                    Filter::Json(Box::new(JsonInspector::new(secrets)), Some(usage_tx))
+                }
                 BodyKind::Other => Filter::Plain(Box::new(secrets.filter())),
             };
             return Ok((
@@ -978,13 +981,17 @@ impl DirectHttpProxy {
             return unusable(format!("the body has more than {max_bytes} bytes"));
         }
         let model = model.map(str::to_string);
-        let answer = run_blocking(&permit, move |_| {
+        let (answer, usage) = run_blocking(&permit, move |_| {
             translate_response_body(body, translation, model.as_deref(), &secrets, max_bytes)
         })
         .await?;
+        let usage_rx = usage.map(|u| {
+            let (_tx, rx) = watch::channel(u);
+            rx
+        });
         Ok((
             ProxyResponseBody::Streaming(send_all(answer, permit, deadline)),
-            None,
+            usage_rx,
         ))
     }
 
@@ -998,7 +1005,7 @@ impl DirectHttpProxy {
         permit: Arc<ProxyPermit>,
         deadline: tokio::time::Instant,
         abort: Option<CancellationToken>,
-    ) -> Result<ProxyResponseBody, ProxyError> {
+    ) -> Result<(ProxyResponseBody, Option<watch::Receiver<TokenUsage>>), ProxyError> {
         let mut body = Vec::new();
         let read = read_capped(&mut response, &mut body, MAX_HELD_BYTES);
         let read = timeout_at(deadline, read)
@@ -1015,30 +1022,34 @@ impl DirectHttpProxy {
                     secrets.filter().clean(&body)
                 }
             });
-            return Ok(ProxyResponseBody::Buffered(clean.await.into()));
+            return Ok((ProxyResponseBody::Buffered(clean.await.into()), None));
         }
         let (prefix, inspector) = run_blocking(&permit, move |_| {
             let mut inspector = JsonInspector::new(secrets);
             (inspector.push(&body), inspector)
         })
         .await;
-        Ok(ProxyResponseBody::Streaming(match read {
-            Ok(_) => relay_with_prefix(
-                upstream.name.clone(),
-                response,
-                prefix.into(),
-                Filter::Json(Box::new(inspector)),
-                permit,
-                deadline,
-                abort,
-            ),
-            Err(error) => send_prefix_and_fail(
-                prefix.into(),
-                transport_error(&upstream.name, error),
-                permit,
-                deadline,
-            ),
-        }))
+        let (usage_tx, usage_rx) = watch::channel(inspector.usage().clone());
+        Ok((
+            ProxyResponseBody::Streaming(match read {
+                Ok(_) => relay_with_prefix(
+                    upstream.name.clone(),
+                    response,
+                    prefix.into(),
+                    Filter::Json(Box::new(inspector), Some(usage_tx)),
+                    permit,
+                    deadline,
+                    abort,
+                ),
+                Err(error) => send_prefix_and_fail(
+                    prefix.into(),
+                    transport_error(&upstream.name, error),
+                    permit,
+                    deadline,
+                ),
+            }),
+            Some(usage_rx),
+        ))
     }
 }
 
@@ -1153,13 +1164,14 @@ fn translate_response_body(
     model: Option<&str>,
     secrets: &Secrets,
     max_body_bytes: usize,
-) -> Result<Bytes, ProxyError> {
+) -> Result<(Bytes, Option<TokenUsage>), ProxyError> {
     let unusable = |reason: &str| ProxyError::UpstreamResponse(reason.to_string());
     if json_size_bound(&body) > MAX_TRANSLATED_JSON_VALUES {
         return Err(unusable("the body has too many values"));
     }
     let json = serde_json::from_slice(&body).map_err(|_| unusable("the body is not valid JSON"))?;
     drop(body);
+    let usage = crate::payload::extract_usage(&json);
     let translated = translate_response_with_redactor(
         translation.upstream,
         translation.caller,
@@ -1185,7 +1197,7 @@ fn translate_response_body(
             "the translated body has more than {max_body_bytes} bytes"
         )));
     }
-    Ok(clean.into())
+    Ok((clean.into(), usage))
 }
 
 #[cfg(test)]

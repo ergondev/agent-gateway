@@ -29,7 +29,7 @@ const QUEUED_PARTS: usize = 4;
 /// What the gateway does with a body while it passes.
 pub(crate) enum Filter {
     Events(Box<SseInspector>, StreamReport),
-    Json(Box<JsonInspector>),
+    Json(Box<JsonInspector>, Option<watch::Sender<TokenUsage>>),
     Plain(Box<SecretFilter>),
 }
 
@@ -37,7 +37,7 @@ impl Filter {
     fn push(&mut self, part: &[u8]) -> Vec<u8> {
         match self {
             Self::Events(inspector, _) => inspector.push(part),
-            Self::Json(inspector) => inspector.push(part),
+            Self::Json(inspector, _) => inspector.push(part),
             Self::Plain(filter) => filter.push(part),
         }
     }
@@ -45,7 +45,7 @@ impl Filter {
     fn release_rest(&mut self) -> Vec<u8> {
         match self {
             Self::Events(inspector, _) => inspector.release_rest(),
-            Self::Json(inspector) => inspector.release_rest(),
+            Self::Json(inspector, _) => inspector.release_rest(),
             Self::Plain(filter) => filter.finish(),
         }
     }
@@ -117,16 +117,22 @@ pub(crate) fn relay_with_prefix(
             .await
             .unwrap_or(Outcome::Failed(ProxyError::UpstreamTimeout));
         // The numbers must be complete before the client sees the end of the stream.
-        if let Filter::Events(inspector, report) = &filter {
-            let stats = inspector.stats();
-            if let Some(tx) = &report.usage_tx {
-                let _ = tx.send(stats.usage.clone());
+        match &filter {
+            Filter::Events(inspector, report) => {
+                let stats = inspector.stats();
+                if let Some(tx) = &report.usage_tx {
+                    let _ = tx.send(stats.usage.clone());
+                }
+                let errors = stats.error_events + u64::from(matches!(outcome, Outcome::Failed(_)));
+                report.metrics.record(errors, &stats.usage);
+                if let (Some(registry), 1..) = (&report.registry, errors) {
+                    registry.record_stream_errors(report.provider, errors);
+                }
             }
-            let errors = stats.error_events + u64::from(matches!(outcome, Outcome::Failed(_)));
-            report.metrics.record(errors, &stats.usage);
-            if let (Some(registry), 1..) = (&report.registry, errors) {
-                registry.record_stream_errors(report.provider, errors);
+            Filter::Json(inspector, Some(tx)) => {
+                let _ = tx.send(inspector.usage().clone());
             }
+            Filter::Json(_, None) | Filter::Plain(_) => {}
         }
         let last = match outcome {
             Outcome::Complete => Message::End,
@@ -197,13 +203,22 @@ async fn copy(
             // The bytes that the filter holds can be the first part of a secret. They do not go out.
             Err(error) => return Outcome::Failed(transport_error(upstream, error)),
         };
-        if let Filter::Events(inspector, report) = &*filter {
-            if let Some(tx) = &report.usage_tx {
-                let current = &inspector.stats().usage;
+        match &*filter {
+            Filter::Events(inspector, report) => {
+                if let Some(tx) = &report.usage_tx {
+                    let current = &inspector.stats().usage;
+                    if *tx.borrow() != *current {
+                        let _ = tx.send(current.clone());
+                    }
+                }
+            }
+            Filter::Json(inspector, Some(tx)) => {
+                let current = inspector.usage();
                 if *tx.borrow() != *current {
                     let _ = tx.send(current.clone());
                 }
             }
+            Filter::Json(_, None) | Filter::Plain(_) => {}
         }
         if !bytes.is_empty() && sender.send(Message::Data(bytes.into())).await.is_err() {
             return Outcome::ClientGone;
