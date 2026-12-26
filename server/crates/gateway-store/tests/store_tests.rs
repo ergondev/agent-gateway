@@ -1261,4 +1261,58 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
         Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
         "expected CHECK_VIOLATION, got {check_err:?}"
     );
+
+    // Separate schema: verify run_migrations_with(true) preserves legacy empty-list apps
+    // in allowlist (deny-all) mode instead of backfilling them to denylist.
+    client
+        .batch_execute(
+            "CREATE DATABASE legacy_deny_by_default; \
+             GRANT ALL PRIVILEGES ON DATABASE legacy_deny_by_default TO gateway;",
+        )
+        .await
+        .unwrap();
+    let deny_url = format!(
+        "postgres://gateway:{password}@127.0.0.1:{port}/legacy_deny_by_default?sslmode=disable"
+    );
+    let deny_store = PostgresStore::from_url(&deny_url).unwrap();
+    let deny_client = deny_store.pool().get().await.unwrap();
+    deny_client
+        .batch_execute(
+            "CREATE TABLE app_tokens (
+                app_name TEXT PRIMARY KEY,
+                current_token_hash TEXT NOT NULL,
+                previous_token_hash TEXT,
+                previous_expires_at TIMESTAMPTZ,
+                allowed_models TEXT[] NOT NULL DEFAULT '{}',
+                daily_token_cap BIGINT,
+                daily_usd_micros_cap BIGINT,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            INSERT INTO app_tokens (app_name, current_token_hash, allowed_models)
+                VALUES ('legacy-deny-all', 'c', '{}'), ('legacy-scoped', 'd', ARRAY['gpt-5']);",
+        )
+        .await
+        .unwrap();
+    drop(deny_client);
+    deny_store.run_migrations_with(true).await.unwrap();
+    let preserved = deny_store
+        .get_app_auth("legacy-deny-all")
+        .await
+        .unwrap()
+        .unwrap();
+    let scoped_preserved = deny_store
+        .get_app_auth("legacy-scoped")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+    assert_eq!(
+        scoped_preserved.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
 }

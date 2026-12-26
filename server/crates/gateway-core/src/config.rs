@@ -1149,12 +1149,6 @@ impl GatewayConfig {
         }
         if let Some(raw) = get("GATEWAY_DENY_BY_DEFAULT_MODELS") {
             self.deny_by_default_models = parse_bool_env("GATEWAY_DENY_BY_DEFAULT_MODELS", &raw)?;
-            eprintln!(
-                "warning: GATEWAY_DENY_BY_DEFAULT_MODELS is deprecated and ignored at runtime; \
-                 per-app model_policy_mode now governs model access (new apps default to allowlist; \
-                 set GATEWAY_DENY_BY_DEFAULT_MODELS=true during migration 0005 / --migrate-only to \
-                 keep legacy empty-list apps in allowlist mode instead of migrating them to denylist)"
-            );
         }
         if let Some(raw) = get("GATEWAY_CLASS_B_ENABLED") {
             self.class_b.enabled = parse_bool_env("GATEWAY_CLASS_B_ENABLED", &raw)?;
@@ -1258,6 +1252,15 @@ impl GatewayConfig {
         }
         if let Some(mcp) = &self.mcp {
             mcp.validate()?;
+        }
+        if self.deny_by_default_models {
+            eprintln!(
+                "warning: deny_by_default_models / GATEWAY_DENY_BY_DEFAULT_MODELS is deprecated \
+                 and ignored at runtime; per-app model_policy_mode now governs model access \
+                 (new apps default to allowlist; keep deny_by_default_models enabled during \
+                 migration 0005 / --migrate-only to preserve legacy empty-list apps in allowlist \
+                 mode instead of migrating them to denylist)"
+            );
         }
         Ok(())
     }

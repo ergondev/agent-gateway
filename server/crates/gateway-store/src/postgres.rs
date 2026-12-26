@@ -587,11 +587,22 @@ impl PostgresStore {
         })
     }
 
-    /// Runs the idempotent initial schema migration.
+    /// Runs the idempotent schema migrations with default upgrade backfill semantics.
     ///
     /// Replicas that start together wait for each other. `CREATE TABLE IF NOT EXISTS` alone fails
     /// when two of them run it at the same time.
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
+        self.run_migrations_with(false).await
+    }
+
+    /// Runs the idempotent schema migrations with explicit control over legacy empty-list backfill.
+    ///
+    /// When `preserve_deny_by_default` is `true`, migration `0005` keeps pre-existing empty-list
+    /// apps in `allowlist` (deny-all) mode instead of backfilling them to `denylist` (allow-all).
+    pub async fn run_migrations_with(
+        &self,
+        preserve_deny_by_default: bool,
+    ) -> Result<(), StoreError> {
         const LOCK: &str = "SELECT pg_advisory_xact_lock(hashtext('agent-gateway:migrations'))";
         let mut client = self.pool.get().await.map_err(map_pool_error)?;
         let tx = client
@@ -604,14 +615,6 @@ impl PostgresStore {
         tx.batch_execute(INITIAL_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
-        let preserve_deny_by_default = std::env::var("GATEWAY_DENY_BY_DEFAULT_MODELS")
-            .ok()
-            .is_some_and(|raw| {
-                matches!(
-                    raw.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes"
-                )
-            });
         if preserve_deny_by_default {
             tx.batch_execute("SET LOCAL agent_gateway.deny_by_default_models = 'true'")
                 .await

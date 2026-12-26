@@ -1278,3 +1278,20 @@ fn request_duration_histogram_emits_extended_buckets_and_inf() {
         l == "agent_gateway_request_duration_seconds_count{method=\"POST\",route=\"/v1/chat/completions\"} 3"
     }));
 }
+
+#[test]
+fn deny_by_default_models_resolves_from_toml_and_env_on() {
+    let from_toml =
+        GatewayConfig::from_toml_str("deny_by_default_models = true\n").expect("toml config");
+    assert!(from_toml.deny_by_default_models);
+
+    let mut from_env = GatewayConfig::default();
+    from_env
+        .apply_env_lookup(|key| match key {
+            "GATEWAY_DENY_BY_DEFAULT_MODELS" => Some("on".to_string()),
+            _ => None,
+        })
+        .expect("env override with on");
+    from_env.validate().expect("validate config");
+    assert!(from_env.deny_by_default_models);
+}

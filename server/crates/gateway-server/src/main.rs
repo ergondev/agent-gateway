@@ -259,7 +259,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             &database_url,
             migrate_postgres_options(),
         )?);
-        pg.run_migrations().await?;
+        pg.run_migrations_with(config.deny_by_default_models)
+            .await?;
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
         pg_pools.run_migrations().await?;
         let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
@@ -296,6 +297,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         );
     }
 
+    let deny_by_default_models = config.deny_by_default_models;
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
     // Validate VoiceGateway and McpServer construction before running database migrations so
     // invalid configs fail cleanly instead of panicking in build_router.
@@ -309,7 +311,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
         let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
         if run_migrations {
-            pg.run_migrations().await?;
+            pg.run_migrations_with(deny_by_default_models).await?;
             pg_pools.run_migrations().await?;
             pg_class_b.run_migrations().await?;
             info!(
