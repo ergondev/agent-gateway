@@ -73,7 +73,7 @@ Account pool credentials are encrypted at rest with AEAD envelope keys. Configur
 `agent-gateway` enforces TLS (`rustls` with hostname verification) on all non-loopback PostgreSQL connections and supports private CA bundles as well as split-owner database deployments:
 
 - **Private CA pinning:** pass `sslrootcert=/path/to/ca.crt` in `DATABASE_URL` (with `sslmode=verify-full` or `sslmode=verify-ca`) or set `PGSSLROOTCERT`. When a CA file is configured, only that CA bundle is trusted (public WebPKI roots are excluded). Precedence: URL `sslrootcert` > `PGSSLROOTCERT`.
-- **Migration-only mode (`--migrate-only` or `GATEWAY_MIGRATE_ONLY=true`):** connects with the database owner credentials in `DATABASE_URL`, applies all schema migrations (0001–0004), and exits `0` without starting the HTTP server. Intended for Kubernetes PreSync / init migration Jobs.
+- **Migration-only mode (`--migrate-only` or `GATEWAY_MIGRATE_ONLY=true`):** connects with the database owner credentials in `DATABASE_URL`, applies all schema migrations (0001–0005), and exits `0` without starting the HTTP server. Intended for Kubernetes PreSync / init migration Jobs.
 - **Runtime DDL-free mode (`GATEWAY_RUN_MIGRATIONS=false`):** skips startup DDL so the serving replicas can run with a least-privilege DML-only role. On startup, the server verifies database connectivity and checks that all required schema tables exist and are readable before marking `/readyz` ready. Combining `--migrate-only` / `GATEWAY_MIGRATE_ONLY=true` with `GATEWAY_RUN_MIGRATIONS=false` fails closed at startup.
 
 ## License

@@ -595,18 +595,18 @@ function renderAppModelPolicy(app) {
   const patterns = app.allowed_models ?? [];
   if (mode === 'denylist') {
     if (patterns.length === 0) {
-      return h('span', { class: 'tag' }, 'Allow all');
+      return h('span', { class: 'badge live' }, 'Allow all');
     }
     return h('div', { class: 'row tags' }, [
-      h('span', { class: 'tag' }, 'Denylist'),
+      h('span', { class: 'badge warn' }, 'Denylist'),
       ...patterns.map((model) => h('span', { class: 'tag' }, model)),
     ]);
   }
   if (patterns.length === 0) {
-    return h('span', { class: 'tag' }, 'None allowed');
+    return h('span', { class: 'badge bad' }, 'None allowed');
   }
   return h('div', { class: 'row tags' }, [
-    h('span', { class: 'tag' }, 'Allowlist'),
+    h('span', { class: 'badge' }, 'Allowlist'),
     ...patterns.map((model) => h('span', { class: 'tag' }, model)),
   ]);
 }
@@ -614,6 +614,7 @@ function renderAppModelPolicy(app) {
 function editApp(app) {
   const name = () => app?.app_name;
   const initialMode = app?.model_policy_mode ?? 'allowlist';
+  let lastMode = initialMode;
   const modeSelect = h('select', { name: 'model_policy_mode' }, [
     h('option', { value: 'allowlist', selected: initialMode === 'allowlist' }, 'Whitelist (Allowlist)'),
     h('option', { value: 'denylist', selected: initialMode === 'denylist' }, 'Blacklist (Denylist)'),
@@ -630,11 +631,19 @@ function editApp(app) {
       modelsHelp.textContent = 'One pattern on each line (exact or trailing *). Empty denies every model.';
     }
   };
-  modeSelect.addEventListener('change', updateModeCopy);
+  modeSelect.addEventListener('change', () => {
+    if (modeSelect.value !== lastMode) {
+      // Clear patterns on mode switch so allowed models are never silently flipped to blocked (or vice versa).
+      modelsInput.value = '';
+      lastMode = modeSelect.value;
+    }
+    updateModeCopy();
+  });
   updateModeCopy();
 
   const allowAllBtn = button('allow-all-models', 'Allow all models', () => {
     modeSelect.value = 'denylist';
+    lastMode = 'denylist';
     modelsInput.value = '';
     updateModeCopy();
   }, 'quiet');
@@ -644,8 +653,9 @@ function editApp(app) {
     action: app ? 'Save app' : 'Add app',
     fields: [
       !app && field('Name', input('name', { required: true, maxlength: 64 })),
-      field('Model policy mode', h('div', { class: 'row' }, [modeSelect, allowAllBtn]),
-        'New apps default to Allowlist with no models assigned (all models denied).'),
+      field('Model policy mode', modeSelect,
+        'New apps default to Allowlist with no models assigned (all models denied). Switching mode clears the pattern list.'),
+      h('div', { class: 'row' }, [allowAllBtn]),
       h('label', { class: 'field' }, [modelsLabel, modelsInput, h('span', { class: 'help' }, modelsHelp)]),
       field('Daily token cap', input('tokens', { type: 'number', min: 0, step: 1, value: app?.daily_token_cap }), 'Empty means no cap.'),
       field('Daily spend cap in US dollars', input('usd', {
@@ -969,7 +979,7 @@ function routeFields(apps, pools) {
   pool.addEventListener('change', check);
   check();
   return [
-    field('App', list('app_name', 'No app', apps.map((a) => [a.app_name, a.app_name])), 'Its allowlist, caps, and breakers count.'),
+    field('App', list('app_name', 'No app', apps.map((a) => [a.app_name, a.app_name])), 'Its model policy, caps, and breakers count.'),
     field('Model', input('model', { required: true, value: chosen.get('model') })),
     field('Provider', provider),
     field('Pool', pool),

@@ -251,7 +251,7 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
     assert_eq!(body["result"]["structuredContent"]["allowed"], false);
     assert_eq!(
         body["result"]["structuredContent"]["reasons"][0],
-        "model_not_in_allowlist"
+        "model_not_allowed"
     );
 
     // 5. Cross-tenant denial app:beta

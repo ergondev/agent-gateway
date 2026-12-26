@@ -102,10 +102,18 @@ impl AppTokenStore for InMemoryStore {
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
         let computed_expiry = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        if let Some(ref models) = req.allowed_models {
+            gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
+        }
         let mut inner = self.inner.write().await;
 
         match inner.apps.get_mut(&req.app_name) {
             Some(existing) => {
+                crate::postgres::PostgresStore::validate_policy_update(
+                    existing.model_policy_mode,
+                    req.model_policy_mode,
+                    req.allowed_models.as_deref(),
+                )?;
                 if req.rotate {
                     let has_active_overlap = existing.previous_token_hash.is_some()
                         && existing
@@ -181,6 +189,9 @@ impl AppTokenStore for InMemoryStore {
         &self,
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
+        if let Some(ref models) = req.allowed_models {
+            gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
+        }
         let mut inner = self.inner.write().await;
         if inner.apps.contains_key(&req.app_name) {
             return Err(StoreError::Conflict(format!(
@@ -219,6 +230,11 @@ impl AppTokenStore for InMemoryStore {
         let Some(existing) = inner.apps.get_mut(&req.app_name) else {
             return Ok(None);
         };
+        crate::postgres::PostgresStore::validate_policy_update(
+            existing.model_policy_mode,
+            req.model_policy_mode,
+            req.allowed_models.as_deref(),
+        )?;
         if req.rotate {
             let has_active_overlap = existing.previous_token_hash.is_some()
                 && existing

@@ -432,6 +432,27 @@ pub async fn verify_postgres_ready(
                 ))
             })?;
     }
+    if required_tables.contains(&"app_tokens") {
+        let has_col = client
+            .query_opt(
+                "SELECT 1 FROM information_schema.columns \
+                 WHERE table_schema = current_schema() \
+                   AND table_name = 'app_tokens' \
+                   AND column_name = 'model_policy_mode'",
+                &[],
+            )
+            .await
+            .map_err(|e| {
+                StoreError::Backend(format!(
+                    "startup schema readiness check failed querying app_tokens.model_policy_mode: {e}"
+                ))
+            })?;
+        if has_col.is_none() {
+            return Err(StoreError::Backend(
+                "startup schema readiness check failed: column 'app_tokens.model_policy_mode' is missing (apply migration 0005_app_model_policy_mode.sql)".to_string(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -592,6 +613,31 @@ impl PostgresStore {
         Ok(())
     }
 
+    /// Validates a partial update to an app's model policy so mode/list mismatches cannot
+    /// silently invert allowlist/denylist semantics.
+    pub(crate) fn validate_policy_update(
+        existing_mode: ModelPolicyMode,
+        requested_mode: Option<ModelPolicyMode>,
+        requested_models: Option<&[String]>,
+    ) -> Result<(), StoreError> {
+        if let Some(models) = requested_models {
+            gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
+        }
+        if let Some(new_mode) = requested_mode {
+            if new_mode != existing_mode && requested_models.is_none() {
+                return Err(StoreError::InvalidInput(
+                    "changing model_policy_mode requires explicitly providing allowed_models"
+                        .to_string(),
+                ));
+            }
+        } else if existing_mode == ModelPolicyMode::Denylist && requested_models.is_some() {
+            return Err(StoreError::InvalidInput(
+                "updating allowed_models on a denylist app requires explicitly providing model_policy_mode"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
     fn parse_model_policy_mode(row: &Row) -> Result<ModelPolicyMode, StoreError> {
         let raw: String = row.get("model_policy_mode");
         ModelPolicyMode::from_str(&raw).map_err(|e| StoreError::Backend(e.to_string()))
@@ -677,6 +723,9 @@ impl AppTokenStore for PostgresStore {
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
         let previous_expires_at = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        if let Some(ref models) = req.allowed_models {
+            gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
+        }
 
         let mut client = self.pool.get().await.map_err(map_pool_error)?;
         let tx = client
@@ -758,6 +807,12 @@ impl AppTokenStore for PostgresStore {
                 )
             };
 
+            Self::validate_policy_update(
+                current_record.model_policy_mode,
+                req.model_policy_mode,
+                req.allowed_models.as_deref(),
+            )?;
+
             let model_policy_mode = req
                 .model_policy_mode
                 .unwrap_or(current_record.model_policy_mode)
@@ -823,6 +878,9 @@ impl AppTokenStore for PostgresStore {
         &self,
         req: UpsertAppTokenRequest,
     ) -> Result<UpsertAppTokenResult, StoreError> {
+        if let Some(ref models) = req.allowed_models {
+            gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
+        }
         let client = self.pool.get().await.map_err(map_pool_error)?;
         let init_model_policy_mode = req.model_policy_mode.unwrap_or_default().as_str();
         let init_allowed_models = req.allowed_models.unwrap_or_default();
@@ -895,6 +953,11 @@ impl AppTokenStore for PostgresStore {
             return Ok(None);
         };
         let current_record = Self::row_to_auth_record(&row)?;
+        Self::validate_policy_update(
+            current_record.model_policy_mode,
+            req.model_policy_mode,
+            req.allowed_models.as_deref(),
+        )?;
 
         let (next_current_hash, next_prev_hash, next_prev_expires) = if req.rotate {
             let has_active_overlap = current_record.previous_token_hash.is_some()

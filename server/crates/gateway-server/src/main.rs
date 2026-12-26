@@ -271,7 +271,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         metering_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0004) in migrate-only mode"
+            "applied all gateway migrations (0001-0005) in migrate-only mode"
         );
         return Ok(());
     }

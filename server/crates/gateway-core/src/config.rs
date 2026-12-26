@@ -977,6 +977,7 @@ pub struct GatewayConfig {
     /// Optional gateway-wide provider allowlist (L2). Empty allows all configured providers.
     #[serde(default)]
     pub allowed_providers: Vec<ProviderKind>,
+    /// Deprecated and superseded by per-app `model_policy_mode`.
     /// When true, apps with an empty model allowlist are denied by default (L3).
     #[serde(default)]
     pub deny_by_default_models: bool,
@@ -1148,6 +1149,9 @@ impl GatewayConfig {
         }
         if let Some(raw) = get("GATEWAY_DENY_BY_DEFAULT_MODELS") {
             self.deny_by_default_models = parse_bool_env("GATEWAY_DENY_BY_DEFAULT_MODELS", &raw)?;
+            eprintln!(
+                "warning: GATEWAY_DENY_BY_DEFAULT_MODELS is deprecated and superseded by per-app model_policy_mode (default: allowlist)"
+            );
         }
         if let Some(raw) = get("GATEWAY_CLASS_B_ENABLED") {
             self.class_b.enabled = parse_bool_env("GATEWAY_CLASS_B_ENABLED", &raw)?;

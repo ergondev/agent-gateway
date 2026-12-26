@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Utc};
 use gateway_core::{
-    redact_secrets, validate_app_name, AppToken, CredentialKind, ModelPolicyMode, ProviderKind,
-    Track, UpstreamConfig, DEFAULT_ROTATION_OVERLAP_SECS,
+    redact_secrets, validate_app_name, validate_model_patterns, AppToken, CredentialKind,
+    ModelPolicyMode, ProviderKind, Track, UpstreamConfig, DEFAULT_ROTATION_OVERLAP_SECS,
 };
 use gateway_store::UpsertAppTokenRequest;
 use serde::de::IntoDeserializer;
@@ -630,6 +630,10 @@ impl AdminService {
         body: UpsertApp,
     ) -> Result<AppChange, AdminError> {
         check_app_name(name)?;
+        if let Some(ref models) = body.allowed_models {
+            validate_model_patterns(models)
+                .map_err(|msg| AdminError::invalid_code("invalid_model_pattern", msg))?;
+        }
         check_cap("daily_token_cap", body.daily_token_cap)?;
         check_cap("daily_usd_micros_cap", body.daily_usd_micros_cap)?;
         let create_only = body.create_only.unwrap_or(false);

@@ -29,7 +29,7 @@ const DEFAULT_SESSION_NAME: &str = "default";
 ///
 /// Enforces policy parity with `gateway-server`'s text proxy routes:
 /// - Global `allowed_providers`
-/// - Global `deny_by_default_models`
+/// - Global `deny_by_default_models` (deprecated, superseded by per-app `model_policy_mode`)
 /// - Per-app `allowed_models`, `daily_token_cap`, and `daily_usd_micros_cap` from
 ///   [`AuthenticatedApp`] in the request extensions.
 pub struct MeteringVoiceBudgetGuard {

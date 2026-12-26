@@ -29,18 +29,57 @@ impl ModelPolicyMode {
     /// Evaluates whether `model` is permitted given `patterns` under this mode.
     ///
     /// Patterns match exact names or trailing `*` prefixes (for example `grok-*`).
+    /// In `Denylist` mode, matching is ASCII case-insensitive so e.g. `Grok-*` blocks `grok-4`.
     pub fn allows_model(self, patterns: &[String], model: &str) -> bool {
-        let matches = patterns
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => model.starts_with(prefix),
-                None => pattern == model,
-            });
+        let matches = match self {
+            Self::Allowlist => patterns
+                .iter()
+                .any(|pattern| match pattern.strip_suffix('*') {
+                    Some(prefix) => model.starts_with(prefix),
+                    None => pattern == model,
+                }),
+            Self::Denylist => {
+                let model_lower = model.to_ascii_lowercase();
+                patterns
+                    .iter()
+                    .any(|pattern| match pattern.strip_suffix('*') {
+                        Some(prefix) => model_lower.starts_with(&prefix.to_ascii_lowercase()),
+                        None => pattern.to_ascii_lowercase() == model_lower,
+                    })
+            }
+        };
         match self {
             Self::Allowlist => matches,
             Self::Denylist => !matches,
         }
     }
+}
+
+/// Validates a list of model policy patterns.
+///
+/// Rejects empty or blank strings, leading or trailing whitespace, and any `*` that is not a
+/// single trailing wildcard (only exact names, `*`, or `prefix*` are allowed).
+pub fn validate_model_patterns(patterns: &[String]) -> Result<(), String> {
+    for pattern in patterns {
+        if pattern.is_empty() {
+            return Err("model pattern must not be empty".to_string());
+        }
+        if pattern.trim().is_empty() {
+            return Err("model pattern must not be blank".to_string());
+        }
+        if pattern.trim() != pattern {
+            return Err(format!(
+                "model pattern {pattern:?} must not have leading or trailing whitespace"
+            ));
+        }
+        let body = pattern.strip_suffix('*').unwrap_or(pattern);
+        if body.contains('*') {
+            return Err(format!(
+                "model pattern {pattern:?} may only use '*' as a single trailing wildcard"
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl fmt::Display for ModelPolicyMode {
@@ -82,7 +121,22 @@ mod tests {
 
         assert!(ModelPolicyMode::Denylist.allows_model(&[], "anything"));
         assert!(!ModelPolicyMode::Denylist.allows_model(&pats(&["grok-*"]), "grok-3"));
+        assert!(!ModelPolicyMode::Denylist.allows_model(&pats(&["Grok-*"]), "grok-4"));
+        assert!(!ModelPolicyMode::Denylist.allows_model(&pats(&["GPT-5"]), "gpt-5"));
         assert!(ModelPolicyMode::Denylist.allows_model(&pats(&["grok-*"]), "gpt-5"));
+    }
+
+    #[test]
+    fn validate_model_patterns_rejects_invalid_entries() {
+        assert!(validate_model_patterns(&[]).is_ok());
+        assert!(validate_model_patterns(&pats(&["*", "gpt-5", "claude-*"])).is_ok());
+        assert!(validate_model_patterns(&pats(&[""])).is_err());
+        assert!(validate_model_patterns(&pats(&["   "])).is_err());
+        assert!(validate_model_patterns(&pats(&[" gpt-5"])).is_err());
+        assert!(validate_model_patterns(&pats(&["gpt-5 "])).is_err());
+        assert!(validate_model_patterns(&pats(&["claude-*-5"])).is_err());
+        assert!(validate_model_patterns(&pats(&["**"])).is_err());
+        assert!(validate_model_patterns(&pats(&["gpt-**"])).is_err());
     }
 
     #[test]

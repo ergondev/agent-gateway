@@ -11,9 +11,10 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_core::{
     has_valid_app_token_shape, hash_token, parse_bearer_token, validate_app_name,
-    verify_admin_token, verify_app_token_hashes, AdminAuthResult, AppToken, ModelPolicyMode,
-    RequestAttribution, TokenVerification, DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT,
-    HEADER_GATEWAY_ISSUE, HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
+    validate_model_patterns, verify_admin_token, verify_app_token_hashes, AdminAuthResult,
+    AppToken, ModelPolicyMode, RequestAttribution, TokenVerification,
+    DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
+    HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
 };
 use gateway_store::{AppTokenMetadata, StoreError, UpsertAppTokenRequest};
 use serde::{Deserialize, Serialize};
@@ -387,6 +388,11 @@ async fn upsert_or_rotate_app(
         }
     };
 
+    if let Some(ref models) = payload.allowed_models {
+        if let Err(msg) = validate_model_patterns(models) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid_model_pattern", msg);
+        }
+    }
     if let Some(Some(cap)) = payload.daily_token_cap {
         if cap < 0 {
             return json_error(

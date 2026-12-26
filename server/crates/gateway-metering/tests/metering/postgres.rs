@@ -669,7 +669,7 @@ async fn report_pool_saturation_does_not_block_meter_admit() {
     let start = Instant::now();
     let turn = timeout(
         Duration::from_millis(750),
-        meter.admit(text("s-h2", 10), &AppPolicy::default(), morning()),
+        meter.admit(text("s-h2", 10), &AppPolicy::allow_all(), morning()),
     )
     .await
     .expect("Meter::admit must not block on saturated report pool")

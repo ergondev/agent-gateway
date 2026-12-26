@@ -37,8 +37,9 @@ impl ProxyPermit {
 
     /// Checks all models that a request names.
     ///
-    /// In `allowlist` mode, an empty list denies every model and a request must name one.
-    /// In `denylist` mode, an empty list allows every model.
+    /// Only an effectively allow-all policy (`Denylist` with an empty pattern list) permits a
+    /// request that omits `model`. Both `Allowlist` and non-empty `Denylist` require the request
+    /// to name a model so a denylist cannot be bypassed by omitting `model`.
     pub(crate) fn check_models<'m>(
         &self,
         models: impl IntoIterator<Item = &'m str>,
@@ -56,7 +57,7 @@ impl ProxyPermit {
                 return Err(ProxyError::ModelNotAllowed(format!("the model {model:?}")));
             }
         }
-        if names_a_model || self.model_policy_mode == ModelPolicyMode::Denylist {
+        if names_a_model {
             Ok(())
         } else {
             Err(ProxyError::ModelNotAllowed(
@@ -122,5 +123,37 @@ impl Admission {
             apps.entry(app.to_string())
                 .or_insert_with(|| Arc::new(Semaphore::new(self.slots_per_app))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omitted_model_refused_on_non_empty_denylist_and_allowed_on_empty_denylist() {
+        let admission = Admission::new(&LimitsConfig::default());
+        let empty_denylist = admission
+            .admit(Caller {
+                app: "open",
+                model_policy_mode: ModelPolicyMode::Denylist,
+                allowed_models: &[],
+            })
+            .await
+            .unwrap();
+        assert!(empty_denylist.check_models(std::iter::empty()).is_ok());
+
+        let blocked = vec!["grok-*".to_string()];
+        let non_empty_denylist = admission
+            .admit(Caller {
+                app: "restricted",
+                model_policy_mode: ModelPolicyMode::Denylist,
+                allowed_models: &blocked,
+            })
+            .await
+            .unwrap();
+        assert!(non_empty_denylist.check_models(std::iter::empty()).is_err());
+        assert!(non_empty_denylist.check_models(["gpt-5"]).is_ok());
+        assert!(non_empty_denylist.check_models(["grok-4"]).is_err());
     }
 }

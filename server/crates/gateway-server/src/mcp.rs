@@ -5,9 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use gateway_admin::PoolDirectory;
-use gateway_core::{
-    ConfigError, DrainController, GatewayConfig, ModelPolicyMode, ProviderKind, Track,
-};
+use gateway_core::{ConfigError, DrainController, GatewayConfig, ProviderKind, Track};
 use gateway_mcp::{
     AppPolicyView, AppUsageView, DryRunParams, DryRunView, GatewayMcpBackend, GatewayStatusView,
     McpServer, PoolSummaryView, ProviderMetaView,
@@ -177,10 +175,7 @@ impl GatewayMcpBackend for ServerMcpBackend {
         }
 
         if !policy.allows_model(&params.model) {
-            reasons.push(match record.model_policy_mode {
-                ModelPolicyMode::Allowlist => "model_not_in_allowlist".to_string(),
-                ModelPolicyMode::Denylist => "model_blocked_by_denylist".to_string(),
-            });
+            reasons.push("model_not_allowed".to_string());
         }
 
         let day = IctDay::of(Utc::now());

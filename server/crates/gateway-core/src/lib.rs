@@ -46,7 +46,7 @@ pub use metrics::{
     METRIC_REQUEST_DURATION_SECONDS, METRIC_STREAM_ERRORS_TOTAL, METRIC_UPSTREAMS_CONFIGURED,
     PROMETHEUS_CONTENT_TYPE,
 };
-pub use model_policy::{ModelPolicyMode, ParseModelPolicyModeError};
+pub use model_policy::{validate_model_patterns, ModelPolicyMode, ParseModelPolicyModeError};
 pub use net::{
     address_scope, check_upstream_url, is_localhost_name, is_metadata_hostname, AddressScope,
     UpstreamUrlError,
