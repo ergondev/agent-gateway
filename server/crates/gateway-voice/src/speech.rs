@@ -80,13 +80,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
     let drain = gateway.drain();
     to_the_end(async move {
         let answer = tokio::select! {
-            result = upstream.send(upstream_request) => match result {
-                Ok(answer) => answer,
-                Err(error) => {
-                    account.settle(error.report()).await;
-                    return Err(error);
-                }
-            },
+            biased;
             () = drain.wait_for_stopped() => {
                 let error = VoiceError::Draining {
                     retry_after_secs: 0,
@@ -97,6 +91,13 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
                 account.settle(report).await;
                 return Err(error);
             }
+            result = upstream.send(upstream_request) => match result {
+                Ok(answer) => answer,
+                Err(error) => {
+                    account.settle(error.report()).await;
+                    return Err(error);
+                }
+            },
         };
         let content_type = content_type(&answer);
         let scanner = match Content::of(&content_type) {

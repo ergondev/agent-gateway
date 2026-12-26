@@ -237,13 +237,14 @@ impl Job {
         let mut is_error = false;
         loop {
             let chunk = tokio::select! {
-                chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
-                () = client.closed() => return Ok(()),
+                biased;
                 () = self.drain.wait_for_stopped() => {
                     return Err(VoiceError::Draining {
                         retry_after_secs: 0,
                     });
                 }
+                () = client.closed() => return Ok(()),
+                chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
             };
             let ended = chunk.is_none();
             let part = match chunk {
@@ -260,17 +261,18 @@ impl Job {
             let part = self.upstream.clean_part(&mut held, ended);
             if !part.is_empty() {
                 tokio::select! {
+                    biased;
+                    () = self.drain.wait_for_stopped() => {
+                        return Err(VoiceError::Draining {
+                            retry_after_secs: 0,
+                        });
+                    }
                     sent = timeout(self.idle_timeout, client.send(Ok(part.into()))) => {
                         match sent {
                             Ok(Ok(())) => {}
                             Ok(Err(_)) => return Ok(()),
                             Err(_) => return Err(VoiceError::invalid("the client does not read")),
                         }
-                    }
-                    () = self.drain.wait_for_stopped() => {
-                        return Err(VoiceError::Draining {
-                            retry_after_secs: 0,
-                        });
                     }
                 }
             }
