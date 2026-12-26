@@ -14,9 +14,9 @@ use gateway_server::{
     build_class_b_runtime, build_connect_proxy, build_router, compute_shutdown_budgets,
     drain_breaker_bounded, load_class_b_keyring, persist_unstored_refreshes,
     recover_unstored_refreshes, resolve_replica_id_from_env, runner_config_from_settings,
-    shutdown_runner_bounded, spawn_metering_background_tasks, spawn_pool_maintenance,
-    validate_class_b_shutdown_budget, AppState, DelegatedTokenRefresher, PoolRuntime,
-    DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
+    shutdown_runner_bounded, spawn_lease_reconciler, spawn_metering_background_tasks,
+    spawn_pool_maintenance, validate_class_b_shutdown_budget, AppState, DelegatedTokenRefresher,
+    PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH, LEASE_RECONCILE_INTERVAL,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use tokio::net::TcpListener;
@@ -98,6 +98,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+    // Initialize tracing before `load_class_b_keyring` so warnings about inline environment keys
+    // are emitted. `tracing_subscriber::fmt().try_init()` spawns zero threads.
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .try_init();
+
     let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
     let class_b_keys = load_class_b_keyring(config.class_b.enabled)?;
     let runner_shutdown_budget = if config.class_b.enabled {
@@ -116,9 +123,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -340,6 +344,11 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         DEFAULT_MAINTENANCE_INTERVAL,
         shutdown_cancel.clone(),
     );
+    let lease_reconciler = state
+        .class_b
+        .as_ref()
+        .and_then(|cb| cb.lease_gate.clone())
+        .map(|gate| spawn_lease_reconciler(gate, LEASE_RECONCILE_INTERVAL, watch_cancel.clone()));
     let app = build_router(state);
 
     let listener = TcpListener::bind(addr).await?;
@@ -470,9 +479,13 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         }
     }
 
-    // Stop CircuitBreaker::watch and abandoned-reservation reaper promptly after HTTP stops.
+    // Stop CircuitBreaker::watch, abandoned-reservation reaper, and lease reconciler promptly
+    // after HTTP stops.
     watch_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
+    if let Some(reconciler_handle) = lease_reconciler {
+        let _ = tokio::time::timeout(Duration::from_secs(2), reconciler_handle).await;
+    }
 
     // Drain any in-flight breaker settlements within the dedicated reserved budget.
     let breaker_budget = remaining_total().min(MAX_BREAKER_DRAIN_BUDGET);

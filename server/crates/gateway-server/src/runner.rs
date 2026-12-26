@@ -19,10 +19,10 @@ use gateway_core::{
 use gateway_metering::{CircuitBreaker, MeteringError, RunningTurn, Scope};
 use gateway_pools::{AccountRef, Failure, FailureKind, PoolScheduler};
 use gateway_runner::{
-    AccountSignal, ClassBError, ClassBState, ConnectProxy, ConnectProxyConfig, ConnectTarget,
-    CooldownPolicy, CryptoError, Custody, CustodyConfig, Engine, LeaseDenied, LeaseGate,
-    LeaseGuard, MasterKeyring, PolicyError, RouteClass, Runner, RunnerConfig, RunnerError,
-    StartError, TargetKind, Turn, TurnHandle, UnsafePath, Verdict,
+    AccountSignal, ClassBError, ClassBState, ClassBStore, ConnectProxy, ConnectProxyConfig,
+    ConnectTarget, CooldownPolicy, CryptoError, Custody, CustodyConfig, Engine, LeaseDenied,
+    LeaseGate, LeaseGuard, MasterKeyring, PolicyError, RouteClass, Runner, RunnerConfig,
+    RunnerError, StartError, TargetKind, Turn, TurnHandle, UnsafePath, Verdict,
 };
 use gateway_store::{AppTokenStore, StoreError};
 
@@ -188,37 +188,201 @@ pub fn validate_class_b_shutdown_budget(
     Ok(runner_budget)
 }
 
+struct TrackedLease {
+    engine: Engine,
+    account_id: String,
+    expires_at: DateTime<Utc>,
+    running: RunningTurn,
+}
+
 /// Connects the Class B HTTP lease API to [`CircuitBreaker::start`] so tripped apps are refused
-/// before any login leaves custody and active leases stay tracked until revoked.
+/// before any login leaves custody and active leases stay tracked until revoked, expired, or
+/// superseded on any replica.
 #[derive(Clone)]
 pub struct BreakerLeaseGate {
     breaker: CircuitBreaker,
-    active: Arc<Mutex<HashMap<String, RunningTurn>>>,
+    store: Option<Arc<dyn ClassBStore>>,
+    active: Arc<Mutex<HashMap<String, TrackedLease>>>,
 }
 
 impl BreakerLeaseGate {
     pub fn new(breaker: CircuitBreaker) -> Self {
         Self {
             breaker,
+            store: None,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn with_store(breaker: CircuitBreaker, store: Arc<dyn ClassBStore>) -> Self {
+        Self {
+            breaker,
+            store: Some(store),
             active: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn active_count(&self) -> usize {
+        self.sweep_expired(Utc::now());
         self.active.lock().map(|map| map.len()).unwrap_or(0)
+    }
+
+    /// Drops tracked entries whose TTL has expired or whose abort token has fired.
+    ///
+    /// Returns the number of removed entries. Dropped [`RunningTurn`]s are released outside the
+    /// mutex lock.
+    pub fn sweep_expired(&self, now: DateTime<Utc>) -> usize {
+        let mut dropped = Vec::new();
+        if let Ok(mut map) = self.active.lock() {
+            let expired_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| {
+                    entry.expires_at <= now || entry.running.abort_token().is_cancelled()
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in expired_ids {
+                if let Some(entry) = map.remove(&id) {
+                    dropped.push(entry);
+                }
+            }
+        }
+        dropped.len()
+    }
+
+    /// Sweeps expired entries and reconciles remaining leases against the backing [`ClassBStore`]
+    /// so cross-replica revokes and `end_active_lease = true` re-enrolments release tracking.
+    pub async fn reconcile_leases(&self) -> usize {
+        let now = Utc::now();
+        let mut removed = self.sweep_expired(now);
+        let Some(store) = self.store.as_ref() else {
+            return removed;
+        };
+        let tracked: Vec<(String, Engine)> = match self.active.lock() {
+            Ok(map) => map
+                .iter()
+                .map(|(id, entry)| (id.clone(), entry.engine))
+                .collect(),
+            Err(_) => return removed,
+        };
+        let mut to_drop = Vec::new();
+        for (lease_id, engine) in tracked {
+            match store.find_lease(engine, &lease_id).await {
+                Ok(Some(lease)) if lease.is_live(Utc::now()) => {
+                    if let Ok(mut map) = self.active.lock() {
+                        if let Some(entry) = map.get_mut(&lease_id) {
+                            entry.expires_at = entry.expires_at.max(lease.expires_at);
+                        }
+                    }
+                }
+                Ok(Some(_)) | Ok(None) => {
+                    if let Ok(mut map) = self.active.lock() {
+                        if let Some(entry) = map.remove(&lease_id) {
+                            to_drop.push(entry);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        %lease_id,
+                        %engine,
+                        error = %err,
+                        "failed to reconcile Class B lease state; keeping tracked entry"
+                    );
+                }
+            }
+        }
+        removed += to_drop.len();
+        drop(to_drop);
+        removed
+    }
+
+    fn scope_for(app_id: &str) -> Scope {
+        Scope {
+            app_id: app_id.to_string(),
+            session_id: Some(DEFAULT_CLASS_B_SESSION.to_string()),
+            agent_id: None,
+        }
+    }
+
+    fn breaker_store_denied(err: StoreError) -> LeaseDenied {
+        tracing::error!(error = %err, "Class B breaker store failed");
+        LeaseDenied {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "breaker_unavailable",
+            message: "the runaway circuit breaker backend is temporarily unavailable".to_string(),
+        }
+    }
+
+    async fn ensure_renewal_allowed(
+        &self,
+        lease_id: &str,
+        app_id: &str,
+    ) -> Result<(), LeaseDenied> {
+        let now = Utc::now();
+        self.sweep_expired(now);
+        let aborted_entry = self.active.lock().ok().and_then(|mut map| {
+            let is_aborted = map
+                .get(lease_id)
+                .is_some_and(|entry| entry.running.abort_token().is_cancelled());
+            if is_aborted {
+                map.remove(lease_id)
+            } else {
+                None
+            }
+        });
+        if aborted_entry.is_some() {
+            return Err(LeaseDenied {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "runaway_blocked",
+                message: "runaway circuit breaker aborted this lease".to_string(),
+            });
+        }
+        let scope = Self::scope_for(app_id);
+        match self.breaker.check(&scope, now).await {
+            Ok(()) => Ok(()),
+            Err(MeteringError::Refused(refusal)) => {
+                let dropped = self
+                    .active
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(lease_id));
+                drop(dropped);
+                Err(LeaseDenied {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    code: "runaway_blocked",
+                    message: refusal.to_string(),
+                })
+            }
+            Err(MeteringError::Store(err)) => Err(Self::breaker_store_denied(err)),
+        }
     }
 }
 
 struct BreakerLeaseGuard {
-    active: Arc<Mutex<HashMap<String, RunningTurn>>>,
+    active: Arc<Mutex<HashMap<String, TrackedLease>>>,
     running: Option<RunningTurn>,
 }
 
 impl LeaseGuard for BreakerLeaseGuard {
-    fn attach_lease(mut self: Box<Self>, lease_id: String) {
+    fn attach_lease(
+        mut self: Box<Self>,
+        lease_id: String,
+        engine: Engine,
+        account_id: String,
+        expires_at: DateTime<Utc>,
+    ) {
         if let Some(running) = self.running.take() {
             if let Ok(mut map) = self.active.lock() {
-                map.insert(lease_id, running);
+                map.insert(
+                    lease_id,
+                    TrackedLease {
+                        engine,
+                        account_id,
+                        expires_at,
+                        running,
+                    },
+                );
             }
         }
     }
@@ -231,19 +395,20 @@ impl LeaseGate for BreakerLeaseGate {
         app_id: &str,
         engine: Engine,
     ) -> Result<Box<dyn LeaseGuard>, LeaseDenied> {
+        let now = Utc::now();
+        self.sweep_expired(now);
         let mut nonce = [0u8; 8];
-        getrandom::getrandom(&mut nonce).map_err(|err| LeaseDenied {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "rng_error",
-            message: format!("failed to generate lease tracking id: {err}"),
+        getrandom::getrandom(&mut nonce).map_err(|err| {
+            tracing::error!(error = %err, "failed to generate Class B lease tracking id");
+            LeaseDenied {
+                status: StatusCode::INTERNAL_SERVER_ERROR,
+                code: "rng_error",
+                message: "failed to generate lease tracking id".to_string(),
+            }
         })?;
         let turn_id = format!("class-b-lease-{engine}-{}", hex::encode(nonce));
-        let scope = Scope {
-            app_id: app_id.to_string(),
-            session_id: Some(DEFAULT_CLASS_B_SESSION.to_string()),
-            agent_id: None,
-        };
-        match self.breaker.start(scope, turn_id, None, Utc::now()).await {
+        let scope = Self::scope_for(app_id);
+        match self.breaker.start(scope, turn_id, None, now).await {
             Ok(running) => Ok(Box::new(BreakerLeaseGuard {
                 active: Arc::clone(&self.active),
                 running: Some(running),
@@ -253,19 +418,84 @@ impl LeaseGate for BreakerLeaseGate {
                 code: "runaway_blocked",
                 message: refusal.to_string(),
             }),
-            Err(MeteringError::Store(err)) => Err(LeaseDenied {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: "breaker_unavailable",
-                message: err.to_string(),
-            }),
+            Err(MeteringError::Store(err)) => Err(Self::breaker_store_denied(err)),
         }
     }
 
-    fn end_lease(&self, lease_id: &str) {
-        if let Ok(mut map) = self.active.lock() {
-            map.remove(lease_id);
-        }
+    async fn check_renew(&self, lease_id: &str, app_id: &str) -> Result<(), LeaseDenied> {
+        self.ensure_renewal_allowed(lease_id, app_id).await
     }
+
+    async fn renew_lease(
+        &self,
+        lease_id: &str,
+        app_id: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<(), LeaseDenied> {
+        self.ensure_renewal_allowed(lease_id, app_id).await?;
+        if let Ok(mut map) = self.active.lock() {
+            if let Some(entry) = map.get_mut(lease_id) {
+                entry.expires_at = entry.expires_at.max(new_expires_at);
+            }
+        }
+        Ok(())
+    }
+
+    fn end_lease(&self, lease_id: &str) {
+        let dropped = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(lease_id));
+        drop(dropped);
+    }
+
+    fn end_account_leases(&self, engine: Engine, account_id: &str) {
+        let mut dropped = Vec::new();
+        if let Ok(mut map) = self.active.lock() {
+            let matching_ids: Vec<String> = map
+                .iter()
+                .filter(|(_, entry)| entry.engine == engine && entry.account_id == account_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in matching_ids {
+                if let Some(entry) = map.remove(&id) {
+                    dropped.push(entry);
+                }
+            }
+        }
+        drop(dropped);
+    }
+
+    async fn reconcile(&self) {
+        let _ = self.reconcile_leases().await;
+    }
+}
+
+/// Default interval for reconciling tracked Class B leases against the backing store.
+pub const LEASE_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Spawns a lightweight background task that periodically reconciles active Class B leases
+/// against the backing store until `cancel` fires.
+pub fn spawn_lease_reconciler(
+    gate: Arc<dyn LeaseGate>,
+    interval: Duration,
+    cancel: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate initial tick so startup does not issue a redundant query.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                _ = ticker.tick() => {
+                    gate.reconcile().await;
+                }
+            }
+        }
+    })
 }
 
 /// Builds both [`ClassBState`] and the single process-wide [`Runner`] sharing the same
@@ -279,7 +509,11 @@ pub fn build_class_b_runtime(
     metrics: Arc<MetricsRegistry>,
     breaker: CircuitBreaker,
 ) -> Result<(ClassBState, Runner), RunnerWiringError> {
-    let custody = Custody::new(store, keys, custody_config_from_settings(settings))?;
+    let custody = Custody::new(
+        Arc::clone(&store),
+        keys,
+        custody_config_from_settings(settings),
+    )?;
     let runner_config = runner_config_from_settings(settings)?;
     let runner = Runner::new(custody.clone(), runner_config)?;
     let state = ClassBState {
@@ -287,7 +521,7 @@ pub fn build_class_b_runtime(
         app_tokens,
         admin_token,
         metrics,
-        lease_gate: Some(Arc::new(BreakerLeaseGate::new(breaker))),
+        lease_gate: Some(Arc::new(BreakerLeaseGate::with_store(breaker, store))),
     };
     Ok((state, runner))
 }

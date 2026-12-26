@@ -756,7 +756,9 @@ impl DirectHttpProxy {
             let (response, secrets) = match sent {
                 Ok(sent) => sent,
                 Err(error @ ProxyError::UpstreamUnreachable) => {
-                    cooldowns.record_connect_failure(&upstream.name, Instant::now());
+                    if is_model_route {
+                        cooldowns.record_connect_failure(&upstream.name, Instant::now());
+                    }
                     if has_more {
                         continue;
                     }
@@ -821,7 +823,7 @@ impl DirectHttpProxy {
                         "non-model upstream returned an error status; skipping cooldown and failover"
                     );
                 }
-            } else if status.is_success() {
+            } else if status.is_success() && is_model_route {
                 cooldowns.record_success(&upstream.name, model);
             }
 
@@ -1368,5 +1370,95 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.status_code(), StatusCode::BAD_GATEWAY);
         assert!(err.to_string().contains("32 bytes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn count_tokens_connect_failure_does_not_cool_down_upstream() {
+        use std::collections::BTreeMap;
+
+        use gateway_core::{CredentialKind, Track};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Bind and immediately drop so the primary address refuses connections deterministically.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+
+        let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let secondary_addr = secondary_listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = secondary_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{\"totalTokens\":42}";
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let config = Arc::new(GatewayConfig {
+            upstreams: vec![
+                UpstreamConfig {
+                    name: "gemini-primary".to_string(),
+                    provider: ProviderKind::Gemini,
+                    track: Track::DirectHttp,
+                    credential_kind: CredentialKind::ApiKey,
+                    auth_mode: None,
+                    api_key: Some("fake-paid-gemini-key-1".to_string()),
+                    base_url: Some(format!("http://{primary_addr}")),
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                },
+                UpstreamConfig {
+                    name: "gemini-secondary".to_string(),
+                    provider: ProviderKind::Gemini,
+                    track: Track::DirectHttp,
+                    credential_kind: CredentialKind::ApiKey,
+                    auth_mode: None,
+                    api_key: Some("fake-paid-gemini-key-2".to_string()),
+                    base_url: Some(format!("http://{secondary_addr}")),
+                    headers: BTreeMap::new(),
+                    enabled: true,
+                },
+            ],
+            allow_local_upstreams_for_tests: true,
+            ..GatewayConfig::default()
+        });
+        let proxy = DirectHttpProxy::new(Arc::clone(&config), None).unwrap();
+        let req = ProxyRequest {
+            method: Method::POST,
+            path: "/v1beta/models/gemini-2.5-flash:countTokens".to_string(),
+            query: None,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(br#"{"contents":[]}"#),
+            source_dialect: Some(ApiDialect::GeminiGenerateContent),
+            preferred_providers: vec![ProviderKind::Gemini],
+            translate_opt_in: false,
+        };
+        let allowed = ["gemini-2.5-flash".to_string()];
+        let permit = proxy
+            .admit(Caller {
+                app: "app-ct",
+                allowed_models: &allowed,
+            })
+            .await
+            .expect("admit caller");
+        let resp = proxy
+            .forward_admitted(permit, req)
+            .await
+            .expect("countTokens should fail over to secondary");
+        assert_eq!(resp.status, StatusCode::OK);
+        assert_eq!(resp.upstream_name, "gemini-secondary");
+
+        // Primary must NOT be cooled down for a subsequent generateContent call.
+        let candidates: Vec<&UpstreamConfig> = config.upstreams.iter().collect();
+        let healthy = proxy.cooldowns.for_app("app-ct").select(
+            &candidates,
+            Some("gemini-2.5-flash"),
+            Instant::now(),
+        );
+        assert_eq!(healthy[0].name, "gemini-primary");
+        assert_eq!(healthy[1].name, "gemini-secondary");
+        let _ = server_task.await;
     }
 }

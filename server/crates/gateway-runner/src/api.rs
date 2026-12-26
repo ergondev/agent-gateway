@@ -23,7 +23,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{from_fn_with_state, map_response, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{post, put};
-use axum::{Json, Router};
+use axum::Json;
+use axum::Router;
+use chrono::{DateTime, Utc};
 use gateway_core::{
     assert_oauth_track_allowed, parse_bearer_token, verify_admin_token, AdminAuthResult,
     AdminToken, MetricsRegistry, OAuthGuardInput,
@@ -75,14 +77,48 @@ pub trait LeaseGate: Send + Sync {
         engine: Engine,
     ) -> Result<Box<dyn LeaseGuard>, LeaseDenied>;
 
+    /// Checks whether an existing lease may be renewed before the store extends it.
+    ///
+    /// Refuses when the app's circuit breaker is tripped or the lease's abort token has fired.
+    async fn check_renew(&self, _lease_id: &str, _app_id: &str) -> Result<(), LeaseDenied> {
+        Ok(())
+    }
+
+    /// Checks whether an existing lease may be renewed and updates the tracked expiry.
+    ///
+    /// Refuses when the app's circuit breaker is tripped or the lease's abort token has fired.
+    async fn renew_lease(
+        &self,
+        _lease_id: &str,
+        _app_id: &str,
+        _new_expires_at: DateTime<Utc>,
+    ) -> Result<(), LeaseDenied> {
+        Ok(())
+    }
+
     /// Ends tracking for a previously issued lease when it is revoked.
     fn end_lease(&self, lease_id: &str);
+
+    /// Ends tracking for any active lease belonging to `(engine, account_id)` when an operator
+    /// re-enrols the login with `end_active_lease = true`.
+    fn end_account_leases(&self, _engine: Engine, _account_id: &str) {}
+
+    /// Sweeps expired entries and reconciles active leases against the backing store so
+    /// cross-replica revokes and re-enrolments release tracking promptly.
+    async fn reconcile(&self) {}
 }
 
 /// Handle returned by [`LeaseGate::start_lease`] representing an in-flight or issued lease.
 pub trait LeaseGuard: Send + Sync {
-    /// Binds this tracked lease to the issued `lease_id` so it stays tracked until revoked.
-    fn attach_lease(self: Box<Self>, lease_id: String);
+    /// Binds this tracked lease to the issued `lease_id`, account, and expiry so it stays tracked
+    /// until revoked, expired, or superseded.
+    fn attach_lease(
+        self: Box<Self>,
+        lease_id: String,
+        engine: Engine,
+        account_id: String,
+        expires_at: DateTime<Utc>,
+    );
 }
 
 /// Shared state of the Class B routes.
@@ -249,6 +285,11 @@ async fn enrol(
         .enrol(&account_id, &login, query.end_active_lease)
         .await
         .map_err(|err| state.fail(err))?;
+    if query.end_active_lease {
+        if let Some(gate) = state.lease_gate.as_deref() {
+            gate.end_account_leases(engine, &account_id);
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -291,7 +332,12 @@ async fn issue(
         .map_err(|err| state.fail(err))?;
     let login = issued.login.to_value().map_err(|err| state.fail(err))?;
     if let Some(guard) = lease_guard {
-        guard.attach_lease(issued.lease.lease_id.clone());
+        guard.attach_lease(
+            issued.lease.lease_id.clone(),
+            issued.lease.engine,
+            issued.lease.account_id.clone(),
+            issued.lease.expires_at,
+        );
     }
     let response = IssueResponse {
         lease: issued.lease,
@@ -322,6 +368,9 @@ async fn renew(
     let holder = state.holder(&headers, engine).await?;
     let body: RenewBody = parse_body(&body)?;
     let login = updated_login(&state, engine, body.login.as_ref())?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.check_renew(&lease_id, &holder).await?;
+    }
     let lease = state
         .custody
         .renew_lease(
@@ -333,6 +382,10 @@ async fn renew(
         )
         .await
         .map_err(|err| state.fail(err))?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.renew_lease(&lease.lease_id, &holder, lease.expires_at)
+            .await?;
+    }
     Ok(Json(LeaseResponse { lease }))
 }
 
