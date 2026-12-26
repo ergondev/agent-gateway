@@ -8,6 +8,7 @@ pub mod error;
 pub mod guard;
 pub mod metrics;
 pub mod net;
+pub mod route_class;
 
 pub use attribution::{
     sanitize_attribution_value, validate_app_name, AttributionError, RequestAttribution,
@@ -46,3 +47,4 @@ pub use net::{
     address_scope, check_upstream_url, is_localhost_name, is_metadata_hostname, AddressScope,
     UpstreamUrlError,
 };
+pub use route_class::{RouteClass, UnsafePath};

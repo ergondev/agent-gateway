@@ -41,6 +41,8 @@ nix = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 async-trait.workspace = true
+http-body-util.workspace = true
 prost-types.workspace = true
+tempfile = "3"
 tonic = { workspace = true, features = ["channel"] }
 tower = { version = "0.5", features = ["util"] }

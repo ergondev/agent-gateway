@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
+use axum::extract::State as AxumState;
 use axum::http::{Method, Request, StatusCode};
+use axum::routing::post;
+use axum::Router;
 use chrono::Utc;
 use gateway_core::{
     hash_token, AdminToken, ClassBConfig, ConnectProxySettings, ConnectTargetSetting,
-    CredentialKind, GatewayConfig, ProviderKind, RequestAttribution,
+    CredentialKind, GatewayConfig, ProviderKind, RequestAttribution, Track, UpstreamConfig,
 };
 use gateway_metering::{CircuitBreaker, InMemoryMeteringStore, RunawayLimits, Scope};
 use gateway_pools::{
@@ -16,16 +20,21 @@ use gateway_pools::{
 };
 use gateway_runner::{
     ClassBState, CooldownPolicy, Custody, CustodyConfig, Engine, InMemoryClassBStore, MasterKey,
-    MasterKeyring, Runner, RunnerConfig, RunnerError, Turn, TurnEventKind, CONNECT_SCOPE,
+    MasterKeyring, Runner, RunnerConfig, RunnerError, Turn, TurnErrorCode, TurnEventKind,
+    ValidatedLogin, CONNECT_SCOPE,
 };
 use gateway_server::serve::serve;
 use gateway_server::{
     build_class_b_runtime, build_connect_proxy, build_router, classify_and_judge_cooldown,
     custody_config_from_settings, load_class_b_keyring, report_pool_failure_for_route,
     runner_binaries_from_config, runner_config_from_settings, shutdown_runner_bounded,
-    start_runner_turn, to_connect_proxy_config, AppState, RouteFailureReport, RunnerWiringError,
+    start_runner_turn, to_connect_proxy_config, validate_class_b_shutdown_budget, AppState,
+    BreakerLeaseGate, RouteFailureReport, RunnerWiringError,
 };
 use gateway_store::{AppTokenStore, InMemoryStore, UpsertAppTokenRequest};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -44,20 +53,16 @@ fn test_keyring() -> Arc<MasterKeyring> {
     Arc::new(MasterKeyring::new(key, vec![]).expect("valid keyring"))
 }
 
-fn scratch_dir(label: &str) -> PathBuf {
-    let dir = std::env::current_dir()
-        .unwrap()
-        .join("../../..")
-        .join(".data/ergondev/agent-gateway")
-        .join(format!("test-runner-{label}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+fn scratch_dir() -> (TempDir, PathBuf) {
+    let temp = TempDir::new().expect("create temp scratch dir");
+    let dir = temp.path().join("runner-scratch");
     std::fs::create_dir_all(&dir).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    dir
+    (temp, dir)
 }
 
 fn fake_cli_path() -> PathBuf {
@@ -65,6 +70,33 @@ fn fake_cli_path() -> PathBuf {
         .join("../gateway-runner/tests/fixtures/fake-cli.sh")
         .canonicalize()
         .expect("fake-cli.sh fixture must exist")
+}
+
+fn all_fake_cli_settings(scratch: &std::path::Path) -> ClassBConfig {
+    let cli = fake_cli_path().to_string_lossy().to_string();
+    ClassBConfig {
+        enabled: true,
+        scratch_dir: Some(scratch.to_string_lossy().to_string()),
+        agy_bin: Some(cli.clone()),
+        claude_bin: Some(cli.clone()),
+        codex_bin: Some(cli.clone()),
+        grok_bin: Some(cli),
+        ..ClassBConfig::default()
+    }
+}
+
+fn claude_login_json(access_token: &str) -> Vec<u8> {
+    let expires_at = (Utc::now() + chrono::Duration::hours(24)).timestamp_millis();
+    serde_json::to_vec(&json!({
+        "claudeAiOauth": {
+            "accessToken": access_token,
+            "refreshToken": "vendor-refresh-token-0001",
+            "expiresAt": expires_at,
+            "scopes": ["user:inference"],
+            "subscriptionType": "max"
+        }
+    }))
+    .unwrap()
 }
 
 async fn setup_connect_app(store: &InMemoryStore, name: &str, token: &str, models: Vec<String>) {
@@ -144,28 +176,105 @@ token_recheck_secs = 30
 }
 
 #[test]
-fn runner_config_requires_scratch_dir_and_absolute_binary_paths() {
-    let missing = ClassBConfig {
+fn runner_config_requires_absolute_scratch_dir_and_all_four_absolute_cli_paths() {
+    let missing_scratch = ClassBConfig {
         enabled: true,
         scratch_dir: None,
         ..ClassBConfig::default()
     };
     assert!(matches!(
-        runner_config_from_settings(&missing),
+        runner_config_from_settings(&missing_scratch),
         Err(RunnerWiringError::MissingScratchDir)
     ));
 
-    let relative = ClassBConfig {
+    let relative_scratch = ClassBConfig {
         enabled: true,
-        scratch_dir: Some("/dev/shm/gw".to_string()),
-        claude_bin: Some("bin/claude".to_string()),
+        scratch_dir: Some("relative/scratch".to_string()),
+        agy_bin: Some("/usr/local/bin/agy".to_string()),
+        claude_bin: Some("/usr/local/bin/claude".to_string()),
+        codex_bin: Some("/usr/local/bin/codex".to_string()),
+        grok_bin: Some("/usr/local/bin/grok".to_string()),
         ..ClassBConfig::default()
     };
     assert!(matches!(
-        runner_binaries_from_config(&relative),
+        runner_config_from_settings(&relative_scratch),
+        Err(RunnerWiringError::RelativeScratchDir)
+    ));
+
+    let missing_all = ClassBConfig {
+        enabled: true,
+        scratch_dir: Some("/dev/shm/gw".to_string()),
+        ..ClassBConfig::default()
+    };
+    assert!(matches!(
+        runner_binaries_from_config(&missing_all),
+        Err(RunnerWiringError::MissingBinary(Engine::Agy))
+    ));
+
+    let partial = ClassBConfig {
+        enabled: true,
+        scratch_dir: Some("/dev/shm/gw".to_string()),
+        agy_bin: Some("/usr/local/bin/agy".to_string()),
+        claude_bin: Some("/usr/local/bin/claude".to_string()),
+        codex_bin: Some("/usr/local/bin/codex".to_string()),
+        grok_bin: None,
+        ..ClassBConfig::default()
+    };
+    assert!(matches!(
+        runner_binaries_from_config(&partial),
+        Err(RunnerWiringError::MissingBinary(Engine::Grok))
+    ));
+
+    let relative_bin = ClassBConfig {
+        enabled: true,
+        scratch_dir: Some("/dev/shm/gw".to_string()),
+        agy_bin: Some("/usr/local/bin/agy".to_string()),
+        claude_bin: Some("bin/claude".to_string()),
+        codex_bin: Some("/usr/local/bin/codex".to_string()),
+        grok_bin: Some("/usr/local/bin/grok".to_string()),
+        ..ClassBConfig::default()
+    };
+    assert!(matches!(
+        runner_binaries_from_config(&relative_bin),
         Err(RunnerWiringError::Runner(RunnerError::RelativeBinary(
             Engine::Claude
         )))
+    ));
+
+    let complete = ClassBConfig {
+        enabled: true,
+        scratch_dir: Some("/dev/shm/gw".to_string()),
+        agy_bin: Some("/usr/local/bin/agy".to_string()),
+        claude_bin: Some("/usr/local/bin/claude".to_string()),
+        codex_bin: Some("/usr/local/bin/codex".to_string()),
+        grok_bin: Some("/usr/local/bin/grok".to_string()),
+        ..ClassBConfig::default()
+    };
+    assert_eq!(
+        runner_config_from_settings(&complete)
+            .unwrap()
+            .binaries
+            .len(),
+        4
+    );
+
+    // Default 30s grace (25s total budget, 5s breaker reserve) provides 20s >= 15s + 5s.
+    assert_eq!(
+        validate_class_b_shutdown_budget(
+            Duration::from_secs(25),
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+        )
+        .unwrap(),
+        Duration::from_secs(20)
+    );
+    assert!(matches!(
+        validate_class_b_shutdown_budget(
+            Duration::from_secs(20),
+            Duration::from_secs(15),
+            Duration::from_secs(5),
+        ),
+        Err(RunnerWiringError::ShutdownGraceTooShort { .. })
     ));
 }
 
@@ -206,6 +315,7 @@ async fn class_b_router_merges_only_when_configured() {
         app_tokens: state.app_store.clone(),
         admin_token: state.admin_token.clone(),
         metrics: state.metrics.clone(),
+        lease_gate: Some(Arc::new(BreakerLeaseGate::new(state.breaker.clone()))),
     };
     let app = build_router(state.with_class_b(class_b));
     let resp = app
@@ -225,6 +335,110 @@ async fn class_b_router_merges_only_when_configured() {
             .and_then(|v| v.to_str().ok()),
         Some("no-store")
     );
+}
+
+#[tokio::test]
+async fn class_b_lease_api_refuses_tripped_app_and_tracks_live_lease_until_revoked() {
+    let (_tmp, dir) = scratch_dir();
+    let settings = all_fake_cli_settings(&dir);
+    let mem = Arc::new(InMemoryStore::new());
+    setup_connect_app(
+        &mem,
+        "lease-app",
+        "agw_lease_test_token",
+        vec![Engine::Claude.scope()],
+    )
+    .await;
+
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let (class_b_state, runner) = build_class_b_runtime(
+        Arc::new(InMemoryClassBStore::default()),
+        test_keyring(),
+        &settings,
+        mem.clone(),
+        AdminToken::new("adm"),
+        Arc::new(gateway_core::MetricsRegistry::new()),
+        breaker.clone(),
+    )
+    .expect("build class b runtime");
+
+    let login = ValidatedLogin::parse(
+        Engine::Claude,
+        &claude_login_json("vendor-access-token-0001"),
+    )
+    .expect("parse login");
+    class_b_state
+        .custody
+        .enrol("acct-1", &login, false)
+        .await
+        .expect("enrol login");
+
+    let state = AppState::new(GatewayConfig::default())
+        .with_stores(mem.clone(), mem)
+        .with_class_b(class_b_state)
+        .with_runner(runner.clone());
+    assert!(state.runner.is_some());
+    let app = build_router(state);
+
+    // Trip the app before requesting a lease.
+    let scope = Scope {
+        app_id: "lease-app".to_string(),
+        session_id: Some("default".to_string()),
+        agent_id: None,
+    };
+    breaker.trip(&scope, None, Utc::now()).await.unwrap();
+
+    let blocked = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/class-b/claude/leases")
+                .header("authorization", "Bearer agw_lease_test_token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    let blocked_bytes = blocked.into_body().collect().await.unwrap().to_bytes();
+    let blocked_json: Value = serde_json::from_slice(&blocked_bytes).unwrap();
+    assert_eq!(blocked_json["error"], "runaway_blocked");
+
+    // Reset the circuit and verify the login was never handed out while tripped.
+    breaker.reset(&scope, None, Utc::now()).await.unwrap();
+    let issued = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/class-b/claude/leases")
+                .header("authorization", "Bearer agw_lease_test_token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::CREATED);
+    let issued_bytes = issued.into_body().collect().await.unwrap().to_bytes();
+    let issued_json: Value = serde_json::from_slice(&issued_bytes).unwrap();
+    let lease_id = issued_json["lease"]["lease_id"].as_str().unwrap();
+
+    // Revoke the lease cleanly.
+    let revoked = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/class-b/claude/leases/{lease_id}/revoke"))
+                .header("authorization", "Bearer agw_lease_test_token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(shutdown_runner_bounded(&runner, Duration::from_secs(5)).await);
 }
 
 #[tokio::test]
@@ -381,7 +595,8 @@ async fn route_class_cooldown_prevents_metadata_calls_from_resting_pool_accounts
     assert!(model_verdict.failover);
     assert!(model_verdict.cooldown.is_some());
 
-    // Verify PoolScheduler does NOT rest the account on Side/Account calls, and DOES rest on Model calls.
+    // Verify PoolScheduler does NOT rest the account on Side/Account calls, and DOES rest on Model
+    // calls with durations matching CooldownPolicy on 429, 401, and 500.
     let store = Arc::new(InMemoryPoolStore::new());
     let scheduler = PoolScheduler::new(store.clone(), store.clone(), SchedulerConfig::default());
     let pool = Pool::new("claude-main", ProviderKind::Anthropic, Strategy::Priority);
@@ -417,7 +632,7 @@ async fn route_class_cooldown_prevents_metadata_calls_from_resting_pool_accounts
     let after_side = store.list_accounts(now).await.unwrap();
     assert!(after_side[0].state.cooldowns.is_empty());
 
-    // Model 429 MUST cool down the account.
+    // Model 429 MUST cool down the account with the verdict duration.
     let model_res = report_pool_failure_for_route(
         &scheduler,
         &policy,
@@ -438,44 +653,274 @@ async fn route_class_cooldown_prevents_metadata_calls_from_resting_pool_accounts
     assert!(model_res.cooldown.is_some());
     let after_model = store.list_accounts(now).await.unwrap();
     assert_eq!(after_model[0].state.cooldowns.len(), 1);
+    assert_eq!(
+        after_model[0].state.cooldowns[0].until,
+        now + chrono::Duration::seconds(120)
+    );
+
+    // Model 401 MUST use policy.auth_failure (300s) instead of ignoring order.duration().
+    let auth_res = report_pool_failure_for_route(
+        &scheduler,
+        &policy,
+        RouteFailureReport {
+            method: "POST",
+            path: "/v1/messages",
+            engine: Engine::Claude,
+            account: &account_ref,
+            model: Some("claude-sonnet-4"),
+            status: 401,
+            retry_after: None,
+            sent_at: now,
+            now,
+        },
+    )
+    .await
+    .unwrap();
+    let expected_auth_secs = auth_res.cooldown.unwrap().duration().num_seconds();
+    assert_eq!(expected_auth_secs, policy.auth_failure.as_secs() as i64);
+    let after_auth = store.list_accounts(now).await.unwrap();
+    let auth_cd = after_auth[0]
+        .state
+        .cooldowns
+        .iter()
+        .find(|c| c.reason == gateway_pools::FailureKind::Unauthorized)
+        .expect("unauthorized cooldown recorded");
+    assert!(auth_cd.until >= now + chrono::Duration::seconds(expected_auth_secs));
+}
+
+#[derive(Clone)]
+struct MockGeminiHits {
+    count_tokens_hits: Arc<AtomicUsize>,
+    generate_hits: Arc<AtomicUsize>,
+    generate_status: Arc<AtomicUsize>,
+}
+
+async fn mock_gemini_handler(
+    AxumState(state): AxumState<MockGeminiHits>,
+    req: Request<Body>,
+) -> (StatusCode, &'static str) {
+    let path = req.uri().path();
+    if path.ends_with(":countTokens") {
+        state.count_tokens_hits.fetch_add(1, Ordering::SeqCst);
+        (StatusCode::TOO_MANY_REQUESTS, r#"{"error":"rate_limited"}"#)
+    } else if path.ends_with(":generateContent") {
+        state.generate_hits.fetch_add(1, Ordering::SeqCst);
+        let code = StatusCode::from_u16(state.generate_status.load(Ordering::SeqCst) as u16)
+            .unwrap_or(StatusCode::OK);
+        if code == StatusCode::OK {
+            (code, r#"{"candidates":[]}"#)
+        } else {
+            (code, r#"{"error":"rate_limited"}"#)
+        }
+    } else {
+        (StatusCode::NOT_FOUND, r#"{"error":"not_found"}"#)
+    }
 }
 
 #[tokio::test]
-async fn start_runner_turn_checks_breaker_first_and_wires_runaway_abort_and_shutdown() {
-    let dir = scratch_dir("abort-shutdown");
-    let cli = fake_cli_path();
-    let mut binaries = BTreeMap::new();
-    binaries.insert(Engine::Claude, cli);
-    let settings = ClassBConfig {
-        enabled: true,
-        scratch_dir: Some(dir.to_string_lossy().to_string()),
-        claude_bin: Some(binaries[&Engine::Claude].to_string_lossy().to_string()),
-        ..ClassBConfig::default()
+async fn count_tokens_429_does_not_cool_down_generate_content_via_router() {
+    let primary_state = MockGeminiHits {
+        count_tokens_hits: Arc::new(AtomicUsize::new(0)),
+        generate_hits: Arc::new(AtomicUsize::new(0)),
+        generate_status: Arc::new(AtomicUsize::new(200)),
     };
+    let secondary_state = MockGeminiHits {
+        count_tokens_hits: Arc::new(AtomicUsize::new(0)),
+        generate_hits: Arc::new(AtomicUsize::new(0)),
+        generate_status: Arc::new(AtomicUsize::new(200)),
+    };
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_router = Router::new()
+        .route("/v1beta/models/{*path}", post(mock_gemini_handler))
+        .with_state(primary_state.clone());
+    tokio::spawn(async move {
+        axum::serve(primary_listener, primary_router).await.unwrap();
+    });
+
+    let secondary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let secondary_addr = secondary_listener.local_addr().unwrap();
+    let secondary_router = Router::new()
+        .route("/v1beta/models/{*path}", post(mock_gemini_handler))
+        .with_state(secondary_state.clone());
+    tokio::spawn(async move {
+        axum::serve(secondary_listener, secondary_router)
+            .await
+            .unwrap();
+    });
+
+    let config = GatewayConfig {
+        upstreams: vec![
+            UpstreamConfig {
+                name: "gemini-primary".to_string(),
+                provider: ProviderKind::Gemini,
+                track: Track::DirectHttp,
+                credential_kind: CredentialKind::ApiKey,
+                auth_mode: None,
+                api_key: Some("fake-paid-gemini-key-1".to_string()),
+                base_url: Some(format!("http://{primary_addr}")),
+                headers: BTreeMap::new(),
+                enabled: true,
+            },
+            UpstreamConfig {
+                name: "gemini-secondary".to_string(),
+                provider: ProviderKind::Gemini,
+                track: Track::DirectHttp,
+                credential_kind: CredentialKind::ApiKey,
+                auth_mode: None,
+                api_key: Some("fake-paid-gemini-key-2".to_string()),
+                base_url: Some(format!("http://{secondary_addr}")),
+                headers: BTreeMap::new(),
+                enabled: true,
+            },
+        ],
+        allow_local_upstreams_for_tests: true,
+        ..GatewayConfig::default()
+    };
+
+    let mem = Arc::new(InMemoryStore::new());
+    setup_connect_app(
+        &mem,
+        "gemini-app",
+        "agw_gemini_test_token",
+        vec!["gemini-2.5-flash".to_string()],
+    )
+    .await;
+
+    let app = build_router(AppState::new(config).with_stores(mem.clone(), mem));
+
+    // 1. countTokens returns 429 on primary. Must NOT cool down or fail over to secondary.
+    let count_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-flash:countTokens")
+                .header("authorization", "Bearer agw_gemini_test_token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"contents":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(primary_state.count_tokens_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secondary_state.count_tokens_hits.load(Ordering::SeqCst), 0);
+
+    // 2. Subsequent generateContent must STILL hit primary (not cooled down!).
+    let gen_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                .header("authorization", "Bearer agw_gemini_test_token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"contents":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(gen_resp.status(), StatusCode::OK);
+    assert_eq!(primary_state.generate_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(secondary_state.generate_hits.load(Ordering::SeqCst), 0);
+
+    // 3. Now primary returns 429 on a Model call (generateContent) -> MUST cool down and fail over.
+    primary_state.generate_status.store(429, Ordering::SeqCst);
+    let failover_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                .header("authorization", "Bearer agw_gemini_test_token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"contents":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(failover_resp.status(), StatusCode::OK);
+    assert_eq!(primary_state.generate_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(secondary_state.generate_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Subsequent generateContent skips cooled-down primary and goes directly to secondary.
+    primary_state.generate_status.store(200, Ordering::SeqCst);
+    let cooled_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1beta/models/gemini-2.5-flash:generateContent")
+                .header("authorization", "Bearer agw_gemini_test_token")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"contents":[]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cooled_resp.status(), StatusCode::OK);
+    assert_eq!(primary_state.generate_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(secondary_state.generate_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn start_runner_turn_checks_breaker_first_and_aborts_hanging_cli_with_runaway() {
+    let (_tmp, dir) = scratch_dir();
+    let settings = all_fake_cli_settings(&dir);
     let store = Arc::new(InMemoryClassBStore::default());
     let app_store = Arc::new(InMemoryStore::new());
-    let (_class_b_state, runner) = build_class_b_runtime(
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let (class_b_state, runner) = build_class_b_runtime(
         store,
         test_keyring(),
         &settings,
         app_store,
         AdminToken::new("adm"),
         Arc::new(gateway_core::MetricsRegistry::new()),
+        breaker.clone(),
     )
     .expect("build class b runtime");
 
-    let metering_store = Arc::new(InMemoryMeteringStore::new());
-    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    // Enrol a real Claude login so the hanging fake CLI actually starts and runs.
+    let login = ValidatedLogin::parse(
+        Engine::Claude,
+        &claude_login_json("vendor-access-token-0001"),
+    )
+    .expect("parse login");
+    class_b_state
+        .custody
+        .enrol("acct-runaway", &login, false)
+        .await
+        .expect("enrol login");
 
-    let turn = |session: &str| Turn {
+    let turn = |app: &str, model: &str, session: &str| Turn {
         engine: Engine::Claude,
-        model: "claude-sonnet-4".to_string(),
+        model: model.to_string(),
         prompt: "hello".to_string(),
-        account_id: None,
-        attribution: RequestAttribution::from_raw_headers("app-a", None, None, None, Some(session))
+        account_id: Some("acct-runaway".to_string()),
+        attribution: RequestAttribution::from_raw_headers(app, None, None, None, Some(session))
             .expect("valid attribution"),
         runaway_abort: None,
     };
+
+    // Mismatched app_id vs attribution must be rejected so breaker & lease identity match.
+    let mismatch = start_runner_turn(
+        &runner,
+        &breaker,
+        "other-app",
+        "t-mismatch",
+        turn("app-a", "hang", "sess-mismatch"),
+        Utc::now(),
+    )
+    .await;
+    assert!(matches!(
+        mismatch,
+        Err(gateway_server::RunnerTurnError::Start(
+            gateway_runner::StartError::InvalidTurn(_)
+        ))
+    ));
 
     // Open a circuit for app-a/sess-blocked before starting the turn.
     let blocked_scope = Scope {
@@ -492,7 +937,7 @@ async fn start_runner_turn_checks_breaker_first_and_wires_runaway_abort_and_shut
         &breaker,
         "app-a",
         "t-blocked",
-        turn("sess-blocked"),
+        turn("app-a", "hang", "sess-blocked"),
         Utc::now(),
     )
     .await;
@@ -501,19 +946,22 @@ async fn start_runner_turn_checks_breaker_first_and_wires_runaway_abort_and_shut
         Err(gateway_server::RunnerTurnError::Breaker(_))
     ));
 
-    // Closed circuit allows start and attaches abort token.
+    // Closed circuit allows start with the hanging fake CLI fixture.
     let (mut handle, running) = start_runner_turn(
         &runner,
         &breaker,
         "app-a",
-        "t-ok",
-        turn("sess-ok"),
+        "t-hang",
+        turn("app-a", "hang", "sess-ok"),
         Utc::now(),
     )
     .await
     .expect("closed circuit allows turn");
 
-    // Trip the circuit after start; turn stops cleanly with a terminal event.
+    // Let the fake CLI finish booting and start hanging.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Trip the circuit after start; turn must stop specifically with error.runaway.
     breaker
         .trip(
             &Scope {
@@ -529,30 +977,98 @@ async fn start_runner_turn_checks_breaker_first_and_wires_runaway_abort_and_shut
     assert!(running.abort_token().is_cancelled());
 
     let mut last_event = None;
-    while let Some(ev) = handle.next().await {
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), handle.next())
+        .await
+        .expect("turn exits after runaway abort")
+    {
         last_event = Some(ev);
     }
     let last_event = last_event.expect("terminal event emitted");
-    assert!(matches!(
-        last_event.kind,
-        TurnEventKind::Error { .. } | TurnEventKind::Done { .. }
-    ));
+    match last_event.kind {
+        TurnEventKind::Error { error } => {
+            assert!(
+                error.runaway,
+                "expected error.runaway == true, got {error:?}"
+            );
+            assert_eq!(error.code, TurnErrorCode::Cancelled);
+        }
+        other => panic!("expected error.runaway terminal event, got {other:?}"),
+    }
 
-    // Bounded runner shutdown finishes cleanly.
     assert!(shutdown_runner_bounded(&runner, Duration::from_secs(5)).await);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn runner_shutdown_helper_completes_within_budget() {
-    let dir = scratch_dir("shutdown-only");
+async fn runner_shutdown_persists_refreshed_login_and_zero_budget_returns_false() {
+    let (_tmp, dir) = scratch_dir();
+    let settings = all_fake_cli_settings(&dir);
+    let store = Arc::new(InMemoryClassBStore::default());
+    let app_store = Arc::new(InMemoryStore::new());
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let (class_b_state, runner) = build_class_b_runtime(
+        store,
+        test_keyring(),
+        &settings,
+        app_store,
+        AdminToken::new("adm"),
+        Arc::new(gateway_core::MetricsRegistry::new()),
+        breaker,
+    )
+    .expect("build class b runtime");
+
+    let login = ValidatedLogin::parse(
+        Engine::Claude,
+        &claude_login_json("vendor-access-token-0001"),
+    )
+    .expect("parse login");
+    class_b_state
+        .custody
+        .enrol("acct-refresh", &login, false)
+        .await
+        .expect("enrol login");
+
+    // Zero budget must ALWAYS return false without claiming clean shutdown.
+    assert!(!shutdown_runner_bounded(&runner, Duration::ZERO).await);
+
+    let turn = Turn {
+        engine: Engine::Claude,
+        model: "refresh-and-hang".to_string(),
+        prompt: "refresh then wait".to_string(),
+        account_id: Some("acct-refresh".to_string()),
+        attribution: RequestAttribution::from_raw_headers("app-r", None, None, None, Some("s1"))
+            .expect("valid attribution"),
+        runaway_abort: None,
+    };
+    let _handle = runner.start(turn).expect("start refresh-and-hang turn");
+    // Give the fake CLI time to replace its access token before shutdown interrupts it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert!(shutdown_runner_bounded(&runner, Duration::from_secs(10)).await);
+
+    // Issue a new lease and confirm the refreshed token was persisted back into custody.
+    let after = class_b_state
+        .custody
+        .issue_lease(Engine::Claude, Some("acct-refresh"), "verify", None)
+        .await
+        .expect("issue verification lease");
+    let json: Value = serde_json::from_slice(after.login.expose()).expect("login json");
+    let token = json["claudeAiOauth"]["accessToken"]
+        .as_str()
+        .expect("accessToken field");
+    assert_eq!(token, "vendor-access-token-0002");
+}
+
+#[tokio::test]
+async fn runner_shutdown_helper_completes_within_budget_and_rejects_zero() {
+    let (_tmp, dir) = scratch_dir();
     let custody = Custody::new(
         Arc::new(InMemoryClassBStore::default()),
         test_keyring(),
         CustodyConfig::default(),
     )
     .unwrap();
-    let runner = Runner::new(custody, RunnerConfig::new(dir.clone(), BTreeMap::new())).unwrap();
+    let runner = Runner::new(custody, RunnerConfig::new(dir, BTreeMap::new())).unwrap();
+    assert!(!shutdown_runner_bounded(&runner, Duration::ZERO).await);
     assert!(shutdown_runner_bounded(&runner, Duration::from_secs(2)).await);
-    let _ = std::fs::remove_dir_all(&dir);
 }

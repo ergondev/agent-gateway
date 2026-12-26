@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
@@ -43,6 +44,47 @@ use crate::login::ValidatedLogin;
 /// Room for the JSON around a login file.
 const BODY_OVERHEAD_BYTES: usize = 16 * 1024;
 
+/// Error returned by a [`LeaseGate`] when a lease request must be refused before a login leaves
+/// custody.
+#[derive(Debug, Clone)]
+pub struct LeaseDenied {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl From<LeaseDenied> for ApiError {
+    fn from(denied: LeaseDenied) -> Self {
+        Self::new(denied.status, denied.code, denied.message)
+    }
+}
+
+/// Optional admission and live-tracking hook run by the Class B lease API.
+///
+/// The server wires this to `CircuitBreaker::start` so tripped apps are refused before any login
+/// leaves custody and live leases remain tracked until revoked.
+#[async_trait]
+pub trait LeaseGate: Send + Sync {
+    /// Checks and starts tracking a pending lease for `(app_id, engine)`.
+    ///
+    /// Returns a guard that keeps the lease tracked until either [`LeaseGuard::attach_lease`]
+    /// transfers ownership to the issued `lease_id` or the guard is dropped.
+    async fn start_lease(
+        &self,
+        app_id: &str,
+        engine: Engine,
+    ) -> Result<Box<dyn LeaseGuard>, LeaseDenied>;
+
+    /// Ends tracking for a previously issued lease when it is revoked.
+    fn end_lease(&self, lease_id: &str);
+}
+
+/// Handle returned by [`LeaseGate::start_lease`] representing an in-flight or issued lease.
+pub trait LeaseGuard: Send + Sync {
+    /// Binds this tracked lease to the issued `lease_id` so it stays tracked until revoked.
+    fn attach_lease(self: Box<Self>, lease_id: String);
+}
+
 /// Shared state of the Class B routes.
 #[derive(Clone)]
 pub struct ClassBState {
@@ -50,6 +92,7 @@ pub struct ClassBState {
     pub app_tokens: Arc<dyn AppTokenStore>,
     pub admin_token: Option<AdminToken>,
     pub metrics: Arc<MetricsRegistry>,
+    pub lease_gate: Option<Arc<dyn LeaseGate>>,
 }
 
 /// Builds the Class B router. Every answer carries `Cache-Control: no-store`.
@@ -231,6 +274,11 @@ async fn issue(
     let engine = parse_engine(&engine)?;
     let holder = state.holder(&headers, engine).await?;
     let body: IssueBody = parse_body(&body)?;
+    // Check and register with the runaway circuit breaker BEFORE any login leaves custody.
+    let lease_guard = match state.lease_gate.as_deref() {
+        Some(gate) => Some(gate.start_lease(&holder, engine).await?),
+        None => None,
+    };
     let issued = state
         .custody
         .issue_lease(
@@ -242,6 +290,9 @@ async fn issue(
         .await
         .map_err(|err| state.fail(err))?;
     let login = issued.login.to_value().map_err(|err| state.fail(err))?;
+    if let Some(guard) = lease_guard {
+        guard.attach_lease(issued.lease.lease_id.clone());
+    }
     let response = IssueResponse {
         lease: issued.lease,
         login,
@@ -339,6 +390,9 @@ async fn end_lease(
         .revoke_lease(engine, lease_id, revoker, login)
         .await
         .map_err(|err| state.fail(err))?;
+    if let Some(gate) = state.lease_gate.as_deref() {
+        gate.end_lease(&revoked.lease.lease_id);
+    }
     Ok(Json(RevokeResponse {
         lease: revoked.lease,
         login_stored: revoked.login_stored,

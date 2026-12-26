@@ -29,7 +29,7 @@ use gateway_metering::{
 };
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
-use gateway_runner::{class_b_router, ClassBState, ConnectProxy};
+use gateway_runner::{class_b_router, ClassBState, ConnectProxy, Runner};
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
@@ -51,8 +51,9 @@ pub use runner::{
     build_class_b_runtime, build_connect_proxy, classify_and_judge_cooldown,
     custody_config_from_settings, load_class_b_keyring, report_pool_failure_for_route,
     runner_binaries_from_config, runner_config_from_settings, scope_for_class_b_turn,
-    shutdown_runner_bounded, start_runner_turn, to_connect_proxy_config, RouteCooldownError,
-    RouteFailureReport, RunnerTurnError, RunnerWiringError,
+    shutdown_runner_bounded, start_runner_turn, to_connect_proxy_config,
+    validate_class_b_shutdown_budget, BreakerLeaseGate, RouteCooldownError, RouteFailureReport,
+    RunnerTurnError, RunnerWiringError, RUNNER_SHUTDOWN_OVERHEAD,
 };
 
 #[derive(Clone)]
@@ -74,6 +75,7 @@ pub struct AppState {
     pub stream_cancel: CancellationToken,
     pub pool_runtime: PoolRuntime,
     pub class_b: Option<ClassBState>,
+    pub runner: Option<Runner>,
     pub connect_proxy: Option<ConnectProxy>,
 }
 
@@ -123,6 +125,7 @@ impl AppState {
             stream_cancel: CancellationToken::new(),
             pool_runtime,
             class_b: None,
+            runner: None,
             connect_proxy: None,
         }
     }
@@ -169,6 +172,7 @@ impl AppState {
             stream_cancel: CancellationToken::new(),
             pool_runtime,
             class_b: None,
+            runner: None,
             connect_proxy: None,
         }
     }
@@ -227,6 +231,11 @@ impl AppState {
 
     pub fn with_class_b(mut self, class_b: ClassBState) -> Self {
         self.class_b = Some(class_b);
+        self
+    }
+
+    pub fn with_runner(mut self, runner: Runner) -> Self {
+        self.runner = Some(runner);
         self
     }
 

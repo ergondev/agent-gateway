@@ -9,7 +9,7 @@ use bytes::Bytes;
 use gateway_core::{
     assert_direct_http_allowed, contains_oauth_credential, is_retired_provider,
     percent_decode_fully, CredentialKind, GatewayConfig, GuardError, MetricsRegistry,
-    OAuthGuardInput, ProviderKind, Track, UpstreamConfig,
+    OAuthGuardInput, ProviderKind, RouteClass, Track, UpstreamConfig,
 };
 use http::header::{
     ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RETRY_AFTER,
@@ -729,6 +729,10 @@ impl DirectHttpProxy {
 
         let app = permit.app().to_string();
         let cooldowns = self.cooldowns.for_app(&app);
+        let is_model_route = matches!(
+            RouteClass::classify(req.method.as_str(), &req.path),
+            Ok(RouteClass::Model)
+        );
         let healthy = cooldowns.select(&candidates, model, Instant::now());
         let mut last_status = None;
         for (index, upstream) in healthy.iter().enumerate() {
@@ -765,10 +769,12 @@ impl DirectHttpProxy {
                 // The upstream can have the request already. Another attempt could pay a second time for
                 // the same answer, so the caller must decide.
                 Err(error) => {
-                    if matches!(
-                        error,
-                        ProxyError::UpstreamTimeout | ProxyError::UpstreamTransport(_)
-                    ) {
+                    if is_model_route
+                        && matches!(
+                            error,
+                            ProxyError::UpstreamTimeout | ProxyError::UpstreamTransport(_)
+                        )
+                    {
                         let status = error.status_code().as_u16();
                         cooldowns.record_status(
                             &upstream.name,
@@ -784,27 +790,36 @@ impl DirectHttpProxy {
 
             let status = response.status();
             if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-                let retry_after = response
-                    .headers()
-                    .get(RETRY_AFTER)
-                    .and_then(|value| value.to_str().ok());
-                let cooldown = cooldowns.record_status(
-                    &upstream.name,
-                    model,
-                    status.as_u16(),
-                    retry_after,
-                    Instant::now(),
-                );
-                debug!(
-                    upstream = %upstream.name,
-                    status = status.as_u16(),
-                    cooldown_secs = cooldown.as_secs(),
-                    has_more,
-                    "upstream returned an error status"
-                );
-                if has_more && should_failover_status(status.as_u16()) {
-                    last_status = Some(status.as_u16());
-                    continue;
+                if is_model_route {
+                    let retry_after = response
+                        .headers()
+                        .get(RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok());
+                    let cooldown = cooldowns.record_status(
+                        &upstream.name,
+                        model,
+                        status.as_u16(),
+                        retry_after,
+                        Instant::now(),
+                    );
+                    debug!(
+                        upstream = %upstream.name,
+                        status = status.as_u16(),
+                        cooldown_secs = cooldown.as_secs(),
+                        has_more,
+                        "upstream returned an error status"
+                    );
+                    if has_more && should_failover_status(status.as_u16()) {
+                        last_status = Some(status.as_u16());
+                        continue;
+                    }
+                } else {
+                    debug!(
+                        upstream = %upstream.name,
+                        status = status.as_u16(),
+                        path = %req.path,
+                        "non-model upstream returned an error status; skipping cooldown and failover"
+                    );
                 }
             } else if status.is_success() {
                 cooldowns.record_success(&upstream.name, model);

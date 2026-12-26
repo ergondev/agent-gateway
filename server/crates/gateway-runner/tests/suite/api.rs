@@ -55,6 +55,7 @@ impl Api {
             app_tokens: apps.clone(),
             admin_token: admin_token.and_then(AdminToken::new),
             metrics: metrics.clone(),
+            lease_gate: None,
         };
         Self {
             vault,

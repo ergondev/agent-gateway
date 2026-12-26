@@ -13,13 +13,15 @@ use gateway_server::serve::serve;
 use gateway_server::{
     build_class_b_runtime, build_connect_proxy, build_router, compute_shutdown_budgets,
     drain_breaker_bounded, load_class_b_keyring, persist_unstored_refreshes,
-    recover_unstored_refreshes, resolve_replica_id_from_env, shutdown_runner_bounded,
-    spawn_metering_background_tasks, spawn_pool_maintenance, AppState, DelegatedTokenRefresher,
-    PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
+    recover_unstored_refreshes, resolve_replica_id_from_env, runner_config_from_settings,
+    shutdown_runner_bounded, spawn_metering_background_tasks, spawn_pool_maintenance,
+    validate_class_b_shutdown_budget, AppState, DelegatedTokenRefresher, PoolRuntime,
+    DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -39,25 +41,29 @@ const METERING_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const METERING_ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How often this replica reaps abandoned reservations left open by crashed replicas (PR #14 M2).
 const ABANDONED_REAP_INTERVAL: Duration = Duration::from_secs(60);
-/// Upper bound on `CircuitBreaker::drain` after HTTP serving stops, keeping total shutdown
-/// well inside Kubernetes's 30s default termination grace period.
+/// Upper bound reserved for `CircuitBreaker::drain` during shutdown so neither the runner nor the
+/// breaker starves the other inside Kubernetes's 30s default termination grace period.
 const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
-/// Upper bound on `Runner::shutdown` after HTTP serving stops so CLI logins are persisted
-/// within Kubernetes's termination grace period.
-const MAX_RUNNER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // First, before any other code reads the environment, prevent same-user processes from
-    // reading `/proc/<pid>/environ` or gateway memory.
+struct StartupEnv {
+    config: GatewayConfig,
+    addr: SocketAddr,
+    admin_token: Option<AdminToken>,
+    database_url: Option<String>,
+    replica_id: String,
+    envelope_keys: Option<Arc<EnvelopeKeys>>,
+    class_b_keys: Option<Arc<gateway_runner::MasterKeyring>>,
+    unstored_fallback_path: Option<PathBuf>,
+    runner_shutdown_budget: Option<Duration>,
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First, before any env read or thread creation, prevent same-user processes from reading
+    // `/proc/<pid>/environ` or gateway memory.
     harden_process()?;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
+    // Load all environment variables and remove inline secrets strictly single-threaded, BEFORE
+    // building the Tokio runtime or spawning any worker threads.
     let mut config = match std::env::var("GATEWAY_CONFIG_PATH") {
         Ok(path) if !path.trim().is_empty() => GatewayConfig::from_file(path)?,
         _ => GatewayConfig::default(),
@@ -66,8 +72,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.validate()?;
 
     let addr: SocketAddr = config.bind_addr.parse()?;
-    let admin_ui_enabled = config.admin_ui_enabled;
-    let upstream_count = config.enabled_upstream_count();
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
     let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
     let (effective_drain_delay, effective_drain_inflight) = shutdown_budgets.effective_http_drain(
@@ -76,13 +80,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     config.drain_delay_secs = effective_drain_delay.as_secs();
     config.drain_inflight_secs = effective_drain_inflight.as_secs();
-    let limits = config.limits.clone();
 
     let admin_token = AdminToken::from_env();
-    if admin_token.is_none() {
-        warn!("GATEWAY_ADMIN_TOKEN is not set; /v1/admin/* routes will fail closed with 503");
-    }
-
     let database_url = std::env::var("DATABASE_URL")
         .ok()
         .map(|s| s.trim().to_string())
@@ -99,24 +98,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+    let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
+    let class_b_keys = load_class_b_keyring(config.class_b.enabled)?;
+    let runner_shutdown_budget = if config.class_b.enabled {
+        let runner_config = runner_config_from_settings(&config.class_b)?;
+        let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
+        Some(validate_class_b_shutdown_budget(
+            shutdown_budgets.total,
+            runner_config.stop_grace,
+            breaker_reserve,
+        )?)
+    } else {
+        None
+    };
+    let unstored_fallback_path: Option<PathBuf> = std::env::var(ENV_UNSTORED_REFRESH_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(run_server(StartupEnv {
+        config,
+        addr,
+        admin_token,
+        database_url,
+        replica_id,
+        envelope_keys,
+        class_b_keys,
+        unstored_fallback_path,
+        runner_shutdown_budget,
+    }))
+}
+
+fn spawn_runner_shutdown(
+    runner: Option<Runner>,
+    budget: Duration,
+) -> Option<JoinHandle<(Duration, bool)>> {
+    let runner = runner?;
+    Some(tokio::spawn(async move {
+        let ok = shutdown_runner_bounded(&runner, budget).await;
+        (budget, ok)
+    }))
+}
+
+async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error>> {
+    let StartupEnv {
+        config,
+        addr,
+        admin_token,
+        database_url,
+        replica_id,
+        envelope_keys,
+        class_b_keys,
+        unstored_fallback_path,
+        runner_shutdown_budget,
+    } = startup;
+
+    let admin_ui_enabled = config.admin_ui_enabled;
+    let upstream_count = config.enabled_upstream_count();
+    let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
+    let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
+    let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
+    let limits = config.limits.clone();
+
+    if admin_token.is_none() {
+        warn!("GATEWAY_ADMIN_TOKEN is not set; /v1/admin/* routes will fail closed with 503");
+    }
+
     let class_b_settings = config.class_b.clone();
     let connect_proxy_settings = config.connect_proxy.clone();
-    let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
-    let class_b_keys = load_class_b_keyring(class_b_settings.enabled)?;
     let refresher = Arc::new(DelegatedTokenRefresher::new());
     if refresher.is_empty() {
         info!(
             "OAuth token refresh is inactive: no provider refresh adapters are registered yet (populated by gateway-runner integration)"
         );
     }
-    let unstored_fallback_path: Option<PathBuf> = std::env::var(ENV_UNSTORED_REFRESH_PATH)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
 
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
-    let mut runner: Option<Runner> = None;
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
@@ -182,9 +246,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pg.clone(),
                 admin_token.clone(),
                 state.metrics.clone(),
+                breaker.clone(),
             )?;
-            state = state.with_class_b(class_b_state);
-            runner = Some(class_b_runner);
+            state = state
+                .with_class_b(class_b_state)
+                .with_runner(class_b_runner);
             info!("Class B custody routes and official CLI runner enabled");
         }
         state = state
@@ -216,9 +282,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 mem.clone(),
                 admin_token.clone(),
                 state.metrics.clone(),
+                state.breaker.clone(),
             )?;
-            state = state.with_class_b(class_b_state);
-            runner = Some(class_b_runner);
+            state = state
+                .with_class_b(class_b_state)
+                .with_runner(class_b_runner);
             info!("Class B custody routes and official CLI runner enabled (in-memory store)");
         }
         state = state
@@ -247,6 +315,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drain = state.drain.clone();
     let breaker = state.breaker.clone();
     let meter = state.meter.clone();
+    let runner = state.runner.clone();
     let stream_cancel = state.stream_cancel.clone();
     let watch_cancel = CancellationToken::new();
     // Keep abandonment threshold well past total upstream + request/response timeouts so live
@@ -291,20 +360,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_signal(drain, shutdown_cancel.clone(), shutdown_started_tx),
     ));
 
-    let shutdown_start = tokio::select! {
-        () = &mut serve => Instant::now(),
+    let runner_budget_on_signal = runner_shutdown_budget
+        .unwrap_or_else(|| shutdown_budgets.total.saturating_sub(breaker_reserve));
+    let (shutdown_start, mut runner_shutdown_task) = tokio::select! {
+        () = &mut serve => {
+            let started = Instant::now();
+            let task = spawn_runner_shutdown(runner.clone(), runner_budget_on_signal);
+            (started, task)
+        }
         started = shutdown_started_rx => {
             let started = started.unwrap_or_else(|_| Instant::now());
-            if tokio::time::timeout(shutdown_budgets.serve, &mut serve).await.is_err() {
+            // Start Class B Runner::shutdown concurrently with HTTP drain as soon as SIGTERM
+            // arrives so CLIs have their full stop_grace + persistence overhead inside the budget.
+            let task = spawn_runner_shutdown(runner.clone(), runner_budget_on_signal);
+            let serve_deadline = started + shutdown_budgets.total.saturating_sub(breaker_reserve);
+            let serve_budget = shutdown_budgets
+                .serve
+                .min(serve_deadline.saturating_duration_since(Instant::now()));
+            if tokio::time::timeout(serve_budget, &mut serve).await.is_err() {
                 warn!(
-                    serve_budget_secs = shutdown_budgets.serve.as_secs(),
+                    serve_budget_secs = serve_budget.as_secs(),
                     "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
                 // Cancel remaining active proxy streams so their turns settle cleanly before
                 // CircuitBreaker::drain() runs (M4).
                 stream_cancel.cancel();
                 const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
-                let settle_budget = (started + shutdown_budgets.total)
+                let settle_budget = serve_deadline
                     .saturating_duration_since(Instant::now())
                     .min(MAX_STREAM_SETTLE_BUDGET);
                 if settle_budget > Duration::ZERO
@@ -318,21 +400,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
-            started
+            (started, task)
         }
     };
 
     let shutdown_deadline = shutdown_start + shutdown_budgets.total;
-    let remaining = || shutdown_deadline.saturating_duration_since(Instant::now());
+    let non_breaker_deadline = shutdown_deadline - breaker_reserve;
+    let remaining_total = || shutdown_deadline.saturating_duration_since(Instant::now());
+    let remaining_before_breaker =
+        || non_breaker_deadline.saturating_duration_since(Instant::now());
 
-    let maint_budget = shutdown_budgets.maintenance.min(remaining());
+    let maint_budget = shutdown_budgets.maintenance.min(remaining_before_breaker());
     let _ = maintenance.shutdown(maint_budget).await;
 
     if let Some(refresh_manager) = refresh_manager {
-        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining());
+        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining_before_breaker());
         let drained = refresh_manager.drain(drain_budget).await;
         if !drained.unstored.is_empty() {
-            let persist_budget = remaining();
+            let persist_budget = remaining_before_breaker();
             let report = persist_unstored_refreshes(
                 refresh_manager.as_ref(),
                 &drained.unstored,
@@ -363,17 +448,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Ensure any remaining streaming turns are cancelled before draining the circuit breaker (M4).
     stream_cancel.cancel();
 
-    // Stop all active Class B CLI turns and wait for refreshed logins to be stored back in custody.
-    if let Some(runner) = runner {
-        let runner_budget = remaining().min(MAX_RUNNER_SHUTDOWN_BUDGET);
-        if runner_budget > Duration::ZERO && !shutdown_runner_bounded(&runner, runner_budget).await
-        {
-            warn!(
-                runner_budget_secs = runner_budget.as_secs(),
-                "Class B runner shutdown timed out before all CLIs persisted their logins"
-            );
-        } else {
-            info!("Class B runner shut down cleanly");
+    // Wait for the concurrent Class B runner shutdown before exiting, ensuring honest reporting on
+    // zero budget, timeout, or task failure.
+    if let Some(task) = runner_shutdown_task.take() {
+        match task.await {
+            Ok((budget, _)) if budget.is_zero() => {
+                warn!("Class B runner shutdown skipped: zero remaining shutdown budget");
+            }
+            Ok((budget, false)) => {
+                warn!(
+                    runner_budget_secs = budget.as_secs(),
+                    "Class B runner shutdown timed out before all CLIs persisted their logins"
+                );
+            }
+            Ok((_, true)) => {
+                info!("Class B runner shut down cleanly");
+            }
+            Err(err) => {
+                warn!(%err, "Class B runner shutdown task failed before completing");
+            }
         }
     }
 
@@ -381,9 +474,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     watch_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
 
-    // Drain any in-flight breaker settlements within the remaining grace period.
-    let breaker_budget = remaining().min(MAX_BREAKER_DRAIN_BUDGET);
-    if breaker_budget > Duration::ZERO && !drain_breaker_bounded(&breaker, breaker_budget).await {
+    // Drain any in-flight breaker settlements within the dedicated reserved budget.
+    let breaker_budget = remaining_total().min(MAX_BREAKER_DRAIN_BUDGET);
+    if breaker_budget.is_zero() {
+        warn!("circuit breaker drain skipped: zero remaining shutdown budget");
+    } else if !drain_breaker_bounded(&breaker, breaker_budget).await {
         warn!(
             breaker_budget_secs = breaker_budget.as_secs(),
             "circuit breaker drain timed out before exit"

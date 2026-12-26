@@ -4,11 +4,13 @@
 //! Keeps runner, Class B custody, CONNECT proxy, route-class cooldown, and runaway-abort plumbing
 //! isolated from `main.rs` and `lib.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
+use axum::http::StatusCode;
 use chrono::{DateTime, Utc};
 use gateway_core::{
     AdminToken, ClassBConfig, ConnectProxySettings, DrainController, MetricsRegistry,
@@ -18,15 +20,19 @@ use gateway_metering::{CircuitBreaker, MeteringError, RunningTurn, Scope};
 use gateway_pools::{AccountRef, Failure, FailureKind, PoolScheduler};
 use gateway_runner::{
     AccountSignal, ClassBError, ClassBState, ConnectProxy, ConnectProxyConfig, ConnectTarget,
-    CooldownPolicy, CryptoError, Custody, CustodyConfig, Engine, MasterKeyring, PolicyError,
-    RouteClass, Runner, RunnerConfig, RunnerError, StartError, TargetKind, Turn, TurnHandle,
-    UnsafePath, Verdict,
+    CooldownPolicy, CryptoError, Custody, CustodyConfig, Engine, LeaseDenied, LeaseGate,
+    LeaseGuard, MasterKeyring, PolicyError, RouteClass, Runner, RunnerConfig, RunnerError,
+    StartError, TargetKind, Turn, TurnHandle, UnsafePath, Verdict,
 };
 use gateway_store::{AppTokenStore, StoreError};
 
 /// Default session name used when a Class B turn carries neither session nor agent attribution,
 /// matching the HTTP proxy so the runaway circuit breaker always tracks the scope.
 const DEFAULT_CLASS_B_SESSION: &str = "default";
+
+/// Minimum overhead reserved above `RunnerConfig::stop_grace` for process kill and login
+/// persistence during shutdown.
+pub const RUNNER_SHUTDOWN_OVERHEAD: Duration = Duration::from_secs(5);
 
 /// Loads the Class B master keyring from the environment (`GATEWAY_CLASS_B_MASTER_KEYS_FILE` or
 /// `GATEWAY_CLASS_B_MASTER_KEYS`).
@@ -107,8 +113,8 @@ pub fn build_connect_proxy(
     Ok(ConnectProxy::new(&config, app_tokens, drain)?)
 }
 
-/// Builds the map of configured official CLI binary paths and validates every configured path is
-/// absolute.
+/// Builds the map of all four official CLI binary paths and validates that every path is present
+/// and absolute.
 pub fn runner_binaries_from_config(
     settings: &ClassBConfig,
 ) -> Result<BTreeMap<Engine, PathBuf>, RunnerWiringError> {
@@ -119,22 +125,25 @@ pub fn runner_binaries_from_config(
         (Engine::Codex, settings.codex_bin.as_deref()),
         (Engine::Grok, settings.grok_bin.as_deref()),
     ] {
-        if let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) {
-            let path = PathBuf::from(raw);
-            if path.is_relative() {
-                return Err(RunnerWiringError::Runner(RunnerError::RelativeBinary(
-                    engine,
-                )));
-            }
-            binaries.insert(engine, path);
+        let raw = raw
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(RunnerWiringError::MissingBinary(engine))?;
+        let path = PathBuf::from(raw);
+        if path.is_relative() {
+            return Err(RunnerWiringError::Runner(RunnerError::RelativeBinary(
+                engine,
+            )));
         }
+        binaries.insert(engine, path);
     }
     Ok(binaries)
 }
 
 /// Builds a `RunnerConfig` from operator `ClassBConfig`.
 ///
-/// Requires `scratch_dir` to be configured explicitly when Class B is enabled.
+/// Requires `scratch_dir` to be configured explicitly as an absolute path and all four official
+/// CLI binary paths to be configured as absolute paths.
 pub fn runner_config_from_settings(
     settings: &ClassBConfig,
 ) -> Result<RunnerConfig, RunnerWiringError> {
@@ -144,8 +153,12 @@ pub fn runner_config_from_settings(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or(RunnerWiringError::MissingScratchDir)?;
+    let scratch_path = PathBuf::from(scratch_dir);
+    if scratch_path.is_relative() {
+        return Err(RunnerWiringError::RelativeScratchDir);
+    }
     let binaries = runner_binaries_from_config(settings)?;
-    let mut config = RunnerConfig::new(PathBuf::from(scratch_dir), binaries);
+    let mut config = RunnerConfig::new(scratch_path, binaries);
     config.cloud_code_endpoint = settings
         .cloud_code_endpoint
         .as_deref()
@@ -155,8 +168,108 @@ pub fn runner_config_from_settings(
     Ok(config)
 }
 
+/// Validates that the total post-signal shutdown budget covers `stop_grace + RUNNER_SHUTDOWN_OVERHEAD`
+/// while reserving `breaker_drain_reserve` for `CircuitBreaker::drain`.
+///
+/// Returns the dedicated budget allocated to concurrent `Runner::shutdown`.
+pub fn validate_class_b_shutdown_budget(
+    total_shutdown_budget: Duration,
+    stop_grace: Duration,
+    breaker_drain_reserve: Duration,
+) -> Result<Duration, RunnerWiringError> {
+    let min_runner_budget = stop_grace.saturating_add(RUNNER_SHUTDOWN_OVERHEAD);
+    let runner_budget = total_shutdown_budget.saturating_sub(breaker_drain_reserve);
+    if runner_budget < min_runner_budget {
+        return Err(RunnerWiringError::ShutdownGraceTooShort {
+            available_secs: runner_budget.as_secs(),
+            required_secs: min_runner_budget.as_secs(),
+        });
+    }
+    Ok(runner_budget)
+}
+
+/// Connects the Class B HTTP lease API to [`CircuitBreaker::start`] so tripped apps are refused
+/// before any login leaves custody and active leases stay tracked until revoked.
+#[derive(Clone)]
+pub struct BreakerLeaseGate {
+    breaker: CircuitBreaker,
+    active: Arc<Mutex<HashMap<String, RunningTurn>>>,
+}
+
+impl BreakerLeaseGate {
+    pub fn new(breaker: CircuitBreaker) -> Self {
+        Self {
+            breaker,
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.lock().map(|map| map.len()).unwrap_or(0)
+    }
+}
+
+struct BreakerLeaseGuard {
+    active: Arc<Mutex<HashMap<String, RunningTurn>>>,
+    running: Option<RunningTurn>,
+}
+
+impl LeaseGuard for BreakerLeaseGuard {
+    fn attach_lease(mut self: Box<Self>, lease_id: String) {
+        if let Some(running) = self.running.take() {
+            if let Ok(mut map) = self.active.lock() {
+                map.insert(lease_id, running);
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl LeaseGate for BreakerLeaseGate {
+    async fn start_lease(
+        &self,
+        app_id: &str,
+        engine: Engine,
+    ) -> Result<Box<dyn LeaseGuard>, LeaseDenied> {
+        let mut nonce = [0u8; 8];
+        getrandom::getrandom(&mut nonce).map_err(|err| LeaseDenied {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "rng_error",
+            message: format!("failed to generate lease tracking id: {err}"),
+        })?;
+        let turn_id = format!("class-b-lease-{engine}-{}", hex::encode(nonce));
+        let scope = Scope {
+            app_id: app_id.to_string(),
+            session_id: Some(DEFAULT_CLASS_B_SESSION.to_string()),
+            agent_id: None,
+        };
+        match self.breaker.start(scope, turn_id, None, Utc::now()).await {
+            Ok(running) => Ok(Box::new(BreakerLeaseGuard {
+                active: Arc::clone(&self.active),
+                running: Some(running),
+            })),
+            Err(MeteringError::Refused(refusal)) => Err(LeaseDenied {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                code: "runaway_blocked",
+                message: refusal.to_string(),
+            }),
+            Err(MeteringError::Store(err)) => Err(LeaseDenied {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "breaker_unavailable",
+                message: err.to_string(),
+            }),
+        }
+    }
+
+    fn end_lease(&self, lease_id: &str) {
+        if let Ok(mut map) = self.active.lock() {
+            map.remove(lease_id);
+        }
+    }
+}
+
 /// Builds both [`ClassBState`] and the single process-wide [`Runner`] sharing the same
-/// [`Custody`].
+/// [`Custody`], with the Class B lease API wired to `breaker`.
 pub fn build_class_b_runtime(
     store: Arc<dyn gateway_runner::ClassBStore>,
     keys: Arc<MasterKeyring>,
@@ -164,6 +277,7 @@ pub fn build_class_b_runtime(
     app_tokens: Arc<dyn AppTokenStore>,
     admin_token: Option<AdminToken>,
     metrics: Arc<MetricsRegistry>,
+    breaker: CircuitBreaker,
 ) -> Result<(ClassBState, Runner), RunnerWiringError> {
     let custody = Custody::new(store, keys, custody_config_from_settings(settings))?;
     let runner_config = runner_config_from_settings(settings)?;
@@ -173,6 +287,7 @@ pub fn build_class_b_runtime(
         app_tokens,
         admin_token,
         metrics,
+        lease_gate: Some(Arc::new(BreakerLeaseGate::new(breaker))),
     };
     Ok((state, runner))
 }
@@ -206,9 +321,11 @@ pub fn scope_for_class_b_turn(app_id: &str, attribution: &RequestAttribution) ->
 /// Starts circuit-breaker tracking for a Class B turn *before* a login leaves custody, attaches
 /// the breaker's abort token as `turn.runaway_abort`, and starts the turn on `runner`.
 ///
-/// If the runaway circuit is already open, this returns `Err(RunnerTurnError::Breaker(_))`
-/// without touching `runner` or leasing a login. If `runner.start` fails afterwards, the
-/// `RunningTurn` is dropped and unregistered cleanly.
+/// Enforces that `app_id` matches `turn.attribution.app_name` so breaker tracking and lease
+/// attribution always use the same canonical app identifier. If the runaway circuit is already
+/// open, this returns `Err(RunnerTurnError::Breaker(_))` without touching `runner` or leasing a
+/// login. If `runner.start` fails afterwards, the `RunningTurn` is dropped and unregistered
+/// cleanly.
 pub async fn start_runner_turn(
     runner: &Runner,
     breaker: &CircuitBreaker,
@@ -217,7 +334,13 @@ pub async fn start_runner_turn(
     mut turn: Turn,
     now: DateTime<Utc>,
 ) -> Result<(TurnHandle, RunningTurn), RunnerTurnError> {
-    let scope = scope_for_class_b_turn(app_id, &turn.attribution);
+    let canonical_app = turn.attribution.app_name.trim();
+    if app_id.trim() != canonical_app {
+        return Err(RunnerTurnError::Start(StartError::InvalidTurn(
+            "app_id must match turn attribution app_name",
+        )));
+    }
+    let scope = scope_for_class_b_turn(canonical_app, &turn.attribution);
     let running = breaker.start(scope, turn_id, None, now).await?;
     turn.runaway_abort = Some(running.abort_token());
     let handle = runner.start(turn)?;
@@ -259,7 +382,8 @@ pub struct RouteFailureReport<'a> {
 /// `gateway-pools`.
 ///
 /// Guarantees that metadata (`Side`), gateway (`Serve`), and account (`Account`) calls cannot rest
-/// an account in the pool scheduler.
+/// an account in the pool scheduler, and aligns the stored cooldown duration with
+/// `CooldownPolicy::judge` across 401, 429, and 5xx verdicts.
 pub async fn report_pool_failure_for_route(
     scheduler: &PoolScheduler,
     policy: &CooldownPolicy,
@@ -277,8 +401,7 @@ pub async fn report_pool_failure_for_route(
         AccountSignal::ServerError => FailureKind::ServerError,
         AccountSignal::Healthy | AccountSignal::ClientError => return Ok(verdict),
     };
-    let retry_at =
-        matches!(signal, AccountSignal::RateLimited { .. }).then(|| report.now + order.duration());
+    let retry_at = Some(report.now + order.duration());
     scheduler
         .report_failure(
             &Failure {
@@ -295,8 +418,11 @@ pub async fn report_pool_failure_for_route(
 }
 
 /// Waits for `runner.shutdown()` within `budget`. Returns `true` if all turns stopped and stored
-/// any refreshed logins before the budget elapsed.
+/// any refreshed logins before the budget elapsed. A zero budget immediately returns `false`.
 pub async fn shutdown_runner_bounded(runner: &Runner, budget: Duration) -> bool {
+    if budget.is_zero() {
+        return false;
+    }
     tokio::time::timeout(budget, runner.shutdown())
         .await
         .is_ok()
@@ -309,6 +435,17 @@ pub enum RunnerWiringError {
         "Class B is enabled, but class_b.scratch_dir (or GATEWAY_CLASS_B_SCRATCH_DIR) is not set"
     )]
     MissingScratchDir,
+    #[error("Class B scratch_dir must be an absolute path")]
+    RelativeScratchDir,
+    #[error("Class B is enabled, but no absolute binary path is configured for {0}")]
+    MissingBinary(Engine),
+    #[error(
+        "Class B shutdown budget ({available_secs}s) is shorter than stop_grace + persistence overhead ({required_secs}s); increase shutdown_grace_secs"
+    )]
+    ShutdownGraceTooShort {
+        available_secs: u64,
+        required_secs: u64,
+    },
     #[error(
         "invalid connect_proxy target kind \"{0}\" (expected \"paid_api\" or \"local_model\")"
     )]
