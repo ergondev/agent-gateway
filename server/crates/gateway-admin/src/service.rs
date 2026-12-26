@@ -300,7 +300,7 @@ impl AdminService {
             .ok_or_else(|| AdminError::not_configured("account pooling"))
     }
 
-    fn usage(&self) -> Result<&dyn UsageReader, AdminError> {
+    pub(crate) fn usage(&self) -> Result<&dyn UsageReader, AdminError> {
         self.provider
             .usage()
             .ok_or_else(|| AdminError::not_configured("usage metering"))

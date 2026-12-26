@@ -310,8 +310,14 @@ impl AdminService {
             checks.add(NAME, CheckStatus::Pass, "the app has no daily caps");
             return Ok(());
         }
-        let used = match self.usage_today(Some(&app.app_name), now).await {
-            Ok(today) => today.totals,
+        let (used_tokens, used_usd_micros) = match self.usage() {
+            Ok(usage) => match usage.daily_cap_usage(&app.app_name, now).await? {
+                Some(pair) => pair,
+                None => {
+                    let today = self.usage_today(Some(&app.app_name), now).await?;
+                    (today.totals.total_tokens, today.totals.cost_usd_micros)
+                }
+            },
             Err(AdminError::NotSupported(message)) => {
                 checks.add(NAME, CheckStatus::Skipped, message);
                 return Ok(());
@@ -321,12 +327,12 @@ impl AdminService {
         let reached = |used: i64, cap: Option<i64>| cap.is_some_and(|cap| used >= cap);
         checks.add_result(
             NAME,
-            if reached(used.total_tokens, app.daily_token_cap) {
+            if reached(used_tokens, app.daily_token_cap) {
                 Err(format!(
                     "the app used {} tokens today and reached its cap",
-                    used.total_tokens
+                    used_tokens
                 ))
-            } else if reached(used.cost_usd_micros, app.daily_usd_micros_cap) {
+            } else if reached(used_usd_micros, app.daily_usd_micros_cap) {
                 Err("the app reached its daily spend cap".to_string())
             } else {
                 Ok("today's use is below the caps of the app".to_string())

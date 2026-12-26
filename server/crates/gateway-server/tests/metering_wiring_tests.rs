@@ -1750,3 +1750,143 @@ fn r2_blank_allowed_providers_rejected_at_config_load() {
         );
     }
 }
+
+#[tokio::test]
+async fn r3_c1_large_gemini_count_tokens_streaming_reply_settles_as_nothing() {
+    // Return a > 256 KiB JSON document so gateway-proxy relays it via ProxyResponseBody::Streaming.
+    let padding = "a".repeat(300 * 1024);
+    let body_str = format!(r#"{{"totalTokens":123,"extra":"{padding}"}}"#);
+    let mock = MockUpstream::start(move |_| {
+        axum::response::Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/json")
+            .body(Body::from(body_str.clone()))
+            .unwrap()
+    })
+    .await;
+
+    let cfg = test_config(vec![mock.config("gemini-local", ProviderKind::Gemini)]);
+    let state = AppState::new(cfg);
+    setup_app(&state, "r3-count-stream", APP_TOKEN, Some(5_000)).await;
+    let router = build_router(state.clone());
+
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:countTokens",
+        r#"{"contents":[{"parts":[{"text":"hello world"}]}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = axum::body::to_bytes(res.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+
+    let rows = state
+        .report_ledger
+        .rows(&gateway_metering::UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].charged_tokens, 0);
+    assert!(
+        !rows[0].estimated,
+        "streaming countTokens reply must settle as Bill::Nothing (estimated=false)"
+    );
+}
+
+#[tokio::test]
+async fn r3_h4_dry_run_daily_caps_counts_active_reservations() {
+    let mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+        }))
+        .into_response()
+    })
+    .await;
+
+    let cfg = test_config(vec![mock.config("openai-local", ProviderKind::OpenAi)]);
+    let state = AppState::new(cfg).with_admin_token(AdminToken::new(ADMIN_TOKEN));
+    setup_app(&state, "r3-res-app", APP_TOKEN, Some(75)).await;
+    let router = build_router(state.clone());
+
+    // Reserve all 75 tokens in an active unsettled turn.
+    let policy = gateway_metering::AppPolicy {
+        daily: gateway_metering::Caps {
+            tokens: Some(75),
+            usd_micros: None,
+        },
+        ..gateway_metering::AppPolicy::default()
+    };
+    let active_turn = state
+        .meter
+        .admit(
+            gateway_metering::TurnRequest {
+                attribution: gateway_metering::Attribution::new(
+                    gateway_core::RequestAttribution::from_raw_headers(
+                        "r3-res-app",
+                        None,
+                        None,
+                        None,
+                        Some("s1"),
+                    )
+                    .unwrap(),
+                    ProviderKind::OpenAi,
+                    "gpt-4o-mini",
+                    gateway_metering::Modality::Text,
+                    Track::DirectHttp,
+                ),
+                estimate: gateway_metering::Usage {
+                    input_tokens: 25,
+                    output_tokens: 50,
+                    ..gateway_metering::Usage::default()
+                },
+                fingerprint: None,
+            },
+            &policy,
+            Utc::now(),
+        )
+        .await
+        .expect("initial 75-token reservation succeeds");
+
+    // Live proxy refuses with 429 while the 75-token reservation is active.
+    let live_res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(live_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // Dry-run must also fail `daily_caps` because active reservations count toward the cap.
+    let dry_run = send_admin(
+        &router,
+        Method::POST,
+        "/v1/admin/dry-run/route",
+        Some(json!({
+            "app_name": "r3-res-app",
+            "provider": "openai",
+            "model": "gpt-4o-mini"
+        })),
+    )
+    .await;
+    assert_eq!(dry_run.status(), StatusCode::OK);
+    let body = response_json(dry_run).await;
+    assert_eq!(body["outcome"], "rejected");
+    let checks = body["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "daily_caps" && c["status"] == "fail"),
+        "dry-run daily_caps must include active reservations: {body}"
+    );
+
+    // Settle the active turn cleanly.
+    let _ = active_turn
+        .settle(gateway_metering::TurnReport::refused(200), Utc::now())
+        .await;
+}

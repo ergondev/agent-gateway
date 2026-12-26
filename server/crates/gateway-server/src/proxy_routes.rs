@@ -355,6 +355,7 @@ impl Route {
                 shutdown,
                 answer.status,
                 answer.provider,
+                is_count_tokens,
             ),
         };
 
@@ -670,6 +671,7 @@ struct MeteredStreamState {
     shutdown: CancellationToken,
     status: StatusCode,
     provider: ProviderKind,
+    is_count_tokens: bool,
     latest_usage: TokenUsage,
     last_covered_at: Option<Instant>,
     last_covered_tokens: u64,
@@ -700,6 +702,7 @@ impl MeteredStreamState {
 /// and `Turn::settle` when the stream completes, errors, is aborted, or is cancelled on shutdown.
 /// Dropping this stream without reaching completion drops `Turn`, whose `Reservation::drop`
 /// settles via the circuit breaker's tracked background task set (drained on shutdown).
+#[allow(clippy::too_many_arguments)]
 fn metered_stream_body(
     stream: ByteStream,
     turn: Turn,
@@ -708,6 +711,7 @@ fn metered_stream_body(
     shutdown: CancellationToken,
     status: StatusCode,
     provider: ProviderKind,
+    is_count_tokens: bool,
 ) -> Body {
     let state = MeteredStreamState {
         stream,
@@ -717,6 +721,7 @@ fn metered_stream_body(
         shutdown,
         status,
         provider,
+        is_count_tokens,
         latest_usage: TokenUsage::default(),
         last_covered_at: None,
         last_covered_tokens: 0,
@@ -803,7 +808,9 @@ fn metered_stream_body(
                     }
                 }
                 let report = if st.status.is_success() {
-                    let bill = if st.latest_usage.is_empty() {
+                    let bill = if st.is_count_tokens {
+                        gateway_metering::Bill::Nothing
+                    } else if st.latest_usage.is_empty() {
                         gateway_metering::Bill::Unknown
                     } else {
                         gateway_metering::Bill::Usage(token_usage_to_metering(

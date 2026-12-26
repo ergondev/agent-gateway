@@ -189,6 +189,17 @@ pub trait UsageReader: Send + Sync {
         limit: usize,
         after: Option<LedgerCursor>,
     ) -> Result<LedgerPage, AdminError>;
+
+    /// Daily tokens and USD micros counted toward an app's ICT daily caps, including both settled
+    /// usage and active in-flight reservations. Returns `None` when the reader does not track
+    /// live reservations separately from settled totals.
+    async fn daily_cap_usage(
+        &self,
+        _app_name: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<(i64, i64)>, AdminError> {
+        Ok(None)
+    }
 }
 
 /// Runaway circuit breakers. `gateway-metering` implements this.

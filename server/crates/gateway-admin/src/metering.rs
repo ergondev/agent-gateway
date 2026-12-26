@@ -186,6 +186,19 @@ impl UsageReader for MeteringUsage {
         };
         Ok(LedgerPage { rows, next })
     }
+
+    async fn daily_cap_usage(
+        &self,
+        app_name: &str,
+        now: chrono::DateTime<Utc>,
+    ) -> Result<Option<(i64, i64)>, AdminError> {
+        let daily = self
+            .store
+            .daily_usage(app_name, gateway_metering::IctDay::of(now))
+            .await?;
+        let total = daily.total();
+        Ok(Some((total.tokens, total.usd_micros)))
+    }
 }
 
 /// [`RunawayControl`] backed by `gateway-metering`'s [`CircuitBreaker`].
