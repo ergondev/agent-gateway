@@ -47,7 +47,7 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
     });
     cfg.mcp = Some(McpConfig {
         enabled: true,
-        allowed_hosts: vec!["gateway.local:8080".to_string()],
+        allowed_hosts: vec!["gateway.local".to_string()],
         allowed_origins: vec![],
         max_body_bytes: 8192,
         rate_limit: McpRateLimitConfig {

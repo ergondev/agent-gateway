@@ -127,10 +127,10 @@ pub fn validate_model_name(raw: &str) -> Result<&str, String> {
     if raw.is_empty() || raw.len() > 256 {
         return Err("model must be 1..=256 characters".to_string());
     }
-    if !raw
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@'))
-    {
+    if !raw.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@' | b'[' | b']')
+    }) {
         return Err("model contains disallowed characters".to_string());
     }
     Ok(raw)

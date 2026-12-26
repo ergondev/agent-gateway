@@ -693,17 +693,26 @@ impl McpConfig {
         if !self.enabled {
             return Ok(());
         }
-        if self.allowed_hosts.is_empty() || self.allowed_hosts.iter().any(|h| h.trim().is_empty()) {
+        if self.allowed_hosts.is_empty()
+            || self
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim().is_empty() || h != h.trim())
+        {
             return Err(ConfigError::InvalidValue {
                 field: "mcp.allowed_hosts".to_string(),
-                message: "must contain at least one non-empty host when mcp.enabled is true"
+                message: "must contain at least one non-empty host without surrounding whitespace when mcp.enabled is true"
                     .to_string(),
             });
         }
-        if self.allowed_origins.iter().any(|o| o.trim().is_empty()) {
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o.trim().is_empty() || o != o.trim())
+        {
             return Err(ConfigError::InvalidValue {
                 field: "mcp.allowed_origins".to_string(),
-                message: "entries must not be empty".to_string(),
+                message: "entries must not be empty or have surrounding whitespace".to_string(),
             });
         }
         if self.max_body_bytes == 0 {
@@ -715,6 +724,7 @@ impl McpConfig {
         self.rate_limit.validate("mcp.rate_limit")?;
 
         let mut token_ids = BTreeSet::new();
+        let mut token_digests = BTreeSet::new();
         for token in &self.tokens {
             if token.token_id.trim().is_empty() {
                 return Err(ConfigError::InvalidValue {
@@ -751,6 +761,15 @@ impl McpConfig {
                     ),
                 });
             }
+            if !token_digests.insert(token.token_sha256_hex.to_ascii_lowercase()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.token_sha256_hex".to_string(),
+                    message: format!(
+                        "token \"{}\" duplicates another token's SHA-256 digest",
+                        token.token_id
+                    ),
+                });
+            }
             for (field, val) in [
                 ("mcp.tokens.principal.org", token.principal.org.as_str()),
                 (
@@ -770,11 +789,11 @@ impl McpConfig {
                 }
             }
             if let Some(pod) = token.principal.pod.as_deref() {
-                if pod.trim().is_empty() {
+                if pod.trim().is_empty() || pod == "none" {
                     return Err(ConfigError::InvalidValue {
                         field: "mcp.tokens.principal.pod".to_string(),
                         message: format!(
-                            "token \"{}\" pod must not be empty when set",
+                            "token \"{}\" pod must not be empty or the reserved value \"none\"",
                             token.token_id
                         ),
                     });
@@ -784,6 +803,18 @@ impl McpConfig {
                 rl.validate("mcp.tokens.rate_limit")?;
             }
         }
+
+        const KNOWN_TRUST_ZONES: &[&str] =
+            &["in_cluster_pod", "internal_service", "external_agent"];
+        const KNOWN_TOOLS: &[&str] = &[
+            "gateway_status",
+            "gateway_list_providers",
+            "gateway_list_pools",
+            "gateway_get_app_policy",
+            "gateway_get_usage",
+            "gateway_dry_run",
+        ];
+        const KNOWN_TARGET_PREFIXES: &[&str] = &["gateway:", "provider:", "pool:", "app:"];
 
         let mut rule_ids = BTreeSet::new();
         for rule in &self.acl_rules {
@@ -808,11 +839,75 @@ impl McpConfig {
                 ("tools", &rule.tools),
                 ("targets", &rule.targets),
             ] {
-                if patterns.is_empty() || patterns.iter().any(|p| p.trim().is_empty()) {
+                if patterns.is_empty() {
                     return Err(ConfigError::InvalidValue {
                         field: format!("mcp.acl_rules.{layer}"),
                         message: format!(
                             "rule \"{}\" must have at least one non-empty matcher in {layer}",
+                            rule.id
+                        ),
+                    });
+                }
+                for pattern in patterns {
+                    if pattern.trim().is_empty() || pattern != pattern.trim() {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("mcp.acl_rules.{layer}"),
+                            message: format!(
+                                "rule \"{}\" has empty or whitespace-padded matcher \"{pattern}\" in {layer}",
+                                rule.id
+                            ),
+                        });
+                    }
+                    if pattern
+                        .find('*')
+                        .is_some_and(|idx| idx != pattern.len() - 1)
+                    {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("mcp.acl_rules.{layer}"),
+                            message: format!(
+                                "rule \"{}\" has invalid wildcard \"{pattern}\" in {layer} ('*' is only allowed as the final character)",
+                                rule.id
+                            ),
+                        });
+                    }
+                }
+            }
+            for tz in &rule.trust_zones {
+                if tz != "*" && !KNOWN_TRUST_ZONES.contains(&tz.as_str()) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.trust_zones".to_string(),
+                        message: format!(
+                            "rule \"{}\" references unknown trust_zone \"{tz}\"",
+                            rule.id
+                        ),
+                    });
+                }
+            }
+            for tool in &rule.tools {
+                let valid = if tool == "*" {
+                    true
+                } else if let Some(prefix) = tool.strip_suffix('*') {
+                    KNOWN_TOOLS.iter().any(|known| known.starts_with(prefix))
+                } else {
+                    KNOWN_TOOLS.contains(&tool.as_str())
+                };
+                if !valid {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.tools".to_string(),
+                        message: format!("rule \"{}\" references unknown tool \"{tool}\"", rule.id),
+                    });
+                }
+            }
+            for target in &rule.targets {
+                if target != "*"
+                    && !KNOWN_TARGET_PREFIXES
+                        .iter()
+                        .any(|prefix| target.starts_with(prefix))
+                {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.targets".to_string(),
+                        message: format!(
+                            "rule \"{}\" target \"{target}\" must be \"*\" or start with one of gateway:, provider:, pool:, app:",
                             rule.id
                         ),
                     });

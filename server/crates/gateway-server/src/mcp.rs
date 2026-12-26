@@ -186,7 +186,7 @@ impl GatewayMcpBackend for ServerMcpBackend {
         let est_tokens = i64::try_from(params.estimated_tokens.unwrap_or(0)).unwrap_or(i64::MAX);
 
         if let Some(cap) = record.daily_token_cap {
-            if used.tokens.saturating_add(est_tokens) > cap {
+            if cap.saturating_sub(used.tokens) < est_tokens.max(1) {
                 reasons.push("daily_token_cap_exceeded".to_string());
             }
         }

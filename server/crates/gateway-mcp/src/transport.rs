@@ -3,12 +3,14 @@ use std::time::Instant;
 
 use axum::body::{to_bytes, Body};
 use axum::extract::State;
-use axum::http::header::{ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER};
-use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::http::header::{
+    ALLOW, AUTHORIZATION, CONTENT_TYPE, HOST, ORIGIN, RETRY_AFTER, WWW_AUTHENTICATE,
+};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::Router;
-use gateway_core::{DrainController, McpConfig, McpPrincipal};
+use gateway_core::{DrainController, DrainPhase, McpConfig, McpPrincipal};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -23,7 +25,8 @@ use crate::tools::{
 
 pub const HEADER_MCP_SESSION_ID: &str = "mcp-session-id";
 pub const HEADER_MCP_PROTOCOL_VERSION: &str = "mcp-protocol-version";
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26"];
+pub const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[DEFAULT_PROTOCOL_VERSION];
 
 pub const JSONRPC_PARSE_ERROR: i64 = -32700;
 pub const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -34,8 +37,14 @@ pub const JSONRPC_UNAUTHENTICATED: i64 = -32001;
 pub const JSONRPC_ACL_DENIED: i64 = -32003;
 pub const JSONRPC_RATE_LIMITED: i64 = -32029;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedHost {
+    host: String,
+    port: Option<u16>,
+}
+
 struct McpServerInner {
-    allowed_hosts: Vec<String>,
+    allowed_hosts: Vec<ParsedHost>,
     allowed_origins: Vec<String>,
     max_body_bytes: usize,
     auth: TokenAuthenticator,
@@ -60,11 +69,12 @@ impl McpServer {
     ) -> Result<Self, String> {
         config.validate().map_err(|e| e.to_string())?;
         let auth = TokenAuthenticator::new(&config.tokens, config.rate_limit)?;
-        let allowed_hosts = config
-            .allowed_hosts
-            .iter()
-            .map(|h| normalize_host(h))
-            .collect();
+        let mut allowed_hosts = Vec::with_capacity(config.allowed_hosts.len());
+        for h in &config.allowed_hosts {
+            let parsed = parse_host_authority(h)
+                .ok_or_else(|| format!("invalid allowed_hosts entry \"{h}\""))?;
+            allowed_hosts.push(parsed);
+        }
         let allowed_origins = config
             .allowed_origins
             .iter()
@@ -86,15 +96,13 @@ impl McpServer {
         })
     }
 
-    /// Builds an Axum router mounting `/mcp` with `POST` handled and `GET`/`DELETE` returning
+    /// Builds an Axum router mounting `/mcp` with `POST` handled and all other methods returning
     /// `405 Method Not Allowed` with `Allow: POST`.
     pub fn router(&self) -> Router {
         Router::new()
             .route(
                 "/mcp",
-                post(handle_post)
-                    .get(handle_method_not_allowed)
-                    .delete(handle_method_not_allowed),
+                post(handle_post).fallback(handle_method_not_allowed),
             )
             .with_state(self.clone())
     }
@@ -122,6 +130,8 @@ struct ToolCallParams {
     name: String,
     #[serde(default)]
     arguments: Option<Value>,
+    #[serde(default, rename = "_meta")]
+    _meta: Option<Value>,
 }
 
 async fn handle_method_not_allowed() -> Response {
@@ -136,11 +146,29 @@ async fn handle_method_not_allowed() -> Response {
     resp
 }
 
-async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: Body) -> Response {
+async fn handle_post(
+    State(server): State<McpServer>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let start = Instant::now();
     let inner = &server.inner;
 
-    if !inner.drain.is_ready() {
+    if matches!(
+        inner.drain.phase(),
+        DrainPhase::DrainingInflight | DrainPhase::Stopped
+    ) {
+        emit_audit_event(AuditEvent {
+            principal: None,
+            method: "http_preflight",
+            tool: None,
+            target: Some("draining"),
+            decision: AuditDecision::Error,
+            matched_rule: Some("draining"),
+            status_code: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
         let mut resp = jsonrpc_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             Value::Null,
@@ -155,6 +183,16 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
 
     // Reject any stateful session header outright.
     if headers.contains_key(HEADER_MCP_SESSION_ID) {
+        emit_audit_event(AuditEvent {
+            principal: None,
+            method: "http_preflight",
+            tool: None,
+            target: Some("mcp_session_id"),
+            decision: AuditDecision::Deny,
+            matched_rule: Some("stateless_only"),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
         return jsonrpc_error_response(
             StatusCode::BAD_REQUEST,
             Value::Null,
@@ -163,12 +201,8 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
         );
     }
 
-    // Strict Host header validation.
-    let host_ok = headers
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(normalize_host)
-        .is_some_and(|h| !h.is_empty() && inner.allowed_hosts.contains(&h));
+    // Strict Host / HTTP/2 :authority validation.
+    let host_ok = validate_request_host(&headers, &uri, &inner.allowed_hosts);
     if !host_ok {
         emit_audit_event(AuditEvent {
             principal: None,
@@ -222,6 +256,16 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
             .ok()
             .is_some_and(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(&v.trim()));
         if !valid {
+            emit_audit_event(AuditEvent {
+                principal: None,
+                method: "http_preflight",
+                tool: None,
+                target: Some("mcp_protocol_version"),
+                decision: AuditDecision::Deny,
+                matched_rule: Some("unsupported_protocol_version"),
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 Value::Null,
@@ -244,12 +288,15 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
             status_code: StatusCode::UNAUTHORIZED.as_u16(),
             duration_ms: start.elapsed().as_millis() as u64,
         });
-        return jsonrpc_error_response(
+        let mut resp = jsonrpc_error_response(
             StatusCode::UNAUTHORIZED,
             Value::Null,
             JSONRPC_UNAUTHENTICATED,
             "unauthenticated",
         );
+        resp.headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return resp;
     };
     let principal = &authenticated.principal;
 
@@ -282,6 +329,16 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
 
     // Reject non-JSON Content-Type.
     if !is_json_content_type(&headers) {
+        emit_audit_event(AuditEvent {
+            principal: Some(principal),
+            method: "http_preflight",
+            tool: None,
+            target: Some("content_type"),
+            decision: AuditDecision::Deny,
+            matched_rule: Some("unsupported_media_type"),
+            status_code: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
         return jsonrpc_error_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Value::Null,
@@ -293,19 +350,48 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
     // Enforce operator-configured max_body_bytes.
     let bytes = match to_bytes(body, inner.max_body_bytes).await {
         Ok(b) => b,
-        Err(_) => {
-            return jsonrpc_error_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Value::Null,
-                JSONRPC_INVALID_REQUEST,
-                "request body exceeds configured max_body_bytes",
-            );
+        Err(err) => {
+            let is_too_large = is_body_length_limit_error(&err);
+            let (status, rule, msg) = if is_too_large {
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "max_body_bytes",
+                    "request body exceeds configured max_body_bytes",
+                )
+            } else {
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    "body_read_error",
+                    "failed to read request body",
+                )
+            };
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "http_preflight",
+                tool: None,
+                target: Some("body"),
+                decision: AuditDecision::Deny,
+                matched_rule: Some(rule),
+                status_code: status.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+            return jsonrpc_error_response(status, Value::Null, JSONRPC_INVALID_REQUEST, msg);
         }
     };
 
     let rpc: JsonRpcRequest = match serde_json::from_slice(&bytes) {
         Ok(req) => req,
         Err(_) => {
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "jsonrpc",
+                tool: None,
+                target: None,
+                decision: AuditDecision::Deny,
+                matched_rule: Some("parse_error"),
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 Value::Null,
@@ -315,8 +401,19 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
         }
     };
 
+    let is_notification = rpc.id.is_none();
     let id = rpc.id.clone().unwrap_or(Value::Null);
     if rpc.jsonrpc != "2.0" || rpc.method.trim().is_empty() {
+        emit_audit_event(AuditEvent {
+            principal: Some(principal),
+            method: "jsonrpc",
+            tool: None,
+            target: None,
+            decision: AuditDecision::Deny,
+            matched_rule: Some("invalid_request"),
+            status_code: StatusCode::BAD_REQUEST.as_u16(),
+            duration_ms: start.elapsed().as_millis() as u64,
+        });
         return jsonrpc_error_response(
             StatusCode::BAD_REQUEST,
             id,
@@ -371,10 +468,23 @@ async fn handle_post(State(server): State<McpServer>, headers: HeaderMap, body: 
             jsonrpc_ok_response(id, json!({ "tools": tools }))
         }
         "tools/call" => handle_tool_call(inner, principal, id, rpc.params, start).await,
+        _ if is_notification => {
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "notification",
+                tool: None,
+                target: None,
+                decision: AuditDecision::Allow,
+                matched_rule: None,
+                status_code: StatusCode::ACCEPTED.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+            StatusCode::ACCEPTED.into_response()
+        }
         _ => {
             emit_audit_event(AuditEvent {
                 principal: Some(principal),
-                method: &rpc.method,
+                method: "unknown",
                 tool: None,
                 target: None,
                 decision: AuditDecision::Deny,
@@ -404,6 +514,16 @@ fn handle_initialize(
     {
         Ok(p) => p,
         Err(()) => {
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "initialize",
+                tool: None,
+                target: None,
+                decision: AuditDecision::Deny,
+                matched_rule: Some("invalid_params"),
+                status_code: StatusCode::BAD_REQUEST.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
             return jsonrpc_error_response(
                 StatusCode::BAD_REQUEST,
                 id,
@@ -413,14 +533,13 @@ fn handle_initialize(
         }
     };
 
-    if !SUPPORTED_PROTOCOL_VERSIONS.contains(&parsed.protocol_version.as_str()) {
-        return jsonrpc_error_response(
-            StatusCode::BAD_REQUEST,
-            id,
-            JSONRPC_INVALID_PARAMS,
-            "unsupported protocolVersion",
-        );
-    }
+    // Per MCP spec, negotiate by returning the requested version if supported, otherwise our
+    // latest supported version so newer clients can decide whether to proceed.
+    let negotiated = if SUPPORTED_PROTOCOL_VERSIONS.contains(&parsed.protocol_version.as_str()) {
+        parsed.protocol_version.as_str()
+    } else {
+        DEFAULT_PROTOCOL_VERSION
+    };
 
     emit_audit_event(AuditEvent {
         principal: Some(principal),
@@ -436,7 +555,7 @@ fn handle_initialize(
     jsonrpc_ok_response(
         id,
         json!({
-            "protocolVersion": parsed.protocol_version,
+            "protocolVersion": negotiated,
             "capabilities": {
                 "tools": {}
             },
@@ -461,6 +580,16 @@ async fn handle_tool_call(
     {
         Ok(p) => p,
         Err(()) => {
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "tools/call",
+                tool: None,
+                target: None,
+                decision: AuditDecision::Deny,
+                matched_rule: Some("invalid_params"),
+                status_code: StatusCode::OK.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
             return jsonrpc_error_response(
                 StatusCode::OK,
                 id,
@@ -474,42 +603,57 @@ async fn handle_tool_call(
     match call.name.as_str() {
         "gateway_status" => {
             if serde_json::from_value::<EmptyParams>(args).is_err() {
-                return jsonrpc_error_response(
-                    StatusCode::OK,
+                return invalid_tool_params(
+                    principal,
+                    "gateway_status",
                     id,
-                    JSONRPC_INVALID_PARAMS,
                     "invalid arguments for gateway_status",
+                    start,
                 );
             }
             let target = "gateway:global";
-            if let Some(resp) = check_acl(inner, principal, &id, "gateway_status", target, start) {
-                return resp;
-            }
+            let matched_rule =
+                match check_acl(inner, principal, &id, "gateway_status", target, start) {
+                    Ok(rule) => rule,
+                    Err(resp) => return resp,
+                };
             match inner.backend.status().await {
                 Ok(view) => {
-                    emit_allow(principal, "gateway_status", target, inner, start);
+                    emit_allow(
+                        principal,
+                        "gateway_status",
+                        target,
+                        matched_rule.as_deref(),
+                        start,
+                    );
                     tool_result_ok(id, &view)
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => {
+                    tool_internal_error(principal, "gateway_status", target, id, &detail, start)
+                }
             }
         }
         "gateway_list_providers" => {
             if serde_json::from_value::<EmptyParams>(args).is_err() {
-                return jsonrpc_error_response(
-                    StatusCode::OK,
+                return invalid_tool_params(
+                    principal,
+                    "gateway_list_providers",
                     id,
-                    JSONRPC_INVALID_PARAMS,
                     "invalid arguments for gateway_list_providers",
+                    start,
                 );
             }
-            if !inner.acl.can_see_tool(principal, "gateway_list_providers") {
+            let vis = inner
+                .acl
+                .check_tool_visibility(principal, "gateway_list_providers");
+            if !vis.allowed {
                 emit_audit_event(AuditEvent {
                     principal: Some(principal),
                     method: "tools/call",
                     tool: Some("gateway_list_providers"),
                     target: Some("provider:*"),
                     decision: AuditDecision::Deny,
-                    matched_rule: Some("default_deny"),
+                    matched_rule: vis.matched_rule.as_deref().or(Some(vis.reason)),
                     status_code: StatusCode::FORBIDDEN.as_u16(),
                     duration_ms: start.elapsed().as_millis() as u64,
                 });
@@ -536,31 +680,42 @@ async fn handle_tool_call(
                         principal,
                         "gateway_list_providers",
                         "provider:*",
-                        inner,
+                        vis.matched_rule.as_deref(),
                         start,
                     );
                     tool_result_ok(id, &json!({ "providers": filtered }))
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => tool_internal_error(
+                    principal,
+                    "gateway_list_providers",
+                    "provider:*",
+                    id,
+                    &detail,
+                    start,
+                ),
             }
         }
         "gateway_list_pools" => {
             if serde_json::from_value::<EmptyParams>(args).is_err() {
-                return jsonrpc_error_response(
-                    StatusCode::OK,
+                return invalid_tool_params(
+                    principal,
+                    "gateway_list_pools",
                     id,
-                    JSONRPC_INVALID_PARAMS,
                     "invalid arguments for gateway_list_pools",
+                    start,
                 );
             }
-            if !inner.acl.can_see_tool(principal, "gateway_list_pools") {
+            let vis = inner
+                .acl
+                .check_tool_visibility(principal, "gateway_list_pools");
+            if !vis.allowed {
                 emit_audit_event(AuditEvent {
                     principal: Some(principal),
                     method: "tools/call",
                     tool: Some("gateway_list_pools"),
                     target: Some("pool:*"),
                     decision: AuditDecision::Deny,
-                    matched_rule: Some("default_deny"),
+                    matched_rule: vis.matched_rule.as_deref().or(Some(vis.reason)),
                     status_code: StatusCode::FORBIDDEN.as_u16(),
                     duration_ms: start.elapsed().as_millis() as u64,
                 });
@@ -583,29 +738,43 @@ async fn handle_tool_call(
                                 .allowed
                         })
                         .collect();
-                    emit_allow(principal, "gateway_list_pools", "pool:*", inner, start);
+                    emit_allow(
+                        principal,
+                        "gateway_list_pools",
+                        "pool:*",
+                        vis.matched_rule.as_deref(),
+                        start,
+                    );
                     tool_result_ok(id, &json!({ "pools": filtered }))
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => tool_internal_error(
+                    principal,
+                    "gateway_list_pools",
+                    "pool:*",
+                    id,
+                    &detail,
+                    start,
+                ),
             }
         }
         "gateway_get_app_policy" => {
             let params: AppIdParams = match serde_json::from_value(args) {
                 Ok(p) => p,
                 Err(_) => {
-                    return jsonrpc_error_response(
-                        StatusCode::OK,
+                    return invalid_tool_params(
+                        principal,
+                        "gateway_get_app_policy",
                         id,
-                        JSONRPC_INVALID_PARAMS,
                         "invalid arguments for gateway_get_app_policy",
+                        start,
                     );
                 }
             };
             if let Err(err) = validate_identifier(&params.app_id) {
-                return jsonrpc_error_response(StatusCode::OK, id, JSONRPC_INVALID_PARAMS, &err);
+                return invalid_tool_params(principal, "gateway_get_app_policy", id, &err, start);
             }
             let target = format!("app:{}", params.app_id);
-            if let Some(resp) = check_acl(
+            let matched_rule = match check_acl(
                 inner,
                 principal,
                 &id,
@@ -613,54 +782,78 @@ async fn handle_tool_call(
                 &target,
                 start,
             ) {
-                return resp;
-            }
+                Ok(rule) => rule,
+                Err(resp) => return resp,
+            };
             match inner.backend.get_app_policy(&params.app_id).await {
                 Ok(view) => {
-                    emit_allow(principal, "gateway_get_app_policy", &target, inner, start);
+                    emit_allow(
+                        principal,
+                        "gateway_get_app_policy",
+                        &target,
+                        matched_rule.as_deref(),
+                        start,
+                    );
                     tool_result_ok(id, &json!({ "policy": view }))
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => tool_internal_error(
+                    principal,
+                    "gateway_get_app_policy",
+                    &target,
+                    id,
+                    &detail,
+                    start,
+                ),
             }
         }
         "gateway_get_usage" => {
             let params: AppIdParams = match serde_json::from_value(args) {
                 Ok(p) => p,
                 Err(_) => {
-                    return jsonrpc_error_response(
-                        StatusCode::OK,
+                    return invalid_tool_params(
+                        principal,
+                        "gateway_get_usage",
                         id,
-                        JSONRPC_INVALID_PARAMS,
                         "invalid arguments for gateway_get_usage",
+                        start,
                     );
                 }
             };
             if let Err(err) = validate_identifier(&params.app_id) {
-                return jsonrpc_error_response(StatusCode::OK, id, JSONRPC_INVALID_PARAMS, &err);
+                return invalid_tool_params(principal, "gateway_get_usage", id, &err, start);
             }
             let target = format!("app:{}", params.app_id);
-            if let Some(resp) =
-                check_acl(inner, principal, &id, "gateway_get_usage", &target, start)
-            {
-                return resp;
-            }
+            let matched_rule =
+                match check_acl(inner, principal, &id, "gateway_get_usage", &target, start) {
+                    Ok(rule) => rule,
+                    Err(resp) => return resp,
+                };
             match inner.backend.get_usage(&params.app_id).await {
                 Ok(view) => {
-                    emit_allow(principal, "gateway_get_usage", &target, inner, start);
+                    emit_allow(
+                        principal,
+                        "gateway_get_usage",
+                        &target,
+                        matched_rule.as_deref(),
+                        start,
+                    );
                     tool_result_ok(id, &view)
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => {
+                    tool_internal_error(principal, "gateway_get_usage", &target, id, &detail, start)
+                }
             }
         }
         "gateway_dry_run" => {
             let params: DryRunParams = match serde_json::from_value(args) {
                 Ok(p) => p,
                 Err(_) => {
-                    return jsonrpc_error_response(
-                        StatusCode::OK,
+                    return invalid_tool_params(
+                        principal,
+                        "gateway_dry_run",
                         id,
-                        JSONRPC_INVALID_PARAMS,
                         "invalid arguments for gateway_dry_run",
+                        start,
                     );
                 }
             };
@@ -668,23 +861,64 @@ async fn handle_tool_call(
                 .and_then(|_| validate_identifier(&params.provider))
                 .and_then(|_| validate_model_name(&params.model))
             {
-                return jsonrpc_error_response(StatusCode::OK, id, JSONRPC_INVALID_PARAMS, &err);
+                return invalid_tool_params(principal, "gateway_dry_run", id, &err, start);
             }
             let target = format!("app:{}", params.app_id);
-            if let Some(resp) = check_acl(inner, principal, &id, "gateway_dry_run", &target, start)
-            {
-                return resp;
-            }
+            let matched_rule =
+                match check_acl(inner, principal, &id, "gateway_dry_run", &target, start) {
+                    Ok(rule) => rule,
+                    Err(resp) => return resp,
+                };
             match inner.backend.dry_run(params).await {
                 Ok(view) => {
-                    emit_allow(principal, "gateway_dry_run", &target, inner, start);
+                    emit_allow(
+                        principal,
+                        "gateway_dry_run",
+                        &target,
+                        matched_rule.as_deref(),
+                        start,
+                    );
                     tool_result_ok(id, &view)
                 }
-                Err(msg) => tool_internal_error(id, &msg),
+                Err(detail) => {
+                    tool_internal_error(principal, "gateway_dry_run", &target, id, &detail, start)
+                }
             }
         }
-        _ => jsonrpc_error_response(StatusCode::OK, id, JSONRPC_METHOD_NOT_FOUND, "unknown tool"),
+        _ => {
+            emit_audit_event(AuditEvent {
+                principal: Some(principal),
+                method: "tools/call",
+                tool: Some("unknown"),
+                target: None,
+                decision: AuditDecision::Deny,
+                matched_rule: Some("unknown_tool"),
+                status_code: StatusCode::OK.as_u16(),
+                duration_ms: start.elapsed().as_millis() as u64,
+            });
+            jsonrpc_error_response(StatusCode::OK, id, JSONRPC_METHOD_NOT_FOUND, "unknown tool")
+        }
     }
+}
+
+fn invalid_tool_params(
+    principal: &McpPrincipal,
+    tool: &str,
+    id: Value,
+    message: &str,
+    start: Instant,
+) -> Response {
+    emit_audit_event(AuditEvent {
+        principal: Some(principal),
+        method: "tools/call",
+        tool: Some(tool),
+        target: None,
+        decision: AuditDecision::Deny,
+        matched_rule: Some("invalid_params"),
+        status_code: StatusCode::OK.as_u16(),
+        duration_ms: start.elapsed().as_millis() as u64,
+    });
+    jsonrpc_error_response(StatusCode::OK, id, JSONRPC_INVALID_PARAMS, message)
 }
 
 fn check_acl(
@@ -694,10 +928,10 @@ fn check_acl(
     tool: &str,
     target: &str,
     start: Instant,
-) -> Option<Response> {
+) -> Result<Option<String>, Response> {
     let decision = inner.acl.evaluate(principal, tool, target);
     if decision.allowed {
-        return None;
+        return Ok(decision.matched_rule);
     }
     emit_audit_event(AuditEvent {
         principal: Some(principal),
@@ -705,11 +939,11 @@ fn check_acl(
         tool: Some(tool),
         target: Some(target),
         decision: AuditDecision::Deny,
-        matched_rule: decision.matched_rule.as_deref(),
+        matched_rule: decision.matched_rule.as_deref().or(Some(decision.reason)),
         status_code: StatusCode::FORBIDDEN.as_u16(),
         duration_ms: start.elapsed().as_millis() as u64,
     });
-    Some(jsonrpc_error_response(
+    Err(jsonrpc_error_response(
         StatusCode::FORBIDDEN,
         id.clone(),
         JSONRPC_ACL_DENIED,
@@ -721,17 +955,16 @@ fn emit_allow(
     principal: &McpPrincipal,
     tool: &str,
     target: &str,
-    inner: &McpServerInner,
+    matched_rule: Option<&str>,
     start: Instant,
 ) {
-    let decision = inner.acl.evaluate(principal, tool, target);
     emit_audit_event(AuditEvent {
         principal: Some(principal),
         method: "tools/call",
         tool: Some(tool),
         target: Some(target),
         decision: AuditDecision::Allow,
-        matched_rule: decision.matched_rule.as_deref(),
+        matched_rule,
         status_code: StatusCode::OK.as_u16(),
         duration_ms: start.elapsed().as_millis() as u64,
     });
@@ -750,12 +983,37 @@ fn tool_result_ok<T: serde::Serialize>(id: Value, value: &T) -> Response {
     )
 }
 
-fn tool_internal_error(id: Value, message: &str) -> Response {
+fn tool_internal_error(
+    principal: &McpPrincipal,
+    tool: &str,
+    target: &str,
+    id: Value,
+    detail: &str,
+    start: Instant,
+) -> Response {
+    tracing::error!(
+        target: "gateway_mcp::backend",
+        token_id = principal.token_id.as_str(),
+        tool,
+        target,
+        error = detail,
+        "mcp backend call failed"
+    );
+    emit_audit_event(AuditEvent {
+        principal: Some(principal),
+        method: "tools/call",
+        tool: Some(tool),
+        target: Some(target),
+        decision: AuditDecision::Error,
+        matched_rule: Some("backend_error"),
+        status_code: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+        duration_ms: start.elapsed().as_millis() as u64,
+    });
     jsonrpc_error_response(
         StatusCode::INTERNAL_SERVER_ERROR,
         id,
         JSONRPC_INTERNAL_ERROR,
-        message,
+        "internal server error",
     )
 }
 
@@ -796,21 +1054,109 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-/// Normalizes a Host header value by lowercasing and stripping an optional port.
-/// Handles bracketed IPv6 literals such as `[::1]:8080`.
-fn normalize_host(raw: &str) -> String {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((addr, _)) = rest.split_once(']') {
-            return format!("[{addr}]");
+fn is_body_length_limit_error(err: &axum::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.to_string().contains("length limit exceeded") {
+            return true;
         }
-        return trimmed;
+        cur = e.source();
     }
-    match trimmed.rsplit_once(':') {
-        Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
-            host.to_string()
+    false
+}
+
+/// Validates the request `Host` header and/or HTTP/2 `:authority` against `allowed_hosts`.
+///
+/// If both `Host` and URI authority are present, they must agree after parsing.
+fn validate_request_host(headers: &HeaderMap, uri: &Uri, allowed: &[ParsedHost]) -> bool {
+    let header_host = match headers.get(HOST) {
+        Some(v) => match v.to_str().ok().and_then(parse_host_authority) {
+            Some(parsed) => Some(parsed),
+            None => return false,
+        },
+        None => None,
+    };
+    let uri_host = match uri.authority() {
+        Some(auth) => match parse_host_authority(auth.as_str()) {
+            Some(parsed) => Some(parsed),
+            None => return false,
+        },
+        None => None,
+    };
+
+    let candidate = match (header_host, uri_host) {
+        (Some(h), Some(u)) => {
+            if h != u {
+                return false;
+            }
+            h
         }
-        _ => trimmed,
+        (Some(h), None) => h,
+        (None, Some(u)) => u,
+        (None, None) => return false,
+    };
+
+    allowed.iter().any(|rule| {
+        rule.host == candidate.host && (rule.port.is_none() || rule.port == candidate.port)
+    })
+}
+
+/// Strictly parses a Host / authority value (`hostname[:port]` or `[ipv6][:port]`).
+/// Rejects trailing junk after `]`, empty hosts, whitespace, userinfo, and invalid ports.
+fn parse_host_authority(raw: &str) -> Option<ParsedHost> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed != raw
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'@' || b == b'/')
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if addr.is_empty() || addr.contains('[') || addr.contains(']') {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let port_str = after.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            Some(port_str.parse::<u16>().ok()?)
+        };
+        return Some(ParsedHost {
+            host: format!("[{addr}]"),
+            port,
+        });
+    }
+
+    if lower.contains('[') || lower.contains(']') {
+        return None;
+    }
+
+    match lower.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if host.is_empty()
+                || host.contains(':')
+                || port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            Some(ParsedHost {
+                host: host.to_string(),
+                port: Some(port),
+            })
+        }
+        None => Some(ParsedHost {
+            host: lower,
+            port: None,
+        }),
     }
 }
 

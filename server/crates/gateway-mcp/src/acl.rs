@@ -65,27 +65,68 @@ impl AclEvaluator {
         }
     }
 
-    /// Returns `true` if `principal` should see `tool` in `tools/list`:
+    /// Returns an `AclDecision` describing whether `principal` may see/invoke `tool` at all:
     /// at least one `Allow` rule matches `(principal, tool)` across layers 1..=6, and no blanket
-    /// `Deny` rule (`targets` containing `"*"`) blocks `(principal, tool)`.
-    pub fn can_see_tool(&self, principal: &McpPrincipal, tool: &str) -> bool {
-        let mut has_allow = false;
+    /// `Deny` rule (`"*"` or the tool's full target namespace, e.g. `"gateway:*"` or
+    /// `"gateway:global"` for `gateway_status`) blocks `(principal, tool)`.
+    pub fn check_tool_visibility(&self, principal: &McpPrincipal, tool: &str) -> AclDecision {
+        let mut first_allow: Option<&str> = None;
         for rule in &self.rules {
             if !rule_matches_principal_and_tool(rule, principal, tool) {
                 continue;
             }
             match rule.effect {
                 McpAclEffect::Deny => {
-                    if rule.targets.iter().any(|t| t == "*") {
-                        return false;
+                    if rule
+                        .targets
+                        .iter()
+                        .any(|t| is_blanket_target_for_tool(t, tool))
+                    {
+                        return AclDecision {
+                            allowed: false,
+                            matched_rule: Some(rule.id.clone()),
+                            reason: "explicit_deny",
+                        };
                     }
                 }
                 McpAclEffect::Allow => {
-                    has_allow = true;
+                    if first_allow.is_none() {
+                        first_allow = Some(rule.id.as_str());
+                    }
                 }
             }
         }
-        has_allow
+        if let Some(rule_id) = first_allow {
+            AclDecision {
+                allowed: true,
+                matched_rule: Some(rule_id.to_string()),
+                reason: "allow",
+            }
+        } else {
+            AclDecision {
+                allowed: false,
+                matched_rule: None,
+                reason: "default_deny",
+            }
+        }
+    }
+
+    /// Returns `true` if `principal` should see `tool` in `tools/list`.
+    pub fn can_see_tool(&self, principal: &McpPrincipal, tool: &str) -> bool {
+        self.check_tool_visibility(principal, tool).allowed
+    }
+}
+
+fn is_blanket_target_for_tool(target: &str, tool: &str) -> bool {
+    if target == "*" {
+        return true;
+    }
+    match tool {
+        "gateway_status" => target == "gateway:*" || target == "gateway:global",
+        "gateway_list_providers" => target == "provider:*",
+        "gateway_list_pools" => target == "pool:*",
+        "gateway_get_app_policy" | "gateway_get_usage" | "gateway_dry_run" => target == "app:*",
+        _ => false,
     }
 }
 

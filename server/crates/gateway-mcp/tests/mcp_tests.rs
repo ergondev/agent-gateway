@@ -140,12 +140,12 @@ fn allow_all_rule(id: &str) -> AclRule {
 fn base_config(rules: Vec<AclRule>) -> McpConfig {
     McpConfig {
         enabled: true,
-        allowed_hosts: vec!["gateway.test:8080".to_string(), "[::1]:8080".to_string()],
+        allowed_hosts: vec!["gateway.test".to_string(), "[::1]:8080".to_string()],
         allowed_origins: vec!["https://console.test".to_string()],
         max_body_bytes: 4096,
         rate_limit: McpRateLimitConfig {
-            requests_per_minute: 60,
-            burst: 10,
+            requests_per_minute: 600,
+            burst: 50,
         },
         tokens: vec![
             McpTokenRecord {
@@ -207,8 +207,8 @@ async fn streamable_http_protocol_compliance() {
     let server = McpServer::new(&cfg, Arc::new(MockBackend), drain.clone()).unwrap();
     let app = server.router();
 
-    // GET and DELETE -> 405 with Allow: POST
-    for method in ["GET", "DELETE"] {
+    // GET, DELETE, PUT, PATCH, OPTIONS -> 405 with Allow: POST
+    for method in ["GET", "DELETE", "PUT", "PATCH", "OPTIONS"] {
         let resp = app
             .clone()
             .oneshot(
@@ -260,11 +260,11 @@ async fn streamable_http_protocol_compliance() {
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     assert_eq!(read_json(resp).await["error"]["code"], JSONRPC_ACL_DENIED);
 
-    // IPv6 host normalization works
+    // IPv6 host + configured port matches
     let resp = app
         .clone()
         .oneshot(post_mcp(
-            "[::1]:9999",
+            "[::1]:8080",
             Some("secret-token-a"),
             json!({"jsonrpc":"2.0","id":1,"method":"ping"}),
         ))
@@ -347,8 +347,8 @@ async fn streamable_http_protocol_compliance() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(read_json(resp).await["error"]["code"], JSONRPC_PARSE_ERROR);
 
-    // Initialize both supported protocol versions
-    for ver in ["2025-06-18", "2025-03-26"] {
+    // Initialize with supported version and negotiate down for newer/unknown version
+    for (req_ver, expected_ver) in [("2025-06-18", "2025-06-18"), ("2026-01-01", "2025-06-18")] {
         let mut req = post_mcp(
             "gateway.test",
             Some("secret-token-a"),
@@ -357,33 +357,35 @@ async fn streamable_http_protocol_compliance() {
                 "id": 10,
                 "method": "initialize",
                 "params": {
-                    "protocolVersion": ver,
+                    "protocolVersion": req_ver,
                     "capabilities": {},
                     "clientInfo": { "name": "test", "version": "1.0" }
                 }
             }),
         );
         req.headers_mut()
-            .insert(HEADER_MCP_PROTOCOL_VERSION, ver.parse().unwrap());
+            .insert(HEADER_MCP_PROTOCOL_VERSION, "2025-06-18".parse().unwrap());
         let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!resp.headers().contains_key(HEADER_MCP_SESSION_ID));
         let body = read_json(resp).await;
-        assert_eq!(body["result"]["protocolVersion"], ver);
-        assert!(resp_has_no_session_id());
+        assert_eq!(body["result"]["protocolVersion"], expected_ver);
     }
 
-    // notifications/initialized -> 202 empty body
-    let resp = app
-        .clone()
-        .oneshot(post_mcp(
-            "gateway.test",
-            Some("secret-token-a"),
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::ACCEPTED);
-    assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+    // notifications/initialized and other notifications -> 202 empty body
+    for notif in ["notifications/initialized", "notifications/cancelled"] {
+        let resp = app
+            .clone()
+            .oneshot(post_mcp(
+                "gateway.test",
+                Some("secret-token-a"),
+                json!({"jsonrpc":"2.0","method":notif}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        assert!(to_bytes(resp.into_body(), 1024).await.unwrap().is_empty());
+    }
 
     // Unknown method -> -32601
     let resp = app
@@ -399,6 +401,29 @@ async fn streamable_http_protocol_compliance() {
         read_json(resp).await["error"]["code"],
         JSONRPC_METHOD_NOT_FOUND
     );
+
+    // tools/call with standard _meta (e.g. progressToken) succeeds
+    let resp = app
+        .clone()
+        .oneshot(post_mcp(
+            "gateway.test",
+            Some("secret-token-a"),
+            json!({
+                "jsonrpc":"2.0",
+                "id":30,
+                "method":"tools/call",
+                "params": {
+                    "name": "gateway_status",
+                    "arguments": {},
+                    "_meta": { "progressToken": "tok-1" }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let meta_body = read_json(resp).await;
+    assert_eq!(meta_body["result"]["isError"], false);
 
     // Invalid tool args (unknown field) -> -32602
     let resp = app
@@ -423,8 +448,20 @@ async fn streamable_http_protocol_compliance() {
         JSONRPC_INVALID_PARAMS
     );
 
-    // Drain -> 503 with Retry-After
+    // Readiness drain still serves stateless MCP calls; DrainingInflight returns 503 with Retry-After
     drain.begin_readiness_drain();
+    let resp = app
+        .clone()
+        .oneshot(post_mcp(
+            "gateway.test",
+            Some("secret-token-a"),
+            json!({"jsonrpc":"2.0","id":98,"method":"ping"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    drain.begin_inflight_drain();
     let resp = app
         .oneshot(post_mcp(
             "gateway.test",
@@ -435,10 +472,6 @@ async fn streamable_http_protocol_compliance() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(resp.headers().contains_key("retry-after"));
-}
-
-fn resp_has_no_session_id() -> bool {
-    true
 }
 
 #[tokio::test]
@@ -834,4 +867,159 @@ async fn tools_list_and_item_filtering_respect_acls() {
         read_json(denied_resp).await["error"]["code"],
         JSONRPC_ACL_DENIED
     );
+}
+
+struct FailingBackend;
+
+#[async_trait]
+impl GatewayMcpBackend for FailingBackend {
+    async fn status(&self) -> Result<GatewayStatusView, String> {
+        Err(
+            "postgres driver error: password authentication failed for user internal_db"
+                .to_string(),
+        )
+    }
+    async fn list_providers(&self) -> Result<Vec<ProviderMetaView>, String> {
+        Err("secret store error".to_string())
+    }
+    async fn list_pools(&self) -> Result<Vec<PoolSummaryView>, String> {
+        Err("secret store error".to_string())
+    }
+    async fn get_app_policy(&self, _app_id: &str) -> Result<Option<AppPolicyView>, String> {
+        Err("secret store error".to_string())
+    }
+    async fn get_usage(&self, _app_id: &str) -> Result<AppUsageView, String> {
+        Err("secret store error".to_string())
+    }
+    async fn dry_run(&self, _params: DryRunParams) -> Result<DryRunView, String> {
+        Err("secret store error".to_string())
+    }
+}
+
+#[tokio::test]
+async fn security_review_regressions() {
+    // M1: Raw backend errors never leak to MCP callers.
+    let cfg = base_config(vec![allow_all_rule("allow-all")]);
+    let drain = DrainController::new(Duration::from_secs(1), Duration::from_secs(1), 5);
+    let server = McpServer::new(&cfg, Arc::new(FailingBackend), drain.clone()).unwrap();
+    let app = server.router();
+    let resp = app
+        .clone()
+        .oneshot(post_mcp(
+            "gateway.test",
+            Some("secret-token-a"),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "gateway_status" }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = read_json(resp).await;
+    assert_eq!(body["error"]["message"], "internal server error");
+    assert!(!body.to_string().contains("postgres"));
+
+    // N3: 401 includes WWW-Authenticate: Bearer.
+    let unauth = app
+        .clone()
+        .oneshot(post_mcp(
+            "gateway.test",
+            None,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(unauth.headers().get("www-authenticate").unwrap(), "Bearer");
+
+    // L2 & L3: strict IPv6/port host check and HTTP/2 :authority fallback/mismatch.
+    for bad_host in ["[::1].evil.example", "[::1]:9999"] {
+        let resp = app
+            .clone()
+            .oneshot(post_mcp(
+                bad_host,
+                Some("secret-token-a"),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "host {bad_host}");
+    }
+    let h2_req = Request::builder()
+        .method("POST")
+        .uri("https://[::1]:8080/mcp")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer secret-token-a")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap(),
+        ))
+        .unwrap();
+    let h2_resp = app.clone().oneshot(h2_req).await.unwrap();
+    assert_eq!(h2_resp.status(), StatusCode::OK);
+
+    let mismatch_req = Request::builder()
+        .method("POST")
+        .uri("https://gateway.test/mcp")
+        .header("host", "[::1]:8080")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer secret-token-a")
+        .body(Body::from(
+            serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap(),
+        ))
+        .unwrap();
+    let mismatch_resp = app.oneshot(mismatch_req).await.unwrap();
+    assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
+
+    // M2, L1, N1: config validation rejects malformed ACL rules, duplicate digests, and pod="none".
+    let mut bad_wildcard = base_config(vec![AclRule {
+        targets: vec!["app:*-secret".to_string()],
+        ..allow_all_rule("bad-mid-wildcard")
+    }]);
+    assert!(bad_wildcard.validate().is_err());
+
+    bad_wildcard.acl_rules[0].targets = vec![" app:secret".to_string()];
+    assert!(bad_wildcard.validate().is_err());
+
+    bad_wildcard.acl_rules[0].targets = vec!["*".to_string()];
+    bad_wildcard.acl_rules[0].trust_zones = vec!["in-cluster-pod".to_string()];
+    assert!(bad_wildcard.validate().is_err());
+
+    bad_wildcard.acl_rules[0].trust_zones = vec!["*".to_string()];
+    bad_wildcard.acl_rules[0].tools = vec!["gateway_get_app_polic".to_string()];
+    assert!(bad_wildcard.validate().is_err());
+
+    bad_wildcard.acl_rules[0].tools = vec!["*".to_string()];
+    bad_wildcard.acl_rules[0].targets = vec!["unknown:foo".to_string()];
+    assert!(bad_wildcard.validate().is_err());
+
+    // L1: duplicate digest (case-insensitive) rejected.
+    let mut dup_digest = base_config(vec![allow_all_rule("allow-all")]);
+    dup_digest.tokens[1].token_sha256_hex = dup_digest.tokens[0].token_sha256_hex.to_uppercase();
+    assert!(dup_digest.validate().is_err());
+
+    // N1: reserved pod name "none" rejected.
+    let mut reserved_pod = base_config(vec![allow_all_rule("allow-all")]);
+    reserved_pod.tokens[0].principal.pod = Some("none".to_string());
+    assert!(reserved_pod.validate().is_err());
+
+    // L6: Deny gateway:* hides gateway_status from tools/list.
+    let deny_gw = AclRule {
+        id: "deny-gw".to_string(),
+        effect: AclEffect::Deny,
+        trust_zones: vec!["*".to_string()],
+        orgs: vec!["*".to_string()],
+        workspaces: vec!["*".to_string()],
+        pods: vec!["*".to_string()],
+        agents: vec!["*".to_string()],
+        tools: vec!["gateway_status".to_string()],
+        targets: vec!["gateway:*".to_string()],
+    };
+    let eval = gateway_mcp::AclEvaluator::new(vec![allow_all_rule("allow-all"), deny_gw]);
+    assert!(!eval.can_see_tool(&cfg.tokens[0].principal, "gateway_status"));
+
+    // L7: bracketed model suffixes such as claude-opus-5-6[1m] are valid.
+    assert!(gateway_mcp::tools::validate_model_name("claude-opus-5-6[1m]").is_ok());
 }

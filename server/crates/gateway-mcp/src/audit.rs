@@ -7,6 +7,7 @@ pub enum AuditDecision {
     Deny,
     Unauthenticated,
     RateLimited,
+    Error,
 }
 
 impl AuditDecision {
@@ -16,6 +17,7 @@ impl AuditDecision {
             Self::Deny => "deny",
             Self::Unauthenticated => "unauthenticated",
             Self::RateLimited => "rate_limited",
+            Self::Error => "error",
         }
     }
 }
@@ -77,7 +79,10 @@ pub fn emit_audit_event(event: AuditEvent<'_>) {
                 "mcp_audit"
             );
         }
-        AuditDecision::Deny | AuditDecision::Unauthenticated | AuditDecision::RateLimited => {
+        AuditDecision::Deny
+        | AuditDecision::Unauthenticated
+        | AuditDecision::RateLimited
+        | AuditDecision::Error => {
             tracing::warn!(
                 target: "gateway_mcp::audit",
                 token_id,
