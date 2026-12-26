@@ -50,6 +50,9 @@ pub struct AppState {
     pub report_ledger: Arc<dyn LedgerStore>,
     pub deny_by_default_models: bool,
     pub allowed_providers: Vec<ProviderKind>,
+    /// Cancelled during SIGTERM shutdown once the HTTP grace window elapses, aborting remaining
+    /// active proxy streams cleanly before `CircuitBreaker::drain()` (M4).
+    pub stream_cancel: CancellationToken,
 }
 
 impl AppState {
@@ -62,6 +65,8 @@ impl AppState {
         let metrics = Arc::new(MetricsRegistry::new());
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
+        let deny_by_default_models = config.deny_by_default_models;
+        let allowed_providers = config.allowed_providers.clone();
         let config_arc = Arc::new(config);
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config_arc), Some(Arc::clone(&metrics)))
@@ -85,8 +90,9 @@ impl AppState {
             meter,
             breaker,
             report_ledger: metering_store,
-            deny_by_default_models: false,
-            allowed_providers: Vec::new(),
+            deny_by_default_models,
+            allowed_providers,
+            stream_cancel: CancellationToken::new(),
         }
     }
 
@@ -97,6 +103,8 @@ impl AppState {
     ) -> Self {
         metrics.set_upstreams_configured(config.enabled_upstream_count());
         let store = Arc::new(InMemoryStore::new());
+        let deny_by_default_models = config.deny_by_default_models;
+        let allowed_providers = config.allowed_providers.clone();
         let proxy = Arc::new(
             DirectHttpProxy::new(Arc::clone(&config), Some(Arc::clone(&metrics)))
                 .expect("failed to initialize DirectHttpProxy"),
@@ -119,8 +127,9 @@ impl AppState {
             meter,
             breaker,
             report_ledger: metering_store,
-            deny_by_default_models: false,
-            allowed_providers: Vec::new(),
+            deny_by_default_models,
+            allowed_providers,
+            stream_cancel: CancellationToken::new(),
         }
     }
 
@@ -163,6 +172,11 @@ impl AppState {
 
     pub fn with_allowed_providers(mut self, providers: Vec<ProviderKind>) -> Self {
         self.allowed_providers = providers;
+        self
+    }
+
+    pub fn with_stream_cancel(mut self, cancel: CancellationToken) -> Self {
+        self.stream_cancel = cancel;
         self
     }
 }
@@ -239,6 +253,10 @@ pub fn build_router(state: AppState) -> Router {
         state.app_store.clone(),
         state.usage_store.clone(),
         gateway_admin::LocalReplica::new(replica_id, state.drain.clone()),
+    )
+    .with_policy_defaults(
+        state.allowed_providers.clone(),
+        state.deny_by_default_models,
     )
     .with_usage(Arc::new(gateway_admin::MeteringUsage::new(
         state.report_ledger.clone(),

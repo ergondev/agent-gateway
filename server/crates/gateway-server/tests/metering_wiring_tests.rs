@@ -677,3 +677,691 @@ async fn sigterm_cancellation_stops_watch_and_reaper_and_drains_breaker_within_b
     let drained = drain_breaker_bounded(&state.breaker, Duration::from_secs(1)).await;
     assert!(drained, "drain_breaker_bounded must complete within budget");
 }
+
+// ---------------------------------------------------------------------------
+// Round 1 Security Review regression tests (C1, H3, H4, M1, M3, M4, M5, M6, Low)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn c1_missing_usage_large_json_gemini_stream_and_translated_cannot_bypass_cap() {
+    // 1. OpenAI SSE stream WITHOUT usage (no stream_options.include_usage) -> bills Bill::Unknown
+    // (charges reservation), so a 100-token daily cap cannot be bypassed.
+    let sse_no_usage = MockUpstream::start(|_| {
+        let chunks = vec![
+            Ok::<Bytes, Infallible>(Bytes::from(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"free?\"}}]}\n\n",
+            )),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ];
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from_stream(stream::iter(chunks)))
+            .unwrap()
+    })
+    .await;
+    let cfg = test_config(vec![sse_no_usage.config("openai-sse", ProviderKind::OpenAi)]);
+    let state = AppState::new(cfg);
+    setup_app(&state, "c1-sse", APP_TOKEN, Some(100)).await;
+    let router = build_router(state.clone());
+
+    let res1 = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":60,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res1.status(), StatusCode::OK);
+    let _ = res1.into_body().collect().await.unwrap();
+
+    // Reservation was >= 80 tokens (prompt ~24 + max_tokens 60), settled as Bill::Unknown.
+    let rows = state
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].estimated, "missing usage must settle as estimated");
+    assert!(
+        rows[0].charged_tokens >= 60,
+        "missing usage must charge reservation, got {}",
+        rows[0].charged_tokens
+    );
+
+    // Second request of 60 max_tokens must be refused by the 100-token cap.
+    let res2 = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":60,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Large JSON response (> 256 KiB, streamed via Filter::Json) reports parsed usage and
+    // enforces the 100-token cap.
+    let large_json = MockUpstream::start(|_| {
+        let padding = "x".repeat(270 * 1024);
+        let body = json!({
+            "id": "chatcmpl-big",
+            "choices": [{"message": {"role": "assistant", "content": padding}}],
+            "usage": {"prompt_tokens": 45, "completion_tokens": 45}
+        });
+        axum::Json(body).into_response()
+    })
+    .await;
+    let cfg_big = test_config(vec![large_json.config("openai-big", ProviderKind::OpenAi)]);
+    let state_big = AppState::new(cfg_big);
+    setup_app(&state_big, "c1-big", APP_TOKEN, Some(100)).await;
+    let router_big = build_router(state_big.clone());
+
+    let res = send_proxy(
+        &router_big,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let rows_big = state_big
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows_big.len(), 1);
+    assert_eq!(rows_big[0].usage.input_tokens, 45);
+    assert_eq!(rows_big[0].usage.output_tokens, 45);
+    assert_eq!(rows_big[0].charged_tokens, 90);
+
+    // Next request needing 50 tokens is refused because 90/100 are spent.
+    let res_next = send_proxy(
+        &router_big,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res_next.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 3. Gemini streamGenerateContent WITHOUT alt=sse (BodyKind::JsonStream) reports parsed usage
+    // and enforces the 100-token cap.
+    let gemini_stream = MockUpstream::start(|_| {
+        let payload = r#"[{"candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":40,"candidatesTokenCount":50}}]"#;
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap()
+    })
+    .await;
+    let cfg_gem = test_config(vec![
+        gemini_stream.config("gemini-local", ProviderKind::Gemini)
+    ]);
+    let state_gem = AppState::new(cfg_gem);
+    setup_app(&state_gem, "c1-gem", APP_TOKEN, Some(100)).await;
+    let router_gem = build_router(state_gem.clone());
+
+    let res = send_proxy(
+        &router_gem,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":40}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let rows_gem = state_gem
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows_gem.len(), 1);
+    assert_eq!(rows_gem[0].usage.input_tokens, 40);
+    assert_eq!(rows_gem[0].usage.output_tokens, 50);
+    assert_eq!(rows_gem[0].charged_tokens, 90);
+
+    let res_gem_next = send_proxy(
+        &router_gem,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:streamGenerateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":40}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res_gem_next.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 4. Translated response (OpenAI chat -> Anthropic upstream with x-gateway-translate: 1)
+    // forwards upstream usage and enforces the 100-token cap.
+    let anthropic_upstream = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "text", "text": "translated"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 55, "output_tokens": 35}
+        }))
+        .into_response()
+    })
+    .await;
+    let cfg_tr = test_config(vec![
+        anthropic_upstream.config("anthropic-tr", ProviderKind::Anthropic)
+    ]);
+    let state_tr = AppState::new(cfg_tr);
+    setup_app(&state_tr, "c1-tr", APP_TOKEN, Some(100)).await;
+    let router_tr = build_router(state_tr.clone());
+
+    let res = send_proxy(
+        &router_tr,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"claude-sonnet-4-5","max_tokens":40,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[("x-gateway-translate", "1")],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let rows_tr = state_tr
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows_tr.len(), 1);
+    assert_eq!(rows_tr[0].usage.input_tokens, 55);
+    assert_eq!(rows_tr[0].usage.output_tokens, 35);
+    assert_eq!(rows_tr[0].charged_tokens, 90);
+}
+
+#[tokio::test]
+async fn h3_honest_dialect_aware_estimation_blocks_decoy_and_omitted_limits() {
+    let mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+        }))
+        .into_response()
+    })
+    .await;
+    let cfg = test_config(vec![
+        mock.config("openai-local", ProviderKind::OpenAi),
+        mock.config("gemini-local", ProviderKind::Gemini),
+    ]);
+    let state = AppState::new(cfg);
+    setup_app(&state, "h3-app", APP_TOKEN, Some(100)).await;
+    let router = build_router(state);
+
+    // 1. Decoy `"max_output_tokens": 0` alongside `"max_tokens": 100000` must NOT understate.
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_output_tokens":0,"max_tokens":100000,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "100000 max_tokens must exceed 100-token daily cap even with max_output_tokens: 0"
+    );
+
+    // 2. Omitted output limit falls back to default_max_output_tokens (4096 > 100), not 0.
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(
+        res.status(),
+        StatusCode::FORBIDDEN,
+        "omitted max_tokens must reserve conservative default, not 0"
+    );
+
+    // 3. `n: 3` multiplier on OpenAI chat: 40 * 3 = 120 > 100 cap -> refused.
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":40,"n":3,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // 4. Gemini snake_case `generation_config.max_output_tokens` * `candidate_count`: 40 * 3 = 120 > 100.
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generation_config":{"max_output_tokens":40,"candidate_count":3}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn h4_cache_and_reasoning_tokens_are_metered_and_enforced() {
+    // 1. Anthropic cache_creation_input_tokens (200k) + input_tokens (8).
+    let anthropic_mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "id": "msg_cache",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {
+                "input_tokens": 8,
+                "output_tokens": 5,
+                "cache_creation_input_tokens": 200000,
+                "cache_read_input_tokens": 1000
+            }
+        }))
+        .into_response()
+    })
+    .await;
+    let cfg_anth = test_config(vec![
+        anthropic_mock.config("anthropic-local", ProviderKind::Anthropic)
+    ]);
+    let state_anth = AppState::new(cfg_anth);
+    setup_app(&state_anth, "h4-anth", APP_TOKEN, Some(1000)).await;
+    let router_anth = build_router(state_anth.clone());
+
+    let res = send_proxy(
+        &router_anth,
+        APP_TOKEN,
+        "/v1/messages",
+        r#"{"model":"claude-sonnet-4-5","max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let rows = state_anth
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].usage.input_tokens, 8);
+    assert_eq!(rows[0].usage.output_tokens, 5);
+    assert_eq!(rows[0].usage.cache_write_tokens, 200_000);
+    assert_eq!(rows[0].usage.cache_read_tokens, 1_000);
+    assert!(
+        rows[0].charged_tokens >= 200_013,
+        "cache_write_tokens must count toward charged_tokens, got {}",
+        rows[0].charged_tokens
+    );
+
+    // Next call is blocked because 200k cache_write tokens blew past the 1000-token daily cap.
+    let res2 = send_proxy(
+        &router_anth,
+        APP_TOKEN,
+        "/v1/messages",
+        r#"{"model":"claude-sonnet-4-5","max_tokens":10,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+    // 2. Gemini thoughtsTokenCount (8000) + candidatesTokenCount (8).
+    let gemini_mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "candidates": [{"content": {"parts": [{"text": "thought"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 20,
+                "candidatesTokenCount": 8,
+                "thoughtsTokenCount": 8000,
+                "cachedContentTokenCount": 5
+            }
+        }))
+        .into_response()
+    })
+    .await;
+    let cfg_gem = test_config(vec![
+        gemini_mock.config("gemini-local", ProviderKind::Gemini)
+    ]);
+    let state_gem = AppState::new(cfg_gem);
+    setup_app(&state_gem, "h4-gem", APP_TOKEN, Some(1000)).await;
+    let router_gem = build_router(state_gem.clone());
+
+    let res = send_proxy(
+        &router_gem,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":50}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = res.into_body().collect().await.unwrap();
+    let rows_gem = state_gem
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows_gem.len(), 1);
+    assert_eq!(rows_gem[0].usage.input_tokens, 15);
+    assert_eq!(rows_gem[0].usage.cache_read_tokens, 5);
+    assert_eq!(rows_gem[0].usage.output_tokens, 8);
+    assert_eq!(rows_gem[0].usage.reasoning_tokens, 8_000);
+    assert!(
+        rows_gem[0].charged_tokens >= 8_023,
+        "thoughtsTokenCount must count toward charged_tokens, got {}",
+        rows_gem[0].charged_tokens
+    );
+
+    let res2 = send_proxy(
+        &router_gem,
+        APP_TOKEN,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        r#"{"contents":[{"parts":[{"text":"hi"}]}],"generationConfig":{"maxOutputTokens":10}}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res2.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn m1_config_policy_defaults_enforced_identically_on_proxy_and_admin_dry_run() {
+    let mock = MockUpstream::start(|_| {
+        axum::Json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+        }))
+        .into_response()
+    })
+    .await;
+
+    let mut cfg = test_config(vec![mock.config("openai-local", ProviderKind::OpenAi)]);
+    cfg.apply_env_lookup(|key| match key {
+        "GATEWAY_ALLOWED_PROVIDERS" => Some("anthropic".to_string()),
+        "GATEWAY_DENY_BY_DEFAULT_MODELS" => Some("true".to_string()),
+        _ => None,
+    })
+    .expect("env overrides apply");
+
+    let state = AppState::new(cfg).with_admin_token(AdminToken::new(ADMIN_TOKEN));
+    setup_app(&state, "m1-app", APP_TOKEN, None).await;
+    let router = build_router(state.clone());
+
+    // Live proxy refuses openai due to GATEWAY_ALLOWED_PROVIDERS=anthropic.
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":10}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(res).await["error"]["code"],
+        "provider_not_allowed"
+    );
+
+    // Admin StoreAdminProvider shares the exact same AppPolicy logic for dry-run.
+    let admin_provider = gateway_admin::StoreAdminProvider::new(
+        state.app_store.clone(),
+        state.usage_store.clone(),
+        gateway_admin::LocalReplica::new("r1", state.drain.clone()),
+    )
+    .with_policy_defaults(
+        state.allowed_providers.clone(),
+        state.deny_by_default_models,
+    )
+    .with_pools(Arc::new(gateway_admin::MemoryPools::new(
+        gateway_admin::PoolEventBus::default(),
+    )));
+    let admin_router =
+        gateway_admin::AdminApi::new(Arc::new(admin_provider), AdminToken::new(ADMIN_TOKEN))
+            .router();
+
+    let dry_run = send_admin(
+        &admin_router,
+        Method::POST,
+        "/v1/admin/dry-run/route",
+        Some(json!({
+            "app_name": "m1-app",
+            "provider": "openai",
+            "model": "gpt-4o-mini"
+        })),
+    )
+    .await;
+    assert_eq!(dry_run.status(), StatusCode::OK);
+    let body = response_json(dry_run).await;
+    assert_eq!(body["outcome"], "rejected");
+    let checks = body["checks"].as_array().unwrap();
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "provider" && c["status"] == "fail"),
+        "dry-run must reject disallowed provider: {body}"
+    );
+    assert!(
+        checks
+            .iter()
+            .any(|c| c["name"] == "model_allowlist" && c["status"] == "fail"),
+        "dry-run must reject empty allowlist under deny_by_default: {body}"
+    );
+}
+
+#[tokio::test]
+async fn m3_upstream_timeout_bills_interrupted_and_charges_reservation() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_router = Router::new().fallback(any(|| async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        axum::Json(json!({"ok": true})).into_response()
+    }));
+    let _task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let mut cfg = test_config(vec![UpstreamConfig {
+        name: "timeout-openai".to_string(),
+        provider: ProviderKind::OpenAi,
+        track: Track::DirectHttp,
+        credential_kind: CredentialKind::ApiKey,
+        auth_mode: Some("api_key".to_string()),
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("http://{addr}")),
+        headers: BTreeMap::new(),
+        enabled: true,
+    }]);
+    cfg.limits.upstream_read_timeout_secs = 1;
+    cfg.limits.upstream_total_timeout_secs = 1;
+
+    let state = AppState::new(cfg);
+    setup_app(&state, "m3-app", APP_TOKEN, Some(100)).await;
+    let router = build_router(state.clone());
+
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","max_tokens":60,"messages":[{"role":"user","content":"slow"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::GATEWAY_TIMEOUT);
+
+    let rows = state
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].estimated,
+        "504 timeout must settle as interrupted/estimated"
+    );
+    assert!(
+        rows[0].charged_tokens >= 60,
+        "504 timeout must charge reservation, got {}",
+        rows[0].charged_tokens
+    );
+}
+
+#[tokio::test]
+async fn m4_sigterm_stream_cancel_settles_active_stream_before_drain() {
+    let stream_started = Arc::new(Notify::new());
+    let started_clone = Arc::clone(&stream_started);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mock_router = Router::new().fallback(any(move || {
+        let started = Arc::clone(&started_clone);
+        async move {
+            let body = Body::from_stream(stream::unfold(Some(started), |state| async move {
+                if let Some(notify) = state {
+                    notify.notify_one();
+                    Some((
+                        Ok::<Bytes, Infallible>(Bytes::from(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"chunk1\"}}]}\n\n",
+                        )),
+                        None,
+                    ))
+                } else {
+                    std::future::pending::<
+                            Option<(Result<Bytes, Infallible>, Option<Arc<Notify>>)>,
+                        >()
+                        .await
+                }
+            }));
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .unwrap()
+        }
+    }));
+    let _task = tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let cfg = test_config(vec![UpstreamConfig {
+        name: "stream-openai".to_string(),
+        provider: ProviderKind::OpenAi,
+        track: Track::DirectHttp,
+        credential_kind: CredentialKind::ApiKey,
+        auth_mode: Some("api_key".to_string()),
+        api_key: Some("test-key".to_string()),
+        base_url: Some(format!("http://{addr}")),
+        headers: BTreeMap::new(),
+        enabled: true,
+    }]);
+
+    let state = AppState::new(cfg);
+    setup_app(&state, "m4-app", APP_TOKEN, None).await;
+    let router = build_router(state.clone());
+
+    let res = send_proxy(
+        &router,
+        APP_TOKEN,
+        CHAT_PATH,
+        r#"{"model":"gpt-4o-mini","stream":true,"max_tokens":50,"messages":[{"role":"user","content":"hi"}]}"#,
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    let mut body = res.into_body();
+    let first = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("first SSE frame")
+        .expect("stream has frame")
+        .expect("frame ok");
+    assert!(first.is_data());
+
+    // Simulate SIGTERM cancelling active proxy streams before CircuitBreaker::drain().
+    state.stream_cancel.cancel();
+
+    let next = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("stream must terminate promptly on stream_cancel");
+    assert!(matches!(next, Some(Err(_)) | None));
+    drop(body);
+
+    assert!(drain_breaker_bounded(&state.breaker, Duration::from_secs(2)).await);
+    let rows = state
+        .report_ledger
+        .rows(&UsageFilter::default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].settled_at.is_some());
+    assert!(rows[0].estimated);
+}
+
+#[tokio::test]
+async fn m5_and_low_usage_range_single_bound_and_breaker_ordering_and_reason() {
+    let state =
+        AppState::new(GatewayConfig::default()).with_admin_token(AdminToken::new(ADMIN_TOKEN));
+    let router = build_router(state.clone());
+
+    // M5: `since=2001-01-01T00:00:00Z` alone (> 90 days before now) must be rejected with 400.
+    let res = send_admin(
+        &router,
+        Method::GET,
+        "/v1/admin/usage/summary?since=2001-01-01T00:00:00Z",
+        None,
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // M5: omitted both `since` and `until` defaults to bounded 30-day window and returns 200.
+    let res = send_admin(&router, Method::GET, "/v1/admin/usage/summary", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Low #1 & #2: Trip one breaker with a custom reason AND create 505 idle sessions before it
+    // alphabetically (`aaa-...`). Tripped breaker must still appear first with its custom reason!
+    let now = Utc::now();
+    for i in 0..505 {
+        let scope = Scope {
+            app_id: "aaa-flood".to_string(),
+            session_id: Some(format!("sess-{i:04}")),
+            agent_id: None,
+        };
+        let _turn = state
+            .breaker
+            .start(scope, format!("t-{i}"), None, now)
+            .await
+            .unwrap();
+    }
+
+    let trip_res = send_admin(
+        &router,
+        Method::POST,
+        "/v1/admin/runaway/trip",
+        Some(json!({
+            "scope_key": "zzz-tripped",
+            "duration_secs": 300,
+            "reason": "runaway loop detected by oncall"
+        })),
+    )
+    .await;
+    assert_eq!(trip_res.status(), StatusCode::OK);
+
+    let list_res = send_admin(&router, Method::GET, "/v1/admin/runaway", None).await;
+    assert_eq!(list_res.status(), StatusCode::OK);
+    let listed = response_json(list_res).await;
+    let breakers = listed["breakers"].as_array().unwrap();
+    assert_eq!(breakers.len(), 500);
+    assert_eq!(
+        breakers[0]["scope_key"], "zzz-tripped",
+        "tripped breaker must be prioritized before the 500-row cap"
+    );
+    assert_eq!(
+        breakers[0]["reason"], "runaway loop detected by oncall",
+        "operator trip reason must persist across ListRunawayBreakers"
+    );
+}

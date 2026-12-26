@@ -393,7 +393,12 @@ async fn an_app_with_a_daily_cap_is_enforced_by_metering() {
     )
     .await;
     let ok = gateway
-        .send_as(&limited, CHAT, &[], r#"{"model":"gpt-4o-mini"}"#)
+        .send_as(
+            &limited,
+            CHAT,
+            &[],
+            r#"{"model":"gpt-4o-mini","max_tokens":10}"#,
+        )
         .await;
     assert_eq!(ok.status(), StatusCode::OK);
     assert_eq!(mock.hits(), 1);

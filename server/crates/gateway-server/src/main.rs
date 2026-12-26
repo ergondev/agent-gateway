@@ -17,12 +17,13 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-/// Dedicated pool size for live metering admissions, raises, and settlements.
+/// Dedicated pool size for live metering admissions, raises, settlements, and circuit breaker.
 const METERING_POOL_MAX_SIZE: usize = 16;
-/// Separate small pool for admin usage reports and circuit-breaker watch/renewals (PR #14 M1).
-const REPORT_BREAKER_POOL_MAX_SIZE: usize = 4;
-/// Breaker background concurrency strictly below `REPORT_BREAKER_POOL_MAX_SIZE`.
-const BREAKER_MAX_CONCURRENCY: usize = 2;
+/// Separate small pool strictly for read-only admin usage reports so slow reports never block
+/// live admissions or circuit-breaker checks (H2 / PR #14 M1).
+const REPORT_POOL_MAX_SIZE: usize = 4;
+/// Breaker background concurrency strictly below `METERING_POOL_MAX_SIZE` (3 semaphores * 4 = 12 < 16).
+const BREAKER_MAX_CONCURRENCY: usize = 4;
 /// Explicit Postgres statement timeout shorter than the store answer timeout.
 const METERING_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Explicit Postgres lock timeout so contended writes fail fast.
@@ -97,28 +98,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         metering_store.run_migrations().await?;
         info!("applied metering migration 0004");
 
-        // Separate small pool for admin usage reports and circuit-breaker watch/renewals (M1).
-        let report_breaker_opts = PostgresOptions {
-            max_size: Some(REPORT_BREAKER_POOL_MAX_SIZE),
+        // Separate small pool strictly for read-only admin usage reports (H2 / PR #14 M1).
+        let report_opts = PostgresOptions {
+            max_size: Some(REPORT_POOL_MAX_SIZE),
             statement_timeout: Some(METERING_STATEMENT_TIMEOUT),
             lock_timeout: Some(METERING_LOCK_TIMEOUT),
             ..PostgresOptions::default()
         };
-        let report_breaker_pool = create_pool(&database_url, &report_breaker_opts)?;
-        let report_breaker_store = Arc::new(
-            PostgresMeteringStore::from_pool(report_breaker_pool)
+        let report_pool = create_pool(&database_url, &report_opts)?;
+        let report_store = Arc::new(
+            PostgresMeteringStore::from_pool(report_pool)
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
         );
+        // CircuitBreaker runs on the live metering pool so saturated admin reports never block
+        // `Meter::admit`. Concurrency cap stays strictly below `METERING_POOL_MAX_SIZE`.
         let breaker = CircuitBreaker::with_max_concurrency(
-            report_breaker_store.clone(),
+            metering_store.clone(),
             RunawayLimits::default(),
             BREAKER_MAX_CONCURRENCY,
         );
         let meter = Meter::new(PriceCatalog::default(), metering_store, breaker.clone());
-        state =
-            state
-                .with_stores(pg.clone(), pg)
-                .with_metering(meter, breaker, report_breaker_store);
+        state = state
+            .with_stores(pg.clone(), pg)
+            .with_metering(meter, breaker, report_store);
     } else {
         eprintln!(
             "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens and usage ledger will be lost on restart)"
@@ -133,10 +135,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let drain = state.drain.clone();
     let breaker = state.breaker.clone();
     let meter = state.meter.clone();
+    let stream_cancel = state.stream_cancel.clone();
     let watch_cancel = CancellationToken::new();
-    let abandoned_after =
-        Duration::from_secs(u64::from(limits.upstream_total_timeout_secs).saturating_add(60))
-            .max(Duration::from_secs(120));
+    // Keep abandonment threshold well past total upstream + request/response timeouts so live
+    // slow turns are not reaped prematurely (M2).
+    let abandoned_after = Duration::from_secs(
+        u64::from(limits.upstream_total_timeout_secs)
+            .saturating_add(u64::from(limits.body_read_timeout_secs))
+            .saturating_add(u64::from(limits.response_write_timeout_secs))
+            .saturating_add(300),
+    )
+    .max(Duration::from_secs(600));
     let watch_handle = spawn_metering_background_tasks(
         breaker.clone(),
         meter,
@@ -174,11 +183,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if tokio::time::timeout(http_budget, &mut serve).await.is_err() {
                 warn!(
                     http_budget_secs = http_budget.as_secs(),
-                    "HTTP shutdown budget exceeded with open connections; stopping listener"
+                    "HTTP shutdown budget exceeded with open connections; cancelling active streams"
                 );
+                // Cancel remaining active proxy streams so their turns settle cleanly before
+                // CircuitBreaker::drain() runs (M4).
+                stream_cancel.cancel();
             }
         }
     }
+
+    // Ensure any remaining streaming turns are cancelled before draining the circuit breaker (M4).
+    stream_cancel.cancel();
 
     // Stop CircuitBreaker::watch and abandoned-reservation reaper promptly after HTTP stops.
     watch_cancel.cancel();
