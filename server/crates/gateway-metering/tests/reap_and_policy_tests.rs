@@ -88,7 +88,7 @@ async fn abandoned_reservations_are_reaped_and_budget_is_released() {
         .expect("reap_abandoned succeeds");
     assert_eq!(reaped_early, 0);
 
-    // Reaping with cutoff AFTER t0 releases the abandoned reservation.
+    // Reaping with cutoff AFTER t0 moves the abandoned reservation into settled spend (fail-closed).
     let t_reap = t0 + ChronoDuration::minutes(20);
     let reaped = meter
         .reap_abandoned(t0 + ChronoDuration::minutes(5), t_reap)
@@ -96,28 +96,48 @@ async fn abandoned_reservations_are_reaped_and_budget_is_released() {
         .expect("reap_abandoned succeeds");
     assert_eq!(reaped, 1);
 
-    // Now the 50-token turn is admitted cleanly.
-    let second = meter
+    // A 50-token turn is STILL refused because 80 of 100 daily tokens were charged by the reaper.
+    let err_after = meter
         .admit(
             request_for("app-a", ProviderKind::OpenAi, "gpt-4o-mini", 50),
             &policy,
             t_reap + ChronoDuration::seconds(1),
         )
+        .await;
+    assert!(
+        matches!(
+            err_after,
+            Err(MeteringError::Refused(ref r)) if matches!(r.as_ref(), Refusal::DailyCapReached { .. })
+        ),
+        "expected DailyCapReached after reaped turn charged 80 tokens"
+    );
+
+    // A 20-token turn fits in the remaining 20 tokens.
+    let second = meter
+        .admit(
+            request_for("app-a", ProviderKind::OpenAi, "gpt-4o-mini", 20),
+            &policy,
+            t_reap + ChronoDuration::seconds(2),
+        )
         .await
-        .expect("second turn admitted after reap");
+        .expect("20-token turn admitted after reap");
     drop(second);
 
-    // Check ledger row for the reaped turn: settled, estimated=true, charged_tokens=0.
+    // Check ledger row for the reaped turn: settled, estimated=true, charged_tokens=80.
     let rows = store
         .rows(&UsageFilter::default(), None, 10)
         .await
         .expect("rows query");
     let reaped_row = rows
         .iter()
-        .find(|r| r.settled_at.is_some())
+        .find(|r| r.settled_at.is_some() && r.reserved_tokens == 80)
         .expect("reaped row");
     assert!(reaped_row.estimated);
-    assert_eq!(reaped_row.charged_tokens, 0);
+    assert_eq!(reaped_row.charged_tokens, 80);
+    assert_eq!(
+        reaped_row.cost_usd_micros,
+        Some(reaped_row.reserved_usd_micros)
+    );
     assert_eq!(reaped_row.cost_usd_micros, Some(0));
 }
 

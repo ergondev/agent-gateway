@@ -47,7 +47,7 @@ pub enum Refusal {
         "the runaway breaker stopped scope \"{}\": {}. It closes at {}, or sooner when an administrator resets it",
         .scope.key(), .circuit, .circuit.open_until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
     )]
-    RunawayCircuitOpen { scope: Scope, circuit: Circuit },
+    RunawayCircuitOpen { scope: Scope, circuit: Box<Circuit> },
 }
 
 impl Refusal {
@@ -183,13 +183,14 @@ mod tests {
     fn an_open_circuit_gives_the_key_for_a_reset() {
         let refusal = Refusal::RunawayCircuitOpen {
             scope: Scope::from_key("billing~s1").unwrap(),
-            circuit: Circuit {
+            circuit: Box::new(Circuit {
                 reason: TripReason::IdenticalTurns,
                 observed: 21,
                 limit: 20,
                 opened_at: at("2026-12-25T03:00:00Z"),
                 open_until: at("2026-12-25T03:15:00Z"),
-            },
+                detail: None,
+            }),
         };
         let expected = json!({
             "code": "runaway_circuit_open",

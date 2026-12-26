@@ -29,6 +29,7 @@ on_each_store!(
     each_request_of_an_agent_run_has_its_own_price,
     an_agent_run_that_stops_pays_for_the_requests_that_ended,
     text_and_voice_share_one_spend_cap,
+    reap_abandoned_charges_reservation_and_allows_late_settle,
 );
 
 fn daily(usd_micros: Option<i64>, tokens: Option<i64>) -> AppPolicy {
@@ -743,4 +744,122 @@ async fn text_and_voice_share_one_spend_cap(replicas: Replicas) {
         ("tts", 11)
     );
     assert_eq!(row.cost_usd_micros, Some(880));
+}
+
+async fn reap_abandoned_charges_reservation_and_allows_late_settle(replicas: Replicas) {
+    let meter = meter(&replicas[0], &no_limits());
+    let policy = daily(Some(1_000), Some(100));
+    let t0 = morning();
+    let day = IctDay::of(t0);
+
+    // 1. Admit a turn reserving 80 tokens and simulate a crashed replica via mem::forget.
+    let abandoned = meter
+        .admit(text("reap-sess", 80), &policy, t0)
+        .await
+        .expect("admit 80-token turn");
+    std::mem::forget(abandoned);
+
+    assert_eq!(used(&*replicas[0], day).await.reserved.tokens, 80);
+    assert_eq!(
+        refusal(meter.admit(text("reap-sess", 50), &policy, t0).await).code(),
+        "daily_cap_reached"
+    );
+
+    // Cutoff before admitted_at does not reap.
+    assert_eq!(
+        meter
+            .reap_abandoned(t0 - TimeDelta::seconds(1), t0 + TimeDelta::seconds(10))
+            .await
+            .unwrap(),
+        0
+    );
+
+    // Cutoff after admitted_at reaps the row and charges its reservation (H1).
+    let t_reap = t0 + TimeDelta::minutes(30);
+    assert_eq!(
+        meter
+            .reap_abandoned(t0 + TimeDelta::minutes(5), t_reap)
+            .await
+            .unwrap(),
+        1
+    );
+
+    let after_reap = used(&*replicas[0], day).await;
+    assert_eq!(after_reap.reserved, Charge::default());
+    assert_eq!(after_reap.settled.tokens, 80);
+    assert_eq!(after_reap.settled.usd_micros, 160);
+
+    // A 50-token turn is still refused because the reaped turn charged 80 of 100 tokens.
+    assert_eq!(
+        refusal(meter.admit(text("reap-sess", 50), &policy, t_reap).await).code(),
+        "daily_cap_reached"
+    );
+    // A 20-token turn fits within the remaining 20 tokens.
+    let small = meter
+        .admit(text("reap-sess", 20), &policy, t_reap)
+        .await
+        .expect("20-token turn fits remaining budget");
+    small
+        .settle(
+            TurnReport::answered(input(20)),
+            t_reap + TimeDelta::seconds(1),
+        )
+        .await
+        .unwrap();
+
+    let all_rows = rows(&*replicas[0]).await;
+    let reaped_row = all_rows
+        .iter()
+        .find(|r| r.estimated)
+        .expect("reaped row present");
+    assert!(reaped_row.settled_at.is_some());
+    assert_eq!(reaped_row.charged_tokens, 80);
+    assert_eq!(reaped_row.cost_usd_micros, Some(160));
+
+    // 2. Late settle on a reaped turn updates real usage/spend without losing spend or
+    // double-counting (M2).
+    let t_slow = t_reap + TimeDelta::minutes(1);
+    let slow_policy = daily(Some(10_000), Some(1_000));
+    let slow = meter
+        .admit(text("slow-sess", 30), &slow_policy, t_slow)
+        .await
+        .expect("admit slow turn");
+    let slow_id = slow.id();
+
+    // Suppose the reaper fires before the slow turn finishes.
+    assert_eq!(
+        meter
+            .reap_abandoned(
+                t_slow + TimeDelta::minutes(1),
+                t_slow + TimeDelta::minutes(2),
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let before_late = used(&*replicas[0], day).await;
+    assert_eq!(before_late.settled.tokens, 80 + 20 + 30);
+
+    // Late settle arrives with real usage (50 tokens > 30 reserved).
+    slow.settle(
+        TurnReport::answered(input(50)),
+        t_slow + TimeDelta::minutes(3),
+    )
+    .await
+    .unwrap();
+
+    let after_late = used(&*replicas[0], day).await;
+    assert_eq!(after_late.reserved, Charge::default());
+    assert_eq!(after_late.settled.tokens, 80 + 20 + 50);
+    assert_eq!(after_late.settled.usd_micros, 160 + 40 + 100);
+
+    let updated_row = rows(&*replicas[0])
+        .await
+        .into_iter()
+        .find(|r| r.id == slow_id)
+        .expect("slow row present");
+    assert!(!updated_row.estimated);
+    assert_eq!(updated_row.status_code, Some(200));
+    assert_eq!(updated_row.charged_tokens, 50);
+    assert_eq!(updated_row.cost_usd_micros, Some(100));
 }
