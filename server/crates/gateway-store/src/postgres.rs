@@ -140,12 +140,19 @@ pub fn normalize_postgres_url(database_url: &str) -> Result<(String, Option<Path
                 let before_at = &after_scheme[..at_idx];
                 let after_at = &after_scheme[at_idx + 1..];
                 if let Some(q_before_at) = before_at.find('?') {
+                    let before_q = &before_at[..q_before_at];
+                    let after_q_before_at = &before_at[q_before_at + 1..];
                     let host_and_path = after_at.split('?').next().unwrap_or(after_at);
+                    let looks_like_host_port =
+                        before_q.rsplit_once(':').is_some_and(|(_, port)| {
+                            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+                        });
                     let looks_like_query_at = host_and_path.contains('&')
                         || host_and_path.contains('=')
-                        || !before_at[..q_before_at].contains(':')
-                        || before_at[..q_before_at].contains('/')
-                        || (!after_at.contains('?') && before_at[q_before_at + 1..].contains('='));
+                        || !before_q.contains(':')
+                        || before_q.contains('/')
+                        || (after_q_before_at.contains('=')
+                            && (!after_at.contains('?') || looks_like_host_port));
                     if looks_like_query_at {
                         return Err(StoreError::InvalidInput(
                             "ambiguous '@' in postgres URL query; percent-encode '@' as %40"
