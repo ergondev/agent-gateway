@@ -36,6 +36,13 @@ upstream_total_timeout_secs = 3600    # End-to-end upstream timeout including st
 
 Daily token and USD spend caps (`daily_token_cap`, `daily_usd_micros_cap`) are not yet metered on Track A direct HTTP routes. Any app configured with a non-null daily cap fails closed with HTTP `403` (`daily_cap_not_supported`) so caps cannot be bypassed silently.
 
+### Pool credential encryption and OAuth refresh fallback
+
+Account pool credentials are encrypted at rest with AEAD envelope keys. Configure the following environment variables for production deployments:
+
+- `GATEWAY_ENVELOPE_KEYS` (or `GATEWAY_ENVELOPE_KEYS_FILE` pointing to a secret file with `0600` permissions): comma-separated key entries in `key-id:<base64-32-byte-key>` format. The first entry encrypts new credentials; all listed keys decrypt existing envelopes to support zero-downtime key rotation.
+- `GATEWAY_UNSTORED_REFRESH_PATH`: optional path to a local `0600` regular file used as an encrypted fallback queue if the database is unreachable when draining in-flight OAuth token refreshes during shutdown. Pending entries are merged atomically on write and replayed into the pool store on the next startup.
+
 ## License
 
 MIT - Copyright (c) 2026 Ergon. See [LICENSE](./LICENSE).
