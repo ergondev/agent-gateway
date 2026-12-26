@@ -463,8 +463,73 @@ pub struct GatewayConfig {
     /// Only code can set it. A configuration file with this field is not valid.
     #[serde(skip)]
     pub allow_local_upstreams_for_tests: bool,
+    /// Optional Class B custody, lease, and official CLI runner configuration.
+    #[serde(default)]
+    pub class_b: ClassBConfig,
+    /// Optional allowlisted HTTP `CONNECT` proxy configuration. Off by default.
+    #[serde(default)]
+    pub connect_proxy: ConnectProxySettings,
     #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
+}
+
+/// Configuration for Class B encrypted OAuth custody, leases, and the official CLI runner.
+///
+/// Limits with `Option` types have NO hardcoded defaults: when omitted (`None`), no limit is
+/// applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClassBConfig {
+    /// Enables Class B custody routes and the official CLI runner.
+    pub enabled: bool,
+    /// Private scratch directory for CLI turn home directories. Should be memory-backed.
+    pub scratch_dir: Option<String>,
+    /// Absolute path to the installed `agy` CLI binary.
+    pub agy_bin: Option<String>,
+    /// Absolute path to the installed `claude` CLI binary.
+    pub claude_bin: Option<String>,
+    /// Absolute path to the installed `codex` CLI binary.
+    pub codex_bin: Option<String>,
+    /// Absolute path to the installed `grok` CLI binary.
+    pub grok_bin: Option<String>,
+    /// Optional gateway endpoint passed to `agy` (`--cloud_code_endpoint`). Must be HTTPS or loopback.
+    pub cloud_code_endpoint: Option<String>,
+    /// Longest time renewals can keep one lease alive from issue. `None` means no limit.
+    pub max_lease_lifetime_secs: Option<u64>,
+}
+
+/// One allowlisted destination for the HTTP `CONNECT` proxy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectTargetSetting {
+    pub host: String,
+    pub port: u16,
+    /// Either `"paid_api"` or `"local_model"`.
+    pub kind: String,
+}
+
+/// Configuration for the optional HTTP `CONNECT` proxy.
+///
+/// Limits with `Option` types have NO hardcoded defaults: when omitted (`None`), no limit is
+/// applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectProxySettings {
+    pub enabled: bool,
+    /// The only hosts and ports that a tunnel may reach.
+    pub targets: Vec<ConnectTargetSetting>,
+    /// Limit for DNS resolution + TCP connect + TLS ClientHello. `None` uses the runner crate default.
+    pub connect_timeout_secs: Option<u64>,
+    /// Closes a tunnel when no bytes move in either direction for this long. `None` uses the runner crate default.
+    pub idle_timeout_secs: Option<u64>,
+    /// How often an open tunnel rechecks its app token. Required when `enabled` is true.
+    pub token_recheck_secs: Option<u64>,
+    /// Maximum open tunnels across all apps. `None` means no limit.
+    pub max_tunnels: Option<usize>,
+    /// Maximum open tunnels per app. `None` means no limit.
+    pub max_tunnels_per_app: Option<usize>,
+    /// Closes a tunnel at this age even while active. `None` means no limit.
+    pub max_tunnel_age_secs: Option<u64>,
 }
 
 impl Default for GatewayConfig {
@@ -482,6 +547,8 @@ impl Default for GatewayConfig {
             allowed_providers: Vec::new(),
             deny_by_default_models: false,
             allow_local_upstreams_for_tests: false,
+            class_b: ClassBConfig::default(),
+            connect_proxy: ConnectProxySettings::default(),
             upstreams: Vec::new(),
         }
     }
@@ -558,6 +625,58 @@ impl GatewayConfig {
         }
         if let Some(raw) = get("GATEWAY_DENY_BY_DEFAULT_MODELS") {
             self.deny_by_default_models = parse_bool_env("GATEWAY_DENY_BY_DEFAULT_MODELS", &raw)?;
+        }
+        if let Some(raw) = get("GATEWAY_CLASS_B_ENABLED") {
+            self.class_b.enabled = parse_bool_env("GATEWAY_CLASS_B_ENABLED", &raw)?;
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_SCRATCH_DIR") {
+            self.class_b.scratch_dir = Some(val);
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_AGY_BIN") {
+            self.class_b.agy_bin = Some(val);
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_CLAUDE_BIN") {
+            self.class_b.claude_bin = Some(val);
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_CODEX_BIN") {
+            self.class_b.codex_bin = Some(val);
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_GROK_BIN") {
+            self.class_b.grok_bin = Some(val);
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_CLASS_B_CLOUD_CODE_ENDPOINT") {
+            self.class_b.cloud_code_endpoint = Some(val);
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_CLASS_B_MAX_LEASE_LIFETIME_SECS") {
+            self.class_b.max_lease_lifetime_secs = Some(parse_u64_env(
+                "GATEWAY_CLASS_B_MAX_LEASE_LIFETIME_SECS",
+                &raw,
+            )?);
+        }
+        if let Some(raw) = get("GATEWAY_CONNECT_PROXY_ENABLED") {
+            self.connect_proxy.enabled = parse_bool_env("GATEWAY_CONNECT_PROXY_ENABLED", &raw)?;
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_CONNECT_PROXY_TOKEN_RECHECK_SECS") {
+            self.connect_proxy.token_recheck_secs = Some(parse_u64_env(
+                "GATEWAY_CONNECT_PROXY_TOKEN_RECHECK_SECS",
+                &raw,
+            )?);
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_CONNECT_PROXY_MAX_TUNNELS") {
+            self.connect_proxy.max_tunnels =
+                Some(parse_usize_env("GATEWAY_CONNECT_PROXY_MAX_TUNNELS", &raw)?);
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_CONNECT_PROXY_MAX_TUNNELS_PER_APP") {
+            self.connect_proxy.max_tunnels_per_app = Some(parse_usize_env(
+                "GATEWAY_CONNECT_PROXY_MAX_TUNNELS_PER_APP",
+                &raw,
+            )?);
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_CONNECT_PROXY_MAX_TUNNEL_AGE_SECS") {
+            self.connect_proxy.max_tunnel_age_secs = Some(parse_u64_env(
+                "GATEWAY_CONNECT_PROXY_MAX_TUNNEL_AGE_SECS",
+                &raw,
+            )?);
         }
         Ok(())
     }
@@ -657,9 +776,24 @@ fn parse_bool_env(name: &str, raw: &str) -> Result<bool, ConfigError> {
     }
 }
 
+fn get_non_empty<F: Fn(&str) -> Option<String>>(get: &F, name: &str) -> Option<String> {
+    get(name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 fn parse_u64_env(name: &str, raw: &str) -> Result<u64, ConfigError> {
     raw.trim()
         .parse::<u64>()
+        .map_err(|_| ConfigError::InvalidValue {
+            field: name.to_string(),
+            message: format!("expected non-negative integer, got \"{raw}\""),
+        })
+}
+
+fn parse_usize_env(name: &str, raw: &str) -> Result<usize, ConfigError> {
+    raw.trim()
+        .parse::<usize>()
         .map_err(|_| ConfigError::InvalidValue {
             field: name.to_string(),
             message: format!("expected non-negative integer, got \"{raw}\""),

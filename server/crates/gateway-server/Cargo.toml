@@ -20,6 +20,7 @@ gateway-core = { path = "../gateway-core" }
 gateway-metering = { path = "../gateway-metering" }
 gateway-pools = { path = "../gateway-pools" }
 gateway-proxy = { path = "../gateway-proxy" }
+gateway-runner = { path = "../gateway-runner" }
 gateway-store = { path = "../gateway-store" }
 getrandom.workspace = true
 hex.workspace = true

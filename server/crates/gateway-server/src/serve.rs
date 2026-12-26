@@ -31,7 +31,8 @@ use crate::AppState;
 /// then waits until the open requests end.
 ///
 /// Supporting both protocols on the same listener allows REST and gRPC traffic to share one port.
-/// `axum::serve` has no time limits. Protocol upgrades are off, because no route needs them.
+/// `axum::serve` has no time limits. Protocol upgrades are enabled for the allowlisted `CONNECT`
+/// proxy; regular routes never request an upgrade.
 pub async fn serve<L: Listener>(
     mut listener: L,
     app: Router,
@@ -72,7 +73,7 @@ pub async fn serve<L: Listener>(
         let http = http.clone();
         let watcher = connections.watcher();
         tokio::spawn(async move {
-            let connection = http.serve_connection(stream, service);
+            let connection = http.serve_connection_with_upgrades(stream, service);
             let aborted = async move {
                 while !*abort_rx.borrow_and_update() {
                     if abort_rx.changed().await.is_err() {

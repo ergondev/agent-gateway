@@ -3,6 +3,7 @@
 pub mod auth_routes;
 pub mod pools;
 pub mod proxy_routes;
+pub mod runner;
 pub mod serve;
 
 use std::pin::Pin;
@@ -28,6 +29,7 @@ use gateway_metering::{
 };
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
+use gateway_runner::{class_b_router, ClassBState, ConnectProxy};
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
@@ -44,6 +46,13 @@ pub use pools::{
     UnstoredPersistenceReport, DEFAULT_MAINTENANCE_INTERVAL, DEFAULT_MAINTENANCE_SHUTDOWN_TIMEOUT,
     DEFAULT_REFRESH_DRAIN_TIMEOUT, DEFAULT_UNSTORED_PERSIST_TIMEOUT, ENV_UNSTORED_REFRESH_PATH,
     SHUTDOWN_HEADROOM,
+};
+pub use runner::{
+    build_class_b_runtime, build_connect_proxy, classify_and_judge_cooldown,
+    custody_config_from_settings, load_class_b_keyring, report_pool_failure_for_route,
+    runner_binaries_from_config, runner_config_from_settings, scope_for_class_b_turn,
+    shutdown_runner_bounded, start_runner_turn, to_connect_proxy_config, RouteCooldownError,
+    RouteFailureReport, RunnerTurnError, RunnerWiringError,
 };
 
 #[derive(Clone)]
@@ -64,6 +73,8 @@ pub struct AppState {
     /// active proxy streams cleanly before `CircuitBreaker::drain()` (M4).
     pub stream_cancel: CancellationToken,
     pub pool_runtime: PoolRuntime,
+    pub class_b: Option<ClassBState>,
+    pub connect_proxy: Option<ConnectProxy>,
 }
 
 impl AppState {
@@ -111,6 +122,8 @@ impl AppState {
             allowed_providers,
             stream_cancel: CancellationToken::new(),
             pool_runtime,
+            class_b: None,
+            connect_proxy: None,
         }
     }
 
@@ -155,6 +168,8 @@ impl AppState {
             allowed_providers,
             stream_cancel: CancellationToken::new(),
             pool_runtime,
+            class_b: None,
+            connect_proxy: None,
         }
     }
 
@@ -207,6 +222,16 @@ impl AppState {
 
     pub fn with_pool_runtime(mut self, pool_runtime: PoolRuntime) -> Self {
         self.pool_runtime = pool_runtime;
+        self
+    }
+
+    pub fn with_class_b(mut self, class_b: ClassBState) -> Self {
+        self.class_b = Some(class_b);
+        self
+    }
+
+    pub fn with_connect_proxy(mut self, connect_proxy: ConnectProxy) -> Self {
+        self.connect_proxy = Some(connect_proxy);
         self
     }
 }
@@ -312,22 +337,32 @@ pub fn build_router(state: AppState) -> Router {
         state.clone(),
         app_auth_middleware,
     ));
-    Router::new()
+    let class_b = state.class_b.clone();
+    let connect_proxy = state.connect_proxy.clone();
+    let mut router = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/metrics", get(metrics))
         .route("/v1/meta", get(meta))
         .merge(admin)
         .merge(proxy)
+        .with_state(state.clone());
+    if let Some(class_b_state) = class_b {
+        router = router.merge(class_b_router(class_b_state));
+    }
+    let router = router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             serve::limit_body_time,
         ))
         .layer(middleware::from_fn_with_state(
-            state.clone(),
+            state,
             track_inflight_and_metrics,
-        ))
-        .with_state(state)
+        ));
+    match connect_proxy {
+        Some(proxy) => proxy.mount(router),
+        None => router,
+    }
 }
 
 struct GuardedBody {

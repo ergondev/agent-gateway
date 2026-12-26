@@ -8,12 +8,14 @@ use std::time::{Duration, Instant};
 use gateway_core::{AdminToken, GatewayConfig};
 use gateway_metering::{CircuitBreaker, Meter, PostgresMeteringStore, PriceCatalog, RunawayLimits};
 use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
+use gateway_runner::{harden_process, InMemoryClassBStore, PostgresClassBStore, Runner};
 use gateway_server::serve::serve;
 use gateway_server::{
-    build_router, compute_shutdown_budgets, drain_breaker_bounded, persist_unstored_refreshes,
-    recover_unstored_refreshes, resolve_replica_id_from_env, spawn_metering_background_tasks,
-    spawn_pool_maintenance, AppState, DelegatedTokenRefresher, PoolRuntime,
-    DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
+    build_class_b_runtime, build_connect_proxy, build_router, compute_shutdown_budgets,
+    drain_breaker_bounded, load_class_b_keyring, persist_unstored_refreshes,
+    recover_unstored_refreshes, resolve_replica_id_from_env, shutdown_runner_bounded,
+    spawn_metering_background_tasks, spawn_pool_maintenance, AppState, DelegatedTokenRefresher,
+    PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use tokio::net::TcpListener;
@@ -40,9 +42,16 @@ const ABANDONED_REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// Upper bound on `CircuitBreaker::drain` after HTTP serving stops, keeping total shutdown
 /// well inside Kubernetes's 30s default termination grace period.
 const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+/// Upper bound on `Runner::shutdown` after HTTP serving stops so CLI logins are persisted
+/// within Kubernetes's termination grace period.
+const MAX_RUNNER_SHUTDOWN_BUDGET: Duration = Duration::from_secs(15);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // First, before any other code reads the environment, prevent same-user processes from
+    // reading `/proc/<pid>/environ` or gateway memory.
+    harden_process()?;
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -90,7 +99,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let replica_id = resolve_replica_id_from_env(config.replica_id.as_deref());
+    let class_b_settings = config.class_b.clone();
+    let connect_proxy_settings = config.connect_proxy.clone();
     let envelope_keys = EnvelopeKeys::from_env()?.map(Arc::new);
+    let class_b_keys = load_class_b_keyring(class_b_settings.enabled)?;
     let refresher = Arc::new(DelegatedTokenRefresher::new());
     if refresher.is_empty() {
         info!(
@@ -103,15 +115,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
-    let mut state = AppState::new(config).with_admin_token(admin_token);
+    let mut state = AppState::new(config).with_admin_token(admin_token.clone());
+    let mut runner: Option<Runner> = None;
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url(&database_url)?);
         pg.run_migrations().await?;
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
         pg_pools.run_migrations().await?;
+        let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
+        pg_class_b.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "connected to Postgres store and applied gateway and pool migrations"
+            "connected to Postgres store and applied gateway, pool, and Class B migrations"
         );
         if envelope_keys.is_none() {
             warn!(
@@ -156,6 +171,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             BREAKER_MAX_CONCURRENCY,
         );
         let meter = Meter::new(PriceCatalog::default(), metering_store, breaker.clone());
+        if class_b_settings.enabled {
+            let keys = class_b_keys
+                .clone()
+                .ok_or("Class B is enabled without master keys")?;
+            let (class_b_state, class_b_runner) = build_class_b_runtime(
+                pg_class_b,
+                keys,
+                &class_b_settings,
+                pg.clone(),
+                admin_token.clone(),
+                state.metrics.clone(),
+            )?;
+            state = state.with_class_b(class_b_state);
+            runner = Some(class_b_runner);
+            info!("Class B custody routes and official CLI runner enabled");
+        }
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
@@ -173,9 +204,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => Arc::new(EnvelopeKeys::ephemeral()?),
         };
         let pool_runtime = PoolRuntime::in_memory(replica_id.clone(), Some(keys), refresher);
+        if class_b_settings.enabled {
+            let class_b_keys = class_b_keys
+                .clone()
+                .ok_or("Class B is enabled without master keys")?;
+            let mem_class_b = Arc::new(InMemoryClassBStore::default());
+            let (class_b_state, class_b_runner) = build_class_b_runtime(
+                mem_class_b,
+                class_b_keys,
+                &class_b_settings,
+                mem.clone(),
+                admin_token.clone(),
+                state.metrics.clone(),
+            )?;
+            state = state.with_class_b(class_b_state);
+            runner = Some(class_b_runner);
+            info!("Class B custody routes and official CLI runner enabled (in-memory store)");
+        }
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime);
+    }
+
+    if let Some(connect_proxy) = build_connect_proxy(
+        &connect_proxy_settings,
+        state.app_store.clone(),
+        state.drain.clone(),
+    )? {
+        state = state.with_connect_proxy(connect_proxy);
+        info!("allowlisted HTTP CONNECT proxy enabled");
     }
 
     let refresh_manager = state.pool_runtime.refresh_manager();
@@ -305,6 +362,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Ensure any remaining streaming turns are cancelled before draining the circuit breaker (M4).
     stream_cancel.cancel();
+
+    // Stop all active Class B CLI turns and wait for refreshed logins to be stored back in custody.
+    if let Some(runner) = runner {
+        let runner_budget = remaining().min(MAX_RUNNER_SHUTDOWN_BUDGET);
+        if runner_budget > Duration::ZERO && !shutdown_runner_bounded(&runner, runner_budget).await
+        {
+            warn!(
+                runner_budget_secs = runner_budget.as_secs(),
+                "Class B runner shutdown timed out before all CLIs persisted their logins"
+            );
+        } else {
+            info!("Class B runner shut down cleanly");
+        }
+    }
 
     // Stop CircuitBreaker::watch and abandoned-reservation reaper promptly after HTTP stops.
     watch_cancel.cancel();

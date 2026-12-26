@@ -766,6 +766,7 @@ dependencies = [
  "gateway-metering",
  "gateway-pools",
  "gateway-proxy",
+ "gateway-runner",
  "gateway-store",
  "getrandom 0.2.17",
  "hex",
