@@ -33,7 +33,7 @@ async fn documented_routes(gateway: &Gateway) -> Vec<(Method, String)> {
 async fn every_route_needs_the_admin_token() {
     let gateway = Gateway::new();
     let routes = documented_routes(&gateway).await;
-    assert_eq!(routes.len(), 24);
+    assert_eq!(routes.len(), 26);
     let headers = [
         None,
         Some(String::new()),

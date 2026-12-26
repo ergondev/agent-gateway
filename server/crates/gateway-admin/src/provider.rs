@@ -6,6 +6,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_core::{CredentialKind, ProviderKind, Track};
+use gateway_metering::{PriceCatalogStatus, PriceEntry};
 use gateway_store::AppTokenStore;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -29,6 +30,10 @@ pub trait AdminDataProvider: Send + Sync + 'static {
     fn usage(&self) -> Option<&dyn UsageReader>;
 
     fn runaway(&self) -> Option<&dyn RunawayControl>;
+
+    fn pricing(&self) -> Option<&dyn PricingControl> {
+        None
+    }
 
     fn replicas(&self) -> &dyn ReplicaSource;
 
@@ -226,6 +231,17 @@ pub trait RunawayControl: Send + Sync {
 
     /// Clears one breaker and its counters. Returns `false` when the scope is not known.
     async fn reset_breaker(&self, scope_key: &str) -> Result<bool, AdminError>;
+}
+
+/// Live pricing catalog and on-demand upstream sync. `gateway-metering` backs this.
+#[async_trait]
+pub trait PricingControl: Send + Sync {
+    /// Returns the active catalog status metadata and effective price entries atomically.
+    fn snapshot(&self) -> (PriceCatalogStatus, Vec<PriceEntry>);
+
+    /// Triggers an on-demand upstream catalog refresh, returning the updated status on success.
+    /// Implementations must retain the last-good catalog on error.
+    async fn refresh_now(&self) -> Result<PriceCatalogStatus, AdminError>;
 }
 
 /// The gateway replicas and their drain state.

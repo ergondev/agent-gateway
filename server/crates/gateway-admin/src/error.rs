@@ -22,6 +22,10 @@ pub enum AdminError {
     #[error("backend unavailable: {0}")]
     Unavailable(String),
 
+    /// An upstream dependency failed to answer.
+    #[error("upstream error: {0}")]
+    BadGateway(String),
+
     /// The backend failed. The text is for logs, never for the caller.
     #[error("backend error: {0}")]
     Backend(String),
@@ -51,6 +55,7 @@ impl AdminError {
             Self::Conflict(_) => "conflict",
             Self::NotSupported(_) => "not_supported",
             Self::Unavailable(_) => "store_unavailable",
+            Self::BadGateway(_) => "bad_gateway",
             Self::Backend(_) => "store_error",
         }
     }
@@ -59,6 +64,7 @@ impl AdminError {
     pub fn public_message(&self) -> String {
         match self {
             Self::Unavailable(_) => "storage backend is temporarily unavailable".to_string(),
+            Self::BadGateway(message) => message.clone(),
             Self::Backend(_) => "storage backend failed to answer".to_string(),
             other => other.to_string(),
         }
@@ -66,7 +72,10 @@ impl AdminError {
 
     /// Logs the details that [`public_message`](Self::public_message) hides.
     pub(crate) fn log(&self) {
-        if matches!(self, Self::Unavailable(_) | Self::Backend(_)) {
+        if matches!(
+            self,
+            Self::Unavailable(_) | Self::BadGateway(_) | Self::Backend(_)
+        ) {
             tracing::error!(error = %self, "admin backend call failed");
         }
     }

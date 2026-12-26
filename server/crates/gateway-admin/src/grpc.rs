@@ -79,6 +79,7 @@ impl From<AdminError> for Status {
             AdminError::Conflict(_) => Self::failed_precondition(message),
             AdminError::NotSupported(_) => Self::unimplemented(message),
             AdminError::Unavailable(_) => Self::unavailable(message),
+            AdminError::BadGateway(_) => Self::unavailable(message),
             AdminError::Backend(_) => Self::internal(message),
         }
     }

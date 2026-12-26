@@ -12,7 +12,7 @@ use crate::model::{
     UsageFilter, UsageGroup, UsageTotals,
 };
 use crate::provider::{
-    AdminDataProvider, PoolDirectory, ReplicaSource, RunawayControl, UsageReader,
+    AdminDataProvider, PoolDirectory, PricingControl, ReplicaSource, RunawayControl, UsageReader,
 };
 
 /// The production [`AdminDataProvider`]: apps and usage come from `gateway-store`.
@@ -39,6 +39,7 @@ pub struct StoreAdminProvider {
     usage: Arc<dyn UsageReader>,
     pools: Option<Arc<dyn PoolDirectory>>,
     runaway: Option<Arc<dyn RunawayControl>>,
+    pricing: Option<Arc<dyn PricingControl>>,
     replicas: Arc<dyn ReplicaSource>,
     events: PoolEventBus,
     allowed_providers: Vec<ProviderKind>,
@@ -56,6 +57,7 @@ impl StoreAdminProvider {
             usage: Arc::new(StoreUsage::new(usage)),
             pools: None,
             runaway: None,
+            pricing: None,
             replicas: Arc::new(replicas),
             events: PoolEventBus::default(),
             allowed_providers: Vec::new(),
@@ -91,6 +93,11 @@ impl StoreAdminProvider {
         self
     }
 
+    pub fn with_pricing(mut self, pricing: Arc<dyn PricingControl>) -> Self {
+        self.pricing = Some(pricing);
+        self
+    }
+
     /// Shares the bus that the pool and metering backends publish to.
     pub fn with_events(mut self, events: PoolEventBus) -> Self {
         self.events = events;
@@ -113,6 +120,10 @@ impl AdminDataProvider for StoreAdminProvider {
 
     fn runaway(&self) -> Option<&dyn RunawayControl> {
         self.runaway.as_deref()
+    }
+
+    fn pricing(&self) -> Option<&dyn PricingControl> {
+        self.pricing.as_deref()
     }
 
     fn replicas(&self) -> &dyn ReplicaSource {

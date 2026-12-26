@@ -27,7 +27,8 @@ use gateway_core::{
     MetricsRegistry, ProviderKind, PROMETHEUS_CONTENT_TYPE,
 };
 use gateway_metering::{
-    CircuitBreaker, InMemoryMeteringStore, LedgerStore, Meter, PriceCatalog, RunawayLimits,
+    CircuitBreaker, InMemoryMeteringStore, LedgerStore, LivePriceCatalog, Meter,
+    PriceCatalogStatus, PriceCatalogSyncer, PriceEntry, PriceSyncError, RunawayLimits,
 };
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
@@ -70,6 +71,8 @@ pub struct AppState {
     pub meter: Meter,
     pub breaker: CircuitBreaker,
     pub report_ledger: Arc<dyn LedgerStore>,
+    pub pricing: LivePriceCatalog,
+    pub pricing_syncer: Option<Arc<PriceCatalogSyncer>>,
     pub deny_by_default_models: bool,
     pub allowed_providers: Vec<ProviderKind>,
     /// Cancelled during SIGTERM shutdown once the HTTP grace window elapses, aborting remaining
@@ -106,11 +109,9 @@ impl AppState {
         );
         let metering_store = Arc::new(InMemoryMeteringStore::new());
         let breaker = CircuitBreaker::new(metering_store.clone(), RunawayLimits::default());
-        let meter = Meter::new(
-            PriceCatalog::default(),
-            metering_store.clone(),
-            breaker.clone(),
-        );
+        let pricing = LivePriceCatalog::empty();
+        let meter =
+            Meter::with_live_prices(pricing.clone(), metering_store.clone(), breaker.clone());
         Self {
             config: config_arc,
             drain,
@@ -122,6 +123,8 @@ impl AppState {
             meter,
             breaker,
             report_ledger: metering_store,
+            pricing,
+            pricing_syncer: None,
             deny_by_default_models,
             allowed_providers,
             stream_cancel: CancellationToken::new(),
@@ -153,11 +156,9 @@ impl AppState {
         );
         let metering_store = Arc::new(InMemoryMeteringStore::new());
         let breaker = CircuitBreaker::new(metering_store.clone(), RunawayLimits::default());
-        let meter = Meter::new(
-            PriceCatalog::default(),
-            metering_store.clone(),
-            breaker.clone(),
-        );
+        let pricing = LivePriceCatalog::empty();
+        let meter =
+            Meter::with_live_prices(pricing.clone(), metering_store.clone(), breaker.clone());
         Self {
             config,
             drain,
@@ -169,6 +170,8 @@ impl AppState {
             meter,
             breaker,
             report_ledger: metering_store,
+            pricing,
+            pricing_syncer: None,
             deny_by_default_models,
             allowed_providers,
             stream_cancel: CancellationToken::new(),
@@ -208,6 +211,16 @@ impl AppState {
         self.meter = meter;
         self.breaker = breaker;
         self.report_ledger = report_ledger;
+        self
+    }
+
+    pub fn with_pricing(
+        mut self,
+        pricing: LivePriceCatalog,
+        pricing_syncer: Option<Arc<PriceCatalogSyncer>>,
+    ) -> Self {
+        self.pricing = pricing;
+        self.pricing_syncer = pricing_syncer;
         self
     }
 
@@ -323,6 +336,30 @@ pub fn resolve_replica_id_from_env(configured: Option<&str>) -> String {
     resolve_replica_id(configured, pod_name.as_deref(), hostname.as_deref())
 }
 
+struct LivePricingControl {
+    live: LivePriceCatalog,
+    syncer: Option<Arc<PriceCatalogSyncer>>,
+}
+
+#[async_trait::async_trait]
+impl gateway_admin::PricingControl for LivePricingControl {
+    fn snapshot(&self) -> (PriceCatalogStatus, Vec<PriceEntry>) {
+        self.live.snapshot()
+    }
+
+    async fn refresh_now(&self) -> Result<PriceCatalogStatus, gateway_admin::AdminError> {
+        let Some(syncer) = &self.syncer else {
+            return Err(gateway_admin::AdminError::NotSupported(
+                "upstream pricing sync is not configured on this gateway".to_string(),
+            ));
+        };
+        syncer.refresh_now().await.map_err(|err| match err {
+            PriceSyncError::Disabled => gateway_admin::AdminError::Unavailable(err.to_string()),
+            other => gateway_admin::AdminError::BadGateway(other.to_string()),
+        })
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let replica_id = resolve_replica_id_from_env(state.config.replica_id.as_deref());
     let provider = gateway_admin::StoreAdminProvider::new(
@@ -340,7 +377,11 @@ pub fn build_router(state: AppState) -> Router {
     )))
     .with_runaway(Arc::new(gateway_admin::MeteringRunaway::new(
         state.breaker.clone(),
-    )));
+    )))
+    .with_pricing(Arc::new(LivePricingControl {
+        live: state.pricing.clone(),
+        syncer: state.pricing_syncer.clone(),
+    }));
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)
         .router();

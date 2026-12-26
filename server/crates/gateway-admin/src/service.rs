@@ -23,7 +23,7 @@ use crate::model::{
 };
 use crate::provider::{
     AccountChange, AdminDataProvider, NewAccount, NewPool, PoolChange, PoolDirectory,
-    RunawayControl, UsageReader,
+    PricingControl, RunawayControl, UsageReader,
 };
 
 /// Ledger rows on one page when the caller names no limit.
@@ -188,6 +188,44 @@ pub(crate) struct UsageSummary {
     pub groups: Vec<UsageGroup>,
 }
 
+/// One billed unit rate inside a live pricing catalog entry.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct PricingRate {
+    pub unit: String,
+    pub usd_micros: u64,
+    pub per: u64,
+}
+
+/// One effective model pricing entry in the live catalog.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct PricingEntry {
+    pub provider: String,
+    pub models: Vec<String>,
+    pub min_prompt_tokens: u64,
+    pub rates: Vec<PricingRate>,
+}
+
+/// Sync metadata returned by `POST /v1/admin/pricing/refresh`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct PricingStatusResponse {
+    pub source_url: Option<String>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub entry_count: usize,
+}
+
+/// Full live pricing snapshot returned by `GET /v1/admin/pricing`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub(crate) struct PricingSnapshot {
+    pub source_url: Option<String>,
+    pub fetched_at: Option<DateTime<Utc>>,
+    pub stale: bool,
+    pub last_error: Option<String>,
+    pub entry_count: usize,
+    pub prices: Vec<PricingEntry>,
+}
+
 // ---------------------------------------------------------------- Checks on input
 
 /// Canonical name of a provider. Refuses unknown and retired ones.
@@ -310,6 +348,56 @@ impl AdminService {
         self.provider
             .runaway()
             .ok_or_else(|| AdminError::not_configured("the runaway guard"))
+    }
+
+    pub(crate) fn pricing(&self) -> Result<&dyn PricingControl, AdminError> {
+        self.provider
+            .pricing()
+            .ok_or_else(|| AdminError::not_configured("dynamic pricing"))
+    }
+
+    pub(crate) fn pricing_snapshot(&self) -> Result<PricingSnapshot, AdminError> {
+        let (status, entries) = self.pricing()?.snapshot();
+        let prices = entries
+            .into_iter()
+            .map(|entry| PricingEntry {
+                provider: entry.provider.as_str().to_string(),
+                models: entry.models,
+                min_prompt_tokens: entry.min_prompt_tokens,
+                rates: entry
+                    .rates
+                    .into_iter()
+                    .map(|rate| PricingRate {
+                        unit: rate.unit.as_str().to_string(),
+                        usd_micros: rate.usd_micros,
+                        per: rate.per,
+                    })
+                    .collect(),
+            })
+            .collect();
+        Ok(PricingSnapshot {
+            source_url: status.source_url,
+            fetched_at: status.fetched_at,
+            stale: status.stale,
+            last_error: status.last_error,
+            entry_count: status.entry_count,
+            prices,
+        })
+    }
+
+    pub(crate) async fn refresh_pricing(&self) -> Result<PricingStatusResponse, AdminError> {
+        let status = self.pricing()?.refresh_now().await?;
+        audit(
+            "pricing.refresh",
+            status.source_url.as_deref().unwrap_or("disabled"),
+        );
+        Ok(PricingStatusResponse {
+            source_url: status.source_url,
+            fetched_at: status.fetched_at,
+            stale: status.stale,
+            last_error: status.last_error,
+            entry_count: status.entry_count,
+        })
     }
 
     fn announce(&self, action: &str, item: &str, event: PoolEvent) {
