@@ -1828,3 +1828,415 @@ async fn lease_reconciler_cancels_mid_lookup_and_handles_zero_interval() {
         .expect("zero-interval reconciler should exit cleanly")
         .expect("zero-interval reconciler task should not panic");
 }
+
+#[tokio::test]
+async fn breaker_lease_gate_aborted_lease_stays_refused_across_retries_reconcile_and_other_apps() {
+    use gateway_runner::{ClassBStore, LeaseGate, Revoker};
+
+    let store = Arc::new(InMemoryClassBStore::default());
+    let custody = Custody::new(store.clone(), test_keyring(), CustodyConfig::default()).unwrap();
+    let app_store = Arc::new(InMemoryStore::new());
+    setup_connect_app(
+        &app_store,
+        "app-a",
+        "agw_a_tok",
+        vec![Engine::Claude.scope()],
+    )
+    .await;
+    setup_connect_app(
+        &app_store,
+        "app-b",
+        "agw_b_tok",
+        vec![Engine::Claude.scope()],
+    )
+    .await;
+
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let gate = Arc::new(BreakerLeaseGate::with_store(breaker.clone(), store.clone()));
+    let class_b = ClassBState {
+        custody: custody.clone(),
+        app_tokens: app_store,
+        admin_token: AdminToken::new("adm"),
+        metrics: Arc::new(gateway_core::MetricsRegistry::new()),
+        lease_gate: Some(gate.clone()),
+    };
+    let app = gateway_runner::class_b_router(class_b);
+
+    // Enrol an account and issue a 3600s lease for app-a.
+    let login = ValidatedLogin::parse(Engine::Claude, &claude_login_json("vendor-access-token-01"))
+        .unwrap();
+    custody.enrol("acct-persist", &login, false).await.unwrap();
+    let issue_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/class-b/claude/leases")
+                .header("authorization", "Bearer agw_a_tok")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"account_id":"acct-persist","ttl_secs":3600}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(issue_resp.status(), StatusCode::CREATED);
+    let body = issue_resp.into_body().collect().await.unwrap().to_bytes();
+    let issued: Value = serde_json::from_slice(&body).unwrap();
+    let lease_id = issued["lease"]["lease_id"].as_str().unwrap().to_string();
+
+    // Trip app-a's circuit breaker and sync so the abort token fires.
+    let scope = Scope {
+        app_id: "app-a".to_string(),
+        session_id: None,
+        agent_id: None,
+    };
+    breaker.trip(&scope, None, Utc::now()).await.unwrap();
+    breaker.sync(Utc::now()).await.unwrap();
+
+    // Sequence 1: renewal while breaker is open returns 429 and retains the aborted marker.
+    let open_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/v1/class-b/claude/leases/{lease_id}/renew"))
+                .header("authorization", "Bearer agw_a_tok")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"ttl_secs":600}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(open_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(gate.active_count(), 0);
+    assert_eq!(gate.tracked_count(), 1);
+
+    // Sequence 2: reconciler tick must NOT drop the aborted marker while custody says live.
+    assert_eq!(gate.reconcile_leases().await, 0);
+    assert_eq!(gate.tracked_count(), 1);
+
+    // Sequence 3: another app calling start_lease must NOT drop app-a's aborted marker.
+    let other_guard = gate.start_lease("app-b", Engine::Claude).await.unwrap();
+    drop(other_guard);
+    assert_eq!(gate.tracked_count(), 1);
+
+    // Reset the breaker; repeated renewals of the aborted lease must STILL be refused with 429.
+    breaker.reset(&scope, None, Utc::now()).await.unwrap();
+    for attempt in 0..2 {
+        let retry_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/v1/class-b/claude/leases/{lease_id}/renew"))
+                    .header("authorization", "Bearer agw_a_tok")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"ttl_secs":600}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retry_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "aborted lease must remain refused on retry attempt {attempt}"
+        );
+    }
+    assert_eq!(gate.tracked_count(), 1);
+
+    // Once custody revokes the lease, reconciliation finally drops the aborted marker.
+    store
+        .revoke_lease(
+            Engine::Claude,
+            &lease_id,
+            &Revoker::Holder("app-a".to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(gate.reconcile_leases().await, 1);
+    assert_eq!(gate.tracked_count(), 0);
+}
+
+#[tokio::test]
+async fn breaker_lease_gate_delayed_reconcile_preserves_local_and_cross_replica_renewals() {
+    use async_trait::async_trait;
+    use gateway_runner::{
+        ClassBError, ClassBStore, CooldownOrder, IssueRequest, Lease, LeaseGate, NewSession,
+        RenewRequest, RevokedLease, Revoker, SealedLogin, SessionEnd, SessionUsage, StoredLogin,
+    };
+    use tokio::sync::Notify;
+
+    struct DelayedFindStore {
+        inner: Arc<InMemoryClassBStore>,
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl ClassBStore for DelayedFindStore {
+        async fn enrol(
+            &self,
+            login: StoredLogin,
+            end_active_lease: bool,
+        ) -> Result<(), ClassBError> {
+            self.inner.enrol(login, end_active_lease).await
+        }
+        async fn issue_lease(
+            &self,
+            request: IssueRequest,
+        ) -> Result<(Lease, SealedLogin), ClassBError> {
+            self.inner.issue_lease(request).await
+        }
+        async fn find_lease(
+            &self,
+            engine: Engine,
+            lease_id: &str,
+        ) -> Result<Option<Lease>, ClassBError> {
+            // Snapshot BEFORE renewal, then delay delivery until after the original expiry passes.
+            let snapshot = self.inner.find_lease(engine, lease_id).await?;
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(snapshot)
+        }
+        async fn find_login(
+            &self,
+            engine: Engine,
+            account_id: &str,
+        ) -> Result<Option<SealedLogin>, ClassBError> {
+            self.inner.find_login(engine, account_id).await
+        }
+        async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError> {
+            self.inner.renew_lease(request).await
+        }
+        async fn revoke_lease(
+            &self,
+            engine: Engine,
+            lease_id: &str,
+            revoker: &Revoker,
+            updated: Option<SealedLogin>,
+        ) -> Result<RevokedLease, ClassBError> {
+            self.inner
+                .revoke_lease(engine, lease_id, revoker, updated)
+                .await
+        }
+        async fn cool_down(&self, order: &CooldownOrder) -> Result<(), ClassBError> {
+            self.inner.cool_down(order).await
+        }
+        async fn logins_on_other_keys(
+            &self,
+            active_key_id: &str,
+        ) -> Result<Vec<StoredLogin>, ClassBError> {
+            self.inner.logins_on_other_keys(active_key_id).await
+        }
+        async fn replace_key_wrap(
+            &self,
+            old: &StoredLogin,
+            new: &SealedLogin,
+        ) -> Result<bool, ClassBError> {
+            self.inner.replace_key_wrap(old, new).await
+        }
+        async fn start_session(&self, session: &NewSession) -> Result<(), ClassBError> {
+            self.inner.start_session(session).await
+        }
+        async fn finish_session(
+            &self,
+            session_id: &str,
+            end: SessionEnd,
+            usage: SessionUsage,
+        ) -> Result<(), ClassBError> {
+            self.inner.finish_session(session_id, end, usage).await
+        }
+    }
+
+    for local_renewal in [true, false] {
+        let inner = Arc::new(InMemoryClassBStore::default());
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let delayed = Arc::new(DelayedFindStore {
+            inner: Arc::clone(&inner),
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let custody =
+            Custody::new(inner.clone(), test_keyring(), CustodyConfig::default()).unwrap();
+        let login =
+            ValidatedLogin::parse(Engine::Claude, &claude_login_json("vendor-access-token-01"))
+                .unwrap();
+        custody.enrol("acct-delay", &login, false).await.unwrap();
+
+        let (lease, _) = inner
+            .issue_lease(IssueRequest {
+                lease_id: "cbl_delayed".to_string(),
+                engine: Engine::Claude,
+                account_id: Some("acct-delay".to_string()),
+                holder: "app-delay".to_string(),
+                ttl: chrono::Duration::milliseconds(80),
+            })
+            .await
+            .unwrap();
+
+        let metering_store = Arc::new(InMemoryMeteringStore::new());
+        let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+        let gate = Arc::new(BreakerLeaseGate::with_store(breaker, delayed));
+        let guard = gate.start_lease("app-delay", Engine::Claude).await.unwrap();
+        guard.attach_lease(
+            lease.lease_id.clone(),
+            Engine::Claude,
+            "acct-delay".to_string(),
+            lease.expires_at,
+        );
+
+        let gate_bg = Arc::clone(&gate);
+        let reconcile_task = tokio::spawn(async move { gate_bg.reconcile_leases().await });
+        entered.notified().await;
+
+        // Renewal commits while the reconcile read is in flight.
+        let renewed = inner
+            .renew_lease(RenewRequest {
+                engine: Engine::Claude,
+                lease_id: lease.lease_id.clone(),
+                holder: "app-delay".to_string(),
+                ttl: chrono::Duration::seconds(600),
+                max_lifetime: None,
+                updated: None,
+            })
+            .await
+            .unwrap();
+        if local_renewal {
+            gate.renew_lease(&lease.lease_id, "app-delay", renewed.expires_at);
+        }
+
+        // Wait until the original snapshot expiry has passed, then release the stale read.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        release.notify_one();
+        let removed = reconcile_task.await.unwrap();
+        assert_eq!(
+            removed, 0,
+            "delayed reconcile must not drop renewed lease (local_renewal={local_renewal})"
+        );
+        assert_eq!(gate.active_count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn breaker_lease_gate_start_lease_bounds_stalled_store_lookup_by_store_timeout() {
+    use async_trait::async_trait;
+    use gateway_runner::{
+        ClassBError, ClassBStore, CooldownOrder, IssueRequest, Lease, LeaseGate, NewSession,
+        RenewRequest, RevokedLease, Revoker, SealedLogin, SessionEnd, SessionUsage, StoredLogin,
+    };
+
+    struct HangingFindStore {
+        inner: Arc<InMemoryClassBStore>,
+    }
+
+    #[async_trait]
+    impl ClassBStore for HangingFindStore {
+        async fn enrol(
+            &self,
+            login: StoredLogin,
+            end_active_lease: bool,
+        ) -> Result<(), ClassBError> {
+            self.inner.enrol(login, end_active_lease).await
+        }
+        async fn issue_lease(
+            &self,
+            request: IssueRequest,
+        ) -> Result<(Lease, SealedLogin), ClassBError> {
+            self.inner.issue_lease(request).await
+        }
+        async fn find_lease(
+            &self,
+            _engine: Engine,
+            _lease_id: &str,
+        ) -> Result<Option<Lease>, ClassBError> {
+            std::future::pending().await
+        }
+        async fn find_login(
+            &self,
+            engine: Engine,
+            account_id: &str,
+        ) -> Result<Option<SealedLogin>, ClassBError> {
+            self.inner.find_login(engine, account_id).await
+        }
+        async fn renew_lease(&self, request: RenewRequest) -> Result<Lease, ClassBError> {
+            self.inner.renew_lease(request).await
+        }
+        async fn revoke_lease(
+            &self,
+            engine: Engine,
+            lease_id: &str,
+            revoker: &Revoker,
+            updated: Option<SealedLogin>,
+        ) -> Result<RevokedLease, ClassBError> {
+            self.inner
+                .revoke_lease(engine, lease_id, revoker, updated)
+                .await
+        }
+        async fn cool_down(&self, order: &CooldownOrder) -> Result<(), ClassBError> {
+            self.inner.cool_down(order).await
+        }
+        async fn logins_on_other_keys(
+            &self,
+            active_key_id: &str,
+        ) -> Result<Vec<StoredLogin>, ClassBError> {
+            self.inner.logins_on_other_keys(active_key_id).await
+        }
+        async fn replace_key_wrap(
+            &self,
+            old: &StoredLogin,
+            new: &SealedLogin,
+        ) -> Result<bool, ClassBError> {
+            self.inner.replace_key_wrap(old, new).await
+        }
+        async fn start_session(&self, session: &NewSession) -> Result<(), ClassBError> {
+            self.inner.start_session(session).await
+        }
+        async fn finish_session(
+            &self,
+            session_id: &str,
+            end: SessionEnd,
+            usage: SessionUsage,
+        ) -> Result<(), ClassBError> {
+            self.inner.finish_session(session_id, end, usage).await
+        }
+    }
+
+    let hanging = Arc::new(HangingFindStore {
+        inner: Arc::new(InMemoryClassBStore::default()),
+    });
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let gate = BreakerLeaseGate::with_store(breaker, hanging)
+        .with_store_timeout(Duration::from_millis(100));
+
+    // Attach an already-expired lease for app-a so start_lease must reconcile it.
+    let guard_a = gate.start_lease("app-a", Engine::Claude).await.unwrap();
+    guard_a.attach_lease(
+        "cbl_expired_a".to_string(),
+        Engine::Claude,
+        "acct-a".to_string(),
+        Utc::now() - chrono::Duration::seconds(30),
+    );
+
+    // An unrelated app's start_lease must return within the bounded store_timeout, not hang.
+    let start = tokio::time::Instant::now();
+    let guard_b = tokio::time::timeout(
+        Duration::from_millis(600),
+        gate.start_lease("app-b", Engine::Claude),
+    )
+    .await
+    .expect("start_lease must not hang past store_timeout on stalled store")
+    .expect("start_lease should succeed for unrelated app");
+    assert!(
+        start.elapsed() < Duration::from_millis(600),
+        "elapsed {:?} exceeded bound",
+        start.elapsed()
+    );
+    drop(guard_b);
+    assert_eq!(gate.active_count(), 1);
+}
