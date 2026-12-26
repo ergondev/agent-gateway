@@ -107,6 +107,11 @@ BEGIN
             ON usage_ledger_v2 (session_id, admitted_at DESC)
             WHERE session_id IS NOT NULL;
     END IF;
+    IF 'idx_usage_ledger_v2_unsettled_admitted' <> ALL (known) THEN
+        CREATE INDEX IF NOT EXISTS idx_usage_ledger_v2_unsettled_admitted
+            ON usage_ledger_v2 (admitted_at ASC)
+            WHERE settled_at IS NULL;
+    END IF;
     IF 'idx_runaway_circuit_states_session' <> ALL (known) THEN
         CREATE INDEX IF NOT EXISTS idx_runaway_circuit_states_session
             ON runaway_circuit_states (app_id, session_id);

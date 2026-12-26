@@ -101,6 +101,7 @@ fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) 
         .routes(routes!(get_usage_summary))
         .routes(routes!(list_usage_ledger))
         .routes(routes!(list_breakers, reset_breaker))
+        .routes(routes!(trip_breaker))
         .split_for_parts()
 }
 
@@ -771,6 +772,17 @@ struct BreakerList {
 
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
+struct TripBreaker {
+    scope_key: String,
+    /// How long the breaker stays open, in seconds (default 300, max 604800).
+    #[serde(default)]
+    duration_secs: Option<u64>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 struct ResetBreaker {
     scope_key: String,
 }
@@ -819,4 +831,22 @@ async fn reset_breaker(
         scope_key: body.scope_key,
         reset: true,
     }))
+}
+
+/// Manually trip a runaway breaker
+#[utoipa::path(
+    post,
+    path = "/v1/admin/runaway/trip",
+    tag = "runaway",
+    request_body = TripBreaker,
+    responses((status = 200, description = "Tripped", body = Breaker), Common)
+)]
+async fn trip_breaker(
+    State(service): Service,
+    Body(body): Body<TripBreaker>,
+) -> ApiResult<Breaker> {
+    let breaker = service
+        .trip_breaker(&body.scope_key, body.duration_secs, body.reason.as_deref())
+        .await?;
+    Ok(Json(breaker))
 }

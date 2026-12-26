@@ -49,6 +49,7 @@ const EXPECTED_INDEXES: &[&str] = &[
     "idx_usage_ledger_v2_app_admitted",
     "idx_usage_ledger_v2_project_issue_admitted",
     "idx_usage_ledger_v2_session_admitted",
+    "idx_usage_ledger_v2_unsettled_admitted",
     "idx_runaway_circuit_states_session",
     "idx_runaway_circuit_states_expires",
 ];
@@ -388,23 +389,41 @@ static SETTLE: LazyLock<String> = LazyLock::new(|| {
         .zip(11..)
         .map(|(column, number)| format!(", {column} = ${number}"))
         .collect();
+    let zero_usage: String = Usage::COLUMNS
+        .iter()
+        .map(|column| format!(" AND {column} = 0"))
+        .collect();
     format!(
-        "WITH turn AS ( \
-             UPDATE usage_ledger_v2 \
+        "WITH prior AS ( \
+             SELECT id, app_id, ict_day, settled_at, reserved_usd_micros, reserved_tokens, \
+                    COALESCE(cost_usd_micros, 0) AS old_usd_micros, charged_tokens AS old_tokens \
+             FROM usage_ledger_v2 \
+             WHERE id = $1 \
+               AND ( \
+                   settled_at IS NULL \
+                   OR (estimated = TRUE AND status_code IS NULL{zero_usage} AND ($9::BOOLEAN = FALSE OR $10::INTEGER IS NOT NULL)) \
+               ) \
+             FOR UPDATE \
+         ), turn AS ( \
+             UPDATE usage_ledger_v2 AS u \
              SET settled_at = $2, provider = $3, account_id = $4, model = $5, cost_usd_micros = $6, \
                  charged_tokens = $7, unpriced = $8, estimated = $9, status_code = $10{usage} \
-             WHERE id = $1 AND settled_at IS NULL \
-             RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens, \
-                       COALESCE(cost_usd_micros, 0) AS charged_usd_micros, charged_tokens \
+             FROM prior \
+             WHERE u.id = prior.id \
+             RETURNING prior.app_id, prior.ict_day, \
+                       CASE WHEN prior.settled_at IS NULL THEN prior.reserved_usd_micros ELSE 0 END AS release_usd, \
+                       CASE WHEN prior.settled_at IS NULL THEN prior.reserved_tokens ELSE 0 END AS release_tokens, \
+                       CASE WHEN prior.settled_at IS NULL THEN 0 ELSE prior.old_usd_micros END AS old_usd, \
+                       CASE WHEN prior.settled_at IS NULL THEN 0 ELSE prior.old_tokens END AS old_tokens, \
+                       COALESCE(u.cost_usd_micros, 0) AS new_usd, u.charged_tokens AS new_tokens \
          ) \
          UPDATE app_daily_usage_ict AS d \
-         SET reserved_usd_micros = GREATEST(d.reserved_usd_micros - turn.reserved_usd_micros, 0), \
-             reserved_tokens = GREATEST(d.reserved_tokens - turn.reserved_tokens, 0), \
-             settled_usd_micros = {}, settled_tokens = {} \
+         SET reserved_usd_micros = GREATEST(d.reserved_usd_micros - turn.release_usd, 0), \
+             reserved_tokens = GREATEST(d.reserved_tokens - turn.release_tokens, 0), \
+             settled_usd_micros = LEAST(GREATEST(d.settled_usd_micros::NUMERIC - turn.old_usd + turn.new_usd, 0), 9223372036854775807)::BIGINT, \
+             settled_tokens = LEAST(GREATEST(d.settled_tokens::NUMERIC - turn.old_tokens + turn.new_tokens, 0), 9223372036854775807)::BIGINT \
          FROM turn WHERE d.app_id = turn.app_id AND d.ict_day = turn.ict_day \
-         RETURNING d.app_id",
-        sum!("d.settled_usd_micros", "turn.charged_usd_micros"),
-        sum!("d.settled_tokens", "turn.charged_tokens"),
+         RETURNING d.app_id"
     )
 });
 
@@ -661,6 +680,48 @@ impl LedgerStore for PostgresMeteringStore {
         let mut connection = self.connect().await?;
         let rows = connection.report(&sql, &conditions.params).await?;
         Ok(rows.iter().map(read_ledger_row).collect())
+    }
+
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        const REAP_ABANDONED: &str = "WITH reaped AS ( \
+                UPDATE usage_ledger_v2 \
+                SET settled_at = $2, \
+                    estimated = TRUE, \
+                    cost_usd_micros = reserved_usd_micros, \
+                    charged_tokens = reserved_tokens \
+                WHERE settled_at IS NULL \
+                  AND admitted_at < $1 \
+                RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens \
+            ), \
+            totals AS ( \
+                SELECT app_id, \
+                       ict_day, \
+                       COALESCE(SUM(reserved_usd_micros), 0)::BIGINT AS charge_usd, \
+                       COALESCE(SUM(reserved_tokens), 0)::BIGINT AS charge_tokens \
+                FROM reaped \
+                GROUP BY app_id, ict_day \
+            ), \
+            updated_days AS ( \
+                UPDATE app_daily_usage_ict d \
+                SET reserved_usd_micros = GREATEST(0, d.reserved_usd_micros - t.charge_usd), \
+                    reserved_tokens = GREATEST(0, d.reserved_tokens - t.charge_tokens), \
+                    settled_usd_micros = LEAST(d.settled_usd_micros::NUMERIC + t.charge_usd, 9223372036854775807)::BIGINT, \
+                    settled_tokens = LEAST(d.settled_tokens::NUMERIC + t.charge_tokens, 9223372036854775807)::BIGINT \
+                FROM totals t \
+                WHERE d.app_id = t.app_id \
+                  AND d.ict_day = t.ict_day \
+            ) \
+            SELECT COUNT(*)::BIGINT AS count FROM reaped";
+        let mut connection = self.connect().await?;
+        let rows = connection
+            .query(REAP_ABANDONED, &[&older_than, &now])
+            .await?;
+        let count: i64 = rows.first().map_or(0, |row| row.get("count"));
+        Ok(u64::try_from(count).unwrap_or(0))
     }
 }
 

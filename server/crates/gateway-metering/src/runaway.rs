@@ -238,6 +238,9 @@ pub struct Circuit {
     pub limit: u64,
     pub opened_at: DateTime<Utc>,
     pub open_until: DateTime<Utc>,
+    /// Optional operator-supplied reason persisted for manual trips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl fmt::Display for Circuit {
@@ -249,7 +252,17 @@ impl fmt::Display for Circuit {
             TripReason::IdenticalTurns => "too many turns in a row that repeat earlier ones",
             TripReason::FailedTurns => "too many failed turns in a row",
             TripReason::ActiveTurns => "too many turns at the same time",
-            TripReason::Manual => return f.write_str("an administrator stopped it"),
+            TripReason::Manual => {
+                if let Some(detail) = self
+                    .detail
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return f.write_str(detail);
+                }
+                return f.write_str("an administrator stopped it");
+            }
         };
         write!(f, "{cause} ({}, limit {})", self.observed, self.limit)
     }
@@ -596,6 +609,7 @@ fn first_over_limit(
             limit,
             opened_at,
             open_until,
+            detail: None,
         })
 }
 
@@ -813,6 +827,7 @@ mod tests {
             limit: 0,
             opened_at: at(0),
             open_until,
+            detail: None,
         })
     }
 
@@ -896,6 +911,7 @@ mod tests {
                 limit: 3,
                 opened_at: at(3),
                 open_until: at(33),
+                detail: None,
             }
         );
         // The refused turn does not run, and more refused turns do not move the end of the circuit.

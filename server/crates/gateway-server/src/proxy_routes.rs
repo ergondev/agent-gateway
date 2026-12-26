@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Extension, Path, Request, State};
@@ -14,20 +14,34 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
-use gateway_core::ProviderKind;
+use gateway_core::{is_retired_provider, ProviderKind, RequestAttribution, Track};
+use gateway_metering::{
+    AppPolicy, Attribution, Caps, Fingerprint, MeteringError, Modality, Refusal, Turn, TurnReport,
+    TurnRequest, Usage,
+};
 use gateway_pools::AccountRef;
 use gateway_proxy::{
-    ApiDialect, Caller, ProxyError, ProxyRequest, ProxyResponseBody, HEADER_GATEWAY_TRANSLATE,
-    HEADER_GATEWAY_UPSTREAM,
+    check_caller_auth_headers, extract_usage, inspect_request_body_json,
+    validate_gemini_model_path, ApiDialect, ByteStream, Caller, ProxyError, ProxyRequest,
+    ProxyResponseBody, TokenUsage, HEADER_GATEWAY_TRANSLATE, HEADER_GATEWAY_UPSTREAM,
 };
 use http_body_util::LengthLimitError;
-use serde_json::json;
-use tokio::sync::Semaphore;
+use serde_json::{json, Value};
+use tokio::sync::{watch, Semaphore};
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use crate::serve::BodyTimeout;
 use crate::{AppState, AuthenticatedApp};
 
+const GEMINI_MODELS_PATH: &str = "/v1beta/models/";
+/// Assigned when neither session nor agent attribution is supplied (PR #14 L1),
+/// so the runaway circuit breaker always tracks the scope.
+const DEFAULT_SESSION_NAME: &str = "default";
+/// Minimum time between intermediate `Turn::cover` writes during streaming (M6).
+const COVER_MIN_INTERVAL: Duration = Duration::from_secs(2);
+/// Token delta that triggers an early `Turn::cover` write before `COVER_MIN_INTERVAL` (M6).
+const COVER_TOKEN_DELTA: u64 = 4_096;
 /// Maximum time spent pre-resolving candidate account references (ID + UID) before forwarding.
 const ACCOUNT_PRE_RESOLVE_TIMEOUT: Duration = Duration::from_millis(50);
 
@@ -70,6 +84,7 @@ pub fn proxy_router() -> Router<AppState> {
 async fn handle_messages(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
+    Extension(attribution): Extension<RequestAttribution>,
     req: Request,
 ) -> Response {
     let route = Route {
@@ -77,12 +92,13 @@ async fn handle_messages(
         dialect: Some(ApiDialect::AnthropicMessages),
         providers: &[ProviderKind::Anthropic],
     };
-    route.proxy(&state, &app, req).await
+    route.proxy(&state, &app, attribution, req).await
 }
 
 async fn handle_chat_completions(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
+    Extension(attribution): Extension<RequestAttribution>,
     req: Request,
 ) -> Response {
     let route = Route {
@@ -90,12 +106,13 @@ async fn handle_chat_completions(
         dialect: Some(ApiDialect::OpenAiChat),
         providers: OPENAI_CHAT_PROVIDERS,
     };
-    route.proxy(&state, &app, req).await
+    route.proxy(&state, &app, attribution, req).await
 }
 
 async fn handle_responses(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
+    Extension(attribution): Extension<RequestAttribution>,
     req: Request,
 ) -> Response {
     let route = Route {
@@ -103,12 +120,13 @@ async fn handle_responses(
         dialect: None,
         providers: OPENAI_RESPONSES_PROVIDERS,
     };
-    route.proxy(&state, &app, req).await
+    route.proxy(&state, &app, attribution, req).await
 }
 
 async fn handle_gemini_models(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
+    Extension(attribution): Extension<RequestAttribution>,
     Path(model_path): Path<String>,
     req: Request,
 ) -> Response {
@@ -117,7 +135,7 @@ async fn handle_gemini_models(
         dialect: Some(ApiDialect::GeminiGenerateContent),
         providers: &[ProviderKind::Gemini],
     };
-    route.proxy(&state, &app, req).await
+    route.proxy(&state, &app, attribution, req).await
 }
 
 struct Route {
@@ -127,16 +145,13 @@ struct Route {
 }
 
 impl Route {
-    async fn proxy(self, state: &AppState, app: &AuthenticatedApp, req: Request) -> Response {
-        if has_daily_cap(app) {
-            let code = "daily_cap_not_supported";
-            state.metrics.record_guard_rejection("direct_http", code);
-            return error_response(
-                StatusCode::FORBIDDEN,
-                code,
-                "this app has a daily cap, and the gateway cannot enforce daily caps yet",
-            );
-        }
+    async fn proxy(
+        self,
+        state: &AppState,
+        app: &AuthenticatedApp,
+        mut request_attribution: RequestAttribution,
+        req: Request,
+    ) -> Response {
         // The permit comes before the body, so that requests in the queue use almost no memory.
         let caller = Caller {
             app: &app.app_name,
@@ -168,21 +183,182 @@ impl Route {
             source_dialect: self.dialect,
             preferred_providers: self.providers.to_vec(),
         };
-        let answer = match state.proxy.forward_admitted(permit, request).await {
-            Ok(answer) => answer,
+
+        // Guard checks run before metering so blocked OAuth/retired traffic never reserves budget.
+        // Run JSON body inspection off the async worker thread so large bodies do not stall other tasks.
+        if let Err(error) = preflight_header_and_path_check(&request) {
+            return proxy_error_response(state, &error);
+        }
+        let body_for_check = request.body.clone();
+        let body_check = match tokio::task::spawn_blocking(move || {
+            preflight_body_check(&body_for_check)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(err) => {
+                tracing::error!(%err, "preflight body inspection task failed");
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "request body inspection failed",
+                );
+            }
+        };
+        if let Err(error) = body_check {
+            return proxy_error_response(state, &error);
+        }
+
+        // Resolve the target provider before admission so allowed_providers is enforced (PR #14 L2).
+        let target_provider = match state.proxy.resolve_target_provider(&request) {
+            Ok(provider) => provider,
             Err(error) => return proxy_error_response(state, &error),
         };
 
+        let is_count_tokens = is_gemini_count_tokens(&request.path);
+        let parsed = inspect_for_metering(&request, state.config.limits.default_max_output_tokens);
+        let model = parsed.model.unwrap_or_else(|| "unknown".to_string());
+
+        // PR #14 L1: always supply a session name when neither session nor agent is present.
+        if request_attribution.session.is_none() && request_attribution.agent.is_none() {
+            request_attribution.session = Some(DEFAULT_SESSION_NAME.to_string());
+        }
+
+        let policy = AppPolicy {
+            allowed_models: app.allowed_models.clone(),
+            allowed_providers: state.allowed_providers.clone(),
+            deny_by_default: state.deny_by_default_models,
+            daily: Caps {
+                usd_micros: app.daily_usd_micros_cap,
+                tokens: app.daily_token_cap,
+            },
+            request: Caps::default(),
+        };
+
+        let attribution = Attribution::new(
+            request_attribution,
+            target_provider,
+            model.clone(),
+            Modality::Text,
+            Track::DirectHttp,
+        );
+        let turn_req = TurnRequest {
+            attribution,
+            estimate: parsed.estimate,
+            fingerprint: parsed.fingerprint,
+        };
+
+        let mut turn = match state.meter.admit(turn_req, &policy, Utc::now()).await {
+            Ok(turn) => turn,
+            Err(MeteringError::Refused(refusal)) => {
+                return refusal_response(state, &refusal);
+            }
+            Err(MeteringError::Store(err)) => {
+                tracing::error!(
+                    app = %app.app_name,
+                    %err,
+                    "metering store error during turn admission"
+                );
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "metering_unavailable",
+                    "metering service is temporarily unavailable",
+                );
+            }
+        };
+
+        let abort = turn.abort_token();
+        let shutdown = state.stream_cancel.clone();
+        let answer = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                abort.cancel();
+                if let Err(err) = turn.settle(TurnReport::interrupted(), Utc::now()).await {
+                    tracing::warn!(%err, "failed to settle turn cancelled by shutdown");
+                }
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "server_shutting_down",
+                    "server is shutting down",
+                );
+            }
+            res = state
+                .proxy
+                .forward_admitted_with_abort(permit, request, Some(abort.clone())) => res,
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(ProxyError::Aborted) => {
+                let refusal = turn.aborted().await;
+                if let Err(err) = turn.settle(TurnReport::interrupted(), Utc::now()).await {
+                    tracing::warn!(%err, "failed to settle aborted turn");
+                }
+                return refusal_response(state, &refusal);
+            }
+            Err(error) => {
+                let report = report_for_proxy_error(&error);
+                if let Err(err) = turn.settle(report, Utc::now()).await {
+                    tracing::warn!(%err, "failed to settle failed turn");
+                }
+                return proxy_error_response(state, &error);
+            }
+        };
+
+        let served_model = answer.model.clone().unwrap_or(model);
         if let Some(account_ref) = candidate_accounts.remove(&answer.upstream_name) {
             spawn_proxy_quota_report(state, account_ref, &answer.quota_headers, requested_model);
         }
+        if let Err(refusal) = turn.served_by(
+            answer.provider,
+            Some(answer.upstream_name.clone()),
+            served_model,
+        ) {
+            if let Err(err) = turn.settle(TurnReport::interrupted(), Utc::now()).await {
+                tracing::warn!(%err, "failed to settle refused failover turn");
+            }
+            return refusal_response(state, &refusal);
+        }
 
         let body = match answer.body {
-            ProxyResponseBody::Buffered(bytes) => Body::from(bytes),
-            ProxyResponseBody::Streaming(stream) => Body::from_stream(stream.map(|part| {
-                part.map_err(|error| std::io::Error::other(error.redacted_message(&[])))
-            })),
+            ProxyResponseBody::Buffered(bytes) => {
+                let report = if answer.status.is_success() {
+                    let bill = if is_count_tokens {
+                        gateway_metering::Bill::Nothing
+                    } else {
+                        serde_json::from_slice::<Value>(&bytes)
+                            .ok()
+                            .and_then(|json| extract_usage(&json))
+                            .map(|u| token_usage_to_metering(u, answer.provider))
+                            .map_or(
+                                gateway_metering::Bill::Unknown,
+                                gateway_metering::Bill::Usage,
+                            )
+                    };
+                    TurnReport {
+                        bill,
+                        status_code: Some(answer.status.as_u16()),
+                        outcome: gateway_metering::Outcome::Answered,
+                    }
+                } else {
+                    TurnReport::refused(answer.status.as_u16())
+                };
+                if let Err(err) = turn.settle(report, Utc::now()).await {
+                    tracing::warn!(%err, "failed to settle buffered turn");
+                }
+                Body::from(bytes)
+            }
+            ProxyResponseBody::Streaming(stream) => metered_stream_body(
+                stream,
+                turn,
+                answer.stream_usage,
+                abort,
+                shutdown,
+                answer.status,
+                answer.provider,
+                is_count_tokens,
+            ),
         };
+
         let mut response = Response::new(body);
         *response.status_mut() = answer.status;
         *response.headers_mut() = answer.headers;
@@ -193,12 +369,487 @@ impl Route {
     }
 }
 
-/// Whether the app has a daily cap. The gateway refuses all requests of such an app, because nothing
-/// counts its tokens or costs yet. Without this check a configured cap would do nothing, in silence.
+struct MeteringInspection {
+    model: Option<String>,
+    estimate: Usage,
+    fingerprint: Option<Fingerprint>,
+}
+
+fn preflight_header_and_path_check(request: &ProxyRequest) -> Result<(), ProxyError> {
+    if is_retired_provider(&request.path) {
+        return Err(ProxyError::Guard(
+            gateway_core::GuardError::RetiredProvider {
+                provider: request.path.clone(),
+                message: "Kimi and Moonshot models/paths are retired and rejected by policy."
+                    .to_string(),
+            },
+        ));
+    }
+    check_caller_auth_headers(&request.headers, "direct_http")?;
+    Ok(())
+}
+
+fn preflight_body_check(body: &[u8]) -> Result<(), ProxyError> {
+    if let Ok(inspection) = inspect_request_body_json(body) {
+        for model in inspection
+            .model
+            .iter()
+            .chain(inspection.models.iter())
+            .chain(inspection.tool_models.iter())
+        {
+            if is_retired_provider(model) {
+                return Err(ProxyError::Guard(
+                    gateway_core::GuardError::RetiredProvider {
+                        provider: model.clone(),
+                        message: "Kimi and Moonshot models are retired and rejected by policy."
+                            .to_string(),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upstream timeouts, transport failures, and unreadable upstream responses may occur after the
+/// provider has already performed billable work, so they settle as `interrupted()` (charging the
+/// reservation). Errors that happen strictly before upstream execution (including pre-connect
+/// `AllUpstreamsFailed`) settle as `refused()`.
+fn report_for_proxy_error(error: &ProxyError) -> TurnReport {
+    match error {
+        ProxyError::UpstreamTimeout
+        | ProxyError::UpstreamTransport(_)
+        | ProxyError::UpstreamResponse(_) => TurnReport::interrupted(),
+        _ => TurnReport::refused(error.status_code().as_u16()),
+    }
+}
+
+fn is_gemini_count_tokens(path: &str) -> bool {
+    path.strip_prefix(GEMINI_MODELS_PATH)
+        .and_then(|tail| validate_gemini_model_path(tail).ok())
+        .is_some_and(|(_, action)| action == "countTokens")
+}
+
+fn inspect_for_metering(
+    request: &ProxyRequest,
+    default_max_output_tokens: u64,
+) -> MeteringInspection {
+    let path_model = request
+        .path
+        .strip_prefix(GEMINI_MODELS_PATH)
+        .and_then(|tail| validate_gemini_model_path(tail).ok())
+        .map(|(model, _)| model.to_string());
+
+    let body_json = serde_json::from_slice::<Value>(&request.body).ok();
+    let body_model = body_json
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let estimate = if is_gemini_count_tokens(&request.path) {
+        Usage::default()
+    } else {
+        let default_floor = default_max_output_tokens.max(1);
+        let output_limit = body_json
+            .as_ref()
+            .map(|json| extract_output_limit(json, request.source_dialect, default_floor))
+            .unwrap_or(default_floor);
+        // Honest prompt estimate (~4 bytes per token, minimum 1) + requested output limit.
+        let input_estimate = (request.body.len() as u64).div_ceil(4).max(1);
+        Usage {
+            input_tokens: input_estimate,
+            output_tokens: output_limit,
+            ..Usage::default()
+        }
+    };
+
+    let fingerprint = body_json
+        .as_ref()
+        .and_then(extract_fingerprint_slice)
+        .map(Fingerprint::of);
+
+    MeteringInspection {
+        model: path_model.or(body_model),
+        estimate,
+        fingerprint,
+    }
+}
+
+/// Parses an output-limit or multiplier JSON value conservatively so coerced floats/strings or
+/// malformed non-null values cannot be skipped in favour of a low decoy field.
+fn parse_positive_limit_value(val: &Value, floor_on_non_integer: u64) -> Option<u64> {
+    if val.is_null() {
+        return None;
+    }
+    if let Some(n) = val.as_u64() {
+        return (n > 0).then_some(n);
+    }
+    if let Some(f) = val.as_f64() {
+        if f.is_finite() && f >= 1.0 {
+            let rounded = if f >= u64::MAX as f64 {
+                u64::MAX
+            } else {
+                f.ceil() as u64
+            };
+            return Some(rounded.max(floor_on_non_integer));
+        }
+        return Some(floor_on_non_integer);
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(n.max(floor_on_non_integer));
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() && f >= 1.0 {
+                let rounded = if f >= u64::MAX as f64 {
+                    u64::MAX
+                } else {
+                    f.ceil() as u64
+                };
+                return Some(rounded.max(floor_on_non_integer));
+            }
+        }
+        return Some(floor_on_non_integer);
+    }
+    Some(floor_on_non_integer)
+}
+
+/// Extracts the honest output-token upper bound for the request's dialect.
 ///
-/// M3.1 (mo-54s419) adds the metering. It must replace this check with the real one.
-fn has_daily_cap(app: &AuthenticatedApp) -> bool {
-    app.daily_token_cap.is_some() || app.daily_usd_micros_cap.is_some()
+/// Only keys valid for the dialect are inspected. When multiple valid keys are present, the
+/// maximum positive value wins so a decoy `"max_output_tokens": 0` cannot understate
+/// `"max_tokens": 100000`. Non-null non-integer values are floored at `default_max_output_tokens`
+/// so a coerced float/string cannot be skipped in favour of a small decoy. Multi-choice
+/// multipliers (`n`, `candidateCount`, `candidate_count`) always apply, including to the fallback
+/// default when no output limit key is present.
+pub(crate) fn extract_output_limit(
+    json: &Value,
+    dialect: Option<ApiDialect>,
+    default_max_output_tokens: u64,
+) -> u64 {
+    let default_floor = default_max_output_tokens.max(1);
+    let max_positive =
+        |vals: &[Option<u64>]| vals.iter().copied().flatten().filter(|&v| v > 0).max();
+    let parse_limit =
+        |v: Option<&Value>| v.and_then(|v| parse_positive_limit_value(v, default_floor));
+    let parse_mult = |v: Option<&Value>| v.and_then(|v| parse_positive_limit_value(v, 1));
+
+    match dialect {
+        Some(ApiDialect::AnthropicMessages) => {
+            max_positive(&[parse_limit(json.get("max_tokens"))]).unwrap_or(default_floor)
+        }
+        Some(ApiDialect::GeminiGenerateContent) => {
+            let cfg_limit = |cfg_key: &str| {
+                json.get(cfg_key).and_then(|cfg| {
+                    max_positive(&[
+                        parse_limit(cfg.get("maxOutputTokens")),
+                        parse_limit(cfg.get("max_output_tokens")),
+                    ])
+                })
+            };
+            let base = max_positive(&[
+                cfg_limit("generationConfig"),
+                cfg_limit("generation_config"),
+            ])
+            .unwrap_or(default_floor);
+            let cfg_candidates = |cfg_key: &str| {
+                json.get(cfg_key).and_then(|cfg| {
+                    max_positive(&[
+                        parse_mult(cfg.get("candidateCount")),
+                        parse_mult(cfg.get("candidate_count")),
+                    ])
+                })
+            };
+            let multiplier = max_positive(&[
+                cfg_candidates("generationConfig"),
+                cfg_candidates("generation_config"),
+            ])
+            .unwrap_or(1);
+            base.saturating_mul(multiplier)
+        }
+        Some(ApiDialect::OpenAiChat) | None => {
+            let base = max_positive(&[
+                parse_limit(json.get("max_completion_tokens")),
+                parse_limit(json.get("max_tokens")),
+                parse_limit(json.get("max_output_tokens")),
+            ])
+            .unwrap_or(default_floor);
+            let multiplier = parse_mult(json.get("n")).filter(|&n| n > 0).unwrap_or(1);
+            base.saturating_mul(multiplier)
+        }
+    }
+}
+
+fn extract_fingerprint_slice(json: &Value) -> Option<Vec<u8>> {
+    if let Some(last) = json
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+    {
+        return serde_json::to_vec(last).ok();
+    }
+    if let Some(last) = json
+        .get("contents")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.last())
+    {
+        return serde_json::to_vec(last).ok();
+    }
+    if let Some(input) = json.get("input") {
+        return serde_json::to_vec(input).ok();
+    }
+    None
+}
+
+pub(crate) fn token_usage_to_metering(usage: TokenUsage, provider: ProviderKind) -> Usage {
+    let raw_input = usage.input_tokens.unwrap_or(0);
+    let cache_read = usage.cache_read_tokens.unwrap_or(0);
+    let cache_write = usage.cache_write_tokens.unwrap_or(0);
+    let reasoning = usage.reasoning_tokens.unwrap_or(0);
+
+    match provider {
+        ProviderKind::Anthropic => {
+            // Anthropic reports non-cached input, cache_read, and cache_creation separately.
+            let output = usage
+                .output_tokens
+                .unwrap_or_else(|| usage.total_tokens.unwrap_or(0).saturating_sub(raw_input));
+            Usage {
+                input_tokens: raw_input,
+                output_tokens: output,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens: reasoning,
+                ..Usage::default()
+            }
+        }
+        ProviderKind::Gemini | ProviderKind::VertexAi => {
+            // Gemini promptTokenCount includes cachedContentTokenCount, whereas
+            // candidatesTokenCount excludes thoughtsTokenCount.
+            let non_cached_input = raw_input.saturating_sub(cache_read);
+            let output = usage.output_tokens.unwrap_or_else(|| {
+                usage
+                    .total_tokens
+                    .unwrap_or(0)
+                    .saturating_sub(raw_input)
+                    .saturating_sub(reasoning)
+            });
+            Usage {
+                input_tokens: non_cached_input,
+                output_tokens: output,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens: reasoning,
+                ..Usage::default()
+            }
+        }
+        _ => {
+            // OpenAI and OpenAI-compatible providers include cached_tokens inside prompt_tokens
+            // and reasoning_tokens inside completion_tokens.
+            let output = usage
+                .output_tokens
+                .unwrap_or_else(|| usage.total_tokens.unwrap_or(0).saturating_sub(raw_input));
+            let raw = Usage {
+                input_tokens: raw_input,
+                output_tokens: output,
+                cache_read_tokens: cache_read,
+                cache_write_tokens: cache_write,
+                reasoning_tokens: reasoning,
+                ..Usage::default()
+            };
+            raw.split_totals().unwrap_or(raw)
+        }
+    }
+}
+
+struct MeteredStreamState {
+    stream: ByteStream,
+    turn: Option<Turn>,
+    usage_rx: Option<watch::Receiver<TokenUsage>>,
+    abort: CancellationToken,
+    shutdown: CancellationToken,
+    status: StatusCode,
+    provider: ProviderKind,
+    is_count_tokens: bool,
+    latest_usage: TokenUsage,
+    last_covered_at: Option<Instant>,
+    last_covered_tokens: u64,
+    done: bool,
+}
+
+impl MeteredStreamState {
+    async fn settle_now(&mut self, report: TurnReport) {
+        if let Some(turn) = self.turn.take() {
+            if let Err(err) = turn.settle(report, Utc::now()).await {
+                tracing::warn!(%err, "failed to settle streaming turn");
+            }
+        }
+    }
+
+    fn should_cover(&self, now: Instant, total_tokens: u64) -> bool {
+        match self.last_covered_at {
+            None => true,
+            Some(prev) => {
+                now.saturating_duration_since(prev) >= COVER_MIN_INTERVAL
+                    || total_tokens.saturating_sub(self.last_covered_tokens) >= COVER_TOKEN_DELTA
+            }
+        }
+    }
+}
+
+/// Relays a streaming proxy response lazily while calling throttled `Turn::cover` on usage updates
+/// and `Turn::settle` when the stream completes, errors, is aborted, or is cancelled on shutdown.
+/// Dropping this stream without reaching completion drops `Turn`, whose `Reservation::drop`
+/// settles via the circuit breaker's tracked background task set (drained on shutdown).
+#[allow(clippy::too_many_arguments)]
+fn metered_stream_body(
+    stream: ByteStream,
+    turn: Turn,
+    usage_rx: Option<watch::Receiver<TokenUsage>>,
+    abort: CancellationToken,
+    shutdown: CancellationToken,
+    status: StatusCode,
+    provider: ProviderKind,
+    is_count_tokens: bool,
+) -> Body {
+    let state = MeteredStreamState {
+        stream,
+        turn: Some(turn),
+        usage_rx,
+        abort,
+        shutdown,
+        status,
+        provider,
+        is_count_tokens,
+        latest_usage: TokenUsage::default(),
+        last_covered_at: None,
+        last_covered_tokens: 0,
+        done: false,
+    };
+
+    let out_stream = futures_util::stream::unfold(state, |mut st| async move {
+        if st.done {
+            return None;
+        }
+
+        let next_part = tokio::select! {
+            biased;
+            () = st.shutdown.cancelled() => {
+                st.abort.cancel();
+                st.done = true;
+                st.settle_now(TurnReport::interrupted()).await;
+                return Some((
+                    Err(std::io::Error::other("stream cancelled by server shutdown")),
+                    st,
+                ));
+            }
+            () = st.abort.cancelled() => {
+                st.done = true;
+                st.settle_now(TurnReport::interrupted()).await;
+                return Some((
+                    Err(std::io::Error::other("request aborted by runaway circuit breaker")),
+                    st,
+                ));
+            }
+            part = st.stream.next() => part,
+        };
+
+        // Cover newly observed streaming usage at a throttled cadence so chunk-by-chunk updates
+        // do not hammer the metering store (M6).
+        if let Some(rx_usage) = st.usage_rx.as_mut() {
+            let current = rx_usage.borrow_and_update().clone();
+            if current != st.latest_usage && !current.is_empty() {
+                st.latest_usage = current.clone();
+                let metering_usage = token_usage_to_metering(current, st.provider);
+                let total_tokens = metering_usage
+                    .input_tokens
+                    .saturating_add(metering_usage.output_tokens)
+                    .saturating_add(metering_usage.cache_read_tokens)
+                    .saturating_add(metering_usage.cache_write_tokens)
+                    .saturating_add(metering_usage.reasoning_tokens);
+                let now_inst = Instant::now();
+                if st.should_cover(now_inst, total_tokens) {
+                    if let Some(turn) = st.turn.as_mut() {
+                        match turn.cover(&metering_usage, Utc::now()).await {
+                            Ok(()) => {
+                                st.last_covered_at = Some(now_inst);
+                                st.last_covered_tokens = total_tokens;
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "streaming turn exceeded cap during cover");
+                                st.abort.cancel();
+                                st.done = true;
+                                st.settle_now(TurnReport::interrupted()).await;
+                                return Some((
+                                    Err(std::io::Error::other("stream stopped by metering cap")),
+                                    st,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        match next_part {
+            Some(Ok(bytes)) => Some((Ok(bytes), st)),
+            Some(Err(err)) => {
+                st.done = true;
+                st.settle_now(TurnReport::interrupted()).await;
+                Some((Err(std::io::Error::other(err.redacted_message(&[]))), st))
+            }
+            None => {
+                st.done = true;
+                if let Some(rx_usage) = st.usage_rx.as_mut() {
+                    let final_usage = rx_usage.borrow_and_update().clone();
+                    if !final_usage.is_empty() {
+                        st.latest_usage = final_usage;
+                    }
+                }
+                let report = if st.status.is_success() {
+                    let bill = if st.is_count_tokens {
+                        gateway_metering::Bill::Nothing
+                    } else if st.latest_usage.is_empty() {
+                        gateway_metering::Bill::Unknown
+                    } else {
+                        gateway_metering::Bill::Usage(token_usage_to_metering(
+                            st.latest_usage.clone(),
+                            st.provider,
+                        ))
+                    };
+                    TurnReport {
+                        bill,
+                        status_code: Some(st.status.as_u16()),
+                        outcome: gateway_metering::Outcome::Answered,
+                    }
+                } else {
+                    TurnReport::refused(st.status.as_u16())
+                };
+                st.settle_now(report).await;
+                None
+            }
+        }
+    });
+    Body::from_stream(out_stream)
+}
+
+fn refusal_response(state: &AppState, refusal: &Refusal) -> Response {
+    let now = Utc::now();
+    let status = StatusCode::from_u16(refusal.http_status()).unwrap_or(StatusCode::FORBIDDEN);
+    if status == StatusCode::FORBIDDEN {
+        state
+            .metrics
+            .record_guard_rejection("direct_http", refusal.code());
+    }
+    let payload = json!({ "error": refusal.to_json(now) });
+    let mut response = (status, Json(payload)).into_response();
+    if let Some(secs) = refusal.retry_after_secs(now) {
+        response
+            .headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from(secs));
+    }
+    response
 }
 
 async fn read_body(body: Body, max_bytes: usize) -> Result<Bytes, Box<Response>> {

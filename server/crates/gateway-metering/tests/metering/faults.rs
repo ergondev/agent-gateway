@@ -155,6 +155,14 @@ impl LedgerStore for FaultyStore {
     ) -> Result<Vec<LedgerRow>, StoreError> {
         self.inner.rows(filter, after, limit).await
     }
+
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        self.inner.reap_abandoned(older_than, now).await
+    }
 }
 
 #[async_trait]

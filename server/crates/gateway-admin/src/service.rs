@@ -300,7 +300,7 @@ impl AdminService {
             .ok_or_else(|| AdminError::not_configured("account pooling"))
     }
 
-    fn usage(&self) -> Result<&dyn UsageReader, AdminError> {
+    pub(crate) fn usage(&self) -> Result<&dyn UsageReader, AdminError> {
         self.provider
             .usage()
             .ok_or_else(|| AdminError::not_configured("usage metering"))
@@ -712,8 +712,8 @@ impl AdminService {
         filter: &UsageFilter,
         group_by: Option<UsageDimension>,
     ) -> Result<UsageSummary, AdminError> {
-        check_time_range(filter)?;
-        let mut groups = self.usage()?.totals(filter, group_by).await?;
+        let resolved = resolve_time_range(filter, Utc::now())?;
+        let mut groups = self.usage()?.totals(&resolved, group_by).await?;
         let mut totals = UsageTotals::default();
         for group in &groups {
             totals.add(&group.totals);
@@ -745,14 +745,14 @@ impl AdminService {
         limit: u32,
         cursor: Option<&str>,
     ) -> Result<LedgerPage, AdminError> {
-        check_time_range(filter)?;
+        let resolved = resolve_time_range(filter, Utc::now())?;
         if !(1..=MAX_LEDGER_LIMIT).contains(&limit) {
             return Err(AdminError::invalid(format!(
                 "the page size must be between 1 and {MAX_LEDGER_LIMIT}"
             )));
         }
         let after = cursor.map(str::parse::<LedgerCursor>).transpose()?;
-        self.usage()?.ledger(filter, limit as usize, after).await
+        self.usage()?.ledger(&resolved, limit as usize, after).await
     }
 
     /// Usage of the current ICT day.
@@ -793,6 +793,42 @@ impl AdminService {
             (b.tripped, &a.record.scope_key).cmp(&(a.tripped, &b.record.scope_key))
         });
         Ok(breakers)
+    }
+
+    pub(crate) async fn trip_breaker(
+        &self,
+        scope_key: &str,
+        duration_secs: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<Breaker, AdminError> {
+        const DEFAULT_TRIP_SECS: u64 = 300;
+        const MAX_TRIP_SECS: u64 = 7 * 24 * 60 * 60;
+        if scope_key.trim().is_empty() {
+            return Err(AdminError::invalid("scope_key must not be empty"));
+        }
+        let secs = duration_secs.unwrap_or(DEFAULT_TRIP_SECS);
+        if secs == 0 || secs > MAX_TRIP_SECS {
+            return Err(AdminError::invalid(format!(
+                "duration_secs must be between 1 and {MAX_TRIP_SECS}"
+            )));
+        }
+        let record = self
+            .runaway()?
+            .trip_breaker(scope_key, secs, reason)
+            .await?;
+        let now = Utc::now();
+        let breaker = Breaker::new(record, now);
+        let detail = breaker
+            .record
+            .reason
+            .clone()
+            .unwrap_or_else(|| "tripped by an admin".to_string());
+        let mut event = PoolEvent::new(PoolEventKind::RunawayTripped, detail).scope(scope_key);
+        if let Some(until) = breaker.record.tripped_until {
+            event = event.until(until);
+        }
+        self.announce("runaway.trip", scope_key, event);
+        Ok(breaker)
     }
 
     pub(crate) async fn reset_breaker(&self, scope_key: &str) -> Result<(), AdminError> {
@@ -886,7 +922,12 @@ impl AdminService {
     }
 }
 
-fn check_time_range(filter: &UsageFilter) -> Result<(), AdminError> {
+/// Maximum time span allowed for a single admin usage query (90 days).
+pub const MAX_USAGE_RANGE_DAYS: i64 = 90;
+/// Default lookback window when `since` is omitted on a usage query (30 days).
+pub const DEFAULT_USAGE_RANGE_DAYS: i64 = 30;
+
+fn resolve_time_range(filter: &UsageFilter, now: DateTime<Utc>) -> Result<UsageFilter, AdminError> {
     // RFC 3339 has no other years. Far beyond them, calendar arithmetic overflows and panics.
     if [filter.since, filter.until]
         .iter()
@@ -897,12 +938,24 @@ fn check_time_range(filter: &UsageFilter) -> Result<(), AdminError> {
             "since and until must be in the years 0001 to 9999",
         ));
     }
-    match (filter.since, filter.until) {
-        (Some(since), Some(until)) if since >= until => Err(AdminError::invalid(
+    let until = filter.until.unwrap_or(now);
+    let since = filter
+        .since
+        .unwrap_or_else(|| until - chrono::TimeDelta::days(DEFAULT_USAGE_RANGE_DAYS));
+    if since >= until {
+        return Err(AdminError::invalid(
             "the start time (since) must be before the end time (until)",
-        )),
-        _ => Ok(()),
+        ));
     }
+    if until - since > chrono::TimeDelta::days(MAX_USAGE_RANGE_DAYS) {
+        return Err(AdminError::invalid(format!(
+            "the usage time range cannot exceed {MAX_USAGE_RANGE_DAYS} days"
+        )));
+    }
+    let mut resolved = filter.clone();
+    resolved.since = Some(since);
+    resolved.until = Some(until);
+    Ok(resolved)
 }
 
 /// One part of the overview. A part that fails must not hide the others.

@@ -331,6 +331,8 @@ pub struct LimitsConfig {
     pub upstream_read_timeout_secs: u32,
     /// Time for the whole upstream request with its response stream.
     pub upstream_total_timeout_secs: u32,
+    /// Conservative output-token bound reserved when a request omits its own output limit.
+    pub default_max_output_tokens: u64,
 }
 
 impl Default for LimitsConfig {
@@ -346,6 +348,7 @@ impl Default for LimitsConfig {
             upstream_connect_timeout_secs: 10,
             upstream_read_timeout_secs: 60,
             upstream_total_timeout_secs: 3600,
+            default_max_output_tokens: 4_096,
         }
     }
 }
@@ -383,6 +386,10 @@ impl LimitsConfig {
             (
                 "upstream_total_timeout_secs",
                 self.upstream_total_timeout_secs == 0,
+            ),
+            (
+                "default_max_output_tokens",
+                self.default_max_output_tokens == 0,
             ),
         ] {
             if is_zero {
@@ -446,6 +453,12 @@ pub struct GatewayConfig {
     /// Lets each app select an upstream by name with the `x-gateway-upstream` header.
     #[serde(default)]
     pub allow_upstream_pinning: bool,
+    /// Optional gateway-wide provider allowlist (L2). Empty allows all configured providers.
+    #[serde(default)]
+    pub allowed_providers: Vec<ProviderKind>,
+    /// When true, apps with an empty model allowlist are denied by default (L3).
+    #[serde(default)]
+    pub deny_by_default_models: bool,
     /// Lets every provider use a loopback or private address, so tests can run mock upstreams.
     /// Only code can set it. A configuration file with this field is not valid.
     #[serde(skip)]
@@ -466,6 +479,8 @@ impl Default for GatewayConfig {
             retry_after_secs: default_retry_after_secs(),
             limits: LimitsConfig::default(),
             allow_upstream_pinning: false,
+            allowed_providers: Vec::new(),
+            deny_by_default_models: false,
             allow_local_upstreams_for_tests: false,
             upstreams: Vec::new(),
         }
@@ -533,6 +548,16 @@ impl GatewayConfig {
         }
         if let Some(raw) = get("GATEWAY_RETRY_AFTER_SECS") {
             self.retry_after_secs = parse_u64_env("GATEWAY_RETRY_AFTER_SECS", &raw)?;
+        }
+        if let Some(raw) = get("GATEWAY_DEFAULT_MAX_OUTPUT_TOKENS") {
+            self.limits.default_max_output_tokens =
+                parse_u64_env("GATEWAY_DEFAULT_MAX_OUTPUT_TOKENS", &raw)?;
+        }
+        if let Some(raw) = get("GATEWAY_ALLOWED_PROVIDERS") {
+            self.allowed_providers = parse_provider_list_env("GATEWAY_ALLOWED_PROVIDERS", &raw)?;
+        }
+        if let Some(raw) = get("GATEWAY_DENY_BY_DEFAULT_MODELS") {
+            self.deny_by_default_models = parse_bool_env("GATEWAY_DENY_BY_DEFAULT_MODELS", &raw)?;
         }
         Ok(())
     }
@@ -639,4 +664,33 @@ fn parse_u64_env(name: &str, raw: &str) -> Result<u64, ConfigError> {
             field: name.to_string(),
             message: format!("expected non-negative integer, got \"{raw}\""),
         })
+}
+
+fn parse_provider_list_env(name: &str, raw: &str) -> Result<Vec<ProviderKind>, ConfigError> {
+    let mut providers = Vec::new();
+    for entry in raw.split(',') {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let provider: ProviderKind = serde_json::from_value(serde_json::Value::String(
+            trimmed.to_string(),
+        ))
+        .map_err(|err| ConfigError::InvalidValue {
+            field: name.to_string(),
+            message: err.to_string(),
+        })?;
+        if !providers.contains(&provider) {
+            providers.push(provider);
+        }
+    }
+    if providers.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            field: name.to_string(),
+            message:
+                "expected at least one provider name; omit the variable to allow all providers"
+                    .to_string(),
+        });
+    }
+    Ok(providers)
 }

@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use deadpool_postgres::{Connect, Manager, ManagerConfig, Pool, Runtime};
 use gateway_metering::{
-    Caps, Charge, CircuitBreaker, Event, IctDay, LedgerStore, MeteringError, NewTurn, Outcome,
-    PostgresMeteringStore, RunawayLimits, RunawayStore, Scope, ScopeFilter, UsageFilter,
+    AppPolicy, Caps, Charge, CircuitBreaker, Event, IctDay, LedgerStore, Meter, MeteringError,
+    NewTurn, Outcome, PostgresMeteringStore, PriceCatalog, RunawayLimits, RunawayStore, Scope,
+    ScopeFilter, TurnReport, UsageFilter,
 };
 use gateway_store::{StoreError, INITIAL_SCHEMA_SQL};
 use tokio::task::{AbortHandle, JoinHandle, JoinSet};
@@ -18,7 +19,7 @@ use tokio::time::{sleep, timeout, Instant};
 use tokio_postgres::NoTls;
 use tokio_util::sync::CancellationToken;
 
-use crate::support::{morning, new_database, no_limits, text};
+use crate::support::{input, morning, new_database, no_limits, text};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_migration_is_safe_to_run_again_and_on_all_replicas_at_once() {
@@ -114,6 +115,7 @@ fn trip() -> Event {
         limit: 0,
         opened_at: morning(),
         open_until: morning() + chrono::TimeDelta::hours(1),
+        detail: None,
     })
 }
 
@@ -631,4 +633,51 @@ async fn a_turn_waits_only_as_long_as_the_pool_allows() {
         "{:?}",
         begin.elapsed()
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn report_pool_saturation_does_not_block_meter_admit() {
+    let Some(db) = new_database().await else {
+        return;
+    };
+    let build_pool = |size: usize| {
+        Pool::builder(Manager::new(db.config(), NoTls))
+            .max_size(size)
+            .runtime(Runtime::Tokio1)
+            .build()
+            .unwrap()
+    };
+    let metering_pool = build_pool(6);
+    let report_pool = build_pool(2);
+    let metering_store = Arc::new(PostgresMeteringStore::from_pool(metering_pool));
+    metering_store.run_migrations().await.unwrap();
+    let breaker = CircuitBreaker::with_max_concurrency(metering_store.clone(), no_limits(), 2);
+    let meter = Meter::new(PriceCatalog::default(), metering_store, breaker);
+
+    // Saturate every connection in the report pool with slow queries.
+    let mut sleepers = JoinSet::new();
+    for _ in 0..2 {
+        let pool = report_pool.clone();
+        sleepers.spawn(async move {
+            let client = pool.get().await.unwrap();
+            client.execute("SELECT pg_sleep(1.5)", &[]).await.unwrap();
+        });
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Live Meter::admit must succeed promptly without waiting for the saturated report pool (H2).
+    let start = Instant::now();
+    let turn = timeout(
+        Duration::from_millis(750),
+        meter.admit(text("s-h2", 10), &AppPolicy::default(), morning()),
+    )
+    .await
+    .expect("Meter::admit must not block on saturated report pool")
+    .expect("admit succeeds");
+    assert!(start.elapsed() < Duration::from_millis(750));
+    turn.settle(TurnReport::answered(input(10)), morning())
+        .await
+        .unwrap();
+
+    while sleepers.join_next().await.is_some() {}
 }

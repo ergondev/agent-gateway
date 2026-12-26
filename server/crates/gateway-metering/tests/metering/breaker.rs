@@ -333,6 +333,7 @@ async fn a_session_is_the_sum_of_its_agents(replicas: Replicas) {
         limit: 0,
         opened_at: at(500),
         open_until: at(550),
+        detail: None,
     });
     for (secs, key, event) in [
         (0, "billing~s~a", start("1")),

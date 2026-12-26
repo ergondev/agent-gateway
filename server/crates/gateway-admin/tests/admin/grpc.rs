@@ -56,7 +56,7 @@ pub async fn connect(router: &Router, tokens: &[&str]) -> Client {
 }
 
 /// Calls every RPC and returns how each one failed.
-async fn failures(client: &mut Client) -> [Option<Code>; 7] {
+async fn failures(client: &mut Client) -> [Option<Code>; 10] {
     [
         client
             .get_overview(proto::GetOverviewRequest::default())
@@ -86,6 +86,18 @@ async fn failures(client: &mut Client) -> [Option<Code>; 7] {
             .watch_pool_events(proto::WatchPoolEventsRequest::default())
             .await
             .err(),
+        client
+            .list_runaway_breakers(proto::ListRunawayBreakersRequest::default())
+            .await
+            .err(),
+        client
+            .trip_runaway_breaker(proto::TripRunawayBreakerRequest::default())
+            .await
+            .err(),
+        client
+            .reset_runaway_breaker(proto::ResetRunawayBreakerRequest::default())
+            .await
+            .err(),
     ]
     .map(|status| {
         assert!(!format!("{status:?}").contains(TOKEN));
@@ -106,14 +118,14 @@ async fn every_call_needs_the_admin_token() {
     ];
     for (tokens, code) in wrong {
         let mut client = connect(&gateway.router, tokens).await;
-        assert_eq!(failures(&mut client).await, [Some(code); 7], "{tokens:?}");
+        assert_eq!(failures(&mut client).await, [Some(code); 10], "{tokens:?}");
     }
 
     let unset = AdminApi::new(gateway.provider.clone(), None).router();
     let mut client = connect(&unset, &[TOKEN]).await;
     assert_eq!(
         failures(&mut client).await,
-        [Some(Code::FailedPrecondition); 7]
+        [Some(Code::FailedPrecondition); 10]
     );
 }
 
@@ -353,11 +365,29 @@ async fn usage_comes_with_groups_and_ledger_pages() {
             .record(ledger_row(app, "m", cost, at));
     }
     let mut client = connect(&gateway.router, &[TOKEN]).await;
+    let since = Some(prost_types::Timestamp {
+        seconds: "2026-03-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp(),
+        nanos: 0,
+    });
+    let until = Some(prost_types::Timestamp {
+        seconds: "2026-03-04T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp(),
+        nanos: 0,
+    });
     let ask = |ledger_page_size, ledger_page_token: &str| proto::QueryUsageRequest {
         group_by: proto::UsageDimension::App.into(),
         ledger_page_size,
         ledger_page_token: ledger_page_token.to_string(),
-        ..Default::default()
+        filter: Some(proto::UsageFilter {
+            since,
+            until,
+            ..Default::default()
+        }),
     };
     let usage = client.query_usage(ask(0, "")).await.unwrap().into_inner();
     assert_eq!(usage.totals.unwrap().cost_usd_micros, 450);
@@ -392,6 +422,7 @@ async fn usage_comes_with_groups_and_ledger_pages() {
         Some(proto::UsageFilter {
             app: Some("web".to_string()),
             since,
+            until,
             ..Default::default()
         })
     };

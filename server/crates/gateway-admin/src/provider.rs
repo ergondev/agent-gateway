@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use gateway_core::{CredentialKind, Track};
+use gateway_core::{CredentialKind, ProviderKind, Track};
 use gateway_store::AppTokenStore;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -34,12 +34,18 @@ pub trait AdminDataProvider: Send + Sync + 'static {
 
     fn events(&self) -> &PoolEventBus;
 
-    /// Whether an app with this allowlist may use the model. An empty list allows every model.
+    /// Whether an app with this allowlist may use the model. An empty list allows every model
+    /// unless `deny_by_default` is enabled on the provider.
     ///
     /// The dry run is only right when it matches live traffic. Override this if the live path
     /// matches models in another way.
     fn model_allowed(&self, allowed_models: &[String], model: &str) -> bool {
         allowed_models.is_empty() || allowed_models.iter().any(|allowed| allowed == model)
+    }
+
+    /// Whether the gateway policy allows routing to this provider (L2).
+    fn provider_allowed(&self, _provider: ProviderKind) -> bool {
+        true
     }
 }
 
@@ -183,6 +189,17 @@ pub trait UsageReader: Send + Sync {
         limit: usize,
         after: Option<LedgerCursor>,
     ) -> Result<LedgerPage, AdminError>;
+
+    /// Daily tokens and USD micros counted toward an app's ICT daily caps, including both settled
+    /// usage and active in-flight reservations. Returns `None` when the reader does not track
+    /// live reservations separately from settled totals.
+    async fn daily_cap_usage(
+        &self,
+        _app_name: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Option<(i64, i64)>, AdminError> {
+        Ok(None)
+    }
 }
 
 /// Runaway circuit breakers. `gateway-metering` implements this.
@@ -198,6 +215,14 @@ pub trait RunawayControl: Send + Sync {
         app_name: &str,
         session_id: Option<&str>,
     ) -> Result<Option<BreakerRecord>, AdminError>;
+
+    /// Manually trips a breaker for `duration_secs` seconds.
+    async fn trip_breaker(
+        &self,
+        scope_key: &str,
+        duration_secs: u64,
+        reason: Option<&str>,
+    ) -> Result<BreakerRecord, AdminError>;
 
     /// Clears one breaker and its counters. Returns `false` when the scope is not known.
     async fn reset_breaker(&self, scope_key: &str) -> Result<bool, AdminError>;

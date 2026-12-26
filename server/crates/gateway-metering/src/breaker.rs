@@ -51,6 +51,8 @@ struct Shared {
     running: Mutex<HashMap<u64, Arc<Running>>>,
     /// The apps with sessions that the breaker must add up, or adds up now.
     changed: Mutex<BTreeMap<String, Changed>>,
+    /// The places for first-attempt session sum calls.
+    sums: Semaphore,
     /// The places for the calls that repeat a failed sum.
     retries: Semaphore,
     /// The places for the calls that renew running turns.
@@ -84,21 +86,34 @@ struct Running {
 fn circuit_open(scope: &Scope, circuit: &Circuit) -> Refusal {
     Refusal::RunawayCircuitOpen {
         scope: scope.clone(),
-        circuit: circuit.clone(),
+        circuit: Box::new(circuit.clone()),
     }
 }
 
 impl CircuitBreaker {
     /// Call it inside a Tokio runtime. That runtime later finishes the turns that their owner dropped.
     pub fn new(store: Arc<dyn RunawayStore>, limits: RunawayLimits) -> Self {
+        Self::with_max_concurrency(store, limits, CALLS_AT_ONCE)
+    }
+
+    /// Creates a breaker whose background retry and renewal concurrency is capped at
+    /// `max_concurrency` (at least 1). Keep this below the backing Postgres pool size so
+    /// background renewals cannot starve other work on the same pool.
+    pub fn with_max_concurrency(
+        store: Arc<dyn RunawayStore>,
+        limits: RunawayLimits,
+        max_concurrency: usize,
+    ) -> Self {
+        let cap = max_concurrency.max(1);
         Self {
             shared: Arc::new(Shared {
                 store,
                 limits,
                 running: Mutex::default(),
                 changed: Mutex::default(),
-                retries: Semaphore::new(CALLS_AT_ONCE),
-                renewals: Semaphore::new(CALLS_AT_ONCE),
+                sums: Semaphore::new(cap),
+                retries: Semaphore::new(cap),
+                renewals: Semaphore::new(cap),
                 next: AtomicU64::new(0),
                 background: TaskTracker::new(),
                 runtime: Handle::current(),
@@ -180,12 +195,27 @@ impl CircuitBreaker {
         open_until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), StoreError> {
+        self.trip_with_reason(scope, open_until, None, now).await
+    }
+
+    /// Opens a circuit by hand while persisting an optional operator reason on the circuit state.
+    pub async fn trip_with_reason(
+        &self,
+        scope: &Scope,
+        open_until: Option<DateTime<Utc>>,
+        detail: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        let detail = detail
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let circuit = Circuit {
             reason: TripReason::Manual,
             observed: 0,
             limit: 0,
             opened_at: now,
             open_until: open_until.unwrap_or_else(|| now + self.limits().cooldown()),
+            detail,
         };
         self.apply(scope, &Event::Open(circuit), now).await?;
         Ok(())
@@ -392,8 +422,8 @@ impl CircuitBreaker {
         let failures = failures.unwrap_or_default();
         let sums = async {
             let _place = match failures {
-                0 => None,
-                _ => Some(self.shared.retries.acquire().await),
+                0 => self.shared.sums.acquire().await,
+                _ => self.shared.retries.acquire().await,
             };
             let store = &self.shared.store;
             let sums = store.session_figures(&sessions, self.limits(), clock.now());

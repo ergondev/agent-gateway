@@ -6,19 +6,40 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_core::{AdminToken, GatewayConfig};
+use gateway_metering::{CircuitBreaker, Meter, PostgresMeteringStore, PriceCatalog, RunawayLimits};
 use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
 use gateway_server::serve::serve;
 use gateway_server::{
-    build_router, compute_shutdown_budgets, persist_unstored_refreshes, recover_unstored_refreshes,
-    resolve_replica_id_from_env, spawn_pool_maintenance, AppState, DelegatedTokenRefresher,
-    PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
+    build_router, compute_shutdown_budgets, drain_breaker_bounded, persist_unstored_refreshes,
+    recover_unstored_refreshes, resolve_replica_id_from_env, spawn_metering_background_tasks,
+    spawn_pool_maintenance, AppState, DelegatedTokenRefresher, PoolRuntime,
+    DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH,
 };
-use gateway_store::{InMemoryStore, PostgresStore};
+use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+
+/// Dedicated pool size for live metering admissions, raises, settlements, and circuit breaker.
+const METERING_POOL_MAX_SIZE: usize = 16;
+/// Separate small pool strictly for read-only admin usage reports so slow reports never block
+/// live admissions or circuit-breaker checks (H2 / PR #14 M1).
+const REPORT_POOL_MAX_SIZE: usize = 4;
+/// Breaker background concurrency strictly below `METERING_POOL_MAX_SIZE` (3 semaphores * 4 = 12 < 16).
+const BREAKER_MAX_CONCURRENCY: usize = 4;
+/// Explicit Postgres statement timeout shorter than the store answer timeout.
+const METERING_STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Explicit Postgres lock timeout so contended writes fail fast.
+const METERING_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Store answer timeout (must exceed `METERING_STATEMENT_TIMEOUT`).
+const METERING_ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often this replica reaps abandoned reservations left open by crashed replicas (PR #14 M2).
+const ABANDONED_REAP_INTERVAL: Duration = Duration::from_secs(60);
+/// Upper bound on `CircuitBreaker::drain` after HTTP serving stops, keeping total shutdown
+/// well inside Kubernetes's 30s default termination grace period.
+const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -99,9 +120,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let pool_runtime =
             PoolRuntime::from_postgres(pg_pools, replica_id.clone(), envelope_keys, refresher);
+
+        // Dedicated pool for live metering admissions/settlements (M1).
+        let metering_opts = PostgresOptions {
+            max_size: Some(METERING_POOL_MAX_SIZE),
+            statement_timeout: Some(METERING_STATEMENT_TIMEOUT),
+            lock_timeout: Some(METERING_LOCK_TIMEOUT),
+            ..PostgresOptions::default()
+        };
+        let metering_pool = create_pool(&database_url, &metering_opts)?;
+        let metering_store = Arc::new(
+            PostgresMeteringStore::from_pool(metering_pool)
+                .with_answer_timeout(METERING_ANSWER_TIMEOUT),
+        );
+        metering_store.run_migrations().await?;
+        info!("applied metering migration 0004");
+
+        // Separate small pool strictly for read-only admin usage reports (H2 / PR #14 M1).
+        let report_opts = PostgresOptions {
+            max_size: Some(REPORT_POOL_MAX_SIZE),
+            statement_timeout: Some(METERING_STATEMENT_TIMEOUT),
+            lock_timeout: Some(METERING_LOCK_TIMEOUT),
+            ..PostgresOptions::default()
+        };
+        let report_pool = create_pool(&database_url, &report_opts)?;
+        let report_store = Arc::new(
+            PostgresMeteringStore::from_pool(report_pool)
+                .with_answer_timeout(METERING_ANSWER_TIMEOUT),
+        );
+        // CircuitBreaker runs on the live metering pool so saturated admin reports never block
+        // `Meter::admit`. Concurrency cap stays strictly below `METERING_POOL_MAX_SIZE`.
+        let breaker = CircuitBreaker::with_max_concurrency(
+            metering_store.clone(),
+            RunawayLimits::default(),
+            BREAKER_MAX_CONCURRENCY,
+        );
+        let meter = Meter::new(PriceCatalog::default(), metering_store, breaker.clone());
         state = state
             .with_stores(pg.clone(), pg)
-            .with_pool_runtime(pool_runtime);
+            .with_pool_runtime(pool_runtime)
+            .with_metering(meter, breaker, report_store);
     } else {
         eprintln!(
             "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
@@ -130,6 +188,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let shutdown_cancel = CancellationToken::new();
     let drain = state.drain.clone();
+    let breaker = state.breaker.clone();
+    let meter = state.meter.clone();
+    let stream_cancel = state.stream_cancel.clone();
+    let watch_cancel = CancellationToken::new();
+    // Keep abandonment threshold well past total upstream + request/response timeouts so live
+    // slow turns are not reaped prematurely (M2).
+    let abandoned_after = Duration::from_secs(
+        u64::from(limits.upstream_total_timeout_secs)
+            .saturating_add(u64::from(limits.body_read_timeout_secs))
+            .saturating_add(u64::from(limits.response_write_timeout_secs))
+            .saturating_add(300),
+    )
+    .max(Duration::from_secs(600));
+    let watch_handle = spawn_metering_background_tasks(
+        breaker.clone(),
+        meter,
+        watch_cancel.clone(),
+        ABANDONED_REAP_INTERVAL,
+        abandoned_after,
+    );
     let maintenance = spawn_pool_maintenance(
         state.pool_runtime.affinity_store(),
         refresh_manager.clone(),
@@ -163,8 +241,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if tokio::time::timeout(shutdown_budgets.serve, &mut serve).await.is_err() {
                 warn!(
                     serve_budget_secs = shutdown_budgets.serve.as_secs(),
-                    "HTTP shutdown budget exceeded with open connections; proceeding to pool cleanup"
+                    "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
+                // Cancel remaining active proxy streams so their turns settle cleanly before
+                // CircuitBreaker::drain() runs (M4).
+                stream_cancel.cancel();
+                const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
+                let settle_budget = (started + shutdown_budgets.total)
+                    .saturating_duration_since(Instant::now())
+                    .min(MAX_STREAM_SETTLE_BUDGET);
+                if settle_budget > Duration::ZERO
+                    && tokio::time::timeout(settle_budget, &mut serve)
+                        .await
+                        .is_err()
+                {
+                    warn!(
+                        settle_budget_ms = settle_budget.as_millis(),
+                        "active streams did not finish settling within bounded wait after cancel"
+                    );
+                }
             }
             started
         }
@@ -206,6 +301,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else if drained.unstored.is_empty() {
             info!("OAuth refresh manager drained cleanly");
         }
+    }
+
+    // Ensure any remaining streaming turns are cancelled before draining the circuit breaker (M4).
+    stream_cancel.cancel();
+
+    // Stop CircuitBreaker::watch and abandoned-reservation reaper promptly after HTTP stops.
+    watch_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), watch_handle).await;
+
+    // Drain any in-flight breaker settlements within the remaining grace period.
+    let breaker_budget = remaining().min(MAX_BREAKER_DRAIN_BUDGET);
+    if breaker_budget > Duration::ZERO && !drain_breaker_bounded(&breaker, breaker_budget).await {
+        warn!(
+            breaker_budget_secs = breaker_budget.as_secs(),
+            "circuit breaker drain timed out before exit"
+        );
     }
 
     info!("agent-gateway server stopped");

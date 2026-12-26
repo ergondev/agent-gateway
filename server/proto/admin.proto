@@ -27,6 +27,15 @@ service AdminService {
   // Usage totals, one optional breakdown, and optional ledger rows.
   rpc QueryUsage(QueryUsageRequest) returns (QueryUsageResponse);
 
+  // Lists runaway circuit breakers, tripped ones first.
+  rpc ListRunawayBreakers(ListRunawayBreakersRequest) returns (ListRunawayBreakersResponse);
+
+  // Manually trips a runaway circuit breaker for a scope.
+  rpc TripRunawayBreaker(TripRunawayBreakerRequest) returns (TripRunawayBreakerResponse);
+
+  // Resets a runaway circuit breaker and clears its counters.
+  rpc ResetRunawayBreaker(ResetRunawayBreakerRequest) returns (ResetRunawayBreakerResponse);
+
   // Streams pool, cooldown, and runaway events as this replica sees them.
   //
   // The stream ends with UNAVAILABLE when the replica drains. Reconnect to reach another replica.
@@ -475,4 +484,35 @@ message PoolEvent {
     Account account = 10;
     RunawayBreaker breaker = 11;
   }
+}
+
+// ---------------------------------------------------------------- Runaway breakers
+
+message ListRunawayBreakersRequest {
+  // When set, returns only breakers whose tripped state matches.
+  optional bool tripped = 1;
+}
+
+message ListRunawayBreakersResponse {
+  repeated RunawayBreaker breakers = 1;
+}
+
+message TripRunawayBreakerRequest {
+  string scope_key = 1;
+  // How long the circuit stays open in seconds (default 300).
+  optional uint64 duration_secs = 2;
+  optional string reason = 3;
+}
+
+message TripRunawayBreakerResponse {
+  RunawayBreaker breaker = 1;
+}
+
+message ResetRunawayBreakerRequest {
+  string scope_key = 1;
+}
+
+message ResetRunawayBreakerResponse {
+  string scope_key = 1;
+  bool reset = 2;
 }

@@ -109,7 +109,16 @@ impl Meter {
         &self.breaker
     }
 
-    /// Checks the model, the caps and the breaker, and reserves the estimate.
+    /// Releases reservations left open by crashed replicas before `older_than`.
+    pub async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        self.ledger.reap_abandoned(older_than, now).await
+    }
+
+    /// Checks the provider, the model, the caps and the breaker, and reserves the estimate.
     ///
     /// Send the turn to the provider only after this returns a [`Turn`].
     pub async fn admit(
@@ -119,6 +128,13 @@ impl Meter {
         now: DateTime<Utc>,
     ) -> Result<Turn, MeteringError> {
         let attribution = request.attribution;
+        if !policy.allows_provider(attribution.provider) {
+            return Err(Refusal::ProviderNotAllowed {
+                app_id: attribution.app_id,
+                provider: attribution.provider,
+            }
+            .into());
+        }
         check_model(policy, &attribution.app_id, &attribution.model)?;
         let needed = self.needed(&attribution, policy, &Ended::default(), &request.estimate)?;
         // A turn that needs more than a whole day allows can never pass, so its client must not wait for the next day.
@@ -348,6 +364,12 @@ impl Turn {
     ) -> Result<(), Refusal> {
         let model = model.into();
         let turn = &mut self.reservation;
+        if !turn.policy.allows_provider(provider) {
+            return Err(Refusal::ProviderNotAllowed {
+                app_id: turn.attribution.app_id.clone(),
+                provider,
+            });
+        }
         check_model(&turn.policy, &turn.attribution.app_id, &model)?;
         let price = self.meter.prices.cost(provider, &model, &Usage::default());
         check_price(&turn.policy, &turn.attribution.app_id, price.unpriced)?;

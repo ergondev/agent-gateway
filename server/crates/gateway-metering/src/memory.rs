@@ -132,11 +132,27 @@ impl LedgerStore for InMemoryMeteringStore {
 
     async fn settle(&self, _app_id: &str, id: i64, receipt: &Receipt) -> Result<bool, StoreError> {
         let mut ledger = lock(&self.ledger);
-        let Some((row, day)) = ledger.open_turn(id) else {
+        let Some(index) = usize::try_from(id - 1).ok() else {
             return Ok(false);
         };
-        day.reserved = day.reserved.above(reserved(row));
-        day.settled = day.settled.plus(receipt.charge());
+        let Some(row) = ledger.rows.get_mut(index) else {
+            return Ok(false);
+        };
+        let was_open = row.settled_at.is_none();
+        let is_reaped_placeholder = !was_open
+            && row.estimated
+            && row.status_code.is_none()
+            && row.usage == Usage::default()
+            && (!receipt.estimated || receipt.status_code.is_some());
+        if !was_open && !is_reaped_placeholder {
+            return Ok(false);
+        }
+        let day_key = (row.app_id.clone(), row.ict_day);
+        let reserved_charge = reserved(row);
+        let old_settled = Charge {
+            usd_micros: row.cost_usd_micros.unwrap_or(0),
+            tokens: row.charged_tokens,
+        };
         row.settled_at = Some(receipt.settled_at);
         row.provider = receipt.provider.as_str().to_string();
         row.account_id.clone_from(&receipt.account_id);
@@ -148,6 +164,14 @@ impl LedgerStore for InMemoryMeteringStore {
         row.unpriced = receipt.unpriced;
         row.estimated = receipt.estimated;
         row.status_code = receipt.status_code.map(i32::from);
+
+        let day = ledger.days.entry(day_key).or_default();
+        if was_open {
+            day.reserved = day.reserved.above(reserved_charge);
+            day.settled = day.settled.plus(receipt.charge());
+        } else {
+            day.settled = day.settled.above(old_settled).plus(receipt.charge());
+        }
         Ok(true)
     }
 
@@ -196,6 +220,32 @@ impl LedgerStore for InMemoryMeteringStore {
         rows.sort_by_key(|row| Reverse(LedgerCursor::from(row)));
         rows.truncate(limit as usize);
         Ok(rows)
+    }
+
+    async fn reap_abandoned(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut ledger = lock(&self.ledger);
+        let mut reaped = 0u64;
+        let Ledger { rows, days, .. } = &mut *ledger;
+        for row in rows.iter_mut() {
+            if row.settled_at.is_none() && row.admitted_at < older_than {
+                let charge = reserved(row);
+                let day_key = (row.app_id.clone(), row.ict_day);
+                let day = days.entry(day_key).or_default();
+                day.reserved = day.reserved.above(charge);
+                day.settled = day.settled.plus(charge);
+                row.settled_at = Some(now);
+                row.estimated = true;
+                row.cost_usd_micros = Some(row.reserved_usd_micros);
+                row.charged_tokens = row.reserved_tokens;
+                row.status_code = None;
+                reaped += 1;
+            }
+        }
+        Ok(reaped)
     }
 }
 

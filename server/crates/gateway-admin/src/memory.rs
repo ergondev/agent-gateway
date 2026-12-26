@@ -479,6 +479,7 @@ impl UsageReader for MemoryUsage {
                         cached_tokens: row.cached_tokens,
                         total_tokens: row.input_tokens.saturating_add(row.output_tokens),
                         cost_usd_micros: row.cost_usd_micros,
+                        ..UsageTotals::default()
                     };
                     (key(row), totals)
                 }),
@@ -566,6 +567,39 @@ impl RunawayControl for MemoryRunaway {
             .filter_map(|scope_key| breakers.get(&scope_key))
             .find(|breaker| breaker.tripped_until.is_some_and(|until| until > now))
             .cloned())
+    }
+
+    async fn trip_breaker(
+        &self,
+        scope_key: &str,
+        duration_secs: u64,
+        reason: Option<&str>,
+    ) -> Result<BreakerRecord, AdminError> {
+        let now = Utc::now();
+        let until = now + chrono::TimeDelta::seconds(i64::try_from(duration_secs).unwrap_or(300));
+        let app_name = scope_key
+            .strip_prefix("app:")
+            .map(|rest| rest.split('/').next().unwrap_or(rest).to_string())
+            .or_else(|| Some(scope_key.split('~').next().unwrap_or(scope_key).to_string()));
+        let record = BreakerRecord {
+            scope_key: scope_key.to_string(),
+            app_name,
+            tripped_until: Some(until),
+            reason: Some(
+                reason
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .unwrap_or("tripped by an admin")
+                    .to_string(),
+            ),
+            window_start: now,
+            request_count: 0,
+            token_count: 0,
+            error_streak: 0,
+            updated_at: now,
+        };
+        lock(&self.breakers).insert(scope_key.to_string(), record.clone());
+        Ok(record)
     }
 
     async fn reset_breaker(&self, scope_key: &str) -> Result<bool, AdminError> {
