@@ -1022,6 +1022,10 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
                 .find(|dir| dir.join("initdb").is_file() && dir.join("pg_ctl").is_file())
         })
     else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "PostgreSQL is not installed, and CI must not skip its tests"
+        );
         eprintln!("skipping postgres_model_policy_mode test: postgres binaries not found");
         return;
     };
@@ -1029,11 +1033,16 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = PathBuf::from(format!(
-        "/home/Storage/Projects/repositories/.data/ergondev/agent-gateway/tmp-pg-policy-{nonce}"
-    ));
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("store-pg-policy-{}-{nonce}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private folder");
+    }
     let password = format!("pw{nonce}");
     let pwfile = dir.join("pw");
     std::fs::write(&pwfile, &password).unwrap();
