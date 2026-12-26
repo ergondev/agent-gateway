@@ -634,6 +634,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-mcp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "gateway-core",
+ "hex",
+ "http",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "thiserror",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "gateway-metering"
 version = "0.1.0"
 dependencies = [
@@ -763,6 +782,7 @@ dependencies = [
  "futures-util",
  "gateway-admin",
  "gateway-core",
+ "gateway-mcp",
  "gateway-metering",
  "gateway-pools",
  "gateway-proxy",
@@ -779,6 +799,7 @@ dependencies = [
  "prost-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror",
  "tokio",
