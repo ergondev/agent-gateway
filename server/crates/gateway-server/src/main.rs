@@ -26,6 +26,11 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+/// Main pool size for gateway store, pool runtime, and Class B operations.
+/// Keeps total max connections per pod at 16 + 16 + 4 = 36 so 3 surge pods stay under a 120 role limit.
+const MAIN_POOL_MAX_SIZE: usize = 16;
+/// Small pool size for `--migrate-only` one-shot jobs.
+const MIGRATE_POOL_MAX_SIZE: usize = 2;
 /// Dedicated pool size for live metering admissions, raises, settlements, and circuit breaker.
 const METERING_POOL_MAX_SIZE: usize = 16;
 /// Separate small pool strictly for read-only admin usage reports so slow reports never block
@@ -250,7 +255,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
 
     if migrate_only {
         let database_url = database_url.ok_or("DATABASE_URL is required for --migrate-only")?;
-        let pg = Arc::new(PostgresStore::from_url(&database_url)?);
+        let pg = Arc::new(PostgresStore::from_url_with_options(
+            &database_url,
+            migrate_postgres_options(),
+        )?);
         pg.run_migrations().await?;
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
         pg_pools.run_migrations().await?;
@@ -294,7 +302,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     // build_router.
     gateway_server::voice::build_voice_gateway(&state)?;
     if let Some(database_url) = database_url {
-        let pg = Arc::new(PostgresStore::from_url(&database_url)?);
+        let pg = Arc::new(PostgresStore::from_url_with_options(
+            &database_url,
+            main_postgres_options(),
+        )?);
         let pg_pools = Arc::new(PostgresPoolStore::from_pool(pg.pool().clone()));
         let pg_class_b = Arc::new(PostgresClassBStore::from_pool(pg.pool().clone()));
         if run_migrations {
@@ -675,6 +686,20 @@ async fn shutdown_signal(
     }
 }
 
+fn main_postgres_options() -> PostgresOptions {
+    PostgresOptions {
+        max_size: Some(MAIN_POOL_MAX_SIZE),
+        ..PostgresOptions::default()
+    }
+}
+
+fn migrate_postgres_options() -> PostgresOptions {
+    PostgresOptions {
+        max_size: Some(MIGRATE_POOL_MAX_SIZE),
+        ..PostgresOptions::default()
+    }
+}
+
 fn abandoned_after_for_config(config: &GatewayConfig) -> Duration {
     let text_timeout_secs = u64::from(config.limits.upstream_total_timeout_secs)
         .saturating_add(u64::from(config.limits.body_read_timeout_secs))
@@ -800,5 +825,14 @@ mod tests {
             let err = parse_cli_migrate_only(&[non_utf8]).unwrap_err();
             assert!(!err.contains("hunter2"), "{err}");
         }
+    }
+
+    #[test]
+    fn postgres_options_cap_main_and_migrate_pools() {
+        assert_eq!(main_postgres_options().max_size, Some(MAIN_POOL_MAX_SIZE));
+        assert_eq!(
+            migrate_postgres_options().max_size,
+            Some(MIGRATE_POOL_MAX_SIZE)
+        );
     }
 }
