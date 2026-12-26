@@ -231,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listener,
         app,
         &limits,
-        shutdown_signal(drain, shutdown_cancel.clone(), shutdown_started_tx),
+        shutdown_signal(drain.clone(), shutdown_cancel.clone(), shutdown_started_tx),
     ));
 
     let shutdown_start = tokio::select! {
@@ -243,9 +243,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     serve_budget_secs = shutdown_budgets.serve.as_secs(),
                     "HTTP shutdown budget exceeded with open connections; cancelling active streams and proceeding to cleanup"
                 );
-                // Cancel remaining active proxy streams so their turns settle cleanly before
+                // Cancel remaining active proxy and voice streams so their turns settle cleanly before
                 // CircuitBreaker::drain() runs (M4).
                 stream_cancel.cancel();
+                drain.begin_inflight_drain();
                 const MAX_STREAM_SETTLE_BUDGET: Duration = Duration::from_secs(2);
                 let settle_budget = (started + shutdown_budgets.total)
                     .saturating_duration_since(Instant::now())
