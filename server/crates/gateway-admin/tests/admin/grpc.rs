@@ -365,11 +365,29 @@ async fn usage_comes_with_groups_and_ledger_pages() {
             .record(ledger_row(app, "m", cost, at));
     }
     let mut client = connect(&gateway.router, &[TOKEN]).await;
+    let since = Some(prost_types::Timestamp {
+        seconds: "2026-03-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp(),
+        nanos: 0,
+    });
+    let until = Some(prost_types::Timestamp {
+        seconds: "2026-03-04T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp(),
+        nanos: 0,
+    });
     let ask = |ledger_page_size, ledger_page_token: &str| proto::QueryUsageRequest {
         group_by: proto::UsageDimension::App.into(),
         ledger_page_size,
         ledger_page_token: ledger_page_token.to_string(),
-        ..Default::default()
+        filter: Some(proto::UsageFilter {
+            since,
+            until,
+            ..Default::default()
+        }),
     };
     let usage = client.query_usage(ask(0, "")).await.unwrap().into_inner();
     assert_eq!(usage.totals.unwrap().cost_usd_micros, 450);
@@ -404,6 +422,7 @@ async fn usage_comes_with_groups_and_ledger_pages() {
         Some(proto::UsageFilter {
             app: Some("web".to_string()),
             since,
+            until,
             ..Default::default()
         })
     };

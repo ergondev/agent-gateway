@@ -890,7 +890,8 @@ async fn usage_adds_up_by_every_dimension() {
             })
             .collect()
     };
-    let total = gateway.get("/usage/summary").await;
+    let window = "since=2026-03-01T00:00:00Z&until=2026-03-04T00:00:00Z";
+    let total = gateway.get(&format!("/usage/summary?{window}")).await;
     assert_eq!(
         (&total["groups"], &total["group_by"]),
         (&json!([]), &Value::Null)
@@ -919,13 +920,15 @@ async fn usage_adds_up_by_every_dimension() {
     ]);
     for (dimension, groups) in expected {
         let answer = gateway
-            .get(&format!("/usage/summary?group_by={dimension}"))
+            .get(&format!("/usage/summary?{window}&group_by={dimension}"))
             .await;
         assert_eq!(costs(&answer), groups, "{dimension}");
         assert_eq!(answer["totals"], total["totals"], "{dimension}");
     }
 
-    let answer = gateway.get("/usage/summary?app=bot&model=small").await;
+    let answer = gateway
+        .get(&format!("/usage/summary?{window}&app=bot&model=small"))
+        .await;
     assert_eq!(answer["totals"]["requests"], 2);
     let day = "since=2026-03-01T17:00:00Z&until=2026-03-02T17:00:00Z";
     let answer = gateway.get(&format!("/usage/summary?{day}")).await;
@@ -940,20 +943,23 @@ async fn usage_adds_up_by_every_dimension() {
 #[tokio::test]
 async fn the_ledger_pages_through_every_row_once() {
     let gateway = gateway_with_usage().await;
+    let window = "since=2026-03-01T00:00:00Z&until=2026-03-04T00:00:00Z";
     let mut seen = Vec::new();
-    let mut path = "/usage/ledger?limit=2".to_string();
+    let mut path = format!("/usage/ledger?{window}&limit=2");
     loop {
         let page = gateway.get(&path).await;
         let rows = page["rows"].as_array().unwrap();
         assert!(rows.len() <= 2);
         seen.extend(rows.iter().map(|row| row["id"].as_i64().unwrap()));
         match page["next_cursor"].as_str() {
-            Some(cursor) => path = format!("/usage/ledger?limit=2&cursor={cursor}"),
+            Some(cursor) => path = format!("/usage/ledger?{window}&limit=2&cursor={cursor}"),
             None => break,
         }
     }
     assert_eq!(seen, [5, 4, 3, 2, 1], "newest first, also for equal times");
-    let page = gateway.get("/usage/ledger?app=web&limit=2").await;
+    let page = gateway
+        .get(&format!("/usage/ledger?{window}&app=web&limit=2"))
+        .await;
     assert_eq!(
         page["next_cursor"],
         Value::Null,

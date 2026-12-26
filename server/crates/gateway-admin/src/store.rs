@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Utc};
-use gateway_core::{DrainController, DrainPhase};
+use gateway_core::{DrainController, DrainPhase, ProviderKind};
 use gateway_store::{AppTokenStore, UsageLedgerStore, UsageQueryFilter};
 
 use crate::error::AdminError;
@@ -41,6 +41,8 @@ pub struct StoreAdminProvider {
     runaway: Option<Arc<dyn RunawayControl>>,
     replicas: Arc<dyn ReplicaSource>,
     events: PoolEventBus,
+    allowed_providers: Vec<ProviderKind>,
+    deny_by_default_models: bool,
 }
 
 impl StoreAdminProvider {
@@ -56,7 +58,21 @@ impl StoreAdminProvider {
             runaway: None,
             replicas: Arc::new(replicas),
             events: PoolEventBus::default(),
+            allowed_providers: Vec::new(),
+            deny_by_default_models: false,
         }
+    }
+
+    /// Applies the same gateway-wide L2 (`allowed_providers`) and L3 (`deny_by_default`) policy
+    /// settings used by live proxy traffic so admin dry-run never diverges (M1).
+    pub fn with_policy_defaults(
+        mut self,
+        allowed_providers: Vec<ProviderKind>,
+        deny_by_default_models: bool,
+    ) -> Self {
+        self.allowed_providers = allowed_providers;
+        self.deny_by_default_models = deny_by_default_models;
+        self
     }
 
     pub fn with_pools(mut self, pools: Arc<dyn PoolDirectory>) -> Self {
@@ -110,9 +126,20 @@ impl AdminDataProvider for StoreAdminProvider {
     fn model_allowed(&self, allowed_models: &[String], model: &str) -> bool {
         gateway_metering::AppPolicy {
             allowed_models: allowed_models.to_vec(),
+            allowed_providers: self.allowed_providers.clone(),
+            deny_by_default: self.deny_by_default_models,
             ..Default::default()
         }
         .allows_model(model)
+    }
+
+    fn provider_allowed(&self, provider: ProviderKind) -> bool {
+        gateway_metering::AppPolicy {
+            allowed_providers: self.allowed_providers.clone(),
+            deny_by_default: self.deny_by_default_models,
+            ..Default::default()
+        }
+        .allows_provider(provider)
     }
 }
 

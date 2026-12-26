@@ -169,6 +169,12 @@ impl AdminService {
             if is_retired_provider(&model) {
                 return Err(format!("model \"{model}\" belongs to a retired provider"));
             }
+            if !self.provider.provider_allowed(kind) {
+                return Err(format!(
+                    "provider \"{}\" is not allowed by gateway policy",
+                    kind.as_str()
+                ));
+            }
             match &pool {
                 Some(pool) if pool.provider != kind.as_str() => Err(format!(
                     "pool \"{}\" serves {}, not {}",
@@ -246,6 +252,9 @@ impl AdminService {
             match (allowed, app.allowed_models.len()) {
                 (true, 0) => Ok("the app has no allowlist, so every model is allowed".to_string()),
                 (true, _) => Ok(format!("model \"{model}\" is on the allowlist")),
+                (false, 0) => {
+                    Err("the app has no model allowlist and deny_by_default is enabled".to_string())
+                }
                 (false, _) => Err(format!(
                     "model \"{model}\" is not on the allowlist: {}",
                     app.allowed_models.join(", ")

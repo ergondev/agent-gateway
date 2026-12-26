@@ -220,11 +220,40 @@ fn status_to_record(status: ScopeStatus) -> BreakerRecord {
 impl RunawayControl for MeteringRunaway {
     async fn list_breakers(&self) -> Result<Vec<BreakerRecord>, AdminError> {
         let now = Utc::now();
-        let scopes = self
+        // Prioritize tripped (`stopped: true`) breakers first so callers cannot push open
+        // breakers off the list by creating >500 idle session names.
+        let tripped = self
             .breaker
-            .scopes(&ScopeFilter::default(), None, MAX_BREAKER_LIST, now)
+            .scopes(
+                &ScopeFilter {
+                    app_id: None,
+                    stopped: true,
+                },
+                None,
+                MAX_BREAKER_LIST,
+                now,
+            )
             .await?;
-        Ok(scopes.into_iter().map(status_to_record).collect())
+        let limit = MAX_BREAKER_LIST as usize;
+        let mut records: Vec<BreakerRecord> = tripped.into_iter().map(status_to_record).collect();
+        if records.len() < limit {
+            let mut seen: std::collections::HashSet<String> =
+                records.iter().map(|r| r.scope_key.clone()).collect();
+            let all = self
+                .breaker
+                .scopes(&ScopeFilter::default(), None, MAX_BREAKER_LIST, now)
+                .await?;
+            for status in all {
+                if records.len() >= limit {
+                    break;
+                }
+                let record = status_to_record(status);
+                if seen.insert(record.scope_key.clone()) {
+                    records.push(record);
+                }
+            }
+        }
+        Ok(records)
     }
 
     async fn blocking_breaker(
@@ -274,7 +303,9 @@ impl RunawayControl for MeteringRunaway {
         })?;
         let now = Utc::now();
         let open_until = now + TimeDelta::seconds(i64::try_from(duration_secs).unwrap_or(300));
-        self.breaker.trip(&scope, Some(open_until), now).await?;
+        self.breaker
+            .trip_with_reason(&scope, Some(open_until), reason.map(str::to_string), now)
+            .await?;
         let display_reason = reason
             .map(str::trim)
             .filter(|text| !text.is_empty())
