@@ -297,10 +297,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     }
 
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
-    // Validate VoiceGateway construction (API keys, headers, base URLs) before running
-    // database migrations so invalid voice configs fail cleanly instead of panicking in
-    // build_router.
+    // Validate VoiceGateway and McpServer construction before running database migrations so
+    // invalid configs fail cleanly instead of panicking in build_router.
     gateway_server::voice::build_voice_gateway(&state)?;
+    gateway_server::mcp::build_mcp_server(&state)?;
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url_with_options(
             &database_url,

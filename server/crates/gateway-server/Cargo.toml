@@ -17,6 +17,7 @@ chrono.workspace = true
 futures-util.workspace = true
 gateway-admin = { path = "../gateway-admin" }
 gateway-core = { path = "../gateway-core" }
+gateway-mcp = { path = "../gateway-mcp" }
 gateway-metering = { path = "../gateway-metering" }
 gateway-pools = { path = "../gateway-pools" }
 gateway-proxy = { path = "../gateway-proxy" }
@@ -44,6 +45,7 @@ nix = { workspace = true, features = ["fs"] }
 async-trait.workspace = true
 http-body-util.workspace = true
 prost-types.workspace = true
+sha2.workspace = true
 tempfile = "3"
 tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "handshake"] }
 tonic = { workspace = true, features = ["channel"] }

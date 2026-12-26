@@ -538,6 +538,387 @@ impl VoiceConfig {
     }
 }
 
+/// Trust zone classification for an authenticated MCP caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTrustZone {
+    InClusterPod,
+    InternalService,
+    ExternalAgent,
+}
+
+impl McpTrustZone {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InClusterPod => "in_cluster_pod",
+            Self::InternalService => "internal_service",
+            Self::ExternalAgent => "external_agent",
+        }
+    }
+}
+
+/// Authenticated principal identity attached to an MCP bearer token.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpPrincipal {
+    pub token_id: String,
+    pub trust_zone: McpTrustZone,
+    pub org: String,
+    pub workspace: String,
+    #[serde(default)]
+    pub pod: Option<String>,
+    pub agent: String,
+}
+
+/// Per-principal rate limit configuration. Neither field has a hardcoded default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpRateLimitConfig {
+    pub requests_per_minute: u64,
+    pub burst: u64,
+}
+
+impl McpRateLimitConfig {
+    pub fn validate(&self, field_prefix: &str) -> Result<(), ConfigError> {
+        if self.requests_per_minute == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: format!("{field_prefix}.requests_per_minute"),
+                message: "must be more than 0".to_string(),
+            });
+        }
+        if self.burst == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: format!("{field_prefix}.burst"),
+                message: "must be more than 0".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Configured MCP bearer token record. Stores only the SHA-256 hex digest, never plaintext.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpTokenRecord {
+    pub token_id: String,
+    pub token_sha256_hex: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub principal: McpPrincipal,
+    #[serde(default)]
+    pub rate_limit: Option<McpRateLimitConfig>,
+}
+
+impl fmt::Debug for McpTokenRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpTokenRecord")
+            .field("token_id", &self.token_id)
+            .field("token_sha256_hex", &"[REDACTED]")
+            .field("enabled", &self.enabled)
+            .field("principal", &self.principal)
+            .field("rate_limit", &self.rate_limit)
+            .finish()
+    }
+}
+
+/// Effect of an ACL rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAclEffect {
+    Allow,
+    Deny,
+}
+
+/// One 7-layer ACL rule. Empty matcher lists are rejected at validation time so rules cannot
+/// accidentally broaden permissions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAclRule {
+    pub id: String,
+    pub effect: McpAclEffect,
+    pub trust_zones: Vec<String>,
+    pub orgs: Vec<String>,
+    pub workspaces: Vec<String>,
+    pub pods: Vec<String>,
+    pub agents: Vec<String>,
+    pub tools: Vec<String>,
+    pub targets: Vec<String>,
+}
+
+/// Optional stateless Streamable HTTP MCP server configuration in `GatewayConfig`.
+///
+/// Mirrors `gateway-mcp`'s config types so `gateway-core` does not depend on `gateway-mcp`.
+/// When `enabled == true`, all host, body size, rate limit, token, and ACL fields are strictly
+/// validated with no hardcoded caps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub allowed_origins: Vec<String>,
+    pub max_body_bytes: usize,
+    pub rate_limit: McpRateLimitConfig,
+    #[serde(default)]
+    pub tokens: Vec<McpTokenRecord>,
+    #[serde(default)]
+    pub acl_rules: Vec<McpAclRule>,
+}
+
+impl McpConfig {
+    pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
+        toml::from_str(input)
+            .map_err(|e| ConfigError::TomlParse(format_toml_parse_error(input, &e)))
+    }
+
+    pub fn from_json_str(input: &str) -> Result<Self, ConfigError> {
+        serde_json::from_str(input).map_err(|e| ConfigError::JsonParse(format_json_parse_error(&e)))
+    }
+
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => Self::from_json_str(&contents),
+            _ => Self::from_toml_str(&contents),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.allowed_hosts.is_empty()
+            || self
+                .allowed_hosts
+                .iter()
+                .any(|h| h.trim().is_empty() || h != h.trim())
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "mcp.allowed_hosts".to_string(),
+                message: "must contain at least one non-empty host without surrounding whitespace when mcp.enabled is true"
+                    .to_string(),
+            });
+        }
+        if self
+            .allowed_origins
+            .iter()
+            .any(|o| o.trim().is_empty() || o != o.trim())
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "mcp.allowed_origins".to_string(),
+                message: "entries must not be empty or have surrounding whitespace".to_string(),
+            });
+        }
+        if self.max_body_bytes == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "mcp.max_body_bytes".to_string(),
+                message: "must be more than 0".to_string(),
+            });
+        }
+        self.rate_limit.validate("mcp.rate_limit")?;
+
+        let mut token_ids = BTreeSet::new();
+        let mut token_digests = BTreeSet::new();
+        for token in &self.tokens {
+            if token.token_id.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.token_id".to_string(),
+                    message: "token_id must not be empty".to_string(),
+                });
+            }
+            if !token_ids.insert(token.token_id.clone()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.token_id".to_string(),
+                    message: format!("duplicate token_id \"{}\"", token.token_id),
+                });
+            }
+            if token.principal.token_id != token.token_id {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.principal.token_id".to_string(),
+                    message: format!(
+                        "principal.token_id \"{}\" must match token_id \"{}\"",
+                        token.principal.token_id, token.token_id
+                    ),
+                });
+            }
+            if token.token_sha256_hex.len() != 64
+                || !token
+                    .token_sha256_hex
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.token_sha256_hex".to_string(),
+                    message: format!(
+                        "token \"{}\" must provide a 64-character SHA-256 hex digest",
+                        token.token_id
+                    ),
+                });
+            }
+            if !token_digests.insert(token.token_sha256_hex.to_ascii_lowercase()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.tokens.token_sha256_hex".to_string(),
+                    message: format!(
+                        "token \"{}\" duplicates another token's SHA-256 digest",
+                        token.token_id
+                    ),
+                });
+            }
+            for (field, val) in [
+                ("mcp.tokens.principal.org", token.principal.org.as_str()),
+                (
+                    "mcp.tokens.principal.workspace",
+                    token.principal.workspace.as_str(),
+                ),
+                ("mcp.tokens.principal.agent", token.principal.agent.as_str()),
+            ] {
+                if val.trim().is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: field.to_string(),
+                        message: format!(
+                            "token \"{}\" must not have an empty value",
+                            token.token_id
+                        ),
+                    });
+                }
+            }
+            if let Some(pod) = token.principal.pod.as_deref() {
+                if pod.trim().is_empty() || pod == "none" {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.tokens.principal.pod".to_string(),
+                        message: format!(
+                            "token \"{}\" pod must not be empty or the reserved value \"none\"",
+                            token.token_id
+                        ),
+                    });
+                }
+            }
+            if let Some(rl) = &token.rate_limit {
+                rl.validate("mcp.tokens.rate_limit")?;
+            }
+        }
+
+        const KNOWN_TRUST_ZONES: &[&str] =
+            &["in_cluster_pod", "internal_service", "external_agent"];
+        const KNOWN_TOOLS: &[&str] = &[
+            "gateway_status",
+            "gateway_list_providers",
+            "gateway_list_pools",
+            "gateway_get_app_policy",
+            "gateway_get_usage",
+            "gateway_dry_run",
+        ];
+        const KNOWN_TARGET_PREFIXES: &[&str] = &["gateway:", "provider:", "pool:", "app:"];
+
+        let mut rule_ids = BTreeSet::new();
+        for rule in &self.acl_rules {
+            if rule.id.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.acl_rules.id".to_string(),
+                    message: "rule id must not be empty".to_string(),
+                });
+            }
+            if !rule_ids.insert(rule.id.clone()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "mcp.acl_rules.id".to_string(),
+                    message: format!("duplicate ACL rule id \"{}\"", rule.id),
+                });
+            }
+            for (layer, patterns) in [
+                ("trust_zones", &rule.trust_zones),
+                ("orgs", &rule.orgs),
+                ("workspaces", &rule.workspaces),
+                ("pods", &rule.pods),
+                ("agents", &rule.agents),
+                ("tools", &rule.tools),
+                ("targets", &rule.targets),
+            ] {
+                if patterns.is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: format!("mcp.acl_rules.{layer}"),
+                        message: format!(
+                            "rule \"{}\" must have at least one non-empty matcher in {layer}",
+                            rule.id
+                        ),
+                    });
+                }
+                for pattern in patterns {
+                    if pattern.trim().is_empty() || pattern != pattern.trim() {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("mcp.acl_rules.{layer}"),
+                            message: format!(
+                                "rule \"{}\" has empty or whitespace-padded matcher \"{pattern}\" in {layer}",
+                                rule.id
+                            ),
+                        });
+                    }
+                    if pattern
+                        .find('*')
+                        .is_some_and(|idx| idx != pattern.len() - 1)
+                    {
+                        return Err(ConfigError::InvalidValue {
+                            field: format!("mcp.acl_rules.{layer}"),
+                            message: format!(
+                                "rule \"{}\" has invalid wildcard \"{pattern}\" in {layer} ('*' is only allowed as the final character)",
+                                rule.id
+                            ),
+                        });
+                    }
+                }
+            }
+            for tz in &rule.trust_zones {
+                if tz != "*" && !KNOWN_TRUST_ZONES.contains(&tz.as_str()) {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.trust_zones".to_string(),
+                        message: format!(
+                            "rule \"{}\" references unknown trust_zone \"{tz}\"",
+                            rule.id
+                        ),
+                    });
+                }
+            }
+            for tool in &rule.tools {
+                let valid = if tool == "*" {
+                    true
+                } else if let Some(prefix) = tool.strip_suffix('*') {
+                    KNOWN_TOOLS.iter().any(|known| known.starts_with(prefix))
+                } else {
+                    KNOWN_TOOLS.contains(&tool.as_str())
+                };
+                if !valid {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.tools".to_string(),
+                        message: format!("rule \"{}\" references unknown tool \"{tool}\"", rule.id),
+                    });
+                }
+            }
+            for target in &rule.targets {
+                if target != "*"
+                    && !KNOWN_TARGET_PREFIXES
+                        .iter()
+                        .any(|prefix| target.starts_with(prefix))
+                {
+                    return Err(ConfigError::InvalidValue {
+                        field: "mcp.acl_rules.targets".to_string(),
+                        message: format!(
+                            "rule \"{}\" target \"{target}\" must be \"*\" or start with one of gateway:, provider:, pool:, app:",
+                            rule.id
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 fn default_bind_addr() -> String {
     DEFAULT_BIND_ADDR.to_string()
 }
@@ -586,6 +967,10 @@ pub struct GatewayConfig {
     /// When omitted, voice routes are not mounted. No limits have hardcoded defaults.
     #[serde(default)]
     pub voice: Option<VoiceConfig>,
+    /// Optional stateless Streamable HTTP MCP server and multi-layer ACL configuration.
+    /// When omitted or `enabled = false`, `/mcp` is not mounted. No limits have hardcoded defaults.
+    #[serde(default)]
+    pub mcp: Option<McpConfig>,
     /// Lets each app select an upstream by name with the `x-gateway-upstream` header.
     #[serde(default)]
     pub allow_upstream_pinning: bool,
@@ -680,6 +1065,7 @@ impl Default for GatewayConfig {
             retry_after_secs: default_retry_after_secs(),
             limits: LimitsConfig::default(),
             voice: None,
+            mcp: None,
             allow_upstream_pinning: false,
             allowed_providers: Vec::new(),
             deny_by_default_models: false,
@@ -821,6 +1207,12 @@ impl GatewayConfig {
                 self.voice = Some(VoiceConfig::from_file(trimmed)?);
             }
         }
+        if let Some(path) = get("GATEWAY_MCP_CONFIG_PATH") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                self.mcp = Some(McpConfig::from_file(trimmed)?);
+            }
+        }
         Ok(())
     }
 
@@ -856,6 +1248,9 @@ impl GatewayConfig {
         self.validate_upstreams()?;
         if let Some(voice) = &self.voice {
             voice.validate(&self.upstreams)?;
+        }
+        if let Some(mcp) = &self.mcp {
+            mcp.validate()?;
         }
         Ok(())
     }
