@@ -24,6 +24,7 @@ use crate::error::VoiceError;
 use crate::gateway::Caller;
 use crate::upstream::Upstream;
 use crate::usage::{self, millis, Kind};
+use gateway_core::DrainController;
 
 /// Reads a request body. A client that sends it slowly would keep its slot for any time without the
 /// limit.
@@ -183,6 +184,7 @@ pub(crate) struct Job {
     pub(crate) scanner: Scanner,
     /// Longest wait for a client that does not read.
     pub(crate) idle_timeout: Duration,
+    pub(crate) drain: DrainController,
 }
 
 impl Job {
@@ -223,6 +225,11 @@ impl Job {
             let chunk = tokio::select! {
                 chunk = answer.chunk() => chunk.map_err(|error| self.upstream.transport(&error))?,
                 () = client.closed() => return Ok(()),
+                () = self.drain.wait_for_inflight_drain() => {
+                    return Err(VoiceError::Draining {
+                        retry_after_secs: 0,
+                    });
+                }
             };
             let ended = chunk.is_none();
             let part = match chunk {

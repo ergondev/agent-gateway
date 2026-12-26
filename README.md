@@ -32,6 +32,35 @@ upstream_total_timeout_secs = 3600    # End-to-end upstream timeout including st
 
 `allow_upstream_pinning` defaults to `false`. When set to `true`, callers may select a specific enabled upstream by name using the `x-gateway-upstream` request header.
 
+### `[voice]` and `GATEWAY_VOICE_CONFIG_PATH`
+
+Voice and speech routes are enabled when `[voice]` is configured in the gateway config file or loaded from a separate TOML/JSON file via `GATEWAY_VOICE_CONFIG_PATH`. All limit fields under `[voice.limits]` are required (no defaults) and must be greater than `0`.
+
+```toml
+[voice]
+public_headers = ["openai-beta"] # Non-secret configured headers exempt from response scrubbing
+
+[voice.limits]
+max_request_bytes = 65536
+max_upload_bytes = 26214400
+max_response_bytes = 26214400
+max_frame_bytes = 1048576
+max_message_bytes = 1048576
+max_concurrent = 200
+max_concurrent_per_app = 20
+connect_timeout_secs = 10
+response_timeout_secs = 60
+idle_timeout_secs = 60
+request_timeout_secs = 120
+max_session_secs = 3600
+max_messages_per_second = 200
+budget_step_secs = 5
+
+[[voice.routes]]
+models = ["gpt-realtime-*", "whisper-1", "tts-1*"]
+upstream = "openai"
+```
+
 ### Daily cap enforcement (fail-closed)
 
 Daily token and USD spend caps (`daily_token_cap`, `daily_usd_micros_cap`) are not yet metered on Track A direct HTTP routes. Any app configured with a non-null daily cap fails closed with HTTP `403` (`daily_cap_not_supported`) so caps cannot be bypassed silently.

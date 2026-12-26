@@ -77,6 +77,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         .await?;
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
+    let drain = gateway.drain();
     to_the_end(async move {
         let answer = match upstream.send(upstream_request).await {
             Ok(answer) => answer,
@@ -105,6 +106,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
             usage,
             scanner,
             idle_timeout,
+            drain,
         };
         Ok(respond(content_type, job.body(answer)))
     })

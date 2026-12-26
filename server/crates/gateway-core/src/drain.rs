@@ -49,6 +49,7 @@ struct DrainInner {
     phase: AtomicU8,
     inflight: AtomicU64,
     zero_notify: Notify,
+    phase_notify: Notify,
     drain_delay: Duration,
     drain_inflight: Duration,
     retry_after_secs: u64,
@@ -68,6 +69,7 @@ impl DrainController {
                 phase: AtomicU8::new(DrainPhase::Serving as u8),
                 inflight: AtomicU64::new(0),
                 zero_notify: Notify::new(),
+                phase_notify: Notify::new(),
                 drain_delay,
                 drain_inflight,
                 retry_after_secs,
@@ -108,18 +110,35 @@ impl DrainController {
         self.inner
             .phase
             .store(DrainPhase::DrainingReadiness as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
     }
 
     pub fn begin_inflight_drain(&self) {
         self.inner
             .phase
             .store(DrainPhase::DrainingInflight as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
     }
 
     pub fn mark_stopped(&self) {
         self.inner
             .phase
             .store(DrainPhase::Stopped as u8, Ordering::SeqCst);
+        self.inner.phase_notify.notify_waiters();
+    }
+
+    /// Waits until the drain controller enters `DrainingInflight` or `Stopped`.
+    pub async fn wait_for_inflight_drain(&self) {
+        loop {
+            let notified = self.inner.phase_notify.notified();
+            if matches!(
+                self.phase(),
+                DrainPhase::DrainingInflight | DrainPhase::Stopped
+            ) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Waits for inflight requests to reach zero, up to `timeout`.
