@@ -1,9 +1,11 @@
 //! The `agent-gateway` Postgres database, inside one transaction.
 
 use std::collections::BTreeMap;
+use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use gateway_core::ModelPolicyMode;
 use gateway_store::INITIAL_SCHEMA_SQL;
 use serde::Serialize;
 use tokio_postgres::types::ToSql;
@@ -342,7 +344,8 @@ impl Target for PostgresTarget<'_> {
                      FROM provider_accounts"
                 }
                 EntityKind::App => {
-                    "SELECT app_name, allowed_models, daily_token_cap, enabled, created_at \
+                    "SELECT app_name, model_policy_mode, allowed_models, daily_token_cap, enabled, \
+                            created_at \
                      FROM app_tokens"
                 }
             };
@@ -368,13 +371,19 @@ impl Target for PostgresTarget<'_> {
                         priority: row.get(5),
                         disabled: row.get(6),
                     },
-                    EntityKind::App => Entity::App {
-                        name: row.get(0),
-                        allowed_models: row.get(1),
-                        daily_token_cap: row.get(2),
-                        enabled: row.get(3),
-                        created_at: row.get(4),
-                    },
+                    EntityKind::App => {
+                        let raw_mode: String = row.get(1);
+                        let model_policy_mode = ModelPolicyMode::from_str(&raw_mode)
+                            .map_err(|err| MigrateError::Target(err.to_string()))?;
+                        Entity::App {
+                            name: row.get(0),
+                            model_policy_mode,
+                            allowed_models: row.get(2),
+                            daily_token_cap: row.get(3),
+                            enabled: row.get(4),
+                            created_at: row.get(5),
+                        }
+                    }
                 };
                 states.entry(entity.key().to_string()).or_default().current =
                     Some(entity.fingerprint());
@@ -439,18 +448,20 @@ impl Target for PostgresTarget<'_> {
             }
             Entity::App {
                 name,
+                model_policy_mode,
                 allowed_models,
                 daily_token_cap,
                 enabled,
                 created_at,
             } => {
                 self.execute(
-                    "INSERT INTO app_tokens (app_name, current_token_hash, allowed_models, \
-                         daily_token_cap, enabled, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6)",
+                    "INSERT INTO app_tokens (app_name, current_token_hash, model_policy_mode, \
+                         allowed_models, daily_token_cap, enabled, created_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
                     &[
                         name,
                         &unissued_token_hash(name),
+                        &model_policy_mode.as_str(),
                         allowed_models,
                         daily_token_cap,
                         enabled,
@@ -509,16 +520,23 @@ impl Target for PostgresTarget<'_> {
             }
             Entity::App {
                 name,
+                model_policy_mode,
                 allowed_models,
                 daily_token_cap,
                 enabled,
                 created_at: _,
             } => {
                 self.execute(
-                    "UPDATE app_tokens SET allowed_models = $2, daily_token_cap = $3, enabled = $4, \
-                         updated_at = NOW() \
+                    "UPDATE app_tokens SET model_policy_mode = $2, allowed_models = $3, \
+                         daily_token_cap = $4, enabled = $5, updated_at = NOW() \
                      WHERE app_name = $1",
-                    &[name, allowed_models, daily_token_cap, enabled],
+                    &[
+                        name,
+                        &model_policy_mode.as_str(),
+                        allowed_models,
+                        daily_token_cap,
+                        enabled,
+                    ],
                     "update an app",
                 )
                 .await?;

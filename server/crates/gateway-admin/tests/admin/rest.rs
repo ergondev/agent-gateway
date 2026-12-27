@@ -753,6 +753,7 @@ async fn app_answers_keep_their_form() {
         "daily_usd_micros_cap",
         "enabled",
         "has_previous_token",
+        "model_policy_mode",
         "previous_expires_at",
         "updated_at",
     ];
@@ -1087,10 +1088,25 @@ async fn a_dry_run_names_the_check_that_stops_the_request() {
         .await;
     for (name, policy) in [
         ("bot", json!({"allowed_models": ["m"]})),
+        ("empty_allow", json!({})),
+        (
+            "allow_all",
+            json!({"model_policy_mode": "denylist", "allowed_models": []}),
+        ),
+        (
+            "deny_grok",
+            json!({"model_policy_mode": "denylist", "allowed_models": ["grok-*"]}),
+        ),
         ("off", json!({"enabled": false})),
-        ("spent", json!({"daily_usd_micros_cap": 100})),
-        ("busy", json!({"daily_token_cap": 120})),
-        ("wild", json!({})),
+        (
+            "spent",
+            json!({"model_policy_mode": "denylist", "daily_usd_micros_cap": 100}),
+        ),
+        (
+            "busy",
+            json!({"model_policy_mode": "denylist", "daily_token_cap": 120}),
+        ),
+        ("wild", json!({"model_policy_mode": "denylist"})),
     ] {
         gateway.ok("PUT", &format!("/apps/{name}"), policy).await;
     }
@@ -1107,6 +1123,14 @@ async fn a_dry_run_names_the_check_that_stops_the_request() {
     let cases = [
         (
             json!({"app_name": "bot", "model": "other", "provider": "anthropic"}),
+            "model_allowlist",
+        ),
+        (
+            json!({"app_name": "empty_allow", "model": "m", "provider": "anthropic"}),
+            "model_allowlist",
+        ),
+        (
+            json!({"app_name": "deny_grok", "model": "grok-3", "provider": "anthropic"}),
             "model_allowlist",
         ),
         (
@@ -1171,7 +1195,13 @@ async fn a_dry_run_names_the_check_that_stops_the_request() {
 #[tokio::test]
 async fn a_dry_run_applies_a_breaker_to_the_requests_that_it_covers() {
     let gateway = Gateway::with_accounts().await;
-    gateway.ok("PUT", "/apps/wild", json!({})).await;
+    gateway
+        .ok(
+            "PUT",
+            "/apps/wild",
+            json!({"model_policy_mode": "denylist"}),
+        )
+        .await;
     let outcome = async |session: Value| {
         let ask = json!({"app_name": "wild", "model": "m", "provider": "anthropic", "session_id": session});
         gateway.ok("POST", "/dry-run/route", ask).await["outcome"].clone()

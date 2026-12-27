@@ -43,7 +43,7 @@ async fn abandoned_reservations_are_reaped_and_budget_is_released() {
             tokens: Some(100),
             usd_micros: None,
         },
-        ..AppPolicy::default()
+        ..AppPolicy::allow_all()
     };
 
     let t0 = Utc::now();
@@ -151,7 +151,7 @@ async fn allowed_providers_and_deny_by_default_are_enforced() {
     // L2: allowed_providers restricts providers even when model is allowed.
     let provider_policy = AppPolicy {
         allowed_providers: vec![ProviderKind::Anthropic],
-        ..AppPolicy::default()
+        ..AppPolicy::allow_all()
     };
     let err = match meter
         .admit(
@@ -181,12 +181,8 @@ async fn allowed_providers_and_deny_by_default_are_enforced() {
         .await;
     assert!(ok.is_ok(), "allowed provider should be admitted");
 
-    // L3: empty allowed_models with deny_by_default refuses all models.
-    let deny_policy = AppPolicy {
-        allowed_models: Vec::new(),
-        deny_by_default: true,
-        ..AppPolicy::default()
-    };
+    // L3: empty allowed_models in default allowlist mode refuses all models.
+    let deny_policy = AppPolicy::default();
     let err = match meter
         .admit(
             request_for("app-c", ProviderKind::OpenAi, "gpt-4o-mini", 10),

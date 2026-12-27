@@ -99,6 +99,7 @@ impl GatewayMcpBackend for ServerMcpBackend {
         Ok(record.map(|r| AppPolicyView {
             app_id: r.app_name,
             enabled: r.enabled,
+            model_policy_mode: r.model_policy_mode,
             allowed_models: r.allowed_models,
             daily_token_cap: r.daily_token_cap,
             daily_usd_micros_cap: r.daily_usd_micros_cap,
@@ -149,6 +150,7 @@ impl GatewayMcpBackend for ServerMcpBackend {
         }
 
         let policy = AppPolicy {
+            model_policy_mode: record.model_policy_mode,
             allowed_models: record.allowed_models.clone(),
             allowed_providers: self.allowed_providers.clone(),
             deny_by_default: self.deny_by_default_models,

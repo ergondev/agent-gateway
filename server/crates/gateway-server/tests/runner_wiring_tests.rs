@@ -107,6 +107,11 @@ async fn setup_connect_app(store: &InMemoryStore, name: &str, token: &str, model
             overlap_secs: 60,
             rotate: false,
             force: false,
+            model_policy_mode: Some(if models.is_empty() {
+                gateway_core::ModelPolicyMode::Denylist
+            } else {
+                gateway_core::ModelPolicyMode::Allowlist
+            }),
             allowed_models: Some(models),
             daily_token_cap: Some(None),
             daily_usd_micros_cap: Some(None),

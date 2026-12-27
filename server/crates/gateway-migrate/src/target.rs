@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use gateway_core::ModelPolicyMode;
 
 use crate::digest::{Digest, FieldHasher};
 use crate::error::MigrateError;
@@ -46,6 +47,7 @@ pub enum Entity {
     },
     App {
         name: String,
+        model_policy_mode: ModelPolicyMode,
         allowed_models: Vec<String>,
         daily_token_cap: Option<i64>,
         enabled: bool,
@@ -101,12 +103,14 @@ impl Entity {
                 .flag(*disabled),
             Self::App {
                 name,
+                model_policy_mode,
                 allowed_models,
                 daily_token_cap,
                 enabled,
                 created_at: _,
             } => hasher
                 .text(name)
+                .text(model_policy_mode.as_str())
                 .list(allowed_models)
                 .opt_int(*daily_token_cap)
                 .flag(*enabled),
@@ -263,5 +267,32 @@ impl Target for MemoryTarget {
 
     async fn update_entity(&mut self, entity: &Entity) -> Result<(), MigrateError> {
         self.insert_entity(entity).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_fingerprint_includes_model_policy_mode() {
+        let now = Utc::now();
+        let allow = Entity::App {
+            name: "shop".to_string(),
+            model_policy_mode: ModelPolicyMode::Allowlist,
+            allowed_models: vec!["gpt-5".to_string()],
+            daily_token_cap: None,
+            enabled: true,
+            created_at: now,
+        };
+        let deny = Entity::App {
+            name: "shop".to_string(),
+            model_policy_mode: ModelPolicyMode::Denylist,
+            allowed_models: vec!["gpt-5".to_string()],
+            daily_token_cap: None,
+            enabled: true,
+            created_at: now,
+        };
+        assert_ne!(allow.fingerprint(), deny.fingerprint());
     }
 }

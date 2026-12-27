@@ -14,7 +14,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::StreamExt;
-use gateway_core::{is_retired_provider, ProviderKind, RequestAttribution, Track};
+use gateway_core::{is_retired_provider, ModelPolicyMode, ProviderKind, RequestAttribution, Track};
 use gateway_metering::{
     AppPolicy, Attribution, Caps, Fingerprint, MeteringError, Modality, Refusal, Turn, TurnReport,
     TurnRequest, Usage,
@@ -155,6 +155,7 @@ impl Route {
         // The permit comes before the body, so that requests in the queue use almost no memory.
         let caller = Caller {
             app: &app.app_name,
+            model_policy_mode: app.model_policy_mode,
             allowed_models: &app.allowed_models,
         };
         let permit = match state.proxy.admit(caller).await {
@@ -217,6 +218,15 @@ impl Route {
 
         let is_count_tokens = is_gemini_count_tokens(&request.path);
         let parsed = inspect_for_metering(&request, state.config.limits.default_max_output_tokens);
+        let is_allow_all =
+            app.model_policy_mode == ModelPolicyMode::Denylist && app.allowed_models.is_empty();
+        if parsed.model.is_none() && !is_allow_all {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                "model_not_allowed",
+                "a request without a model is not permitted under this app's model policy",
+            );
+        }
         let model = parsed.model.unwrap_or_else(|| "unknown".to_string());
 
         // PR #14 L1: always supply a session name when neither session nor agent is present.
@@ -225,6 +235,7 @@ impl Route {
         }
 
         let policy = AppPolicy {
+            model_policy_mode: app.model_policy_mode,
             allowed_models: app.allowed_models.clone(),
             allowed_providers: state.allowed_providers.clone(),
             deny_by_default: state.deny_by_default_models,

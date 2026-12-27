@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Utc};
-use gateway_core::{DrainController, DrainPhase, ProviderKind};
+use gateway_core::{DrainController, DrainPhase, ModelPolicyMode, ProviderKind};
 use gateway_store::{AppTokenStore, UsageLedgerStore, UsageQueryFilter};
 
 use crate::error::AdminError;
@@ -134,8 +134,14 @@ impl AdminDataProvider for StoreAdminProvider {
         &self.events
     }
 
-    fn model_allowed(&self, allowed_models: &[String], model: &str) -> bool {
+    fn model_allowed(
+        &self,
+        model_policy_mode: ModelPolicyMode,
+        allowed_models: &[String],
+        model: &str,
+    ) -> bool {
         gateway_metering::AppPolicy {
+            model_policy_mode,
             allowed_models: allowed_models.to_vec(),
             allowed_providers: self.allowed_providers.clone(),
             deny_by_default: self.deny_by_default_models,

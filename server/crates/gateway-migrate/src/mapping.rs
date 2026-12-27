@@ -1,6 +1,6 @@
 //! Conversion of legacy apps and account registries to target rows, and the published mapping table.
 
-use gateway_core::validate_app_name;
+use gateway_core::{validate_app_name, ModelPolicyMode};
 use serde::Serialize;
 
 use crate::catalog::{track_name, LegacyProvider};
@@ -56,7 +56,7 @@ pub const MAPPING: &[MappingRule] = &[
     rule("gateway_usage.cache_write_tokens, cache_write_1h_tokens, reasoning_tokens", "legacy_import_usage", "same names"),
     rule("gateway_usage.historical_active", "-", "a row the legacy ledger no longer counts is not imported, and is removed if it was"),
     rule("gateway_apps.name", "app_tokens.app_name", ""),
-    rule("gateway_apps.models", "app_tokens.allowed_models", "no list and an empty list both mean every model"),
+    rule("gateway_apps.models", "app_tokens.model_policy_mode, app_tokens.allowed_models", "no list and an empty list map to denylist with empty list (every model); non-empty maps to allowlist"),
     rule("gateway_apps.daily_tokens", "app_tokens.daily_token_cap", ""),
     rule("gateway_apps.state", "app_tokens.enabled", "enabled when active and agent-gateway serves the provider"),
     rule("gateway_apps.created_at", "app_tokens.created_at", ""),
@@ -137,6 +137,11 @@ pub fn map_app(app: &LegacyApp) -> Result<Entity, String> {
     if allowed_models.iter().any(|model| model.contains('\0')) {
         return Err("a model name holds a NUL character".to_string());
     }
+    let model_policy_mode = if allowed_models.is_empty() {
+        ModelPolicyMode::Denylist
+    } else {
+        ModelPolicyMode::Allowlist
+    };
     let active = match app.state.as_str() {
         "active" => true,
         "revoked" => false,
@@ -145,6 +150,7 @@ pub fn map_app(app: &LegacyApp) -> Result<Entity, String> {
     let served = LegacyProvider::is_served(&app.provider);
     Ok(Entity::App {
         name: app.name.clone(),
+        model_policy_mode,
         allowed_models,
         daily_token_cap: app.daily_tokens,
         enabled: active && served,
@@ -288,6 +294,30 @@ mod tests {
         assert!(!enabled(&app("kimi", r#","state":"active""#)));
         let err = map_app(&app("claude", r#","state":"paused""#)).unwrap_err();
         assert_eq!(err, "state is neither active nor revoked");
+    }
+
+    #[test]
+    fn legacy_empty_models_map_to_denylist_and_non_empty_to_allowlist() {
+        let mode = |extra: &str| match map_app(&app("claude", extra)).unwrap() {
+            Entity::App {
+                model_policy_mode,
+                allowed_models,
+                ..
+            } => (model_policy_mode, allowed_models),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            mode(r#","state":"active""#),
+            (ModelPolicyMode::Denylist, vec![])
+        );
+        assert_eq!(
+            mode(r#","state":"active","models":[]"#),
+            (ModelPolicyMode::Denylist, vec![])
+        );
+        assert_eq!(
+            mode(r#","state":"active","models":["claude-*"]"#),
+            (ModelPolicyMode::Allowlist, vec!["claude-*".to_string()])
+        );
     }
 
     #[test]

@@ -680,7 +680,12 @@ impl DirectHttpProxy {
 
     /// Forwards a request that belongs to no app.
     pub async fn forward(&self, req: ProxyRequest) -> Result<ProxyResponse, ProxyError> {
-        let permit = self.admit(Caller::default()).await?;
+        let permit = self
+            .admit(Caller {
+                model_policy_mode: gateway_core::ModelPolicyMode::Denylist,
+                ..Caller::default()
+            })
+            .await?;
         self.forward_admitted(permit, req).await
     }
 
@@ -1287,6 +1292,7 @@ mod tests {
         let permit = admission
             .admit(Caller {
                 app: "app",
+                model_policy_mode: gateway_core::ModelPolicyMode::Allowlist,
                 allowed_models: &allowed,
             })
             .await
@@ -1444,6 +1450,7 @@ mod tests {
             let permit = proxy
                 .admit(Caller {
                     app: "app-ct",
+                    model_policy_mode: gateway_core::ModelPolicyMode::Allowlist,
                     allowed_models: &allowed,
                 })
                 .await

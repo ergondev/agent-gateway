@@ -1,7 +1,7 @@
 //! Explains how the gateway would route a request, without a provider call or a state change.
 
 use chrono::{DateTime, Utc};
-use gateway_core::{is_retired_provider, Track};
+use gateway_core::{is_retired_provider, ModelPolicyMode, Track};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -248,17 +248,32 @@ impl AdminService {
             format!("app \"{}\" is enabled", app.app_name),
         );
 
-        let allowed = self.provider.model_allowed(&app.allowed_models, model);
+        let allowed =
+            self.provider
+                .model_allowed(app.model_policy_mode, &app.allowed_models, model);
         checks.add_result(
             "model_allowlist",
-            match (allowed, app.allowed_models.len()) {
-                (true, 0) => Ok("the app has no allowlist, so every model is allowed".to_string()),
-                (true, _) => Ok(format!("model \"{model}\" is on the allowlist")),
-                (false, 0) => {
-                    Err("the app has no model allowlist and deny_by_default is enabled".to_string())
-                }
-                (false, _) => Err(format!(
+            match (app.model_policy_mode, allowed, app.allowed_models.is_empty()) {
+                (ModelPolicyMode::Allowlist, true, _) => Ok(format!(
+                    "model \"{model}\" is matched by the allowlist"
+                )),
+                (ModelPolicyMode::Allowlist, false, true) => Err(
+                    "the app is in allowlist mode with no models assigned, so every model is denied"
+                        .to_string(),
+                ),
+                (ModelPolicyMode::Allowlist, false, false) => Err(format!(
                     "model \"{model}\" is not on the allowlist: {}",
+                    app.allowed_models.join(", ")
+                )),
+                (ModelPolicyMode::Denylist, true, true) => Ok(
+                    "the app is in denylist mode with no blocked models, so every model is allowed"
+                        .to_string(),
+                ),
+                (ModelPolicyMode::Denylist, true, false) => Ok(format!(
+                    "model \"{model}\" is allowed (not blocked by denylist)"
+                )),
+                (ModelPolicyMode::Denylist, false, _) => Err(format!(
+                    "model \"{model}\" is blocked by the denylist: {}",
                     app.allowed_models.join(", ")
                 )),
             },

@@ -10,9 +10,10 @@ use super::address::{is_private, is_public};
 
 /// Domains with sign-in or subscription traffic.
 ///
-/// A tunnel hides the credential, so in these domains only [`PAID_API_HOSTS`] may be reached.
-/// `api.anthropic.com` is not one of them, because Claude Code sends OAuth logins to the same host.
-/// Paid Anthropic keys use the direct HTTP route, where the guard can read the credential.
+/// A tunnel hides the credential, so in these domains only [`PAID_API_HOSTS`] may be reached when
+/// explicitly allowlisted by the operator. All other hosts in these domains (for example
+/// `claude.ai`, `console.anthropic.com`, `api-staging.anthropic.com`, `mcp-proxy.anthropic.com`,
+/// `chatgpt.com`, and `auth.openai.com`) remain blocked as `OAuthHost`.
 const OAUTH_DOMAINS: &[&str] = &[
     "anthropic.com",
     "antigravity.google",
@@ -48,9 +49,14 @@ const SIGN_IN_LABELS: &[&str] = &[
     "sts",
 ];
 
-/// Hosts in the OAuth domains that the official CLIs do not use with a subscription login.
+/// Paid API endpoints in [`OAUTH_DOMAINS`] that an operator may explicitly allowlist for tunnels.
+///
+/// Includes `api.anthropic.com`, `api.openai.com`, `api.x.ai`,
+/// `generativelanguage.googleapis.com`, and `aiplatform.googleapis.com`. All other hosts in
+/// [`OAUTH_DOMAINS`] remain blocked as `OAuthHost`.
 const PAID_API_HOSTS: &[&str] = &[
     "aiplatform.googleapis.com",
+    "api.anthropic.com",
     "api.openai.com",
     "api.x.ai",
     "eu.api.openai.com",
@@ -259,7 +265,6 @@ mod tests {
         "accounts.x.ai",
         "antigravity.google",
         "api-staging.anthropic.com",
-        "api.anthropic.com",
         "api.github.com",
         "api.githubcopilot.com",
         "auth.example.com",
@@ -339,6 +344,26 @@ mod tests {
             "api.openai.com\r\nx: y",
         ] {
             assert_eq!(policy.check(host, 443), Err(Refusal::BadTarget), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn paid_api_hosts_require_explicit_allowlist() {
+        let empty = ConnectPolicy::default();
+        for host in [
+            "api.anthropic.com",
+            "api.openai.com",
+            "api.x.ai",
+            "generativelanguage.googleapis.com",
+            "aiplatform.googleapis.com",
+        ] {
+            assert_eq!(empty.check(host, 443), Err(Refusal::NotAllowed), "{host}");
+            let policy = ConnectPolicy::new([paid(host)]).expect("valid policy");
+            assert_eq!(
+                policy.check(host, 443).map(|t| (t.host, t.port, t.kind)),
+                Ok((host.to_string(), 443, TargetKind::PaidApi)),
+                "{host}"
+            );
         }
     }
 
