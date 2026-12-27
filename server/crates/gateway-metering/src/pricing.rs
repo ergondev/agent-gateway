@@ -528,7 +528,7 @@ fn parse_litellm_map(map: &Map<String, Value>) -> Result<Vec<PriceEntry>, Config
             continue;
         }
 
-        let Some(base_rates) = extract_litellm_base_rates(provider, obj) else {
+        let Some(mut base_rates) = extract_litellm_base_rates(obj) else {
             seen.remove(&(provider_key, model, 0));
             continue;
         };
@@ -537,19 +537,22 @@ fn parse_litellm_map(map: &Map<String, Value>) -> Result<Vec<PriceEntry>, Config
             continue;
         }
 
-        if let Some(tiers) = extract_litellm_tier_rates(provider, obj, &base_rates) {
-            for (min_prompt_tokens, tier_rates) in tiers {
-                if seen.insert((provider_key, model.clone(), min_prompt_tokens)) {
-                    entries.push(PriceEntry {
-                        provider,
-                        models: vec![model.clone()],
-                        min_prompt_tokens,
-                        rates: tier_rates,
-                    });
-                }
+        let Ok(tiers) = extract_litellm_tier_rates(provider, obj, &base_rates) else {
+            seen.remove(&(provider_key, model, 0));
+            continue;
+        };
+        for (min_prompt_tokens, tier_rates) in tiers {
+            if seen.insert((provider_key, model.clone(), min_prompt_tokens)) {
+                entries.push(PriceEntry {
+                    provider,
+                    models: vec![model.clone()],
+                    min_prompt_tokens,
+                    rates: tier_rates,
+                });
             }
         }
 
+        synthesize_audio_companion_rates(provider, &mut base_rates);
         entries.push(PriceEntry {
             provider,
             models: vec![model],
@@ -611,11 +614,14 @@ fn map_litellm_provider(lp: &str) -> Option<ProviderKind> {
 }
 
 fn map_provider_prefix(prefix: &str) -> Option<ProviderKind> {
+    if prefix == "vertex_ai" || prefix.starts_with("vertex_ai-") || prefix.starts_with("vertex_ai_")
+    {
+        return Some(ProviderKind::VertexAi);
+    }
     match prefix {
         "anthropic" => Some(ProviderKind::Anthropic),
         "openai" => Some(ProviderKind::OpenAi),
         "gemini" | "google" => Some(ProviderKind::Gemini),
-        "vertex_ai" => Some(ProviderKind::VertexAi),
         "bedrock" => Some(ProviderKind::Bedrock),
         "xai" => Some(ProviderKind::Xai),
         "deepgram" => Some(ProviderKind::Deepgram),
@@ -718,19 +724,9 @@ fn parse_litellm_per_second_rate(
 fn synthesize_audio_companion_rates(provider: ProviderKind, rates: &mut Vec<Rate>) {
     let has_unit = |rates: &[Rate], unit: Unit| rates.iter().any(|r| r.unit == unit);
 
-    // For TTS models billed per character, synthesize a zero-cost audio_output_ms companion rate
-    // so streaming duration metering under a USD cap does not fail with ModelNotPriced.
-    if has_unit(rates, Unit::TtsCharacter) && !has_unit(rates, Unit::AudioOutputMs) {
-        rates.push(Rate {
-            unit: Unit::AudioOutputMs,
-            usd_micros: 0,
-            per: 1,
-        });
-    }
-
-    // For realtime/live audio models billed per audio token, derive duration fallback rates
-    // using the provider's audio token-per-second cadence (OpenAI: 10 in / 20 out tok/s;
-    // Gemini/Vertex and default: 25 in / 25 out tok/s).
+    // Derive realtime/live audio duration fallback rates from audio token prices BEFORE checking
+    // TTS character pricing so multimodal models with both `input_cost_per_character` and
+    // `output_cost_per_audio_token` never receive a $0/ms AudioOutputMs rate.
     let (in_ms_per_million_tokens, out_ms_per_million_tokens) = match provider {
         ProviderKind::OpenAi => (100_000_000_u64, 50_000_000_u64),
         _ => (40_000_000_u64, 40_000_000_u64),
@@ -765,12 +761,23 @@ fn synthesize_audio_companion_rates(provider: ProviderKind, rates: &mut Vec<Rate
             }
         }
     }
+
+    // For pure TTS models billed per character (with no audio token or duration rate), synthesize
+    // a zero-cost audio_output_ms companion rate so streaming duration metering under a USD cap
+    // does not fail with ModelNotPriced.
+    if has_unit(rates, Unit::TtsCharacter)
+        && !has_unit(rates, Unit::AudioOutputMs)
+        && !has_unit(rates, Unit::AudioOutputToken)
+    {
+        rates.push(Rate {
+            unit: Unit::AudioOutputMs,
+            usd_micros: 0,
+            per: 1,
+        });
+    }
 }
 
-fn extract_litellm_base_rates(
-    provider: ProviderKind,
-    obj: &Map<String, Value>,
-) -> Option<Vec<Rate>> {
+fn extract_litellm_base_rates(obj: &Map<String, Value>) -> Option<Vec<Rate>> {
     let token_fields = [
         ("input_cost_per_token", Unit::InputToken, PER_MILLION),
         ("output_cost_per_token", Unit::OutputToken, PER_MILLION),
@@ -846,7 +853,6 @@ fn extract_litellm_base_rates(
         }
     }
 
-    synthesize_audio_companion_rates(provider, &mut rates);
     Some(rates)
 }
 
@@ -884,13 +890,13 @@ fn extract_litellm_tier_rates(
     provider: ProviderKind,
     obj: &Map<String, Value>,
     base_rates: &[Rate],
-) -> Option<Vec<(u64, Vec<Rate>)>> {
+) -> Result<Vec<(u64, Vec<Rate>)>, ()> {
     let mut tiers: BTreeMap<u64, BTreeMap<Unit, Rate>> = BTreeMap::new();
     for field in obj.keys() {
         let Some((unit, min_prompt_tokens)) = parse_litellm_tier_field(field) else {
             continue;
         };
-        if let Some(rate) = parse_litellm_rate(obj, field, unit, PER_MILLION).ok()? {
+        if let Some(rate) = parse_litellm_rate(obj, field, unit, PER_MILLION)? {
             tiers
                 .entry(min_prompt_tokens)
                 .or_default()
@@ -898,7 +904,7 @@ fn extract_litellm_tier_rates(
         }
     }
     if tiers.is_empty() {
-        return None;
+        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(tiers.len());
     for (min_prompt_tokens, mut overrides) in tiers {
@@ -914,7 +920,7 @@ fn extract_litellm_tier_rates(
         synthesize_audio_companion_rates(provider, &mut merged);
         out.push((min_prompt_tokens, merged));
     }
-    Some(out)
+    Ok(out)
 }
 
 /// Adds the lines over one common denominator, so that no line is rounded on its own.
@@ -1808,5 +1814,73 @@ mod tests {
         );
         assert_eq!(vertex.unpriced, None);
         assert_eq!(vertex.usd_micros, 1_250_000);
+    }
+
+    #[test]
+    fn multimodal_audio_token_overrides_character_tts_and_updates_tier_duration_rates() {
+        let sample = r#"{
+            "vertex_ai_beta/gemini-2.5-pro-live": {
+                "litellm_provider": "vertex_ai-language-models",
+                "input_cost_per_token": 0.00000125,
+                "output_cost_per_token": 0.00001,
+                "input_cost_per_character": 0.0000003,
+                "input_cost_per_audio_token": 0.000003,
+                "output_cost_per_audio_token": 0.000012,
+                "input_cost_per_token_above_200k_tokens": 0.0000025,
+                "input_cost_per_audio_token_above_200k_tokens": 0.000006,
+                "output_cost_per_audio_token_above_200k_tokens": 0.000024
+            },
+            "claude-broken-tier": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015,
+                "input_cost_per_token_above_200k_tokens": -0.000006
+            }
+        }"#;
+
+        let catalog = PriceCatalog::empty().overlay_litellm_json(sample).unwrap();
+
+        // Low/L1: `vertex_ai_beta/` prefix is stripped to `gemini-2.5-pro-live`.
+        // Defect 2A: multimodal model with both input_cost_per_character and output_cost_per_audio_token
+        // derives real AudioOutputMs (25 tok/s => 12_000_000 micro-USD / 40_000_000 ms => 18_000 for 60s),
+        // NOT $0/ms.
+        let base_audio = catalog.cost(
+            ProviderKind::VertexAi,
+            "gemini-2.5-pro-live",
+            &Usage {
+                input_tokens: 100_000,
+                audio_output_ms: 60_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(base_audio.unpriced, None);
+        // 100k * 1.25 / 1M = 125_000 micro-USD + 60_000 * 12_000_000 / 40_000_000 = 18_000 micro-USD
+        assert_eq!(base_audio.usd_micros, 125_000 + 18_000);
+
+        // Defect 2B: above-200k tier re-derives AudioOutputMs from the tier's audio token rate (2x).
+        let tier_audio = catalog.cost(
+            ProviderKind::VertexAi,
+            "gemini-2.5-pro-live",
+            &Usage {
+                input_tokens: 200_001,
+                audio_output_ms: 60_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(tier_audio.unpriced, None);
+        // 200_001 * 2.5 / 1M = 500_003 (ceil) + 60_000 * 24_000_000 / 40_000_000 = 36_000
+        assert_eq!(tier_audio.usd_micros, 500_003 + 36_000);
+
+        // Defect 3: a model with an invalid/negative tier value is rejected completely rather
+        // than silently dropping its long-context tiers and keeping the cheaper base price.
+        let broken = catalog.cost(
+            ProviderKind::Anthropic,
+            "claude-broken-tier",
+            &Usage {
+                input_tokens: 1_000,
+                ..Usage::default()
+            },
+        );
+        assert!(broken.unpriced.is_some());
     }
 }

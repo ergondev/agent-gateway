@@ -900,6 +900,7 @@ async fn get_pricing(State(service): Service) -> ApiResult<PricingSnapshot> {
     tag = "pricing",
     responses(
         (status = 200, description = "Updated pricing sync status", body = PricingStatusResponse),
+        (status = 429, description = "Manual refresh is cooling down", body = ErrorBody),
         UpstreamError,
         Common
     )

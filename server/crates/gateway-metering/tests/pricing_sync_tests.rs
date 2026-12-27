@@ -627,3 +627,134 @@ async fn usd_capped_meter_admits_and_covers_tts_and_local_providers() {
         .unwrap();
     }
 }
+
+#[tokio::test]
+async fn shrink_guard_ignores_overlay_entries_and_source_url_switch() {
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("prices-cache.json");
+    let overlay_path = dir.path().join("overlay.toml");
+
+    // 12 overlay models (> SHRINK_GUARD_MIN_PREV_ENTRIES = 10) while upstream only has 4 models.
+    let mut overlay_toml = String::new();
+    for i in 0..12 {
+        overlay_toml.push_str(&format!(
+            "[[prices]]\nprovider = \"openai\"\nmodels = [\"overlay-model-{i}\"]\nrates = [{{ unit = \"input_token\", usd_micros = 1000, per = 1000000 }}]\n\n"
+        ));
+    }
+    std::fs::write(&overlay_path, overlay_toml).unwrap();
+
+    // Upstream A has 12 models; Upstream B has 3 models (< 50% of 12).
+    let mut map_a = serde_json::Map::new();
+    for i in 0..12 {
+        map_a.insert(
+            format!("gpt-a-{i}"),
+            serde_json::json!({
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000001
+            }),
+        );
+    }
+    let body_a = serde_json::Value::Object(map_a).to_string();
+
+    let mut map_b = serde_json::Map::new();
+    for i in 0..3 {
+        map_b.insert(
+            format!("gpt-b-{i}"),
+            serde_json::json!({
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000002
+            }),
+        );
+    }
+    let body_b = serde_json::Value::Object(map_b).to_string();
+
+    let (url_a, server_a) = spawn_mock_http(move |_| (200, body_a.clone())).await;
+    let (url_b, server_b) = spawn_mock_http(move |_| (200, body_b.clone())).await;
+
+    // Step 1: Sync from URL B with 12-entry overlay preloaded (total 15 entries).
+    // Must succeed both on cold start and on repeat sync (raw upstream is 3, not 15).
+    let live_b = LivePriceCatalog::empty();
+    let syncer_b = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url_b.clone()),
+            cache_path: Some(cache_path.clone()),
+            overlay_path: Some(overlay_path.clone()),
+            allow_local_url_for_tests: true,
+            manual_refresh_cooldown: Duration::ZERO,
+            ..PriceSyncConfig::default()
+        },
+        live_b.clone(),
+    )
+    .unwrap();
+    syncer_b.preload_from_disk().unwrap();
+    assert_eq!(live_b.status().entry_count, 12);
+    let first = syncer_b.refresh_now().await.unwrap();
+    assert_eq!(first.entry_count, 15);
+    let second = syncer_b.refresh_now().await.unwrap();
+    assert_eq!(second.entry_count, 15);
+
+    // Step 2: Populate cache from URL A (12 entries), then switch source_url to URL B (3 entries).
+    let live_a = LivePriceCatalog::empty();
+    let syncer_a = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url_a.clone()),
+            cache_path: Some(cache_path.clone()),
+            allow_local_url_for_tests: true,
+            manual_refresh_cooldown: Duration::ZERO,
+            ..PriceSyncConfig::default()
+        },
+        live_a,
+    )
+    .unwrap();
+    assert_eq!(syncer_a.refresh_now().await.unwrap().entry_count, 12);
+
+    // Restart pointing at URL B with URL A's 12-entry cache on disk: switch must NOT be blocked
+    // by the >50% shrink guard.
+    let live_switch = LivePriceCatalog::empty();
+    let syncer_switch = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url_b),
+            cache_path: Some(cache_path),
+            allow_local_url_for_tests: true,
+            manual_refresh_cooldown: Duration::ZERO,
+            ..PriceSyncConfig::default()
+        },
+        live_switch,
+    )
+    .unwrap();
+    let preloaded = syncer_switch.preload_from_disk().unwrap();
+    assert!(preloaded.fetched_at.is_none());
+    let switched = syncer_switch.refresh_now().await.unwrap();
+    assert_eq!(switched.entry_count, 3);
+
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test]
+async fn fetch_error_redacts_query_string_from_error_message() {
+    // Unreachable localhost port with a secret query token in source_url.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let secret_url = format!("http://127.0.0.1:{port}/prices.json?token=super-secret-query-token");
+    let live = LivePriceCatalog::empty();
+    let syncer = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(secret_url),
+            allow_local_url_for_tests: true,
+            request_timeout: Duration::from_secs(2),
+            ..PriceSyncConfig::default()
+        },
+        live,
+    )
+    .unwrap();
+
+    let err = syncer.refresh_now().await.unwrap_err();
+    let rendered = err.to_string();
+    assert!(
+        !rendered.contains("super-secret-query-token"),
+        "reqwest error leaked query string: {rendered}"
+    );
+}

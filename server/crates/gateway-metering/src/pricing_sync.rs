@@ -290,6 +290,8 @@ pub struct PriceCatalogSyncer {
     last_manual_refresh: Mutex<Option<Instant>>,
     /// True when the preloaded disk cache came from a different `source_url` than configured.
     cache_source_mismatch: Mutex<bool>,
+    /// Last-good raw upstream entry count (excluding operator overlay) for shrink-guard checks.
+    last_upstream_entry_count: Mutex<usize>,
 }
 
 impl PriceCatalogSyncer {
@@ -324,6 +326,7 @@ impl PriceCatalogSyncer {
             refresh_lock: AsyncMutex::new(()),
             last_manual_refresh: Mutex::new(None),
             cache_source_mismatch: Mutex::new(false),
+            last_upstream_entry_count: Mutex::new(0),
         })
     }
 
@@ -346,6 +349,7 @@ impl PriceCatalogSyncer {
         let mut fetched_at = None;
         let mut last_error = None;
         let mut source_mismatch = false;
+        let mut preloaded_upstream_count = 0usize;
 
         if let Some(cache_path) = &self.config.cache_path {
             if cache_path.exists() {
@@ -368,19 +372,23 @@ impl PriceCatalogSyncer {
                                 "ignoring empty pricing cache"
                             );
                         } else {
+                            let cached_len = cached.prices.len();
                             match catalog.clone().overlay(cached.prices) {
                                 Ok(next) => {
                                     catalog = next;
                                     if source_mismatch {
                                         // Keep the cached prices active until the new source loads,
                                         // but clear `fetched_at` so status reports stale and the
-                                        // background loop refreshes immediately.
+                                        // background loop refreshes immediately, and leave
+                                        // `preloaded_upstream_count` at 0 so switching to a smaller
+                                        // catalog is not blocked by the shrink guard.
                                         fetched_at = None;
                                     } else {
                                         if source_url.is_none() {
                                             source_url = cached_redacted;
                                         }
                                         fetched_at = cached.fetched_at;
+                                        preloaded_upstream_count = cached_len;
                                     }
                                 }
                                 Err(err) => {
@@ -415,6 +423,10 @@ impl PriceCatalogSyncer {
             .cache_source_mismatch
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = source_mismatch;
+        *self
+            .last_upstream_entry_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = preloaded_upstream_count;
         self.live
             .replace(catalog, source_url, fetched_at, last_error);
         Ok(self.live.status())
@@ -454,7 +466,7 @@ impl PriceCatalogSyncer {
                 let elapsed = prev.elapsed();
                 if elapsed < self.config.manual_refresh_cooldown {
                     let remaining = self.config.manual_refresh_cooldown.saturating_sub(elapsed);
-                    let retry_after_secs = remaining.as_secs().max(1);
+                    let retry_after_secs = (remaining.as_millis().div_ceil(1000) as u64).max(1);
                     return Err(PriceSyncError::Cooldown { retry_after_secs });
                 }
             }
@@ -485,7 +497,7 @@ impl PriceCatalogSyncer {
             .get(url)
             .send()
             .await
-            .map_err(|err| PriceSyncError::Fetch(err.to_string()))?;
+            .map_err(|err| PriceSyncError::Fetch(err.without_url().to_string()))?;
         let status = response.status();
         if !status.is_success() {
             return Err(PriceSyncError::HttpStatus(status.as_u16()));
@@ -502,7 +514,7 @@ impl PriceCatalogSyncer {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|err| PriceSyncError::Fetch(err.to_string()))?
+            .map_err(|err| PriceSyncError::Fetch(err.without_url().to_string()))?
         {
             if raw_bytes.len().saturating_add(chunk.len()) > max_bytes {
                 return Err(PriceSyncError::ResponseTooLarge { max_bytes });
@@ -519,19 +531,31 @@ impl PriceCatalogSyncer {
             .map_err(|err| PriceSyncError::Parse(format!("parse task failed: {err}")))?
             .map_err(|err| PriceSyncError::Parse(err.to_string()))?;
 
-        // H1: Reject empty catalogs and unexpected large drops against the last-good catalog.
+        // H1: Reject empty catalogs and unexpected large drops against the last-good raw upstream
+        // catalog (excluding operator overlay entries, and bypassed on a source_url switch).
         if entries.is_empty() {
             return Err(PriceSyncError::Rejected(
                 "upstream catalog contained zero valid price entries".to_string(),
             ));
         }
-        let prev_count = self.live.status().entry_count;
-        if prev_count >= SHRINK_GUARD_MIN_PREV_ENTRIES && entries.len() * 2 < prev_count {
+        let source_mismatch = *self
+            .cache_source_mismatch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_count = *self
+            .last_upstream_entry_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !source_mismatch
+            && prev_count >= SHRINK_GUARD_MIN_PREV_ENTRIES
+            && entries.len() * 2 < prev_count
+        {
             return Err(PriceSyncError::Rejected(format!(
                 "upstream catalog shrank unexpectedly from {prev_count} to {} entries",
                 entries.len()
             )));
         }
+        let upstream_count = entries.len();
 
         let now = Utc::now();
         let redacted_url = redact_source_url(url);
@@ -574,6 +598,10 @@ impl PriceCatalogSyncer {
             .cache_source_mismatch
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = false;
+        *self
+            .last_upstream_entry_count
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = upstream_count;
         self.live
             .replace(catalog, Some(redacted_url.clone()), Some(now), None);
         let updated = self.live.status();
@@ -604,7 +632,7 @@ impl PriceCatalogSyncer {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let initial_status = syncer.live.status();
-            let mut next_delay = if force_immediate || initial_status.entry_count == 0 {
+            let mut next_delay = if force_immediate || initial_status.fetched_at.is_none() {
                 Duration::ZERO
             } else {
                 initial_delay(initial_status.fetched_at, syncer.config.refresh_interval)
@@ -631,7 +659,7 @@ impl PriceCatalogSyncer {
                         syncer.config.refresh_interval
                     }
                     Err(err) => {
-                        let delay = if syncer.live.status().entry_count == 0 {
+                        let delay = if syncer.live.status().fetched_at.is_none() {
                             let step = empty_backoff_delay(empty_failures);
                             empty_failures = empty_failures.saturating_add(1);
                             step.min(syncer.config.retry_interval)
