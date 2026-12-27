@@ -96,16 +96,20 @@ async fn admin_pricing_endpoints_require_auth_refresh_and_retain_last_good() {
     })
     .await;
 
+    let url_with_secret_query = format!("{url}?token=super_secret_token_value");
     let live = LivePriceCatalog::empty();
     let syncer = Arc::new(
         PriceCatalogSyncer::new(
             PriceSyncConfig {
-                source_url: Some(url.clone()),
+                source_url: Some(url_with_secret_query),
                 cache_path: None,
                 overlay_path: None,
                 refresh_interval: Duration::from_secs(3600),
                 retry_interval: Duration::from_secs(60),
                 request_timeout: Duration::from_secs(5),
+                manual_refresh_cooldown: Duration::ZERO,
+                allow_local_url_for_tests: true,
+                ..PriceSyncConfig::default()
             },
             live.clone(),
         )
@@ -159,7 +163,7 @@ async fn admin_pricing_endpoints_require_auth_refresh_and_retain_last_good() {
         .iter()
         .any(|p| p["provider"] == "gemini" && p["models"][0] == "gemini-admin-test"));
 
-    // Failed refresh returns 502 while retaining last-good catalog and recording last_error.
+    // Failed refresh returns sanitized 502 while retaining last-good catalog and recording sanitized last_error.
     let (status, err_body) = send(
         &router,
         Method::POST,
@@ -169,11 +173,21 @@ async fn admin_pricing_endpoints_require_auth_refresh_and_retain_last_good() {
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(err_body["error"], "bad_gateway");
+    assert_eq!(err_body["message"], "upstream dependency failed to answer");
+    assert!(!err_body["message"]
+        .as_str()
+        .unwrap()
+        .contains("super_secret_token_value"));
 
     let (status, retained) =
         send(&router, Method::GET, "/v1/admin/pricing", Some(ADMIN_TOKEN)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(retained["entry_count"], 2);
+    assert_eq!(retained["source_url"], url);
+    assert!(!retained["source_url"]
+        .as_str()
+        .unwrap()
+        .contains("super_secret_token_value"));
     assert!(retained["last_error"].as_str().unwrap().contains("500"));
 
     server.abort();
@@ -197,7 +211,7 @@ async fn admin_pricing_refresh_returns_503_when_disabled() {
         .with_pricing(live, Some(syncer));
     let router = build_router(state);
 
-    let (status, _) = send(
+    let (status, body) = send(
         &router,
         Method::POST,
         "/v1/admin/pricing/refresh",
@@ -205,4 +219,56 @@ async fn admin_pricing_refresh_returns_503_when_disabled() {
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "pricing_sync_disabled");
+    assert_eq!(body["message"], "remote pricing sync is disabled");
+}
+
+#[tokio::test]
+async fn admin_pricing_refresh_enforces_cooldown_with_429() {
+    let body = r#"{
+        "claude-cooldown-test": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000004
+        }
+    }"#;
+    let (url, server) = spawn_mock_pricing_server(move |_| (200, body.to_string())).await;
+
+    let live = LivePriceCatalog::empty();
+    let syncer = Arc::new(
+        PriceCatalogSyncer::new(
+            PriceSyncConfig {
+                source_url: Some(url),
+                manual_refresh_cooldown: Duration::from_secs(30),
+                allow_local_url_for_tests: true,
+                ..PriceSyncConfig::default()
+            },
+            live.clone(),
+        )
+        .unwrap(),
+    );
+    let state = AppState::new(GatewayConfig::default())
+        .with_admin_token(Some(AdminToken::new(ADMIN_TOKEN).unwrap()))
+        .with_pricing(live, Some(syncer));
+    let router = build_router(state);
+
+    let (status, _) = send(
+        &router,
+        Method::POST,
+        "/v1/admin/pricing/refresh",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, err_body) = send(
+        &router,
+        Method::POST,
+        "/v1/admin/pricing/refresh",
+        Some(ADMIN_TOKEN),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(err_body["error"], "rate_limited");
+
+    server.abort();
 }

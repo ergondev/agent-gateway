@@ -23,8 +23,8 @@ pub const DEFAULT_PRICING_REFRESH_SECS: u64 = 86_400;
 pub const DEFAULT_PRICING_RETRY_SECS: u64 = 3_600;
 
 const PER_MILLION: u64 = 1_000_000;
-const PER_SECOND_MS: u64 = 1_000;
-const LONG_CONTEXT_200K_FLOOR: u64 = 200_001;
+const PER_MILLION_MS: u64 = 1_000_000;
+const SECONDS_PER_MILLION_MS: f64 = 1_000.0;
 const MICROS_PER_USD: f64 = 1_000_000.0;
 
 /// The price of `per` units, in micro-USD (1 USD is 1,000,000).
@@ -175,9 +175,11 @@ impl LivePriceCatalog {
 
     /// Returns both status metadata and flattened effective entries from one consistent snapshot.
     pub fn snapshot(&self) -> (PriceCatalogStatus, Vec<PriceEntry>) {
-        let state = read_lock(&self.inner);
-        let status = state.status(Utc::now());
-        let entries = state.catalog.entries();
+        let (status, catalog) = {
+            let state = read_lock(&self.inner);
+            (state.status(Utc::now()), Arc::clone(&state.catalog))
+        };
+        let entries = catalog.entries();
         (status, entries)
     }
 
@@ -338,6 +340,12 @@ impl PriceCatalog {
     pub fn cost(&self, provider: ProviderKind, model: &str, usage: &Usage) -> Cost {
         let extra = i64::try_from(usage.extra_usd_micros).unwrap_or(i64::MAX);
         let Some(entry) = self.entry(provider, model, usage.prompt_tokens()) else {
+            if matches!(provider, ProviderKind::LocalLlm | ProviderKind::Basalt) {
+                return Cost {
+                    usd_micros: extra,
+                    unpriced: None,
+                };
+            }
             return Cost {
                 usd_micros: extra,
                 unpriced: Some(PriceError::UnknownModel {
@@ -357,7 +365,11 @@ impl PriceCatalog {
             usage.cache_read_audio_tokens = 0;
         }
         let spoken = usage.audio_output_tokens > 0;
-        if usage.audio_output_ms == 0 || (spoken && entry.rate(Unit::AudioOutputToken).is_some()) {
+        let tts_billed = usage.tts_characters > 0 && entry.rate(Unit::TtsCharacter).is_some();
+        if usage.audio_output_ms == 0
+            || (spoken && entry.rate(Unit::AudioOutputToken).is_some())
+            || (tts_billed && entry.rate(Unit::AudioOutputMs).is_none())
+        {
             usage.audio_output_ms = 0;
         } else {
             usage.audio_output_tokens = 0;
@@ -516,7 +528,7 @@ fn parse_litellm_map(map: &Map<String, Value>) -> Result<Vec<PriceEntry>, Config
             continue;
         }
 
-        let Some(base_rates) = extract_litellm_base_rates(obj) else {
+        let Some(base_rates) = extract_litellm_base_rates(provider, obj) else {
             seen.remove(&(provider_key, model, 0));
             continue;
         };
@@ -525,14 +537,16 @@ fn parse_litellm_map(map: &Map<String, Value>) -> Result<Vec<PriceEntry>, Config
             continue;
         }
 
-        if let Some(tier_rates) = extract_litellm_200k_rates(obj, &base_rates) {
-            if seen.insert((provider_key, model.clone(), LONG_CONTEXT_200K_FLOOR)) {
-                entries.push(PriceEntry {
-                    provider,
-                    models: vec![model.clone()],
-                    min_prompt_tokens: LONG_CONTEXT_200K_FLOOR,
-                    rates: tier_rates,
-                });
+        if let Some(tiers) = extract_litellm_tier_rates(provider, obj, &base_rates) {
+            for (min_prompt_tokens, tier_rates) in tiers {
+                if seen.insert((provider_key, model.clone(), min_prompt_tokens)) {
+                    entries.push(PriceEntry {
+                        provider,
+                        models: vec![model.clone()],
+                        min_prompt_tokens,
+                        rates: tier_rates,
+                    });
+                }
             }
         }
 
@@ -579,18 +593,13 @@ fn infer_provider_and_model(
 }
 
 fn map_litellm_provider(lp: &str) -> Option<ProviderKind> {
+    if lp == "vertex_ai" || lp.starts_with("vertex_ai-") || lp.starts_with("vertex_ai_") {
+        return Some(ProviderKind::VertexAi);
+    }
     match lp {
         "anthropic" | "anthropic_text" => Some(ProviderKind::Anthropic),
         "openai" | "text-completion-openai" => Some(ProviderKind::OpenAi),
         "gemini" | "google" => Some(ProviderKind::Gemini),
-        "vertex_ai"
-        | "vertex_ai-anthropic_models"
-        | "vertex_ai-language_models"
-        | "vertex_ai-vision_models"
-        | "vertex_ai-embedding_models"
-        | "vertex_ai-text_models"
-        | "vertex_ai-chat_models"
-        | "vertex_ai-code_models" => Some(ProviderKind::VertexAi),
         "bedrock" | "bedrock_converse" => Some(ProviderKind::Bedrock),
         "xai" => Some(ProviderKind::Xai),
         "deepgram" => Some(ProviderKind::Deepgram),
@@ -656,11 +665,14 @@ fn strip_matching_provider_prefix(raw_key: &str, provider: ProviderKind) -> &str
 }
 
 /// Converts a per-unit USD float into a `Rate` in micro-USD per `per` units.
+/// `scale_multiplier` is how many source units correspond to `per` target units
+/// (e.g. `1_000_000.0` for per-token -> per 1M tokens, or `1_000.0` for per-second -> per 1,000,000 ms).
 /// Returns `Err(())` if the field is present and invalid (negative, non-finite, non-numeric, or overflow).
-fn parse_litellm_rate(
+fn parse_litellm_rate_scaled(
     obj: &Map<String, Value>,
     field: &str,
     unit: Unit,
+    scale_multiplier: f64,
     per: u64,
 ) -> Result<Option<Rate>, ()> {
     let Some(value) = obj.get(field) else {
@@ -673,7 +685,7 @@ fn parse_litellm_rate(
     if !cost_usd.is_finite() || cost_usd < 0.0 {
         return Err(());
     }
-    let scaled = cost_usd * MICROS_PER_USD * (per as f64);
+    let scaled = cost_usd * MICROS_PER_USD * scale_multiplier;
     if !scaled.is_finite() || scaled < 0.0 || scaled > u64::MAX as f64 {
         return Err(());
     }
@@ -684,8 +696,82 @@ fn parse_litellm_rate(
     }))
 }
 
-fn extract_litellm_base_rates(obj: &Map<String, Value>) -> Option<Vec<Rate>> {
-    let fields = [
+fn parse_litellm_rate(
+    obj: &Map<String, Value>,
+    field: &str,
+    unit: Unit,
+    per: u64,
+) -> Result<Option<Rate>, ()> {
+    parse_litellm_rate_scaled(obj, field, unit, per as f64, per)
+}
+
+fn parse_litellm_per_second_rate(
+    obj: &Map<String, Value>,
+    field: &str,
+    unit: Unit,
+) -> Result<Option<Rate>, ()> {
+    parse_litellm_rate_scaled(obj, field, unit, SECONDS_PER_MILLION_MS, PER_MILLION_MS)
+}
+
+/// Derives companion audio duration rates from audio token or TTS character rates when LiteLLM
+/// does not provide explicit per-second duration rates.
+fn synthesize_audio_companion_rates(provider: ProviderKind, rates: &mut Vec<Rate>) {
+    let has_unit = |rates: &[Rate], unit: Unit| rates.iter().any(|r| r.unit == unit);
+
+    // For TTS models billed per character, synthesize a zero-cost audio_output_ms companion rate
+    // so streaming duration metering under a USD cap does not fail with ModelNotPriced.
+    if has_unit(rates, Unit::TtsCharacter) && !has_unit(rates, Unit::AudioOutputMs) {
+        rates.push(Rate {
+            unit: Unit::AudioOutputMs,
+            usd_micros: 0,
+            per: 1,
+        });
+    }
+
+    // For realtime/live audio models billed per audio token, derive duration fallback rates
+    // using the provider's audio token-per-second cadence (OpenAI: 10 in / 20 out tok/s;
+    // Gemini/Vertex and default: 25 in / 25 out tok/s).
+    let (in_ms_per_million_tokens, out_ms_per_million_tokens) = match provider {
+        ProviderKind::OpenAi => (100_000_000_u64, 50_000_000_u64),
+        _ => (40_000_000_u64, 40_000_000_u64),
+    };
+    if !has_unit(rates, Unit::AudioInputMs) {
+        if let Some(tok_rate) = rates
+            .iter()
+            .copied()
+            .find(|r| r.unit == Unit::AudioInputToken)
+        {
+            if tok_rate.per == PER_MILLION {
+                rates.push(Rate {
+                    unit: Unit::AudioInputMs,
+                    usd_micros: tok_rate.usd_micros,
+                    per: in_ms_per_million_tokens,
+                });
+            }
+        }
+    }
+    if !has_unit(rates, Unit::AudioOutputMs) {
+        if let Some(tok_rate) = rates
+            .iter()
+            .copied()
+            .find(|r| r.unit == Unit::AudioOutputToken)
+        {
+            if tok_rate.per == PER_MILLION {
+                rates.push(Rate {
+                    unit: Unit::AudioOutputMs,
+                    usd_micros: tok_rate.usd_micros,
+                    per: out_ms_per_million_tokens,
+                });
+            }
+        }
+    }
+}
+
+fn extract_litellm_base_rates(
+    provider: ProviderKind,
+    obj: &Map<String, Value>,
+) -> Option<Vec<Rate>> {
+    let token_fields = [
         ("input_cost_per_token", Unit::InputToken, PER_MILLION),
         ("output_cost_per_token", Unit::OutputToken, PER_MILLION),
         (
@@ -719,60 +805,116 @@ fn extract_litellm_base_rates(obj: &Map<String, Value>) -> Option<Vec<Rate>> {
             PER_MILLION,
         ),
         ("input_cost_per_character", Unit::TtsCharacter, PER_MILLION),
-        ("input_cost_per_second", Unit::AudioInputMs, PER_SECOND_MS),
-        ("output_cost_per_second", Unit::AudioOutputMs, PER_SECOND_MS),
     ];
     let mut rates = Vec::new();
-    for (field, unit, per) in fields {
+    for (field, unit, per) in token_fields {
         if let Some(rate) = parse_litellm_rate(obj, field, unit, per).ok()? {
             rates.push(rate);
         }
     }
+
+    // Long cache-write rates (1hr on Anthropic, 12hr on OpenAI).
+    for field in [
+        "cache_creation_input_token_cost_above_1hr",
+        "cache_creation_input_token_cost_above_12hr",
+    ] {
+        if let Some(rate) =
+            parse_litellm_rate(obj, field, Unit::CacheWriteLongToken, PER_MILLION).ok()?
+        {
+            rates.push(rate);
+            break;
+        }
+    }
+
+    // Per-second audio rates: prefer explicit `*_cost_per_second`, falling back to
+    // `*_cost_per_audio_per_second`.
+    for (fields, unit) in [
+        (
+            ["input_cost_per_second", "input_cost_per_audio_per_second"],
+            Unit::AudioInputMs,
+        ),
+        (
+            ["output_cost_per_second", "output_cost_per_audio_per_second"],
+            Unit::AudioOutputMs,
+        ),
+    ] {
+        for field in fields {
+            if let Some(rate) = parse_litellm_per_second_rate(obj, field, unit).ok()? {
+                rates.push(rate);
+                break;
+            }
+        }
+    }
+
+    synthesize_audio_companion_rates(provider, &mut rates);
     Some(rates)
 }
 
-fn extract_litellm_200k_rates(obj: &Map<String, Value>, base_rates: &[Rate]) -> Option<Vec<Rate>> {
-    let tier_fields = [
-        (
-            "input_cost_per_token_above_200k_tokens",
-            Unit::InputToken,
-            PER_MILLION,
-        ),
-        (
-            "output_cost_per_token_above_200k_tokens",
-            Unit::OutputToken,
-            PER_MILLION,
-        ),
-        (
-            "cache_read_input_token_cost_above_200k_tokens",
-            Unit::CacheReadToken,
-            PER_MILLION,
-        ),
-        (
-            "cache_creation_input_token_cost_above_200k_tokens",
-            Unit::CacheWriteToken,
-            PER_MILLION,
-        ),
-    ];
-    let mut overrides: BTreeMap<Unit, Rate> = BTreeMap::new();
-    for (field, unit, per) in tier_fields {
-        if let Some(rate) = parse_litellm_rate(obj, field, unit, per).ok()? {
-            overrides.insert(unit, rate);
-        }
-    }
-    if overrides.is_empty() {
+fn parse_litellm_tier_field(field: &str) -> Option<(Unit, u64)> {
+    let (prefix, suffix) = field.rsplit_once("_above_")?;
+    let threshold_raw = suffix.strip_suffix("_tokens")?;
+    let threshold = if let Some(k_part) = threshold_raw
+        .strip_suffix('k')
+        .or_else(|| threshold_raw.strip_suffix('K'))
+    {
+        k_part.parse::<u64>().ok()?.checked_mul(1_000)?
+    } else {
+        threshold_raw.parse::<u64>().ok()?
+    };
+    if threshold == 0 {
         return None;
     }
-    let mut merged = Vec::new();
-    for rate in base_rates {
-        if let Some(overridden) = overrides.remove(&rate.unit) {
-            merged.push(overridden);
-        } else {
-            merged.push(*rate);
+    let unit = match prefix {
+        "input_cost_per_token" => Unit::InputToken,
+        "output_cost_per_token" => Unit::OutputToken,
+        "cache_read_input_token_cost" => Unit::CacheReadToken,
+        "cache_creation_input_token_cost" => Unit::CacheWriteToken,
+        "cache_creation_input_token_cost_above_1hr"
+        | "cache_creation_input_token_cost_above_12hr" => Unit::CacheWriteLongToken,
+        "input_cost_per_audio_token" => Unit::AudioInputToken,
+        "output_cost_per_audio_token" => Unit::AudioOutputToken,
+        "cache_read_input_audio_token_cost" => Unit::CacheReadAudioToken,
+        "output_cost_per_reasoning_token" => Unit::ReasoningToken,
+        _ => return None,
+    };
+    Some((unit, threshold.saturating_add(1)))
+}
+
+fn extract_litellm_tier_rates(
+    provider: ProviderKind,
+    obj: &Map<String, Value>,
+    base_rates: &[Rate],
+) -> Option<Vec<(u64, Vec<Rate>)>> {
+    let mut tiers: BTreeMap<u64, BTreeMap<Unit, Rate>> = BTreeMap::new();
+    for field in obj.keys() {
+        let Some((unit, min_prompt_tokens)) = parse_litellm_tier_field(field) else {
+            continue;
+        };
+        if let Some(rate) = parse_litellm_rate(obj, field, unit, PER_MILLION).ok()? {
+            tiers
+                .entry(min_prompt_tokens)
+                .or_default()
+                .insert(unit, rate);
         }
     }
-    merged.extend(overrides.into_values());
-    Some(merged)
+    if tiers.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(tiers.len());
+    for (min_prompt_tokens, mut overrides) in tiers {
+        let mut merged = Vec::new();
+        for rate in base_rates {
+            if let Some(overridden) = overrides.remove(&rate.unit) {
+                merged.push(overridden);
+            } else {
+                merged.push(*rate);
+            }
+        }
+        merged.extend(overrides.into_values());
+        synthesize_audio_companion_rates(provider, &mut merged);
+        out.push((min_prompt_tokens, merged));
+    }
+    Some(out)
 }
 
 /// Adds the lines over one common denominator, so that no line is rounded on its own.
@@ -1467,5 +1609,204 @@ mod tests {
             Some("stale".to_string()),
         );
         assert!(live.status().stale);
+    }
+
+    #[test]
+    fn litellm_regression_sample_covers_audio_tiers_tts_vertex_cache_write_and_local_providers() {
+        let sample = r#"{
+            "deepgram/nova-3": {
+                "litellm_provider": "deepgram",
+                "input_cost_per_second": 0.00007166666666666667
+            },
+            "claude-haiku-5-5": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.0000001,
+                "output_cost_per_token": 0.0000005,
+                "cache_creation_input_token_cost": 0.000000125,
+                "cache_creation_input_token_cost_above_1hr": 0.0000002,
+                "input_cost_per_token_above_100k_tokens": 0.0000005,
+                "output_cost_per_token_above_100k_tokens": 0.0000025
+            },
+            "gpt-6.2-sol": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.00001,
+                "cache_creation_input_token_cost_above_12hr": 0.000005,
+                "input_cost_per_token_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.00002
+            },
+            "tts-1": {
+                "litellm_provider": "openai",
+                "input_cost_per_character": 0.000015
+            },
+            "elevenlabs/eleven_v4": {
+                "litellm_provider": "elevenlabs",
+                "input_cost_per_character": 0.00008
+            },
+            "gpt-realtime-2.1": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000004,
+                "output_cost_per_token": 0.000024,
+                "input_cost_per_audio_token": 0.000032,
+                "output_cost_per_audio_token": 0.000064
+            },
+            "vertex_ai/gemini-4-pro": {
+                "litellm_provider": "vertex_ai-language-models",
+                "input_cost_per_token": 0.00000125,
+                "output_cost_per_token": 0.00001
+            }
+        }"#;
+
+        let catalog = PriceCatalog::empty().overlay_litellm_json(sample).unwrap();
+
+        // C1: 60,000 ms (1 minute) of nova-3 at $0.0043/min must cost ~4,300 micro-USD (not $4.30).
+        let nova = catalog.cost(
+            ProviderKind::Deepgram,
+            "nova-3",
+            &Usage {
+                audio_input_ms: 60_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(nova.unpriced, None);
+        assert!(
+            (4_299..=4_301).contains(&nova.usd_micros),
+            "expected ~4,300 micro-USD, got {}",
+            nova.usd_micros
+        );
+
+        // H2 & M6: claude-haiku-5-5 _above_100k_tokens and _above_1hr cache write.
+        let haiku_base = catalog.cost(
+            ProviderKind::Anthropic,
+            "claude-haiku-5-5",
+            &Usage {
+                input_tokens: 100_000,
+                cache_write_long_tokens: 0,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(haiku_base.unpriced, None);
+        assert_eq!(haiku_base.usd_micros, 10_000);
+
+        let haiku_long_cache = catalog.cost(
+            ProviderKind::Anthropic,
+            "claude-haiku-5-5",
+            &Usage {
+                cache_write_long_tokens: 100_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(haiku_long_cache.unpriced, None);
+        assert_eq!(haiku_long_cache.usd_micros, 20_000);
+
+        let haiku_above_100k = catalog.cost(
+            ProviderKind::Anthropic,
+            "claude-haiku-5-5",
+            &Usage {
+                input_tokens: 100_001,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(haiku_above_100k.unpriced, None);
+        assert_eq!(haiku_above_100k.usd_micros, 50_001);
+
+        // H2 & M6: gpt-6.2-sol _above_272k_tokens and _above_12hr cache write.
+        let sol_base = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            &Usage {
+                input_tokens: 272_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(sol_base.unpriced, None);
+        assert_eq!(sol_base.usd_micros, 544_000);
+
+        let sol_above_272k = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            &Usage {
+                input_tokens: 272_001,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(sol_above_272k.unpriced, None);
+        assert_eq!(sol_above_272k.usd_micros, 1_088_004);
+
+        let sol_long_cache = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-6.2-sol",
+            &Usage {
+                cache_write_long_tokens: 100_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(sol_long_cache.unpriced, None);
+        assert_eq!(sol_long_cache.usd_micros, 500_000);
+
+        // H3: TTS character-billed models with audio_output_ms metered do not fail as unpriced.
+        let tts = catalog.cost(
+            ProviderKind::OpenAi,
+            "tts-1",
+            &Usage {
+                tts_characters: 1_000,
+                audio_output_ms: 15_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(tts.unpriced, None);
+        assert_eq!(tts.usd_micros, 15_000);
+
+        let eleven = catalog.cost(
+            ProviderKind::ElevenLabs,
+            "eleven_v4",
+            &Usage {
+                tts_characters: 1_000,
+                audio_output_ms: 12_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(eleven.unpriced, None);
+        assert_eq!(eleven.usd_micros, 80_000);
+
+        // H3: Realtime model synthesizes duration fallback rates from audio token prices.
+        let realtime = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-realtime-2.1",
+            &Usage {
+                audio_input_ms: 60_000,
+                audio_output_ms: 60_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(realtime.unpriced, None);
+        assert_eq!(realtime.usd_micros, 19_200 + 76_800);
+
+        // H4: Self-hosted local providers are zero cost with no unpriced error.
+        for provider in [ProviderKind::LocalLlm, ProviderKind::Basalt] {
+            let local = catalog.cost(
+                provider,
+                "qwen3-coder-local",
+                &Usage {
+                    input_tokens: 10_000,
+                    output_tokens: 4_000,
+                    ..Usage::default()
+                },
+            );
+            assert_eq!(local.unpriced, None);
+            assert_eq!(local.usd_micros, 0);
+        }
+
+        // L1: Hyphenated vertex_ai-language-models maps to ProviderKind::VertexAi.
+        let vertex = catalog.cost(
+            ProviderKind::VertexAi,
+            "gemini-4-pro",
+            &Usage {
+                input_tokens: MILLION,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(vertex.unpriced, None);
+        assert_eq!(vertex.usd_micros, 1_250_000);
     }
 }

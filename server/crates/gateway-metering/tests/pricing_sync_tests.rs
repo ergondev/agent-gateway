@@ -4,9 +4,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_core::ProviderKind;
+use chrono::Utc;
+use gateway_core::{ProviderKind, RequestAttribution, Track};
 use gateway_metering::{
-    LivePriceCatalog, PriceCatalogSyncer, PriceSyncConfig, PriceSyncError, Usage,
+    redact_source_url, validate_pricing_source_url, AppPolicy, Attribution, Caps, CircuitBreaker,
+    InMemoryMeteringStore, LivePriceCatalog, Meter, Modality, PriceCatalog, PriceCatalogSyncer,
+    PriceSyncConfig, PriceSyncError, RunawayLimits, TurnReport, TurnRequest, Usage,
     DEFAULT_PRICING_REFRESH_SECS, DEFAULT_PRICING_SOURCE_URL, ENV_PRICING_CACHE_PATH,
     ENV_PRICING_OVERLAY_PATH, ENV_PRICING_REFRESH_SECS, ENV_PRICING_SOURCE_URL,
 };
@@ -159,6 +162,8 @@ async fn syncer_writes_atomic_cache_reloads_on_restart_applies_overlay_and_retai
                 refresh_interval: Duration::from_secs(3600),
                 retry_interval: Duration::from_secs(60),
                 request_timeout: Duration::from_secs(5),
+                allow_local_url_for_tests: true,
+                ..PriceSyncConfig::default()
             },
             live.clone(),
         )
@@ -218,11 +223,12 @@ async fn syncer_writes_atomic_cache_reloads_on_restart_applies_overlay_and_retai
             refresh_interval: Duration::from_secs(3600),
             retry_interval: Duration::from_secs(60),
             request_timeout: Duration::from_secs(5),
+            ..PriceSyncConfig::default()
         },
         restarted_live.clone(),
     )
     .unwrap();
-    let preloaded = restarted_syncer.preload_from_disk();
+    let preloaded = restarted_syncer.preload_from_disk().unwrap();
     assert_eq!(preloaded.entry_count, 2);
     assert_eq!(preloaded.source_url.as_deref(), Some(url.as_str()));
     assert!(preloaded.fetched_at.is_some());
@@ -249,4 +255,375 @@ async fn syncer_writes_atomic_cache_reloads_on_restart_applies_overlay_and_retai
         .unwrap();
 
     server.abort();
+}
+
+#[test]
+fn url_validation_rejects_http_userinfo_and_private_hosts_and_redacts_query() {
+    assert!(validate_pricing_source_url("https://example.invalid/prices.json", false).is_ok());
+    assert!(validate_pricing_source_url("http://example.invalid/prices.json", false).is_err());
+    assert!(
+        validate_pricing_source_url("https://user:pass@example.invalid/p.json", false).is_err()
+    );
+    assert!(validate_pricing_source_url("https://token@example.invalid/p.json", false).is_err());
+    assert!(validate_pricing_source_url("https://127.0.0.1/prices.json", false).is_err());
+    assert!(
+        validate_pricing_source_url("https://169.254.169.254/latest/meta-data", false).is_err()
+    );
+    assert!(validate_pricing_source_url("https://169.254.169.254/latest/meta-data", true).is_err());
+    assert!(PriceSyncConfig::from_lookup(|k| {
+        (k == ENV_PRICING_SOURCE_URL).then(|| "http://example.invalid/prices.json".to_string())
+    })
+    .is_err());
+
+    assert_eq!(
+        redact_source_url("https://user:secret@example.invalid/catalog.json?api_key=abc#frag"),
+        "https://example.invalid/catalog.json"
+    );
+}
+
+#[tokio::test]
+async fn empty_and_shrinking_catalogs_are_rejected_and_preserve_last_good() {
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("pricing-cache.json");
+
+    // Build a 12-model catalog for the initial good response.
+    let mut big_map = serde_json::Map::new();
+    for i in 0..12 {
+        big_map.insert(
+            format!("claude-model-{i}"),
+            serde_json::json!({
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000003,
+                "output_cost_per_token": 0.000015
+            }),
+        );
+    }
+    let big_json = serde_json::to_string(&big_map).unwrap();
+    let tiny_json = r#"{
+        "claude-model-0": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000003
+        }
+    }"#
+    .to_string();
+
+    let (url, server) = spawn_mock_http(move |seq| match seq {
+        0 => (200, big_json.clone()),
+        1 => (200, "{}".to_string()),
+        _ => (200, tiny_json.clone()),
+    })
+    .await;
+
+    let live = LivePriceCatalog::empty();
+    let syncer = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url),
+            cache_path: Some(cache_path.clone()),
+            allow_local_url_for_tests: true,
+            ..PriceSyncConfig::default()
+        },
+        live.clone(),
+    )
+    .unwrap();
+
+    let ok = syncer.refresh_now().await.unwrap();
+    assert_eq!(ok.entry_count, 12);
+    let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+
+    // Empty `{}` response must be rejected without wiping catalog or overwriting cache.
+    let err = syncer.refresh_now().await.unwrap_err();
+    assert!(matches!(err, PriceSyncError::Rejected(_)));
+    assert_eq!(live.status().entry_count, 12);
+    assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+
+    // Shrinking from 12 -> 1 must be rejected without wiping catalog or overwriting cache.
+    let err = syncer.refresh_now().await.unwrap_err();
+    assert!(matches!(err, PriceSyncError::Rejected(_)));
+    assert_eq!(live.status().entry_count, 12);
+    assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn response_size_cap_rejects_oversized_catalog() {
+    let oversized = format!(
+        "{{\"claude-huge\": {{\"litellm_provider\": \"anthropic\", \"input_cost_per_token\": 0.000003, \"pad\": \"{}\"}}}}",
+        "a".repeat(2048)
+    );
+    let (url, server) = spawn_mock_http(move |_| (200, oversized.clone())).await;
+
+    let live = LivePriceCatalog::empty();
+    let syncer = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url),
+            max_response_bytes: 512,
+            allow_local_url_for_tests: true,
+            ..PriceSyncConfig::default()
+        },
+        live.clone(),
+    )
+    .unwrap();
+
+    let err = syncer.refresh_now().await.unwrap_err();
+    assert!(matches!(
+        err,
+        PriceSyncError::ResponseTooLarge { max_bytes: 512 }
+    ));
+    assert_eq!(live.status().entry_count, 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn single_flight_and_manual_cooldown_prevent_concurrent_races() {
+    let body = r#"{
+        "claude-single-flight": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000003
+        }
+    }"#
+    .to_string();
+    let (url, server) = spawn_mock_http(move |_| (200, body.clone())).await;
+
+    let live = LivePriceCatalog::empty();
+    let syncer = Arc::new(
+        PriceCatalogSyncer::new(
+            PriceSyncConfig {
+                source_url: Some(url),
+                manual_refresh_cooldown: Duration::from_secs(30),
+                allow_local_url_for_tests: true,
+                ..PriceSyncConfig::default()
+            },
+            live,
+        )
+        .unwrap(),
+    );
+
+    let s1 = Arc::clone(&syncer);
+    let s2 = Arc::clone(&syncer);
+    let (r1, r2) = tokio::join!(s1.refresh_manual(), s2.refresh_manual());
+    let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    let cooldown_count = usize::from(matches!(r1, Err(PriceSyncError::Cooldown { .. })))
+        + usize::from(matches!(r2, Err(PriceSyncError::Cooldown { .. })));
+    assert_eq!(ok_count, 1);
+    assert_eq!(cooldown_count, 1);
+
+    server.abort();
+}
+
+#[test]
+fn invalid_configured_overlay_fails_startup_preload() {
+    let dir = TempDir::new().unwrap();
+    let bad_overlay = dir.path().join("broken.toml");
+    std::fs::write(&bad_overlay, "not valid toml = = =").unwrap();
+
+    let live = LivePriceCatalog::empty();
+    let syncer = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: None,
+            overlay_path: Some(bad_overlay),
+            ..PriceSyncConfig::default()
+        },
+        live,
+    )
+    .unwrap();
+
+    assert!(syncer.preload_from_disk().is_err());
+}
+
+#[tokio::test]
+async fn cache_source_url_mismatch_forces_immediate_refresh() {
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("pricing-cache.json");
+
+    let body_v1 = r#"{
+        "claude-old": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000003
+        }
+    }"#
+    .to_string();
+    let body_v2 = r#"{
+        "claude-new": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000004
+        }
+    }"#
+    .to_string();
+
+    let (url1, server1) = spawn_mock_http(move |_| (200, body_v1.clone())).await;
+    let (url2, server2) = spawn_mock_http(move |_| (200, body_v2.clone())).await;
+
+    // Populate cache from url1.
+    let syncer1 = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url1),
+            cache_path: Some(cache_path.clone()),
+            refresh_interval: Duration::from_secs(86_400),
+            allow_local_url_for_tests: true,
+            ..PriceSyncConfig::default()
+        },
+        LivePriceCatalog::empty(),
+    )
+    .unwrap();
+    syncer1.refresh_now().await.unwrap();
+
+    // Restart pointing at url2 with the same cache file.
+    let live2 = LivePriceCatalog::empty();
+    let syncer2 = Arc::new(
+        PriceCatalogSyncer::new(
+            PriceSyncConfig {
+                source_url: Some(url2),
+                cache_path: Some(cache_path),
+                refresh_interval: Duration::from_secs(86_400),
+                allow_local_url_for_tests: true,
+                ..PriceSyncConfig::default()
+            },
+            live2.clone(),
+        )
+        .unwrap(),
+    );
+    let preloaded = syncer2.preload_from_disk().unwrap();
+    // Cached entries stay active, but fetched_at is cleared so status is stale and loop refreshes immediately.
+    assert_eq!(preloaded.entry_count, 1);
+    assert!(preloaded.stale);
+    assert!(preloaded.fetched_at.is_none());
+
+    let cancel = CancellationToken::new();
+    let handle = syncer2.spawn_background_loop(cancel.clone());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !live2.status().stale
+                && live2
+                    .cost(
+                        ProviderKind::Anthropic,
+                        "claude-new",
+                        &Usage {
+                            input_tokens: 1_000_000,
+                            ..Usage::default()
+                        },
+                    )
+                    .unpriced
+                    .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("cache source mismatch should trigger immediate refresh");
+    cancel.cancel();
+    handle.await.unwrap();
+
+    server1.abort();
+    server2.abort();
+}
+
+#[tokio::test]
+async fn usd_capped_meter_admits_and_covers_tts_and_local_providers() {
+    let sample = r#"{
+        "tts-1": {
+            "litellm_provider": "openai",
+            "input_cost_per_character": 0.000015
+        }
+    }"#;
+    let catalog = PriceCatalog::empty().overlay_litellm_json(sample).unwrap();
+    let store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(store.clone(), RunawayLimits::default());
+    let meter = Meter::new(catalog, store, breaker);
+
+    let policy = AppPolicy {
+        allowed_models: vec!["*".to_string()],
+        daily: Caps {
+            usd_micros: Some(1_000_000),
+            tokens: None,
+        },
+        ..AppPolicy::default()
+    };
+    let headers =
+        RequestAttribution::from_raw_headers("voice-app", None, None, None, None).unwrap();
+    let now = Utc::now();
+
+    // TTS admission with tts_characters followed by cover() with audio_output_ms.
+    let mut tts_turn = meter
+        .admit(
+            TurnRequest {
+                attribution: Attribution::new(
+                    headers.clone(),
+                    ProviderKind::OpenAi,
+                    "tts-1",
+                    Modality::Tts,
+                    Track::DirectHttp,
+                ),
+                estimate: Usage {
+                    tts_characters: 100,
+                    ..Usage::default()
+                },
+                fingerprint: None,
+            },
+            &policy,
+            now,
+        )
+        .await
+        .unwrap();
+    tts_turn
+        .cover(
+            &Usage {
+                tts_characters: 100,
+                audio_output_ms: 4_500,
+                ..Usage::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    tts_turn
+        .settle(
+            TurnReport::answered(Usage {
+                tts_characters: 100,
+                audio_output_ms: 4_500,
+                ..Usage::default()
+            }),
+            now,
+        )
+        .await
+        .unwrap();
+
+    // Self-hosted local_llm and basalt admit and settle at zero cost under USD cap.
+    for provider in [ProviderKind::LocalLlm, ProviderKind::Basalt] {
+        let turn = meter
+            .admit(
+                TurnRequest {
+                    attribution: Attribution::new(
+                        headers.clone(),
+                        provider,
+                        "local-model-v1",
+                        Modality::Text,
+                        Track::DirectHttp,
+                    ),
+                    estimate: Usage {
+                        input_tokens: 5_000,
+                        output_tokens: 1_000,
+                        ..Usage::default()
+                    },
+                    fingerprint: None,
+                },
+                &policy,
+                now,
+            )
+            .await
+            .unwrap();
+        turn.settle(
+            TurnReport::answered(Usage {
+                input_tokens: 5_000,
+                output_tokens: 1_000,
+                ..Usage::default()
+            }),
+            now,
+        )
+        .await
+        .unwrap();
+    }
 }

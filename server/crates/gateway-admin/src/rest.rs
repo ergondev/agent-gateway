@@ -182,16 +182,33 @@ impl From<AdminError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         self.0.log();
+        let retry_after = match &self.0 {
+            AdminError::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        };
         let status = match &self.0 {
             AdminError::Invalid { .. } => StatusCode::BAD_REQUEST,
             AdminError::NotFound(_) => StatusCode::NOT_FOUND,
             AdminError::Conflict(_) => StatusCode::CONFLICT,
             AdminError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
-            AdminError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AdminError::Unavailable(_) | AdminError::ServiceUnavailable { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            AdminError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             AdminError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AdminError::Backend(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        error_response(status, self.0.code(), self.0.public_message())
+        let mut response = error_response(status, self.0.code(), self.0.public_message());
+        if let Some(secs) = retry_after {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 

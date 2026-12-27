@@ -78,7 +78,10 @@ impl From<AdminError> for Status {
             AdminError::NotFound(_) => Self::not_found(message),
             AdminError::Conflict(_) => Self::failed_precondition(message),
             AdminError::NotSupported(_) => Self::unimplemented(message),
-            AdminError::Unavailable(_) => Self::unavailable(message),
+            AdminError::Unavailable(_) | AdminError::ServiceUnavailable { .. } => {
+                Self::unavailable(message)
+            }
+            AdminError::TooManyRequests { .. } => Self::resource_exhausted(message),
             AdminError::BadGateway(_) => Self::unavailable(message),
             AdminError::Backend(_) => Self::internal(message),
         }

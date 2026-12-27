@@ -310,7 +310,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         pricing_config,
         live_prices.clone(),
     )?);
-    let preloaded_pricing = price_syncer.preload_from_disk();
+    let preloaded_pricing = price_syncer.preload_from_disk()?;
     info!(
         source_url = ?preloaded_pricing.source_url,
         entry_count = preloaded_pricing.entry_count,

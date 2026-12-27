@@ -353,8 +353,17 @@ impl gateway_admin::PricingControl for LivePricingControl {
                 "upstream pricing sync is not configured on this gateway".to_string(),
             ));
         };
-        syncer.refresh_now().await.map_err(|err| match err {
-            PriceSyncError::Disabled => gateway_admin::AdminError::Unavailable(err.to_string()),
+        syncer.refresh_manual().await.map_err(|err| match err {
+            PriceSyncError::Disabled => gateway_admin::AdminError::ServiceUnavailable {
+                code: "pricing_sync_disabled",
+                message: "remote pricing sync is disabled".to_string(),
+            },
+            PriceSyncError::Cooldown { retry_after_secs } => {
+                gateway_admin::AdminError::TooManyRequests {
+                    message: err.public_message(),
+                    retry_after_secs,
+                }
+            }
             other => gateway_admin::AdminError::BadGateway(other.to_string()),
         })
     }

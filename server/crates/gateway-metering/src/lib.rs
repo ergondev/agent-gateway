@@ -101,8 +101,10 @@ pub use pricing::{
     DEFAULT_PRICING_REFRESH_SECS, DEFAULT_PRICING_RETRY_SECS, DEFAULT_PRICING_SOURCE_URL,
 };
 pub use pricing_sync::{
-    PriceCatalogSyncer, PriceSyncConfig, PriceSyncError, ENV_PRICING_CACHE_PATH,
-    ENV_PRICING_OVERLAY_PATH, ENV_PRICING_REFRESH_SECS, ENV_PRICING_SOURCE_URL,
+    redact_source_url, validate_pricing_source_url, PriceCatalogSyncer, PriceSyncConfig,
+    PriceSyncError, DEFAULT_MANUAL_REFRESH_COOLDOWN_SECS, DEFAULT_MAX_CATALOG_BYTES,
+    ENV_PRICING_CACHE_PATH, ENV_PRICING_OVERLAY_PATH, ENV_PRICING_REFRESH_SECS,
+    ENV_PRICING_SOURCE_URL,
 };
 pub use refusal::{MeteringError, Refusal};
 pub use report::{
