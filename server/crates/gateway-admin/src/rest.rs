@@ -28,8 +28,8 @@ use crate::model::{
     Account, AccountStatus, App, Breaker, LedgerRow, Overview, Pool, UsageDimension, UsageFilter,
 };
 use crate::service::{
-    AdminService, AppChange, CreateAccount, CreatePool, UpdateAccount, UpdatePool, UpsertApp,
-    UsageSummary, DEFAULT_LEDGER_LIMIT,
+    AdminService, AppChange, CreateAccount, CreatePool, PricingSnapshot, PricingStatusResponse,
+    UpdateAccount, UpdatePool, UpsertApp, UsageSummary, DEFAULT_LEDGER_LIMIT,
 };
 
 type Service = State<Arc<AdminService>>;
@@ -57,6 +57,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
         (name = "routing", description = "Dry-run route inspection"),
         (name = "apps", description = "Apps, their tokens, caps, and allowlists"),
         (name = "usage", description = "Usage and cost"),
+        (name = "pricing", description = "Live model pricing catalog and upstream sync"),
         (name = "runaway", description = "Runaway circuit breakers"),
     )
 )]
@@ -100,6 +101,8 @@ fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) 
         .routes(routes!(get_app, put_app, delete_app))
         .routes(routes!(get_usage_summary))
         .routes(routes!(list_usage_ledger))
+        .routes(routes!(get_pricing))
+        .routes(routes!(refresh_pricing))
         .routes(routes!(list_breakers, reset_breaker))
         .routes(routes!(trip_breaker))
         .split_for_parts()
@@ -179,15 +182,33 @@ impl From<AdminError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         self.0.log();
+        let retry_after = match &self.0 {
+            AdminError::TooManyRequests {
+                retry_after_secs, ..
+            } => Some(*retry_after_secs),
+            _ => None,
+        };
         let status = match &self.0 {
             AdminError::Invalid { .. } => StatusCode::BAD_REQUEST,
             AdminError::NotFound(_) => StatusCode::NOT_FOUND,
             AdminError::Conflict(_) => StatusCode::CONFLICT,
             AdminError::NotSupported(_) => StatusCode::NOT_IMPLEMENTED,
-            AdminError::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            AdminError::Unavailable(_) | AdminError::ServiceUnavailable { .. } => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+            AdminError::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            AdminError::BadGateway(_) => StatusCode::BAD_GATEWAY,
             AdminError::Backend(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        error_response(status, self.0.code(), self.0.public_message())
+        let mut response = error_response(status, self.0.code(), self.0.public_message());
+        if let Some(secs) = retry_after {
+            if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }
 
@@ -755,6 +776,12 @@ async fn list_usage_ledger(
     }))
 }
 
+/// The upstream pricing catalog failed to respond.
+#[derive(IntoResponses)]
+#[response(status = 502)]
+#[allow(dead_code)]
+struct UpstreamError(ErrorBody);
+
 // ---------------------------------------------------------------- Runaway breakers
 
 #[derive(Deserialize, IntoParams)]
@@ -849,4 +876,35 @@ async fn trip_breaker(
         .trip_breaker(&body.scope_key, body.duration_secs, body.reason.as_deref())
         .await?;
     Ok(Json(breaker))
+}
+
+// ---------------------------------------------------------------- Pricing
+
+/// Read the active live pricing catalog and sync status
+#[utoipa::path(
+    get,
+    path = "/v1/admin/pricing",
+    tag = "pricing",
+    responses((status = 200, description = "Live pricing catalog snapshot", body = PricingSnapshot), Common)
+)]
+async fn get_pricing(State(service): Service) -> ApiResult<PricingSnapshot> {
+    Ok(Json(service.pricing_snapshot()?))
+}
+
+/// Trigger an on-demand refresh of the upstream pricing catalog
+///
+/// Retains the last-good catalog if the upstream fetch or parse fails.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/pricing/refresh",
+    tag = "pricing",
+    responses(
+        (status = 200, description = "Updated pricing sync status", body = PricingStatusResponse),
+        (status = 429, description = "Manual refresh is cooling down", body = ErrorBody),
+        UpstreamError,
+        Common
+    )
+)]
+async fn refresh_pricing(State(service): Service) -> ApiResult<PricingStatusResponse> {
+    Ok(Json(service.refresh_pricing().await?))
 }

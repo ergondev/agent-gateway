@@ -16,7 +16,16 @@
 //! # async fn main() -> Result<(), MeteringError> {
 //! let store = Arc::new(InMemoryMeteringStore::new());
 //! let breaker = CircuitBreaker::new(store.clone(), RunawayLimits::default());
-//! let meter = Meter::new(PriceCatalog::default(), store, breaker);
+//! let prices = PriceCatalog::empty().overlay_toml(r#"
+//! [[prices]]
+//! provider = "anthropic"
+//! models = ["claude-*"]
+//! rates = [
+//!     { unit = "input_token", usd_micros = 4_000_000, per = 1_000_000 },
+//!     { unit = "output_token", usd_micros = 20_000_000, per = 1_000_000 },
+//! ]
+//! "#).unwrap();
+//! let meter = Meter::new(prices, store, breaker);
 //! // Each replica needs this task. It stops turns when another replica opens a circuit.
 //! let watched = meter.clone();
 //! tokio::spawn(async move { watched.breaker().watch().await });
@@ -67,6 +76,7 @@ mod meter;
 mod policy;
 mod postgres;
 mod pricing;
+mod pricing_sync;
 mod refusal;
 mod report;
 mod runaway;
@@ -86,7 +96,16 @@ pub use memory::InMemoryMeteringStore;
 pub use meter::{Bill, Meter, Turn, TurnReport, TurnRequest};
 pub use policy::{AppPolicy, CapReached, Caps, Charge, Measure};
 pub use postgres::{PostgresMeteringStore, METERING_SCHEMA_SQL};
-pub use pricing::{Cost, PriceCatalog, PriceEntry, PriceError, Rate};
+pub use pricing::{
+    Cost, LivePriceCatalog, PriceCatalog, PriceCatalogStatus, PriceEntry, PriceError, Rate,
+    DEFAULT_PRICING_REFRESH_SECS, DEFAULT_PRICING_RETRY_SECS, DEFAULT_PRICING_SOURCE_URL,
+};
+pub use pricing_sync::{
+    redact_source_url, validate_pricing_source_url, PriceCatalogSyncer, PriceSyncConfig,
+    PriceSyncError, DEFAULT_MANUAL_REFRESH_COOLDOWN_SECS, DEFAULT_MAX_CATALOG_BYTES,
+    ENV_PRICING_CACHE_PATH, ENV_PRICING_OVERLAY_PATH, ENV_PRICING_REFRESH_SECS,
+    ENV_PRICING_SOURCE_URL,
+};
 pub use refusal::{MeteringError, Refusal};
 pub use report::{
     Dimension, LedgerCursor, LedgerRow, TimeBucket, UsageFilter, UsageQuery, UsageRollup,

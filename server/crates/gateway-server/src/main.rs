@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gateway_core::{AdminToken, GatewayConfig};
-use gateway_metering::{CircuitBreaker, Meter, PostgresMeteringStore, PriceCatalog, RunawayLimits};
+use gateway_metering::{
+    CircuitBreaker, InMemoryMeteringStore, LivePriceCatalog, Meter, PostgresMeteringStore,
+    PriceCatalogSyncer, PriceSyncConfig, RunawayLimits,
+};
 use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
 use gateway_runner::{harden_process, InMemoryClassBStore, PostgresClassBStore, Runner};
 use gateway_server::serve::serve;
@@ -299,6 +302,22 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
 
     let deny_by_default_models = config.deny_by_default_models;
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
+    // Construct dynamic pricing catalog & syncer and preload any cached/overlay prices synchronously
+    // so restarts serve prices immediately without blocking on upstream HTTP.
+    let pricing_config = PriceSyncConfig::from_env()?;
+    let live_prices = LivePriceCatalog::empty();
+    let price_syncer = Arc::new(PriceCatalogSyncer::new(
+        pricing_config,
+        live_prices.clone(),
+    )?);
+    let preloaded_pricing = price_syncer.preload_from_disk()?;
+    info!(
+        source_url = ?preloaded_pricing.source_url,
+        entry_count = preloaded_pricing.entry_count,
+        stale = preloaded_pricing.stale,
+        "initialized live pricing catalog"
+    );
+    state = state.with_pricing(live_prices.clone(), Some(price_syncer.clone()));
     // Validate VoiceGateway and McpServer construction before running database migrations so
     // invalid configs fail cleanly instead of panicking in build_router.
     gateway_server::voice::build_voice_gateway(&state)?;
@@ -372,7 +391,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             RunawayLimits::default(),
             BREAKER_MAX_CONCURRENCY,
         );
-        let meter = Meter::new(PriceCatalog::default(), metering_store, breaker.clone());
+        let meter = Meter::with_live_prices(live_prices.clone(), metering_store, breaker.clone());
         if class_b_settings.enabled {
             let keys = class_b_keys
                 .clone()
@@ -427,9 +446,17 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 .with_runner(class_b_runner);
             info!("Class B custody routes and official CLI runner enabled (in-memory store)");
         }
+        let mem_metering = Arc::new(InMemoryMeteringStore::new());
+        let mem_breaker = CircuitBreaker::new(mem_metering.clone(), RunawayLimits::default());
+        let mem_meter = Meter::with_live_prices(
+            live_prices.clone(),
+            mem_metering.clone(),
+            mem_breaker.clone(),
+        );
         state = state
             .with_stores(mem.clone(), mem)
-            .with_pool_runtime(pool_runtime);
+            .with_pool_runtime(pool_runtime)
+            .with_metering(mem_meter, mem_breaker, mem_metering);
     }
 
     if let Some(connect_proxy) = build_connect_proxy(
@@ -467,6 +494,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         ABANDONED_REAP_INTERVAL,
         abandoned_after,
     );
+    let pricing_handle = price_syncer.spawn_background_loop(watch_cancel.clone());
     let maintenance = spawn_pool_maintenance(
         state.pool_runtime.affinity_store(),
         refresh_manager.clone(),
@@ -621,6 +649,14 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     {
         watch_abort.abort();
         warn!("metering background watcher timed out on shutdown; aborted");
+    }
+    let pricing_abort = pricing_handle.abort_handle();
+    if tokio::time::timeout_at(background_deadline, pricing_handle)
+        .await
+        .is_err()
+    {
+        pricing_abort.abort();
+        warn!("pricing catalog background syncer timed out on shutdown; aborted");
     }
     if let Some(reconciler_handle) = lease_reconciler {
         let reconciler_abort = reconciler_handle.abort_handle();

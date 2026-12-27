@@ -9,7 +9,7 @@ use crate::breaker::{CircuitBreaker, Clock, RunningTurn};
 use crate::day::IctDay;
 use crate::ledger::{Attribution, LedgerStore, NewTurn, Receipt};
 use crate::policy::{is_model_name, AppPolicy, CapReached, Caps, Charge};
-use crate::pricing::{PriceCatalog, PriceError};
+use crate::pricing::{LivePriceCatalog, PriceCatalog, PriceError};
 use crate::refusal::{MeteringError, Refusal};
 use crate::runaway::{Fingerprint, Outcome};
 use crate::usage::Usage;
@@ -17,7 +17,7 @@ use crate::usage::Usage;
 /// Admits turns under the policy of their app, and records what they use.
 #[derive(Clone)]
 pub struct Meter {
-    prices: Arc<PriceCatalog>,
+    prices: LivePriceCatalog,
     ledger: Arc<dyn LedgerStore>,
     breaker: CircuitBreaker,
 }
@@ -94,11 +94,23 @@ impl Meter {
         ledger: Arc<dyn LedgerStore>,
         breaker: CircuitBreaker,
     ) -> Self {
+        Self::with_live_prices(LivePriceCatalog::new(prices), ledger, breaker)
+    }
+
+    pub fn with_live_prices(
+        prices: LivePriceCatalog,
+        ledger: Arc<dyn LedgerStore>,
+        breaker: CircuitBreaker,
+    ) -> Self {
         Self {
-            prices: Arc::new(prices),
+            prices,
             ledger,
             breaker,
         }
+    }
+
+    pub fn prices(&self) -> &LivePriceCatalog {
+        &self.prices
     }
 
     pub fn ledger(&self) -> &dyn LedgerStore {
@@ -136,7 +148,16 @@ impl Meter {
             .into());
         }
         check_model(policy, &attribution.app_id, &attribution.model)?;
-        let needed = self.needed(&attribution, policy, &Ended::default(), &request.estimate)?;
+        // Pin one immutable catalog snapshot for the entire lifecycle of this turn so a
+        // background pricing refresh cannot change rates between admission and settlement.
+        let prices = self.prices.current();
+        let needed = self.needed(
+            &prices,
+            &attribution,
+            policy,
+            &Ended::default(),
+            &request.estimate,
+        )?;
         // A turn that needs more than a whole day allows can never pass, so its client must not wait for the next day.
         if let Some(reached) = policy.daily.refuse_turn(Charge::default(), needed) {
             return Err(Refusal::ExceedsDailyCap(reached).into());
@@ -148,9 +169,14 @@ impl Meter {
             reserved: policy.daily.hold(needed),
             attribution,
         };
-        let start = self
-            .clone()
-            .start(turn, needed, policy.clone(), running, request.fingerprint);
+        let start = self.clone().start(
+            turn,
+            needed,
+            policy.clone(),
+            running,
+            request.fingerprint,
+            prices,
+        );
         let mut turn = self.breaker.run_to_end(start).await?;
         turn.reservation.abandoned = TurnReport::interrupted();
         turn.running.assume(needed);
@@ -164,6 +190,7 @@ impl Meter {
         policy: AppPolicy,
         running: RunningTurn,
         fingerprint: Option<Fingerprint>,
+        prices: Arc<PriceCatalog>,
     ) -> Result<Turn, MeteringError> {
         let now = turn.admitted_at;
         let mut reservation = Reservation {
@@ -192,6 +219,7 @@ impl Meter {
             running,
             reservation,
             meter: self,
+            prices,
         })
     }
 
@@ -234,13 +262,14 @@ impl Meter {
     /// What a turn needs with its next request. Refuses when that is more than one turn may use.
     fn needed(
         &self,
+        prices: &PriceCatalog,
         turn: &Attribution,
         policy: &AppPolicy,
         ended: &Ended,
         next: &Usage,
     ) -> Result<Charge, Refusal> {
         let mut total = ended.clone();
-        total.add(&self.prices, turn, next);
+        total.add(prices, turn, next);
         check_price(policy, &turn.app_id, total.unpriced)?;
         match policy.request.refuse_turn(Charge::default(), total.charge) {
             Some(reached) => Err(Refusal::RequestCapReached(reached)),
@@ -334,6 +363,7 @@ pub struct Turn {
     running: RunningTurn,
     reservation: Reservation,
     meter: Meter,
+    prices: Arc<PriceCatalog>,
 }
 
 impl Turn {
@@ -372,7 +402,7 @@ impl Turn {
             });
         }
         check_model(&turn.policy, &turn.attribution.app_id, &model)?;
-        let price = self.meter.prices.cost(provider, &model, &Usage::default());
+        let price = self.prices.cost(provider, &model, &Usage::default());
         check_price(&turn.policy, &turn.attribution.app_id, price.unpriced)?;
         turn.attribution.provider = provider;
         turn.attribution.account_id = account_id;
@@ -386,7 +416,7 @@ impl Turn {
     /// request only.
     pub fn add_request(&mut self, usage: &Usage) {
         let turn = &mut self.reservation;
-        turn.ended.add(&self.meter.prices, &turn.attribution, usage);
+        turn.ended.add(&self.prices, &turn.attribution, usage);
         turn.expected = turn.expected.max(turn.ended.charge);
         self.running.assume(turn.expected);
     }
@@ -399,7 +429,13 @@ impl Turn {
     pub async fn cover(&mut self, usage: &Usage, now: DateTime<Utc>) -> Result<(), MeteringError> {
         let turn = &mut self.reservation;
         let meter = &self.meter;
-        let needed = meter.needed(&turn.attribution, &turn.policy, &turn.ended, usage)?;
+        let needed = meter.needed(
+            &self.prices,
+            &turn.attribution,
+            &turn.policy,
+            &turn.ended,
+            usage,
+        )?;
         let before = turn.expected;
         // When this future is dropped or an answer gets lost, the ledger can hold the new amount. So the turn pays it.
         turn.expected = before.max(needed);
@@ -424,10 +460,10 @@ impl Turn {
         let Self {
             running,
             mut reservation,
-            meter,
+            prices,
             ..
         } = self;
-        let receipt = reservation.receipt(&report, &meter.prices, now);
+        let receipt = reservation.receipt(&report, &prices, now);
         let used = match report.bill {
             // The receipt estimates only the measures that have a cap.
             Bill::Unknown => reservation.expected,

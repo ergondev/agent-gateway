@@ -68,6 +68,17 @@ Account pool credentials are encrypted at rest with AEAD envelope keys. Configur
 - `GATEWAY_ENVELOPE_KEYS` (or `GATEWAY_ENVELOPE_KEYS_FILE` pointing to a secret file with `0600` permissions): comma-separated key entries in `key-id:<base64-32-byte-key>` format. The first entry encrypts new credentials; all listed keys decrypt existing envelopes to support zero-downtime key rotation.
 - `GATEWAY_UNSTORED_REFRESH_PATH`: optional path to a local `0600` regular file used as an encrypted fallback queue if the database is unreachable when draining in-flight OAuth token refreshes during shutdown. Pending entries are merged atomically on write and replayed into the pool store on the next startup. On Kubernetes, set `fsGroupChangePolicy: OnRootMismatch` in the pod `securityContext` so volume remounts do not alter the `0600` file mode.
 
+### Dynamic Pricing Sync (`GATEWAY_PRICING_*`)
+
+Model pricing is loaded dynamically at runtime from an upstream catalog (defaulting to LiteLLM's `model_prices_and_context_window.json`) with optional local disk caching and operator overlays. Self-hosted local providers (`local_llm`, `basalt`) are priced at zero cost automatically.
+
+- `GATEWAY_PRICING_SOURCE_URL`: HTTPS URL of the upstream pricing catalog JSON. Set to `off`, `none`, `disabled`, or empty to disable remote sync (for airgapped deployments using cache/overlay files). Non-HTTPS URLs, private/metadata hosts, redirects, and URLs with embedded credentials are rejected.
+- `GATEWAY_PRICING_CACHE_PATH`: optional path to a local JSON cache file written atomically with `fsync` + rename so restarts serve cached prices immediately without waiting for the network.
+- `GATEWAY_PRICING_OVERLAY_PATH`: optional path to a local TOML or JSON overlay file whose entries override upstream prices. Startup fails closed if an explicitly configured overlay file cannot be read or parsed.
+- `GATEWAY_PRICING_REFRESH_SECS`: positive integer refresh interval in seconds (default `86400`, 24 hours).
+
+Inspect the active catalog via `GET /v1/admin/pricing` and trigger an immediate refresh via `POST /v1/admin/pricing/refresh` (subject to single-flight serialization and a 10-second cooldown).
+
 ### PostgreSQL TLS and Split-Owner Migrations
 
 `agent-gateway` enforces TLS (`rustls` with hostname verification) on all non-loopback PostgreSQL connections and supports private CA bundles as well as split-owner database deployments:
