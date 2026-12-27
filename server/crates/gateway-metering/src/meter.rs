@@ -286,6 +286,7 @@ fn check_model(policy: &AppPolicy, app_id: &str, model: &str) -> Result<(), Refu
         app_id: app_id.to_string(),
         // An invalid name can be very long, so the refusal does not repeat it.
         model: if named { model } else { "" }.to_string(),
+        mode: policy.model_policy_mode,
     })
 }
 

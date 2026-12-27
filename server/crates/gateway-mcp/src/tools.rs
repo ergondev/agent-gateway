@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use gateway_core::ModelPolicyMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -44,6 +45,8 @@ pub struct PoolSummaryView {
 pub struct AppPolicyView {
     pub app_id: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub model_policy_mode: ModelPolicyMode,
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,

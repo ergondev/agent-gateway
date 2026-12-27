@@ -4,7 +4,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Days, FixedOffset, NaiveDate, NaiveTime, TimeZone, Utc};
-use gateway_core::{redact_secrets, CredentialKind, Track};
+use gateway_core::{redact_secrets, CredentialKind, ModelPolicyMode, Track};
 use gateway_store::AppTokenMetadata;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -38,6 +38,15 @@ pub(crate) mod schema {
         #[schema(rename = "oauth")]
         OAuth,
         None,
+    }
+
+    /// How an app's model pattern list is interpreted.
+    #[derive(ToSchema)]
+    #[schema(as = ModelPolicyMode, rename_all = "snake_case")]
+    #[allow(dead_code)]
+    pub enum ModelPolicyMode {
+        Allowlist,
+        Denylist,
     }
 }
 
@@ -309,7 +318,11 @@ impl Pool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct App {
     pub app_name: String,
-    /// Models that the app may use. An empty list allows every model.
+    /// How `allowed_models` is interpreted (`allowlist` or `denylist`).
+    #[schema(value_type = schema::ModelPolicyMode)]
+    pub model_policy_mode: ModelPolicyMode,
+    /// Model patterns (exact or trailing `*`). In `allowlist` mode, empty denies all models; in
+    /// `denylist` mode, empty allows all models.
     pub allowed_models: Vec<String>,
     /// Tokens for each ICT day. Null means no cap.
     pub daily_token_cap: Option<i64>,
@@ -333,6 +346,7 @@ impl From<AppTokenMetadata> for App {
     fn from(meta: AppTokenMetadata) -> Self {
         Self {
             app_name: meta.app_name,
+            model_policy_mode: meta.model_policy_mode,
             allowed_models: meta.allowed_models,
             daily_token_cap: meta.daily_token_cap,
             daily_usd_micros_cap: meta.daily_usd_micros_cap,

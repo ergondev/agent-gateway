@@ -443,6 +443,7 @@ async fn an_issued_token_survives_the_next_import(server: &Server) {
             overlap_secs: 0,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,

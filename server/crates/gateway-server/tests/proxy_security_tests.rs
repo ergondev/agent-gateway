@@ -169,6 +169,11 @@ async fn add_app(state: &AppState, name: &str, policy: Policy) -> String {
             rotate: false,
             overlap_secs: 60,
             force: false,
+            model_policy_mode: Some(if policy.allowed_models.is_empty() {
+                gateway_core::ModelPolicyMode::Denylist
+            } else {
+                gateway_core::ModelPolicyMode::Allowlist
+            }),
             allowed_models: Some(policy.allowed_models),
             daily_token_cap: Some(policy.tokens),
             daily_usd_micros_cap: Some(policy.micros),

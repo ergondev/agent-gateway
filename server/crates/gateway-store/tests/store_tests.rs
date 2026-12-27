@@ -23,6 +23,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: Some(Some(100_000)),
             daily_usd_micros_cap: None,
@@ -43,6 +44,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string(), "gpt-5-mini".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -72,6 +74,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -97,6 +100,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -126,6 +130,7 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             overlap_secs: 300,
             rotate: true,
             force: true,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -170,6 +175,7 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -187,6 +193,7 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
                 overlap_secs: bad_overlap,
                 rotate: true,
                 force: true,
+                model_policy_mode: None,
                 allowed_models: None,
                 daily_token_cap: None,
                 daily_usd_micros_cap: None,
@@ -497,6 +504,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 60,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -516,6 +524,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -535,6 +544,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 0,
             rotate: false,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -563,6 +573,7 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             overlap_secs: 60,
             rotate: true,
             force: false,
+            model_policy_mode: None,
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
@@ -870,5 +881,435 @@ fn create_pool_rejects_unreadable_sslrootcert() {
     assert!(
         matches!(err, StoreError::InvalidInput(_)),
         "expected InvalidInput, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
+    let store = InMemoryStore::new();
+    let now = Utc::now();
+    let h1 = gateway_core::TokenHash::from_hex("1".repeat(64));
+    let h2 = gateway_core::TokenHash::from_hex("2".repeat(64));
+
+    // Brand-new app defaults to Allowlist with empty allowed_models.
+    let created = store
+        .create_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h1,
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+    assert!(created.metadata.allowed_models.is_empty());
+
+    // Switch to Denylist.
+    let switched = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h2.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Denylist),
+            allowed_models: Some(vec!["grok-*".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        switched.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+    assert_eq!(switched.metadata.allowed_models, vec!["grok-*"]);
+
+    // Partial update with model_policy_mode = None preserves Denylist.
+    let preserved = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: h2,
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: Some(Some(500)),
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+    assert_eq!(preserved.metadata.allowed_models, vec!["grok-*"]);
+    assert_eq!(preserved.metadata.daily_token_cap, Some(500));
+
+    // M2: changing mode without allowed_models is rejected.
+    let err = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: gateway_core::TokenHash::from_hex("3".repeat(64)),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .expect_err("changing mode without allowed_models must fail");
+    assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+
+    // M2: updating allowed_models on a Denylist app without explicit mode is rejected.
+    let err = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-app".to_string(),
+            new_token_hash: gateway_core::TokenHash::from_hex("3".repeat(64)),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: Some(vec!["gpt-5".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .expect_err("updating allowed_models on denylist without mode must fail");
+    assert!(matches!(err, StoreError::InvalidInput(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration as StdDuration, SystemTime, UNIX_EPOCH};
+
+    let Some(bin) = std::env::var_os("GATEWAY_TEST_PG_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let packages = std::fs::read_dir("/usr/lib/postgresql")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|version| version.path().join("bin"));
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            packages
+                .chain(std::env::split_paths(&path))
+                .find(|dir| dir.join("initdb").is_file() && dir.join("pg_ctl").is_file())
+        })
+    else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "PostgreSQL is not installed, and CI must not skip its tests"
+        );
+        eprintln!("skipping postgres_model_policy_mode test: postgres binaries not found");
+        return;
+    };
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("store-pg-policy-{}-{nonce}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .expect("private folder");
+    }
+    let password = format!("pw{nonce}");
+    let pwfile = dir.join("pw");
+    std::fs::write(&pwfile, &password).unwrap();
+    let init = Command::new(bin.join("initdb"))
+        .args([
+            "-D",
+            dir.join("data").to_str().unwrap(),
+            "-U",
+            "gateway",
+            "--auth=scram-sha-256",
+            "--pwfile",
+            pwfile.to_str().unwrap(),
+        ])
+        .output()
+        .expect("initdb");
+    assert!(
+        init.status.success(),
+        "initdb failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let _ = std::fs::remove_file(&pwfile);
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let start = Command::new(bin.join("pg_ctl"))
+        .args([
+            "-D",
+            dir.join("data").to_str().unwrap(),
+            "-l",
+            dir.join("pg.log").to_str().unwrap(),
+            "-o",
+            &format!(
+                "-c listen_addresses=127.0.0.1 -c port={port} -c unix_socket_directories='' \
+                 -c fsync=off -c synchronous_commit=off -c full_page_writes=off"
+            ),
+            "start",
+        ])
+        .output()
+        .expect("pg_ctl start");
+    assert!(
+        start.status.success(),
+        "pg_ctl start failed: {}\nlog:\n{}",
+        String::from_utf8_lossy(&start.stderr),
+        std::fs::read_to_string(dir.join("pg.log")).unwrap_or_default()
+    );
+    struct Cleanup(PathBuf, PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = Command::new(self.0.join("pg_ctl"))
+                .args([
+                    "-D",
+                    self.1.join("data").to_str().unwrap(),
+                    "-m",
+                    "immediate",
+                    "stop",
+                ])
+                .output();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _cleanup = Cleanup(bin.clone(), dir.clone());
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+
+    let url = format!("postgres://gateway:{password}@127.0.0.1:{port}/postgres?sslmode=disable");
+    let pool =
+        gateway_store::create_pool(&url, &gateway_store::PostgresOptions::default()).unwrap();
+    let client = pool.get().await.unwrap();
+
+    // Simulate legacy schema before 0005_app_model_policy_mode.sql.
+    client
+        .batch_execute(
+            "CREATE TABLE app_tokens (
+                app_name TEXT PRIMARY KEY,
+                current_token_hash TEXT NOT NULL,
+                previous_token_hash TEXT,
+                previous_expires_at TIMESTAMPTZ,
+                allowed_models TEXT[] NOT NULL DEFAULT '{}',
+                daily_token_cap BIGINT,
+                daily_usd_micros_cap BIGINT,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            INSERT INTO app_tokens (app_name, current_token_hash, allowed_models)
+                VALUES ('legacy-open', 'a', '{}'), ('legacy-scoped', 'b', ARRAY['gpt-5']);",
+        )
+        .await
+        .unwrap();
+
+    // First run of 0005 adds column and preserves legacy empty-list apps as denylist.
+    let store = PostgresStore::from_url(&url).unwrap();
+    client
+        .batch_execute(gateway_store::MODEL_POLICY_MODE_SCHEMA_SQL)
+        .await
+        .unwrap();
+    let open = store.get_app_auth("legacy-open").await.unwrap().unwrap();
+    let scoped = store.get_app_auth("legacy-scoped").await.unwrap().unwrap();
+    assert_eq!(
+        open.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+    assert_eq!(
+        scoped.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+
+    // Create a brand-new default-deny app (allowlist with empty allowed_models).
+    let now = Utc::now();
+    let h1 = gateway_core::TokenHash::from_hex("1".repeat(64));
+    let created = store
+        .create_app(UpsertAppTokenRequest {
+            app_name: "new-default-deny".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        created.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+
+    // Re-running 0005 must NOT flip the newly created empty allowlist app to denylist.
+    client
+        .batch_execute(gateway_store::MODEL_POLICY_MODE_SCHEMA_SQL)
+        .await
+        .unwrap();
+    let after_rerun = store
+        .get_app_auth("new-default-deny")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        after_rerun.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+
+    // Round-trip denylist and partial-update guards (M2).
+    let switched = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-default-deny".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Denylist),
+            allowed_models: Some(vec!["grok-*".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        switched.metadata.model_policy_mode,
+        gateway_core::ModelPolicyMode::Denylist
+    );
+
+    let err = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-default-deny".to_string(),
+            new_token_hash: h1.clone(),
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: Some(gateway_core::ModelPolicyMode::Allowlist),
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .expect_err("changing mode without allowed_models must fail");
+    assert!(matches!(err, StoreError::InvalidInput(_)));
+
+    let err = store
+        .update_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "new-default-deny".to_string(),
+            new_token_hash: h1,
+            overlap_secs: 0,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: Some(vec!["gpt-5".to_string()]),
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            enabled: None,
+            now,
+        })
+        .await
+        .expect_err("updating allowed_models on denylist without mode must fail");
+    assert!(matches!(err, StoreError::InvalidInput(_)));
+
+    // SQL CHECK constraint rejects invalid mode values.
+    let check_err = client
+        .execute(
+            "UPDATE app_tokens SET model_policy_mode = 'invalid' WHERE app_name = 'new-default-deny'",
+            &[],
+        )
+        .await
+        .expect_err("CHECK constraint must reject invalid mode");
+    assert_eq!(
+        check_err.code(),
+        Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION),
+        "expected CHECK_VIOLATION, got {check_err:?}"
+    );
+
+    // Separate database: verify run_migrations_with(true) preserves legacy empty-list apps
+    // in allowlist (deny-all) mode instead of backfilling them to denylist.
+    client
+        .execute("CREATE DATABASE legacy_deny_by_default", &[])
+        .await
+        .unwrap();
+    let deny_url = format!(
+        "postgres://gateway:{password}@127.0.0.1:{port}/legacy_deny_by_default?sslmode=disable"
+    );
+    let deny_store = PostgresStore::from_url(&deny_url).unwrap();
+    let deny_client = deny_store.pool().get().await.unwrap();
+    deny_client
+        .batch_execute(
+            "CREATE TABLE app_tokens (
+                app_name TEXT PRIMARY KEY,
+                current_token_hash TEXT NOT NULL,
+                previous_token_hash TEXT,
+                previous_expires_at TIMESTAMPTZ,
+                allowed_models TEXT[] NOT NULL DEFAULT '{}',
+                daily_token_cap BIGINT,
+                daily_usd_micros_cap BIGINT,
+                enabled BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            );
+            INSERT INTO app_tokens (app_name, current_token_hash, allowed_models)
+                VALUES ('legacy-deny-all', 'c', '{}'), ('legacy-scoped', 'd', ARRAY['gpt-5']);",
+        )
+        .await
+        .unwrap();
+    drop(deny_client);
+    deny_store.run_migrations_with(true).await.unwrap();
+    let preserved = deny_store
+        .get_app_auth("legacy-deny-all")
+        .await
+        .unwrap()
+        .unwrap();
+    let scoped_preserved = deny_store
+        .get_app_auth("legacy-scoped")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        preserved.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
+    );
+    assert_eq!(
+        scoped_preserved.model_policy_mode,
+        gateway_core::ModelPolicyMode::Allowlist
     );
 }

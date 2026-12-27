@@ -73,6 +73,7 @@ impl GatewayMcpBackend for MockBackend {
         Ok(Some(AppPolicyView {
             app_id: app_id.to_string(),
             enabled: true,
+            model_policy_mode: gateway_core::ModelPolicyMode::Allowlist,
             allowed_models: vec!["gpt-*".to_string()],
             daily_token_cap: Some(100_000),
             daily_usd_micros_cap: Some(5_000_000),

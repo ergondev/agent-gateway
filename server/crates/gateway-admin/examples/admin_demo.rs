@@ -163,6 +163,11 @@ async fn add_apps(provider: &InMemoryAdminProvider) -> Result<(), Box<dyn Error>
                 overlap_secs: 3600,
                 rotate,
                 force: false,
+                model_policy_mode: Some(if allowed_models.is_empty() {
+                    gateway_core::ModelPolicyMode::Denylist
+                } else {
+                    gateway_core::ModelPolicyMode::Allowlist
+                }),
                 allowed_models: Some(allowed_models.clone()),
                 daily_token_cap: Some(tokens),
                 daily_usd_micros_cap: Some(usd_micros),

@@ -254,7 +254,7 @@ fn policy() -> AppPolicy {
             usd_micros: Some(1_000),
             tokens: Some(1_000),
         },
-        ..AppPolicy::default()
+        ..AppPolicy::allow_all()
     }
 }
 
@@ -386,7 +386,7 @@ async fn agent(meter: &Meter, app: &str, session: &str, name: &str, now: DateTim
     let mut request = text(session, 10);
     request.attribution.app_id = app.into();
     request.attribution.agent_id = Some(name.into());
-    let turn = meter.admit(request, &AppPolicy::default(), now).await;
+    let turn = meter.admit(request, &AppPolicy::allow_all(), now).await;
     turn.unwrap()
 }
 

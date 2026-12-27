@@ -40,7 +40,7 @@ fn meters(replicas: &Replicas, limits: &RunawayLimits) -> [Meter; 2] {
 }
 
 async fn admit(meter: &Meter, session: &str) -> Result<Turn, MeteringError> {
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     meter.admit(text(session, 10), &policy, morning()).await
 }
 
@@ -79,7 +79,7 @@ async fn a_loop_is_refused_on_every_replica(replicas: Replicas) {
     assert_eq!(refused.resets_at(), Some(closed));
 
     // The other replica refuses the text, the voice and the worker leases of this session at once.
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     let later = closed - TimeDelta::microseconds(1);
     let scope = text("loop", 1).attribution.scope();
     let breaker = second.breaker();
@@ -217,7 +217,7 @@ async fn a_replica_watches_its_sessions_and_the_circuits_of_the_others(replicas:
     let admit = |turn| {
         let meter = &second;
         async move {
-            let policy = AppPolicy::default();
+            let policy = AppPolicy::allow_all();
             meter.admit(turn, &policy, Utc::now()).await
         }
     };
@@ -242,7 +242,7 @@ async fn a_replica_watches_its_sessions_and_the_circuits_of_the_others(replicas:
 }
 
 async fn the_agents_of_a_session_count_together(replicas: Replicas) {
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     // Each agent stays far below the limit for one agent.
     for (limits, reason_of_it) in [
         (
@@ -393,7 +393,7 @@ async fn a_session_that_repeats_itself_is_stopped(replicas: Replicas) {
         ..no_limits()
     };
     let meters = meters(&replicas, &limits);
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     // The agent reads a file and fails to change it, again and again.
     let mut ended = 0;
     let refused = loop {
@@ -478,7 +478,7 @@ async fn a_client_that_always_hangs_up_is_stopped(replicas: Replicas) {
                 usd_micros,
                 tokens: None,
             },
-            ..AppPolicy::default()
+            ..AppPolicy::allow_all()
         };
         // Each turn expects to use 200 micros, and one of them grows to 210.
         for (number, meter) in [&first, &second, &first, &second, &first]
@@ -553,7 +553,7 @@ async fn a_silent_turn_counts_while_its_replica_runs(replicas: Replicas) {
         ..no_limits()
     };
     let [first, second] = meters(&replicas, &limits);
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     let at = |secs| morning() + TimeDelta::seconds(secs);
     // A run of an official CLI reports its use only at its end.
     let silent = first.admit(text("s", 10), &policy, at(0)).await.unwrap();
@@ -584,7 +584,7 @@ async fn a_silent_turn_counts_while_its_replica_runs(replicas: Replicas) {
 
 async fn an_administrator_can_stop_an_app_and_start_it_again(replicas: Replicas) {
     let [first, second] = meters(&replicas, &no_limits());
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     let mut running = admit(&second, "a").await.unwrap();
     let app = Scope::app("billing");
     let until = morning() + TimeDelta::hours(6);
@@ -655,7 +655,7 @@ async fn an_administrator_can_exempt_a_session_or_an_app(replicas: Replicas) {
             run(&first, "import", one()).await;
         }
         let runs = |meter: Meter, session, now| async move {
-            let policy = AppPolicy::default();
+            let policy = AppPolicy::allow_all();
             meter.admit(text(session, 1), &policy, now).await.is_ok()
         };
         // The exemption of an app is also for sessions that have no name yet.
@@ -717,7 +717,7 @@ async fn the_admin_api_can_list_the_scopes(replicas: Replicas) {
         ..no_limits()
     };
     let [first, second] = meters(&replicas, &limits);
-    let policy = AppPolicy::default();
+    let policy = AppPolicy::allow_all();
     run(&first, "b", TurnReport::answered(input(10))).await;
     let _running = admit(&second, "a").await.unwrap();
     refusal(admit(&second, "a").await);

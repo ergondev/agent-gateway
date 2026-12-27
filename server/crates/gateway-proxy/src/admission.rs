@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gateway_core::LimitsConfig;
+use gateway_core::{LimitsConfig, ModelPolicyMode};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::error::ProxyError;
@@ -13,7 +13,9 @@ use crate::error::ProxyError;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Caller<'a> {
     pub app: &'a str,
-    /// The models that the app can use. An entry can end with `*`. An empty list allows all models.
+    /// How `allowed_models` is interpreted (`allowlist` or `denylist`).
+    pub model_policy_mode: ModelPolicyMode,
+    /// Model patterns (exact or trailing `*`). Interpreted according to `model_policy_mode`.
     pub allowed_models: &'a [String],
 }
 
@@ -22,6 +24,7 @@ pub struct Caller<'a> {
 #[derive(Debug)]
 pub struct ProxyPermit {
     app: String,
+    model_policy_mode: ModelPolicyMode,
     allowed_models: Vec<String>,
     _app_slot: Option<OwnedSemaphorePermit>,
     _slot: OwnedSemaphorePermit,
@@ -32,18 +35,25 @@ impl ProxyPermit {
         &self.app
     }
 
-    /// Checks all models that a request names. An app with a list of models must name one.
+    /// Checks all models that a request names.
+    ///
+    /// Only an effectively allow-all policy (`Denylist` with an empty pattern list) permits a
+    /// request that omits `model`. Both `Allowlist` and non-empty `Denylist` require the request
+    /// to name a model so a denylist cannot be bypassed by omitting `model`.
     pub(crate) fn check_models<'m>(
         &self,
         models: impl IntoIterator<Item = &'m str>,
     ) -> Result<(), ProxyError> {
-        if self.allowed_models.is_empty() {
+        if self.model_policy_mode == ModelPolicyMode::Denylist && self.allowed_models.is_empty() {
             return Ok(());
         }
         let mut names_a_model = false;
         for model in models {
             names_a_model = true;
-            if !self.allows(model) {
+            if !self
+                .model_policy_mode
+                .allows_model(&self.allowed_models, model)
+            {
                 return Err(ProxyError::ModelNotAllowed(format!("the model {model:?}")));
             }
         }
@@ -54,15 +64,6 @@ impl ProxyPermit {
                 "a request without a model".to_string(),
             ))
         }
-    }
-
-    fn allows(&self, model: &str) -> bool {
-        self.allowed_models
-            .iter()
-            .any(|allowed| match allowed.strip_suffix('*') {
-                Some(prefix) => model.starts_with(prefix),
-                None => model == allowed,
-            })
     }
 }
 
@@ -99,6 +100,7 @@ impl Admission {
             let slot = Arc::clone(&self.slots).acquire_owned().await.ok()?;
             Some(ProxyPermit {
                 app: caller.app.to_string(),
+                model_policy_mode: caller.model_policy_mode,
                 allowed_models: caller.allowed_models.to_vec(),
                 _app_slot: app_slot,
                 _slot: slot,
@@ -121,5 +123,37 @@ impl Admission {
             apps.entry(app.to_string())
                 .or_insert_with(|| Arc::new(Semaphore::new(self.slots_per_app))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn omitted_model_refused_on_non_empty_denylist_and_allowed_on_empty_denylist() {
+        let admission = Admission::new(&LimitsConfig::default());
+        let empty_denylist = admission
+            .admit(Caller {
+                app: "open",
+                model_policy_mode: ModelPolicyMode::Denylist,
+                allowed_models: &[],
+            })
+            .await
+            .unwrap();
+        assert!(empty_denylist.check_models(std::iter::empty()).is_ok());
+
+        let blocked = vec!["grok-*".to_string()];
+        let non_empty_denylist = admission
+            .admit(Caller {
+                app: "restricted",
+                model_policy_mode: ModelPolicyMode::Denylist,
+                allowed_models: &blocked,
+            })
+            .await
+            .unwrap();
+        assert!(non_empty_denylist.check_models(std::iter::empty()).is_err());
+        assert!(non_empty_denylist.check_models(["gpt-5"]).is_ok());
+        assert!(non_empty_denylist.check_models(["grok-4"]).is_err());
     }
 }

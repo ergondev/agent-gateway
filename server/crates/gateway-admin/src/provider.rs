@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use gateway_core::{CredentialKind, ProviderKind, Track};
+use gateway_core::{CredentialKind, ModelPolicyMode, ProviderKind, Track};
 use gateway_store::AppTokenStore;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -34,13 +34,17 @@ pub trait AdminDataProvider: Send + Sync + 'static {
 
     fn events(&self) -> &PoolEventBus;
 
-    /// Whether an app with this allowlist may use the model. An empty list allows every model
-    /// unless `deny_by_default` is enabled on the provider.
+    /// Whether an app with this mode and pattern list may use the model.
     ///
-    /// The dry run is only right when it matches live traffic. Override this if the live path
-    /// matches models in another way.
-    fn model_allowed(&self, allowed_models: &[String], model: &str) -> bool {
-        allowed_models.is_empty() || allowed_models.iter().any(|allowed| allowed == model)
+    /// In `allowlist` mode, an empty list denies every model. In `denylist` mode, an empty list
+    /// allows every model.
+    fn model_allowed(
+        &self,
+        model_policy_mode: ModelPolicyMode,
+        allowed_models: &[String],
+        model: &str,
+    ) -> bool {
+        model_policy_mode.allows_model(allowed_models, model)
     }
 
     /// Whether the gateway policy allows routing to this provider (L2).
