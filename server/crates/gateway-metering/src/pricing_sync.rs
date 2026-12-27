@@ -13,6 +13,7 @@ use gateway_core::{
 };
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -273,8 +274,22 @@ impl PriceSyncError {
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedPriceFile {
     source_url: Option<String>,
+    /// SHA-256 hex digest of the full raw `source_url` (including query parameters) so query-only
+    /// source changes trigger an immediate refresh without persisting raw query secrets on disk.
+    #[serde(default)]
+    source_url_sha256: Option<String>,
     fetched_at: Option<DateTime<Utc>>,
     prices: Vec<PriceEntry>,
+}
+
+fn hash_source_url(raw: &str) -> String {
+    let digest = Sha256::digest(raw.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 /// Synchronizes a [`LivePriceCatalog`] from an upstream catalog URL, optional disk cache,
@@ -282,6 +297,7 @@ struct CachedPriceFile {
 pub struct PriceCatalogSyncer {
     config: PriceSyncConfig,
     redacted_source_url: Option<String>,
+    source_url_sha256: Option<String>,
     live: LivePriceCatalog,
     client: reqwest::Client,
     /// Serializes refreshes so concurrent callers cannot race or overwrite newer catalogs.
@@ -300,6 +316,7 @@ impl PriceCatalogSyncer {
             validate_pricing_source_url(raw_url, config.allow_local_url_for_tests)?;
         }
         let redacted_source_url = config.source_url.as_deref().map(redact_source_url);
+        let source_url_sha256 = config.source_url.as_deref().map(hash_source_url);
         let connect_timeout = config
             .request_timeout
             .min(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS));
@@ -321,6 +338,7 @@ impl PriceCatalogSyncer {
         Ok(Self {
             config,
             redacted_source_url,
+            source_url_sha256,
             live,
             client,
             refresh_lock: AsyncMutex::new(()),
@@ -357,7 +375,23 @@ impl PriceCatalogSyncer {
                     Ok(cached) => {
                         let cached_redacted = cached.source_url.as_deref().map(redact_source_url);
                         if let Some(configured) = &self.redacted_source_url {
-                            if cached_redacted.as_deref() != Some(configured.as_str()) {
+                            let hash_matches = match (
+                                cached.source_url_sha256.as_deref(),
+                                self.source_url_sha256.as_deref(),
+                            ) {
+                                (Some(cached_hash), Some(configured_hash)) => {
+                                    cached_hash == configured_hash
+                                }
+                                // Legacy cache without hash: match only if redacted URLs match AND
+                                // configured URL has no query/fragment stripped during redaction.
+                                (None, _) => {
+                                    cached_redacted.as_deref() == Some(configured.as_str())
+                                        && self.config.source_url.as_deref()
+                                            == Some(configured.as_str())
+                                }
+                                _ => false,
+                            };
+                            if !hash_matches {
                                 source_mismatch = true;
                                 tracing::info!(
                                     cached_source = ?cached_redacted,
@@ -559,34 +593,40 @@ impl PriceCatalogSyncer {
 
         let now = Utc::now();
         let redacted_url = redact_source_url(url);
+        let source_hash = hash_source_url(url);
         let cache_path = self.config.cache_path.clone();
         let overlay_path = self.config.overlay_path.clone();
         let cache_url = redacted_url.clone();
 
-        // Offload catalog validation, atomic cache write + fsync, and overlay disk read to a
-        // blocking worker thread (L3).
+        // Offload catalog validation, overlay validation, and atomic cache write + fsync to a
+        // blocking worker thread (L3). Validate the overlay BEFORE writing the disk cache so a
+        // broken overlay cannot replace the last-good cached file (M4).
         let catalog =
             tokio::task::spawn_blocking(move || -> Result<PriceCatalog, PriceSyncError> {
                 let mut catalog = PriceCatalog::empty()
                     .overlay(entries.clone())
                     .map_err(|err| PriceSyncError::Parse(err.to_string()))?;
 
+                if let Some(overlay_path) = overlay_path {
+                    catalog = catalog
+                        .overlay_file(&overlay_path)
+                        .map_err(|err| PriceSyncError::Overlay(err.to_string()))?;
+                }
+
                 if let Some(cache_path) = cache_path {
-                    if let Err(err) =
-                        write_cache_file_atomic(&cache_path, &cache_url, now, &entries)
-                    {
+                    if let Err(err) = write_cache_file_atomic(
+                        &cache_path,
+                        &cache_url,
+                        &source_hash,
+                        now,
+                        &entries,
+                    ) {
                         tracing::warn!(
                             path = %cache_path.display(),
                             error = %err,
                             "failed to write pricing cache file; continuing with in-memory catalog"
                         );
                     }
-                }
-
-                if let Some(overlay_path) = overlay_path {
-                    catalog = catalog
-                        .overlay_file(&overlay_path)
-                        .map_err(|err| PriceSyncError::Overlay(err.to_string()))?;
                 }
 
                 Ok(catalog)
@@ -703,6 +743,7 @@ fn read_cache_file(path: &Path) -> Result<CachedPriceFile, String> {
     let prices = parse_price_entries_auto(&contents).map_err(|err| err.to_string())?;
     Ok(CachedPriceFile {
         source_url: None,
+        source_url_sha256: None,
         fetched_at: None,
         prices,
     })
@@ -711,6 +752,7 @@ fn read_cache_file(path: &Path) -> Result<CachedPriceFile, String> {
 fn write_cache_file_atomic(
     path: &Path,
     source_url: &str,
+    source_url_sha256: &str,
     fetched_at: DateTime<Utc>,
     prices: &[PriceEntry],
 ) -> Result<(), std::io::Error> {
@@ -721,6 +763,7 @@ fn write_cache_file_atomic(
     }
     let payload = CachedPriceFile {
         source_url: Some(source_url.to_string()),
+        source_url_sha256: Some(source_url_sha256.to_string()),
         fetched_at: Some(fetched_at),
         prices: prices.to_vec(),
     };

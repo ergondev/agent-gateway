@@ -758,3 +758,193 @@ async fn fetch_error_redacts_query_string_from_error_message() {
         "reqwest error leaked query string: {rendered}"
     );
 }
+
+#[tokio::test]
+async fn turn_pins_price_catalog_snapshot_across_live_refresh() {
+    let v1 = PriceCatalog::empty()
+        .overlay_litellm_json(
+            r#"{
+                "gpt-pin-test": {
+                    "litellm_provider": "openai",
+                    "input_cost_per_token": 0.000001
+                }
+            }"#,
+        )
+        .unwrap();
+    let v2 = PriceCatalog::empty()
+        .overlay_litellm_json(
+            r#"{
+                "gpt-pin-test": {
+                    "litellm_provider": "openai",
+                    "input_cost_per_token": 0.000010
+                }
+            }"#,
+        )
+        .unwrap();
+
+    let live = LivePriceCatalog::new(v1);
+    let store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(store.clone(), RunawayLimits::default());
+    let meter = Meter::with_live_prices(live.clone(), store.clone(), breaker);
+
+    let policy = AppPolicy {
+        allowed_models: vec!["*".to_string()],
+        daily: Caps {
+            usd_micros: Some(1_000_000),
+            tokens: None,
+        },
+        ..AppPolicy::default()
+    };
+    let headers = RequestAttribution::from_raw_headers("pin-app", None, None, None, None).unwrap();
+    let now = Utc::now();
+
+    let mut turn = meter
+        .admit(
+            TurnRequest {
+                attribution: Attribution::new(
+                    headers.clone(),
+                    ProviderKind::OpenAi,
+                    "gpt-pin-test",
+                    Modality::Text,
+                    Track::DirectHttp,
+                ),
+                estimate: Usage {
+                    input_tokens: 1_000_000,
+                    ..Usage::default()
+                },
+                fingerprint: None,
+            },
+            &policy,
+            now,
+        )
+        .await
+        .unwrap();
+
+    // Swap live catalog to 10x price while the turn is in flight.
+    live.replace(v2, None, Some(now), None);
+
+    // Existing turn must stay pinned to v1 ($1.00 = 1_000_000 micros), NOT fail daily cap at $10.
+    turn.cover(
+        &Usage {
+            input_tokens: 1_000_000,
+            ..Usage::default()
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    turn.settle(
+        TurnReport::answered(Usage {
+            input_tokens: 1_000_000,
+            ..Usage::default()
+        }),
+        now,
+    )
+    .await
+    .unwrap();
+
+    // Next turn sees v2 ($10.00 > $1.00 daily cap) and is refused.
+    let next = meter
+        .admit(
+            TurnRequest {
+                attribution: Attribution::new(
+                    headers,
+                    ProviderKind::OpenAi,
+                    "gpt-pin-test",
+                    Modality::Text,
+                    Track::DirectHttp,
+                ),
+                estimate: Usage {
+                    input_tokens: 1_000_000,
+                    ..Usage::default()
+                },
+                fingerprint: None,
+            },
+            &policy,
+            now,
+        )
+        .await;
+    assert!(next.is_err());
+}
+
+#[tokio::test]
+async fn broken_overlay_does_not_overwrite_disk_cache_and_query_change_forces_refresh() {
+    let dir = TempDir::new().unwrap();
+    let cache_path = dir.path().join("prices-cache.json");
+    let overlay_path = dir.path().join("overlay.json");
+
+    std::fs::write(
+        &overlay_path,
+        r#"{"prices": [{"provider": "openai", "models": ["overlay-ok"], "rates": [{"unit": "input_token", "usd_micros": 1000, "per": 1000000}]}]}"#,
+    )
+    .unwrap();
+
+    let body_v1 = r#"{"gpt-v1": {"litellm_provider": "openai", "input_cost_per_token": 0.000001}}"#;
+    let body_v2 = r#"{"gpt-v2": {"litellm_provider": "openai", "input_cost_per_token": 0.000002}}"#;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&calls);
+    let (base_url, server) = spawn_mock_http(move |_| {
+        let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            (200, body_v1.to_string())
+        } else {
+            (200, body_v2.to_string())
+        }
+    })
+    .await;
+
+    let url_q1 = format!("{base_url}?channel=v1&token=secret-q1");
+    let live = LivePriceCatalog::empty();
+    let syncer = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url_q1),
+            cache_path: Some(cache_path.clone()),
+            overlay_path: Some(overlay_path.clone()),
+            allow_local_url_for_tests: true,
+            manual_refresh_cooldown: Duration::ZERO,
+            ..PriceSyncConfig::default()
+        },
+        live,
+    )
+    .unwrap();
+    syncer.refresh_now().await.unwrap();
+    let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+    assert!(cache_before.contains("gpt-v1"));
+    assert!(!cache_before.contains("secret-q1"));
+
+    // Corrupt overlay to empty JSON `{}`: refresh must fail AND leave disk cache untouched (still gpt-v1).
+    std::fs::write(&overlay_path, "{}").unwrap();
+    let err = syncer.refresh_now().await.unwrap_err();
+    assert!(matches!(err, PriceSyncError::Overlay(_)));
+    let cache_after = std::fs::read_to_string(&cache_path).unwrap();
+    assert_eq!(cache_before, cache_after);
+
+    // Fix overlay, change ONLY the query string in source_url, and preload from disk:
+    // source_url_sha256 mismatch must clear fetched_at to force immediate refresh.
+    std::fs::write(
+        &overlay_path,
+        r#"{"prices": [{"provider": "openai", "models": ["overlay-ok"], "rates": [{"unit": "input_token", "usd_micros": 1000, "per": 1000000}]}]}"#,
+    )
+    .unwrap();
+    let url_q2 = format!("{base_url}?channel=v2&token=secret-q2");
+    let live2 = LivePriceCatalog::empty();
+    let syncer2 = PriceCatalogSyncer::new(
+        PriceSyncConfig {
+            source_url: Some(url_q2),
+            cache_path: Some(cache_path),
+            overlay_path: Some(overlay_path),
+            allow_local_url_for_tests: true,
+            manual_refresh_cooldown: Duration::ZERO,
+            ..PriceSyncConfig::default()
+        },
+        live2,
+    )
+    .unwrap();
+    let preloaded = syncer2.preload_from_disk().unwrap();
+    assert!(
+        preloaded.fetched_at.is_none(),
+        "query-only source_url change must invalidate cache freshness"
+    );
+
+    server.abort();
+}

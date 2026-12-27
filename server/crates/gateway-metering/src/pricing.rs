@@ -313,15 +313,32 @@ impl PriceCatalog {
             path: path.display().to_string(),
             source,
         })?;
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("json") => self.overlay_json_auto(&contents),
-            _ => self.overlay_toml(&contents),
+        let entries = match path.extension().and_then(|e| e.to_str()) {
+            Some("json") => parse_json_prices_auto(&contents)?,
+            _ => {
+                let file: PriceFile =
+                    toml::from_str(&contents).map_err(|e| ConfigError::TomlParse(e.to_string()))?;
+                file.prices
+            }
+        };
+        if entries.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "overlay_path".to_string(),
+                message: "pricing overlay file contained zero valid price entries".to_string(),
+            });
         }
+        self.overlay(entries)
     }
 
     /// Parses either `PriceFile` JSON (`{ "prices": [...] }`) or LiteLLM map JSON.
     pub fn overlay_json_auto(self, input: &str) -> Result<Self, ConfigError> {
         let entries = parse_json_prices_auto(input)?;
+        if entries.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: "prices".to_string(),
+                message: "pricing overlay contained zero valid price entries".to_string(),
+            });
+        }
         self.overlay(entries)
     }
 
@@ -374,6 +391,14 @@ impl PriceCatalog {
         } else {
             usage.audio_output_tokens = 0;
         }
+        // For token-priced TTS models (such as `gpt-4o-mini-tts`) that have no `TtsCharacter`
+        // rate, exact `input_tokens` supersede the character estimate when both are present.
+        if usage.input_tokens > 0
+            && entry.rate(Unit::TtsCharacter).is_none()
+            && entry.rate(Unit::InputToken).is_some()
+        {
+            usage.tts_characters = 0;
+        }
 
         let mut lines: Vec<(u64, Rate)> = Vec::new();
         lines.extend(entry.rate(Unit::Request).map(|rate| (1, rate)));
@@ -406,7 +431,11 @@ impl PriceCatalog {
                 Unit::ReasoningToken,
                 Some(Unit::OutputToken),
             ),
-            (usage.tts_characters, Unit::TtsCharacter, None),
+            (
+                usage.tts_characters,
+                Unit::TtsCharacter,
+                Some(Unit::InputToken),
+            ),
             (usage.audio_input_ms, Unit::AudioInputMs, None),
             (usage.audio_output_ms, Unit::AudioOutputMs, None),
             (usage.audio_input_tokens, Unit::AudioInputToken, None),
@@ -907,9 +936,10 @@ fn extract_litellm_tier_rates(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(tiers.len());
+    let mut cumulative = base_rates.to_vec();
     for (min_prompt_tokens, mut overrides) in tiers {
         let mut merged = Vec::new();
-        for rate in base_rates {
+        for rate in &cumulative {
             if let Some(overridden) = overrides.remove(&rate.unit) {
                 merged.push(overridden);
             } else {
@@ -917,6 +947,7 @@ fn extract_litellm_tier_rates(
             }
         }
         merged.extend(overrides.into_values());
+        cumulative = merged.clone();
         synthesize_audio_companion_rates(provider, &mut merged);
         out.push((min_prompt_tokens, merged));
     }
@@ -1882,5 +1913,87 @@ mod tests {
             },
         );
         assert!(broken.unpriced.is_some());
+    }
+
+    #[test]
+    fn token_priced_tts_and_cumulative_multi_tier_inheritance_and_empty_overlay_rejection() {
+        let sample = r#"{
+            "gpt-4o-mini-tts": {
+                "litellm_provider": "openai",
+                "mode": "audio_speech",
+                "input_cost_per_token": 0.0000006,
+                "output_cost_per_audio_token": 0.000012
+            },
+            "claude-tiered-multi": {
+                "litellm_provider": "anthropic",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000005,
+                "output_cost_per_token_above_100k_tokens": 0.000010,
+                "input_cost_per_token_above_200k_tokens": 0.000002
+            }
+        }"#;
+
+        let catalog = PriceCatalog::empty().overlay_litellm_json(sample).unwrap();
+
+        // Finding 1 (H3): token-priced TTS model admits with tts_characters (falls back to
+        // InputToken) and bills streamed audio_output_ms via synthesized duration rate.
+        let admit = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-4o-mini-tts",
+            &Usage {
+                tts_characters: 1_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(admit.unpriced, None);
+        assert_eq!(admit.usd_micros, 600);
+
+        let stream = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-4o-mini-tts",
+            &Usage {
+                tts_characters: 1_000,
+                audio_output_ms: 10_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(stream.unpriced, None);
+        assert_eq!(stream.usd_micros, 600 + 2_400);
+
+        // Exact tokens supersede tts_characters so there is no double-billing on settlement.
+        let settled = catalog.cost(
+            ProviderKind::OpenAi,
+            "gpt-4o-mini-tts",
+            &Usage {
+                input_tokens: 250,
+                audio_output_tokens: 200,
+                tts_characters: 1_000,
+                audio_output_ms: 10_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(settled.unpriced, None);
+        // 250 * 0.6/1M = 150 + 200 * 12/1M = 2400 -> 2550 (exact: 250*600_000 + 200*12_000_000 = 2_550_000_000 / 1_000_000)
+        assert_eq!(settled.usd_micros, 2_550);
+
+        // Finding 3 (H2): >200k tier inherits >100k output override instead of reverting to base.
+        let high_tier = catalog.cost(
+            ProviderKind::Anthropic,
+            "claude-tiered-multi",
+            &Usage {
+                input_tokens: 200_001,
+                output_tokens: 100_000,
+                ..Usage::default()
+            },
+        );
+        assert_eq!(high_tier.unpriced, None);
+        // input: 200_001 * 2/1M = 400_002; output: 100_000 * 10/1M = 1_000_000
+        assert_eq!(high_tier.usd_micros, 400_002 + 1_000_000);
+
+        // Finding 4 (M4): empty JSON overlay is rejected.
+        assert!(PriceCatalog::empty().overlay_json_auto("{}").is_err());
+        assert!(PriceCatalog::empty()
+            .overlay_json_auto(r#"{"prices": []}"#)
+            .is_err());
     }
 }
