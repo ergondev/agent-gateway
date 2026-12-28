@@ -1019,6 +1019,7 @@ async fn list_transcripts(
         offset: params.offset.unwrap_or(0),
         cursor_before_at,
         cursor_before_id,
+        skip_count: false,
     };
     Ok(Json(service.list_transcripts(&filter).await?))
 }
@@ -1064,6 +1065,7 @@ async fn export_transcripts(
         offset: params.offset.unwrap_or(0),
         cursor_before_at,
         cursor_before_id,
+        skip_count: true,
     };
     let include_raw = params.include_raw.unwrap_or(true);
     let page = service.list_transcripts(&filter).await?;

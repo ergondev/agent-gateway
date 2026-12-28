@@ -225,6 +225,9 @@ pub trait VoiceBudgetSession: Send {
     /// Optional hook to capture the raw request payload for forever transcript storage.
     fn record_raw_request(&mut self, _content_type: Option<&str>, _body: &[u8]) {}
 
+    /// Optional hook to append a raw request chunk (used by realtime WebSocket relays).
+    fn record_raw_request_chunk(&mut self, _content_type: Option<&str>, _chunk: &[u8]) {}
+
     /// Optional hook to capture raw response chunks for forever transcript storage.
     fn record_raw_response_chunk(&mut self, _content_type: Option<&str>, _chunk: &[u8]) {}
 
@@ -310,6 +313,10 @@ impl Account {
 
     pub(crate) fn record_raw_request(&mut self, content_type: Option<&str>, body: &[u8]) {
         self.session.record_raw_request(content_type, body);
+    }
+
+    pub(crate) fn record_raw_request_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {
+        self.session.record_raw_request_chunk(content_type, chunk);
     }
 
     pub(crate) fn record_raw_response_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {

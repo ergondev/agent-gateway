@@ -489,3 +489,93 @@ upstream = "openai-voice"
     let missing_upstream = toml_cfg.replace("upstream = \"openai-voice\"", "upstream = \"nope\"");
     assert!(GatewayConfig::from_toml_str(&missing_upstream).is_err());
 }
+
+#[tokio::test]
+async fn live_websocket_captures_bidirectional_realtime_transcript_frames() {
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, RawPayloadDirection, TranscriptFilter, TranscriptRecorder,
+        TranscriptRecorderConfig, TranscriptStore,
+    };
+    use std::sync::Arc;
+
+    let upstream = MockWsUpstream::start_echo().await;
+    let cfg = gateway_config(upstream.upstream_config("openai-voice", ProviderKind::LocalLlm));
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig::default(),
+    );
+    let state =
+        AppState::new(cfg).with_transcript_stores(recorder.clone(), transcript_store.clone());
+    setup_app(&state, "rt-cap-app", APP_TOKEN, Vec::new(), None).await;
+    let (addr, shutdown_tx, server_task) = spawn_gateway(state.clone()).await;
+
+    let mut ws = connect_realtime(addr, APP_TOKEN, MODEL, Some("sess-rt-cap")).await;
+    let created = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.is_text());
+
+    let client_msg = json!({
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello realtime"}]}
+    });
+    ws.send(ClientMessage::Text(client_msg.to_string().into()))
+        .await
+        .unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(echoed.is_text());
+    ws.close(None).await.unwrap();
+
+    let _rows = wait_for_settled_rows(&state, 1).await;
+    recorder.drain(Duration::from_secs(5)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let summary = &page.items[0];
+    let rec = transcript_store
+        .get(&summary.id)
+        .await
+        .unwrap()
+        .expect("full transcript record present");
+    assert_eq!(rec.app_id, "rt-cap-app");
+    assert_eq!(rec.http_method.as_deref(), Some("GET"));
+    assert_eq!(rec.api_dialect, "voice_realtime");
+    assert!(
+        !rec.raw_request_headers
+            .contains_key("x-gateway-raw-request-reconstructed"),
+        "realtime transcript captures live wire frames, not reconstructed HTTP bodies"
+    );
+
+    let (req_bytes, req_ct) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .expect("realtime client frames recorded");
+    assert_eq!(req_ct.as_deref(), Some("application/x-ndjson"));
+    let req_text = String::from_utf8(req_bytes).unwrap();
+    assert!(req_text.contains("hello realtime"));
+    assert!(req_text.contains("\"direction\":\"client\""));
+
+    let (resp_bytes, resp_ct) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Response)
+        .await
+        .unwrap()
+        .expect("realtime upstream frames recorded");
+    assert_eq!(resp_ct.as_deref(), Some("application/x-ndjson"));
+    let resp_text = String::from_utf8(resp_bytes).unwrap();
+    assert!(resp_text.contains("session.created"));
+    assert!(resp_text.contains("\"direction\":\"upstream\""));
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}

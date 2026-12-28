@@ -329,6 +329,7 @@ async fn postgres_transcript_storage_dedup_idempotency_and_constraints() {
         .ingest_external(ExternalTranscriptIngest {
             source_gateway: "ergon-gateway-legacy".to_string(),
             source_record_id: "legacy-rec-42".to_string(),
+            usage_ledger_v2_id: Some(9001),
             recorded_at: now + chrono::Duration::seconds(3),
             completed_at: Some(now + chrono::Duration::seconds(4)),
             app_id: "app-legacy".to_string(),

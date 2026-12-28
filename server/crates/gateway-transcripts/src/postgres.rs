@@ -130,8 +130,10 @@ fn serialize_pg_json<T: serde::Serialize>(val: &T) -> Result<String, TranscriptE
     sanitize_json_value(&mut v);
     let s = serde_json::to_string(&v)
         .map_err(|e| TranscriptError::Store(format!("json stringify failed: {e}")))?;
-    // Defensive guard against any literal \u0000 escape sequence inside JSONB.
-    Ok(s.replace("\\u0000", "\\ufffd").replace('\0', "\u{FFFD}"))
+    // `sanitize_json_value` already replaced every real NUL character in strings and keys before
+    // serialization, so literal `\u0000` sequences typed by users (serialized as `\\u0000`) stay
+    // untouched. Keep only a raw NUL byte guard.
+    Ok(s.replace('\0', "\u{FFFD}"))
 }
 
 #[async_trait]
@@ -370,16 +372,20 @@ impl TranscriptStore for PostgresTranscriptStore {
             format!("WHERE {}", clauses.join(" AND "))
         };
 
-        let count_sql = format!("SELECT COUNT(*)::bigint FROM transcript_records {where_sql}");
-        let param_refs: Vec<&(dyn ToSql + Sync)> = params
-            .iter()
-            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
-            .collect();
-        let total: i64 = client
-            .query_one(&count_sql, &param_refs)
-            .await
-            .map_err(|e| TranscriptError::Store(format!("count transcripts failed: {e}")))?
-            .get(0);
+        let total: i64 = if filter.skip_count {
+            0
+        } else {
+            let count_sql = format!("SELECT COUNT(*)::bigint FROM transcript_records {where_sql}");
+            let param_refs: Vec<&(dyn ToSql + Sync)> = params
+                .iter()
+                .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+                .collect();
+            client
+                .query_one(&count_sql, &param_refs)
+                .await
+                .map_err(|e| TranscriptError::Store(format!("count transcripts failed: {e}")))?
+                .get(0)
+        };
 
         let limit = if filter.limit == 0 {
             50i64

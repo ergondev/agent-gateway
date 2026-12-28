@@ -236,7 +236,7 @@ fn object_keys(v: &Value) -> Vec<String> {
 }
 
 fn extract_error_message(v: &Value) -> Option<String> {
-    if let Some(err) = v.get("error") {
+    if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         if let Some(msg) = err.get("message").and_then(Value::as_str) {
             return Some(msg.to_string());
         }
@@ -1456,5 +1456,37 @@ mod tests {
 
         assert_eq!(o.normalised.system_prompt, g.normalised.system_prompt);
         assert_eq!(o.normalised.output, g.normalised.output);
+    }
+
+    #[test]
+    fn openai_responses_null_error_is_not_treated_as_failure() {
+        let req = br#"{"model":"gpt-5.2","input":"hi"}"#;
+        let resp = br#"{
+            "id": "resp_123",
+            "status": "completed",
+            "error": null,
+            "output": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "hello"}]
+                }
+            ]
+        }"#;
+        let out = normalize_turn(
+            TranscriptDialect::OpenAiResponses,
+            Some(req),
+            Some(resp),
+            Some("application/json"),
+            false,
+        );
+        assert_eq!(out.normalised.output.error, None);
+        assert_eq!(out.normalised.output.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            out.normalised.output.parts,
+            vec![NormalisedContentPart::Text {
+                text: "hello".to_string()
+            }]
+        );
     }
 }

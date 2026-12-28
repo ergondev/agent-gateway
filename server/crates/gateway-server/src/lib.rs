@@ -55,11 +55,12 @@ pub use pools::{
 };
 pub use runner::{
     build_class_b_runtime, build_connect_proxy, classify_and_judge_cooldown,
-    custody_config_from_settings, load_class_b_keyring, report_pool_failure_for_route,
-    runner_binaries_from_config, runner_config_from_settings, scope_for_class_b_turn,
-    shutdown_runner_bounded, spawn_lease_reconciler, start_runner_turn, to_connect_proxy_config,
-    validate_class_b_shutdown_budget, BreakerLeaseGate, RouteCooldownError, RouteFailureReport,
-    RunnerTurnError, RunnerWiringError, LEASE_RECONCILE_INTERVAL, RUNNER_SHUTDOWN_OVERHEAD,
+    custody_config_from_settings, load_class_b_keyring, record_runner_transcript,
+    report_pool_failure_for_route, runner_binaries_from_config, runner_config_from_settings,
+    scope_for_class_b_turn, shutdown_runner_bounded, spawn_lease_reconciler, start_runner_turn,
+    start_runner_turn_recorded, to_connect_proxy_config, validate_class_b_shutdown_budget,
+    BreakerLeaseGate, RecordedTurnHandle, RouteCooldownError, RouteFailureReport, RunnerTurnError,
+    RunnerWiringError, LEASE_RECONCILE_INTERVAL, RUNNER_SHUTDOWN_OVERHEAD,
 };
 
 #[derive(Clone)]

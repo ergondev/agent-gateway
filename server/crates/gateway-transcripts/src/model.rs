@@ -323,6 +323,9 @@ pub struct TranscriptFilter {
     /// Keyset cursor `(recorded_at, id)` for stable pagination/export without OFFSET drift.
     pub cursor_before_at: Option<DateTime<Utc>>,
     pub cursor_before_id: Option<String>,
+    /// When true, skips the `COUNT(*)` query (used by streaming export for O(1) page cost).
+    #[serde(default)]
+    pub skip_count: bool,
     pub limit: usize,
     pub offset: usize,
 }
@@ -364,6 +367,8 @@ pub struct ExternalTranscriptIngest {
     #[serde(default)]
     pub source_gateway: String,
     pub source_record_id: String,
+    #[serde(default)]
+    pub usage_ledger_v2_id: Option<i64>,
     pub recorded_at: DateTime<Utc>,
     #[serde(default)]
     pub completed_at: Option<DateTime<Utc>>,
@@ -496,9 +501,12 @@ pub fn sanitize_json_value(value: &mut Value) {
     }
 }
 
-/// Encodes a keyset pagination cursor `(recorded_at, id)`.
+/// Encodes a keyset pagination cursor `(recorded_at, id)` using UTC `Z` format (no `+` char).
 pub fn encode_cursor(recorded_at: DateTime<Utc>, id: &str) -> String {
-    format!("{}|{id}", recorded_at.to_rfc3339())
+    format!(
+        "{}|{id}",
+        recorded_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+    )
 }
 
 /// Decodes a keyset pagination cursor produced by [`encode_cursor`].
@@ -517,4 +525,25 @@ pub fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, String), Transcript
         .map_err(|_| TranscriptError::InvalidInput("invalid cursor timestamp".to_string()))?
         .with_timezone(&Utc);
     Ok((dt, id.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_cursor_uses_z_suffix_without_plus_and_round_trips() {
+        let ts = DateTime::parse_from_rfc3339("2026-12-28T10:11:12.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let cursor = encode_cursor(ts, "tr_0123456789abcdef");
+        assert!(
+            !cursor.contains('+'),
+            "cursor must not contain '+' for query string safety: {cursor}"
+        );
+        assert!(cursor.contains("Z|tr_0123456789abcdef"));
+        let (decoded_ts, decoded_id) = decode_cursor(&cursor).expect("decode cursor");
+        assert_eq!(decoded_ts, ts);
+        assert_eq!(decoded_id, "tr_0123456789abcdef");
+    }
 }

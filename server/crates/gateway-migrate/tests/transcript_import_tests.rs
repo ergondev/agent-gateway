@@ -18,6 +18,7 @@ async fn dry_run_import_deduplicates_and_handles_skip_rejected() {
     let rec1 = ExternalTranscriptIngest {
         source_gateway: String::new(), // should receive default_source_gateway
         source_record_id: "leg-1".to_string(),
+        usage_ledger_v2_id: None,
         recorded_at: now,
         completed_at: Some(now),
         app_id: "app-a".to_string(),

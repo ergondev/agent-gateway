@@ -12,7 +12,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use futures_util::StreamExt;
 use gateway_core::{is_retired_provider, ModelPolicyMode, ProviderKind, RequestAttribution, Track};
 use gateway_metering::{
@@ -309,9 +309,30 @@ impl Route {
         let turn_id = turn.id();
         let abort = turn.abort_token();
         let shutdown = state.stream_cancel.clone();
+        // M6 (R2 #6): Record a transcript even if the client disconnects while waiting for the
+        // upstream response headers (which drops this Axum handler future).
+        let mut pre_answer_guard = PreAnswerDisconnectGuard::new(
+            state.transcripts.clone(),
+            turn_id,
+            started_at,
+            started_instant,
+            app.app_name.clone(),
+            transcript_attr.clone(),
+            target_provider,
+            model.clone(),
+            transcript_requested_model.clone(),
+            transcript_dialect,
+            transcript_http_method.clone(),
+            transcript_path.clone(),
+            transcript_query.clone(),
+            transcript_req_headers.clone(),
+            transcript_req_body.clone(),
+            transcript_req_ct.clone(),
+        );
         let answer = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
+                pre_answer_guard.disarm();
                 abort.cancel();
                 let completed_at = Utc::now();
                 if let Err(err) = turn.settle(TurnReport::interrupted(), completed_at).await {
@@ -363,6 +384,7 @@ impl Route {
                 .proxy
                 .forward_admitted_with_abort(permit, request, Some(abort.clone())) => res,
         };
+        pre_answer_guard.disarm();
         let answer = match answer {
             Ok(answer) => answer,
             Err(ProxyError::Aborted) => {
@@ -625,6 +647,7 @@ impl Route {
                     raw_response_content_type: transcript_resp_ct,
                     response_chunks: Vec::new(),
                     response_truncated: false,
+                    reserved_live_bytes: 0,
                     latest_usage: TokenUsage::default(),
                     flushed: false,
                 },
@@ -982,6 +1005,7 @@ struct StreamTranscriptCapture {
     raw_response_content_type: Option<String>,
     response_chunks: Vec<u8>,
     response_truncated: bool,
+    reserved_live_bytes: usize,
     latest_usage: TokenUsage,
     flushed: bool,
 }
@@ -992,15 +1016,31 @@ impl StreamTranscriptCapture {
             return;
         }
         let remaining = MAX_STREAM_CAPTURE_BYTES.saturating_sub(self.response_chunks.len());
-        if bytes.len() <= remaining {
-            self.response_chunks.extend_from_slice(bytes);
-        } else {
-            self.response_chunks.extend_from_slice(&bytes[..remaining]);
+        let take = bytes.len().min(remaining);
+        if take < bytes.len() {
             self.response_truncated = true;
             tracing::warn!(
                 max_bytes = MAX_STREAM_CAPTURE_BYTES,
                 "streaming proxy transcript response exceeded capture cap; truncating"
             );
+        }
+        if take > 0 {
+            if self.recorder.try_reserve_live_bytes(take) {
+                self.reserved_live_bytes = self.reserved_live_bytes.saturating_add(take);
+                self.response_chunks.extend_from_slice(&bytes[..take]);
+            } else {
+                self.response_truncated = true;
+                tracing::warn!(
+                    "streaming proxy transcript response exceeded global capture byte budget; truncating"
+                );
+            }
+        }
+    }
+
+    fn release_reserved_bytes(&mut self) {
+        if self.reserved_live_bytes > 0 {
+            self.recorder.release_live_bytes(self.reserved_live_bytes);
+            self.reserved_live_bytes = 0;
         }
     }
 
@@ -1015,6 +1055,7 @@ impl StreamTranscriptCapture {
             return;
         }
         self.flushed = true;
+        self.release_reserved_bytes();
         let completed_at = Utc::now();
         let usage = if self.latest_usage.is_empty() {
             TranscriptUsage::default()
@@ -1073,7 +1114,123 @@ impl Drop for StreamTranscriptCapture {
     fn drop(&mut self) {
         if !self.flushed {
             self.flush("client_disconnected");
+        } else {
+            self.release_reserved_bytes();
         }
+    }
+}
+
+struct PreAnswerDisconnectGuard {
+    recorder: TranscriptRecorder,
+    turn_id: i64,
+    started_at: DateTime<Utc>,
+    started_instant: Instant,
+    app_id: String,
+    attribution: RequestAttribution,
+    provider: ProviderKind,
+    model: String,
+    requested_model: Option<String>,
+    dialect: TranscriptDialect,
+    http_method: String,
+    request_path: String,
+    request_query: Option<String>,
+    raw_request_headers: std::collections::BTreeMap<String, Vec<String>>,
+    raw_request_body: Bytes,
+    raw_request_content_type: Option<String>,
+    armed: bool,
+}
+
+impl PreAnswerDisconnectGuard {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        recorder: TranscriptRecorder,
+        turn_id: i64,
+        started_at: DateTime<Utc>,
+        started_instant: Instant,
+        app_id: String,
+        attribution: RequestAttribution,
+        provider: ProviderKind,
+        model: String,
+        requested_model: Option<String>,
+        dialect: TranscriptDialect,
+        http_method: String,
+        request_path: String,
+        request_query: Option<String>,
+        raw_request_headers: std::collections::BTreeMap<String, Vec<String>>,
+        raw_request_body: Bytes,
+        raw_request_content_type: Option<String>,
+    ) -> Self {
+        Self {
+            recorder,
+            turn_id,
+            started_at,
+            started_instant,
+            app_id,
+            attribution,
+            provider,
+            model,
+            requested_model,
+            dialect,
+            http_method,
+            request_path,
+            request_query,
+            raw_request_headers,
+            raw_request_body,
+            raw_request_content_type,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PreAnswerDisconnectGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut raw_response_headers = std::collections::BTreeMap::new();
+        raw_response_headers.insert(
+            "x-gateway-transcript-outcome".to_string(),
+            vec!["client_disconnected_before_response".to_string()],
+        );
+        self.recorder.record_background(RawCapture {
+            source_record_id: Some(format!(
+                "proxy:{}:{}",
+                self.turn_id,
+                random_proxy_capture_suffix()
+            )),
+            usage_ledger_v2_id: Some(self.turn_id),
+            recorded_at: self.started_at,
+            completed_at: Some(Utc::now()),
+            app_id: std::mem::take(&mut self.app_id),
+            project: self.attribution.project.take(),
+            issue_id: self.attribution.issue.take(),
+            agent_id: self.attribution.agent.take(),
+            session_id: self.attribution.session.take(),
+            provider: self.provider.as_str().to_string(),
+            account_id: None,
+            model: std::mem::take(&mut self.model),
+            requested_model: self.requested_model.take(),
+            modality: TranscriptModality::Text,
+            track: Track::DirectHttp.as_str().to_string(),
+            dialect: self.dialect,
+            http_method: Some(std::mem::take(&mut self.http_method)),
+            request_path: Some(std::mem::take(&mut self.request_path)),
+            request_query: self.request_query.take(),
+            status_code: None,
+            latency_ms: Some(self.started_instant.elapsed().as_millis() as i64),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: std::mem::take(&mut self.raw_request_headers),
+            raw_response_headers,
+            raw_request_body: Some(self.raw_request_body.to_vec()),
+            raw_request_content_type: self.raw_request_content_type.take(),
+            raw_response_body: None,
+            raw_response_content_type: None,
+        });
     }
 }
 

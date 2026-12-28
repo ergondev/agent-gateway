@@ -215,6 +215,7 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
     let ingest = ExternalTranscriptIngest {
         source_gateway: "ergon-gateway-legacy".to_string(),
         source_record_id: "legacy-99".to_string(),
+        usage_ledger_v2_id: Some(77),
         recorded_at: now + chrono::Duration::seconds(5),
         completed_at: Some(now + chrono::Duration::seconds(6)),
         app_id: "app-legacy".to_string(),

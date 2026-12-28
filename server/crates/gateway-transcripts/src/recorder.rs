@@ -4,8 +4,10 @@
 //! so live proxy/voice/runner latency stays minimal, while draining all queued writes cleanly
 //! during graceful server shutdown.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +43,8 @@ pub struct TranscriptRecorderConfig {
     /// Optional local directory where captures are spooled as NDJSON if Postgres writes fail
     /// after retries, if the memory budget is exceeded, or if shutdown drain times out.
     pub spool_dir: Option<PathBuf>,
+    /// Maximum size in bytes of the local spool file before further overflow captures are dropped.
+    pub max_spool_bytes: u64,
     /// Number of retry attempts for transient store errors before spooling/dropping.
     pub max_retries: usize,
 }
@@ -53,7 +57,8 @@ impl Default for TranscriptRecorderConfig {
             write_timeout: Duration::from_secs(15),
             max_queued_bytes: 64 * 1024 * 1024, // 64 MiB
             spool_dir: None,
-            max_retries: 3,
+            max_spool_bytes: 256 * 1024 * 1024, // 256 MiB
+            max_retries: 5,
         }
     }
 }
@@ -133,6 +138,9 @@ pub struct TranscriptRecorder {
     config: TranscriptRecorderConfig,
     permits: Arc<Semaphore>,
     inflight: Arc<Mutex<JoinSet<()>>>,
+    pending_captures: Arc<Mutex<HashMap<u64, RawCapture>>>,
+    next_seq: Arc<AtomicU64>,
+    spool_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
     counters: Arc<RecorderCounters>,
 }
@@ -145,6 +153,9 @@ impl TranscriptRecorder {
             config,
             permits,
             inflight: Arc::new(Mutex::new(JoinSet::new())),
+            pending_captures: Arc::new(Mutex::new(HashMap::new())),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            spool_lock: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
             counters: Arc::new(RecorderCounters::default()),
         }
@@ -164,6 +175,40 @@ impl TranscriptRecorder {
             spooled_total: self.counters.spooled_total.load(Ordering::Relaxed),
             dropped_total: self.counters.dropped_total.load(Ordering::Relaxed),
             queued_bytes: self.counters.queued_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reserves `bytes` against the shared in-memory capture byte budget (`max_queued_bytes`)
+    /// for live streaming/voice capture buffers (H3). Returns `false` if the budget is full.
+    pub fn try_reserve_live_bytes(&self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let max_bytes = self.config.max_queued_bytes.max(1);
+        let mut current = self.counters.queued_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(bytes);
+            if next > max_bytes {
+                return false;
+            }
+            match self.counters.queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Releases previously reserved live capture bytes back to the shared byte budget.
+    pub fn release_live_bytes(&self, bytes: usize) {
+        if bytes > 0 {
+            self.counters
+                .queued_bytes
+                .fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
@@ -222,6 +267,9 @@ impl TranscriptRecorder {
         let timeout = self.config.write_timeout;
         let max_retries = self.config.max_retries;
         let spool_dir = self.config.spool_dir.clone();
+        let max_spool_bytes = self.config.max_spool_bytes;
+        let spool_lock = Arc::clone(&self.spool_lock);
+        let pending_captures = Arc::clone(&self.pending_captures);
         let counters = Arc::clone(&self.counters);
 
         let mut set = self
@@ -234,22 +282,36 @@ impl TranscriptRecorder {
             self.spool_or_drop(&capture, "recorder closed during shutdown");
             return;
         }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        if spool_dir.is_some() {
+            pending_captures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(seq, capture.clone());
+        }
         // Reap already-finished tasks so the JoinSet stays small.
         while set.try_join_next().is_some() {}
         set.spawn(async move {
             let _budget_guard = budget_guard;
             let Ok(permit) = permits.acquire_owned().await else {
-                spool_or_drop_static(
-                    &capture,
-                    &source_gateway,
-                    spool_dir.as_deref(),
-                    &counters,
-                    "semaphore closed",
-                );
+                let cap = pending_captures
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&seq)
+                    .unwrap_or(capture);
+                spool_or_drop_async(
+                    cap,
+                    source_gateway,
+                    spool_dir,
+                    max_spool_bytes,
+                    spool_lock,
+                    counters,
+                    "semaphore closed".to_string(),
+                )
+                .await;
                 return;
             };
             let _permit = permit;
-            let capture_for_spool = spool_dir.as_ref().map(|_| capture.clone());
             let sg_for_build = source_gateway.clone();
             let storable =
                 match tokio::task::spawn_blocking(move || build_storable(sg_for_build, capture))
@@ -258,14 +320,21 @@ impl TranscriptRecorder {
                     Ok(Ok(s)) => s,
                     Ok(Err(err)) => {
                         warn!(%err, "failed to encode transcript for storage");
-                        if let Some(cap) = capture_for_spool {
-                            spool_or_drop_static(
-                                &cap,
-                                &source_gateway,
-                                spool_dir.as_deref(),
-                                &counters,
-                                "encode error",
-                            );
+                        let cap = pending_captures
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&seq);
+                        if let Some(cap) = cap {
+                            spool_or_drop_async(
+                                cap,
+                                source_gateway,
+                                spool_dir,
+                                max_spool_bytes,
+                                spool_lock,
+                                counters,
+                                "encode error".to_string(),
+                            )
+                            .await;
                         } else {
                             counters.dropped_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -273,14 +342,21 @@ impl TranscriptRecorder {
                     }
                     Err(err) => {
                         warn!(%err, "transcript encoding task panicked");
-                        if let Some(cap) = capture_for_spool {
-                            spool_or_drop_static(
-                                &cap,
-                                &source_gateway,
-                                spool_dir.as_deref(),
-                                &counters,
-                                "encode panic",
-                            );
+                        let cap = pending_captures
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&seq);
+                        if let Some(cap) = cap {
+                            spool_or_drop_async(
+                                cap,
+                                source_gateway,
+                                spool_dir,
+                                max_spool_bytes,
+                                spool_lock,
+                                counters,
+                                "encode panic".to_string(),
+                            )
+                            .await;
                         } else {
                             counters.dropped_total.fetch_add(1, Ordering::Relaxed);
                         }
@@ -293,15 +369,23 @@ impl TranscriptRecorder {
             for attempt in 0..attempts {
                 if attempt > 0 {
                     let backoff_ms =
-                        100u64.saturating_mul(3u64.saturating_pow((attempt - 1) as u32));
+                        200u64.saturating_mul(2u64.saturating_pow((attempt - 1) as u32));
                     tokio::time::sleep(Duration::from_millis(backoff_ms.min(2000))).await;
                 }
                 match tokio::time::timeout(timeout, handle_store.insert(storable.clone())).await {
                     Ok(Ok(_)) => {
+                        pending_captures
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&seq);
                         counters.persisted_total.fetch_add(1, Ordering::Relaxed);
                         return;
                     }
                     Ok(Err(TranscriptError::Conflict(msg))) => {
+                        pending_captures
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&seq);
                         warn!(%msg, "transcript conflict; not retrying");
                         counters.dropped_total.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -316,14 +400,21 @@ impl TranscriptRecorder {
             }
             let reason = last_err.unwrap_or_else(|| "unknown error".to_string());
             warn!(error = %reason, attempts, "failed to persist transcript after retries");
-            if let Some(cap) = capture_for_spool {
-                spool_or_drop_static(
-                    &cap,
-                    &source_gateway,
-                    spool_dir.as_deref(),
-                    &counters,
-                    &reason,
-                );
+            let cap = pending_captures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&seq);
+            if let Some(cap) = cap {
+                spool_or_drop_async(
+                    cap,
+                    source_gateway,
+                    spool_dir,
+                    max_spool_bytes,
+                    spool_lock,
+                    counters,
+                    reason,
+                )
+                .await;
             } else {
                 counters.dropped_total.fetch_add(1, Ordering::Relaxed);
             }
@@ -335,6 +426,8 @@ impl TranscriptRecorder {
             capture,
             &self.config.source_gateway,
             self.config.spool_dir.as_deref(),
+            self.config.max_spool_bytes,
+            &self.spool_lock,
             &self.counters,
             reason,
         );
@@ -422,30 +515,70 @@ impl TranscriptRecorder {
         }
         if budget.is_zero() {
             let remaining = set.len();
+            set.abort_all();
+            while set.join_next().await.is_some() {}
             warn!(
                 remaining,
                 "transcript drain skipped due to zero shutdown budget"
             );
-            self.counters
-                .dropped_total
-                .fetch_add(remaining as u64, Ordering::Relaxed);
-            return remaining;
+            return self
+                .spool_unfinished_after_drain(remaining, "zero shutdown drain budget")
+                .await;
         }
         let finished =
             tokio::time::timeout(budget, async { while set.join_next().await.is_some() {} }).await;
         if finished.is_err() {
             let remaining = set.len();
+            set.abort_all();
+            while set.join_next().await.is_some() {}
             warn!(
                 remaining,
                 budget_ms = budget.as_millis() as u64,
                 "transcript drain timed out with unfinished writes"
             );
-            self.counters
-                .dropped_total
-                .fetch_add(remaining as u64, Ordering::Relaxed);
-            return remaining;
+            return self
+                .spool_unfinished_after_drain(remaining, "shutdown drain timeout")
+                .await;
         }
         0
+    }
+
+    async fn spool_unfinished_after_drain(&self, remaining: usize, reason: &str) -> usize {
+        let pending: Vec<RawCapture> = {
+            let mut guard = self
+                .pending_captures
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.drain().map(|(_, cap)| cap).collect()
+        };
+        if self.config.spool_dir.is_some() && !pending.is_empty() {
+            let count = pending.len();
+            let source_gateway = self.config.source_gateway.clone();
+            let spool_dir = self.config.spool_dir.clone();
+            let max_spool_bytes = self.config.max_spool_bytes;
+            let spool_lock = Arc::clone(&self.spool_lock);
+            let counters = Arc::clone(&self.counters);
+            let reason_owned = reason.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                for cap in pending {
+                    spool_or_drop_static(
+                        &cap,
+                        &source_gateway,
+                        spool_dir.as_deref(),
+                        max_spool_bytes,
+                        &spool_lock,
+                        &counters,
+                        &reason_owned,
+                    );
+                }
+            })
+            .await;
+            return count;
+        }
+        self.counters
+            .dropped_total
+            .fetch_add(remaining as u64, Ordering::Relaxed);
+        remaining
     }
 }
 
@@ -455,15 +588,42 @@ fn estimate_capture_bytes(capture: &RawCapture) -> usize {
         + 1024
 }
 
+async fn spool_or_drop_async(
+    capture: RawCapture,
+    source_gateway: String,
+    spool_dir: Option<PathBuf>,
+    max_spool_bytes: u64,
+    spool_lock: Arc<Mutex<()>>,
+    counters: Arc<RecorderCounters>,
+    reason: String,
+) {
+    let _ = tokio::task::spawn_blocking(move || {
+        spool_or_drop_static(
+            &capture,
+            &source_gateway,
+            spool_dir.as_deref(),
+            max_spool_bytes,
+            &spool_lock,
+            &counters,
+            &reason,
+        );
+    })
+    .await;
+}
+
 fn spool_or_drop_static(
     capture: &RawCapture,
     source_gateway: &str,
     spool_dir: Option<&Path>,
+    max_spool_bytes: u64,
+    spool_lock: &Mutex<()>,
     counters: &RecorderCounters,
     reason: &str,
 ) {
     if let Some(dir) = spool_dir {
-        if let Err(err) = write_spool_line(dir, source_gateway, capture) {
+        if let Err(err) =
+            write_spool_line(dir, source_gateway, capture, max_spool_bytes, spool_lock)
+        {
             warn!(%err, reason, "failed to spool transcript to disk; transcript lost");
             counters.dropped_total.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -480,14 +640,16 @@ fn write_spool_line(
     dir: &Path,
     source_gateway: &str,
     capture: &RawCapture,
+    max_spool_bytes: u64,
+    spool_lock: &Mutex<()>,
 ) -> Result<(), std::io::Error> {
-    std::fs::create_dir_all(dir)?;
     let ingest = ExternalTranscriptIngest {
         source_gateway: source_gateway.to_string(),
         source_record_id: capture
             .source_record_id
             .clone()
             .unwrap_or_else(new_transcript_id),
+        usage_ledger_v2_id: capture.usage_ledger_v2_id,
         recorded_at: capture.recorded_at,
         completed_at: capture.completed_at,
         app_id: capture.app_id.clone(),
@@ -526,14 +688,36 @@ fn write_spool_line(
         raw_response_content_type: capture.raw_response_content_type.clone(),
         normalised: None,
     };
-    let line = serde_json::to_string(&ingest)
+    let mut buf = serde_json::to_vec(&ingest)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    buf.push(b'\n');
+
+    let _guard = spool_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(unix)]
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        builder.create(dir)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+    }
     let path = dir.join("transcript-spool.ndjson");
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    writeln!(file, "{line}")?;
+    let current_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    if max_spool_bytes > 0 && current_len.saturating_add(buf.len() as u64) > max_spool_bytes {
+        return Err(std::io::Error::other(format!(
+            "transcript spool file exceeded max_spool_bytes ({max_spool_bytes})"
+        )));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts.open(path)?;
+    file.write_all(&buf)?;
     Ok(())
 }
 
@@ -761,7 +945,7 @@ fn build_storable_external(
         id,
         source_gateway: ingest.source_gateway,
         source_record_id: ingest.source_record_id,
-        usage_ledger_v2_id: None,
+        usage_ledger_v2_id: ingest.usage_ledger_v2_id,
         recorded_at: ingest.recorded_at,
         completed_at: ingest.completed_at,
         app_id: ingest.app_id,
@@ -816,4 +1000,206 @@ fn build_storable_external(
         system_prompt_payload,
         tools_payload,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::model::{TranscriptPage, TranscriptStorageStats};
+
+    struct BlockingStore {
+        gate: Arc<Notify>,
+        fail_always: bool,
+    }
+
+    struct TestTempDir(PathBuf);
+
+    impl TestTempDir {
+        fn new(prefix: &str) -> Self {
+            let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let dir = base.join(format!("{prefix}-{}", new_transcript_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[async_trait]
+    impl TranscriptStore for BlockingStore {
+        async fn insert(&self, _t: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
+            self.gate.notified().await;
+            if self.fail_always {
+                Err(TranscriptError::Store("simulated db down".to_string()))
+            } else {
+                Ok(IngestOutcome {
+                    id: "tr_test".to_string(),
+                    inserted: true,
+                })
+            }
+        }
+
+        async fn get(&self, _id: &str) -> Result<Option<TranscriptRecord>, TranscriptError> {
+            Ok(None)
+        }
+
+        async fn list(&self, _f: &TranscriptFilter) -> Result<TranscriptPage, TranscriptError> {
+            Ok(TranscriptPage {
+                items: Vec::new(),
+                total: 0,
+                next_cursor: None,
+            })
+        }
+
+        async fn get_raw_payload(
+            &self,
+            _id: &str,
+            _dir: RawPayloadDirection,
+        ) -> Result<Option<(Vec<u8>, Option<String>)>, TranscriptError> {
+            Ok(None)
+        }
+
+        async fn stats(&self) -> Result<TranscriptStorageStats, TranscriptError> {
+            Ok(TranscriptStorageStats {
+                total_records: 0,
+                unique_payloads: 0,
+                unique_blobs: 0,
+                logical_raw_bytes: 0,
+                unique_uncompressed_bytes: 0,
+                stored_compressed_bytes: 0,
+                deduplication_ratio: 1.0,
+                hot_blob_count: 0,
+                cold_blob_count: 0,
+                by_source_gateway: Vec::new(),
+            })
+        }
+    }
+
+    fn sample_capture(id: &str, body_len: usize) -> RawCapture {
+        RawCapture {
+            source_record_id: Some(id.to_string()),
+            usage_ledger_v2_id: Some(4242),
+            recorded_at: Utc::now(),
+            completed_at: Some(Utc::now()),
+            app_id: "app-test".to_string(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "openai".to_string(),
+            account_id: None,
+            model: "gpt-5".to_string(),
+            requested_model: None,
+            modality: TranscriptModality::Text,
+            track: "direct_http".to_string(),
+            dialect: TranscriptDialect::OpenAiChat,
+            http_method: Some("POST".to_string()),
+            request_path: Some("/v1/chat/completions".to_string()),
+            request_query: None,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: Some(vec![b'a'; body_len]),
+            raw_request_content_type: Some("application/json".to_string()),
+            raw_response_body: Some(b"{}".to_vec()),
+            raw_response_content_type: Some("application/json".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_timeout_spools_unfinished_captures_with_0600_mode_and_ledger_id() {
+        let dir = TestTempDir::new("agw-spool-drain");
+        let spool_dir = dir.path().join("spool");
+        let store = Arc::new(BlockingStore {
+            gate: Arc::new(Notify::new()),
+            fail_always: false,
+        });
+        let recorder = TranscriptRecorder::new(
+            store,
+            TranscriptRecorderConfig {
+                spool_dir: Some(spool_dir.clone()),
+                max_spool_bytes: 10 * 1024 * 1024,
+                max_retries: 1,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
+        recorder.record_background(sample_capture("turn-1", 64));
+        recorder.record_background(sample_capture("turn-2", 64));
+
+        // Drain with a tiny timeout so both blocked writes are aborted and spooled.
+        recorder.drain(Duration::from_millis(30)).await;
+
+        let health = recorder.metrics();
+        assert_eq!(health.spooled_total, 2);
+        assert_eq!(health.dropped_total, 0);
+
+        let spool_file = spool_dir.join("transcript-spool.ndjson");
+        let content = std::fs::read_to_string(&spool_file).expect("spool file exists");
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            let parsed: ExternalTranscriptIngest =
+                serde_json::from_str(line).expect("valid ndjson line");
+            assert_eq!(parsed.usage_ledger_v2_id, Some(4242));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let file_mode = std::fs::metadata(&spool_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            let dir_mode = std::fs::metadata(&spool_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+    }
+
+    #[tokio::test]
+    async fn spool_respects_max_spool_bytes_and_live_byte_budget_bounds_memory() {
+        let dir = TestTempDir::new("agw-spool-cap");
+        let spool_dir = dir.path().join("spool-cap");
+        let store = Arc::new(BlockingStore {
+            gate: Arc::new(Notify::new()),
+            fail_always: false,
+        });
+        let recorder = TranscriptRecorder::new(
+            store,
+            TranscriptRecorderConfig {
+                max_queued_bytes: 100,
+                spool_dir: Some(spool_dir.clone()),
+                max_spool_bytes: 512,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
+        // Live byte reservation shares the global max_queued_bytes budget.
+        assert!(recorder.try_reserve_live_bytes(60));
+        assert!(!recorder.try_reserve_live_bytes(50));
+        recorder.release_live_bytes(60);
+        assert!(recorder.try_reserve_live_bytes(100));
+        recorder.release_live_bytes(100);
+
+        // Oversized capture overflows directly to spool; a huge payload exceeds max_spool_bytes
+        // and must be dropped rather than filling disk.
+        recorder.record_background(sample_capture("too-big-for-spool", 2048));
+        recorder.drain(Duration::from_secs(2)).await;
+        let health = recorder.metrics();
+        assert_eq!(health.dropped_total, 1);
+    }
 }

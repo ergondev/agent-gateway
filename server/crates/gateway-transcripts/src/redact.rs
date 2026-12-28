@@ -168,7 +168,23 @@ pub fn redact_path_query(path: &str, query: Option<&str>) -> String {
                     format!("{k}={}", redact_secrets(v, &[]))
                 }
             } else {
-                pair.to_string()
+                let decoded = percent_decode_lossy(pair);
+                let redacted = redact_secrets(&decoded, &[]);
+                if redacted != decoded {
+                    redacted
+                } else {
+                    let lower = decoded.trim().to_ascii_lowercase();
+                    if SENSITIVE_QUERY_PARAMS.contains(&lower.as_str())
+                        || lower.contains("token")
+                        || lower.contains("secret")
+                        || lower.contains("api_key")
+                        || lower.contains("api-key")
+                    {
+                        REDACTED_VALUE.to_string()
+                    } else {
+                        pair.to_string()
+                    }
+                }
             }
         })
         .collect();
@@ -211,5 +227,14 @@ mod tests {
             p,
             "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=[REDACTED]"
         );
+    }
+
+    #[test]
+    fn redacts_percent_encoded_and_standalone_query_secrets() {
+        let p = redact_path_query(
+            "/v1/realtime?api%5Fkey=secret-1&sk-ant-api03-abcdefghijklmnopqrstuvwxyz123456&alt=sse",
+            None,
+        );
+        assert_eq!(p, "/v1/realtime?api%5Fkey=[REDACTED]&[REDACTED]&alt=sse");
     }
 }

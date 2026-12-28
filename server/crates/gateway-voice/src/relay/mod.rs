@@ -18,6 +18,8 @@ use axum::extract::ws::{self, WebSocket, WebSocketUpgrade};
 use axum::extract::{FromRequestParts, Request};
 use axum::http::Method;
 use axum::response::Response;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use gateway_core::redact_secrets;
@@ -246,6 +248,25 @@ enum Frame {
     Binary(Bytes),
 }
 
+fn encode_realtime_frame_ndjson(direction: &str, frame: &Frame) -> Option<Vec<u8>> {
+    let val = match frame {
+        Frame::Text(text) => serde_json::json!({
+            "direction": direction,
+            "frame_type": "text",
+            "text": text,
+        }),
+        Frame::Binary(data) => serde_json::json!({
+            "direction": direction,
+            "frame_type": "binary",
+            "bytes": data.len(),
+            "base64": STANDARD.encode(data),
+        }),
+    };
+    let mut buf = serde_json::to_vec(&val).ok()?;
+    buf.push(b'\n');
+    Some(buf)
+}
+
 impl From<Frame> for Message {
     fn from(frame: Frame) -> Self {
         match frame {
@@ -353,6 +374,10 @@ impl Session {
         }
         self.cover(&bill).await?;
         self.bill = bill;
+        if let Some(line) = encode_realtime_frame_ndjson("client", &frame) {
+            self.account
+                .record_raw_request_chunk(Some("application/x-ndjson"), &line);
+        }
         Ok(frame)
     }
 
@@ -398,7 +423,7 @@ impl Session {
             activity.touch();
         }
         self.cover(&bill).await?;
-        Ok(match frame {
+        let clean_frame = match frame {
             Frame::Text(text) => {
                 let text = self.upstream.hide_error(&text).unwrap_or(text);
                 let clean = self.upstream.clean(text.into_bytes());
@@ -415,7 +440,12 @@ impl Session {
                 let data = hidden.map_or(data, Bytes::from);
                 Frame::Binary(self.upstream.clean(data.into()).into())
             }
-        })
+        };
+        if let Some(line) = encode_realtime_frame_ndjson("upstream", &clean_frame) {
+            self.account
+                .record_raw_response_chunk(Some("application/x-ndjson"), &line);
+        }
+        Ok(clean_frame)
     }
 
     async fn cover(&mut self, bill: &Bill) -> Result<(), VoiceError> {

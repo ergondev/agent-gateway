@@ -22,7 +22,8 @@ use gateway_runner::{
     AccountSignal, ClassBError, ClassBState, ClassBStore, ConnectProxy, ConnectProxyConfig,
     ConnectTarget, CooldownPolicy, CryptoError, Custody, CustodyConfig, Engine, LeaseDenied,
     LeaseGate, LeaseGuard, MasterKeyring, PolicyError, RouteClass, Runner, RunnerConfig,
-    RunnerError, StartError, TargetKind, Turn, TurnHandle, UnsafePath, Verdict,
+    RunnerError, SessionUsage, StartError, TargetKind, Turn, TurnEvent, TurnEventKind, TurnHandle,
+    UnsafePath, Verdict,
 };
 use gateway_store::{AppTokenStore, StoreError};
 use gateway_transcripts::{
@@ -798,6 +799,225 @@ pub async fn start_runner_turn(
     turn.runaway_abort = Some(running.abort_token());
     let handle = runner.start(turn)?;
     Ok((handle, running))
+}
+
+/// Maximum bytes buffered per Class B runner turn transcript stream (16 MiB).
+const MAX_RUNNER_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Wrapper around [`TurnHandle`] that automatically captures raw runner request/output NDJSON
+/// events and usage into [`TranscriptRecorder`] on stream completion or early drop (H7).
+pub struct RecordedTurnHandle {
+    inner: TurnHandle,
+    recorder: TranscriptRecorder,
+    turn_id: String,
+    attribution: RequestAttribution,
+    engine: Engine,
+    account_id: Option<String>,
+    model: String,
+    recorded_at: DateTime<Utc>,
+    raw_request_json: Vec<u8>,
+    raw_output_bytes: Vec<u8>,
+    response_truncated: bool,
+    reserved_live_bytes: usize,
+    usage: TranscriptUsage,
+    status_code: Option<i32>,
+    flushed: bool,
+}
+
+impl RecordedTurnHandle {
+    pub fn session_id(&self) -> &str {
+        self.inner.session_id()
+    }
+
+    pub fn cancel_token(&self) -> tokio_util::sync::CancellationToken {
+        self.inner.cancel_token()
+    }
+
+    /// Returns the next [`TurnEvent`], recording it to the transcript buffer and flushing to the
+    /// forever transcript store when the turn completes.
+    pub async fn next(&mut self) -> Option<TurnEvent> {
+        let ev = self.inner.next().await;
+        match ev {
+            Some(event) => {
+                match &event.kind {
+                    TurnEventKind::Usage { usage } => {
+                        self.usage = session_usage_to_transcript(usage);
+                    }
+                    TurnEventKind::Done { usage, .. } => {
+                        self.usage = session_usage_to_transcript(usage);
+                        self.status_code = Some(200);
+                    }
+                    TurnEventKind::Error { .. } => {
+                        self.status_code = Some(502);
+                    }
+                    _ => {}
+                }
+                if !self.response_truncated {
+                    if let Ok(mut line) = serde_json::to_vec(&event) {
+                        line.push(b'\n');
+                        let remaining =
+                            MAX_RUNNER_CAPTURE_BYTES.saturating_sub(self.raw_output_bytes.len());
+                        let take = line.len().min(remaining);
+                        if take < line.len() {
+                            self.response_truncated = true;
+                        }
+                        if take > 0 {
+                            if self.recorder.try_reserve_live_bytes(take) {
+                                self.reserved_live_bytes =
+                                    self.reserved_live_bytes.saturating_add(take);
+                                self.raw_output_bytes.extend_from_slice(&line[..take]);
+                            } else {
+                                self.response_truncated = true;
+                            }
+                        }
+                    }
+                }
+                Some(event)
+            }
+            None => {
+                self.flush("completed");
+                None
+            }
+        }
+    }
+
+    fn release_reserved_bytes(&mut self) {
+        if self.reserved_live_bytes > 0 {
+            self.recorder.release_live_bytes(self.reserved_live_bytes);
+            self.reserved_live_bytes = 0;
+        }
+    }
+
+    fn flush(&mut self, outcome: &'static str) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        self.release_reserved_bytes();
+        let completed_at = Utc::now();
+        let mut raw_response_headers = BTreeMap::new();
+        raw_response_headers.insert(
+            "x-gateway-transcript-outcome".to_string(),
+            vec![outcome.to_string()],
+        );
+        if self.response_truncated {
+            raw_response_headers.insert(
+                "x-gateway-transcript-response-truncated".to_string(),
+                vec!["true".to_string()],
+            );
+        }
+        let provider = match self.engine {
+            Engine::Agy => "gemini",
+            Engine::Claude => "anthropic",
+            Engine::Codex => "openai",
+            Engine::Grok => "xai",
+        };
+        let latency_ms = completed_at
+            .signed_duration_since(self.recorded_at)
+            .num_milliseconds()
+            .max(0);
+        self.recorder.record_background(RawCapture {
+            source_record_id: Some(format!("runner:{}", self.turn_id)),
+            usage_ledger_v2_id: None,
+            recorded_at: self.recorded_at,
+            completed_at: Some(completed_at),
+            app_id: self.attribution.app_name.clone(),
+            project: self.attribution.project.clone(),
+            issue_id: self.attribution.issue.clone(),
+            agent_id: self.attribution.agent.clone(),
+            session_id: self.attribution.session.clone(),
+            provider: provider.to_string(),
+            account_id: self.account_id.take(),
+            model: self.model.clone(),
+            requested_model: Some(self.model.clone()),
+            modality: TranscriptModality::Runner,
+            track: gateway_core::Track::OAuthOfficialSdkCli
+                .as_str()
+                .to_string(),
+            dialect: TranscriptDialect::RunnerCli,
+            http_method: None,
+            request_path: Some(format!("runner://{}", self.engine.as_str())),
+            request_query: None,
+            status_code: self.status_code,
+            latency_ms: Some(latency_ms),
+            streaming: true,
+            usage: self.usage,
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers,
+            raw_request_body: Some(std::mem::take(&mut self.raw_request_json)),
+            raw_request_content_type: Some("application/json".to_string()),
+            raw_response_body: Some(std::mem::take(&mut self.raw_output_bytes)),
+            raw_response_content_type: Some("application/x-ndjson".to_string()),
+        });
+    }
+}
+
+impl Drop for RecordedTurnHandle {
+    fn drop(&mut self) {
+        if !self.flushed {
+            self.flush("dropped_before_completion");
+        } else {
+            self.release_reserved_bytes();
+        }
+    }
+}
+
+fn session_usage_to_transcript(usage: &SessionUsage) -> TranscriptUsage {
+    TranscriptUsage {
+        input_tokens: usage.input_tokens as i64,
+        output_tokens: usage.output_tokens as i64,
+        cache_read_tokens: usage.cache_read_tokens as i64,
+        cache_write_tokens: usage.cache_write_tokens as i64,
+        reasoning_tokens: usage.reasoning_tokens as i64,
+        ..TranscriptUsage::default()
+    }
+}
+
+/// Starts a Class B runner turn via [`start_runner_turn`] and wraps the returned handle in
+/// [`RecordedTurnHandle`] so raw prompt/CLI events and normalised transcripts are always persisted.
+pub async fn start_runner_turn_recorded(
+    runner: &Runner,
+    breaker: &CircuitBreaker,
+    recorder: &TranscriptRecorder,
+    app_id: &str,
+    turn_id: impl Into<String>,
+    turn: Turn,
+    now: DateTime<Utc>,
+) -> Result<(RecordedTurnHandle, RunningTurn), RunnerTurnError> {
+    let turn_id_str = turn_id.into();
+    let attribution = turn.attribution.clone();
+    let engine = turn.engine;
+    let account_id = turn.account_id.clone();
+    let model = turn.model.clone();
+    let raw_request_json = serde_json::to_vec(&serde_json::json!({
+        "engine": engine.as_str(),
+        "model": model,
+        "prompt": turn.prompt,
+        "account_id": account_id,
+    }))
+    .unwrap_or_default();
+    let (handle, running) =
+        start_runner_turn(runner, breaker, app_id, turn_id_str.clone(), turn, now).await?;
+    Ok((
+        RecordedTurnHandle {
+            inner: handle,
+            recorder: recorder.clone(),
+            turn_id: turn_id_str,
+            attribution,
+            engine,
+            account_id,
+            model,
+            recorded_at: now,
+            raw_request_json,
+            raw_output_bytes: Vec::new(),
+            response_truncated: false,
+            reserved_live_bytes: 0,
+            usage: TranscriptUsage::default(),
+            status_code: None,
+            flushed: false,
+        },
+        running,
+    ))
 }
 
 /// Records a completed Class B runner turn (both raw CLI request/output and normalised record)
