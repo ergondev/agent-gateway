@@ -15,6 +15,7 @@ use crate::report::{ImportReport, Mode};
 use crate::source::{DirSource, PostgresSource, Source};
 use crate::target::MemoryTarget;
 use crate::target_postgres::PostgresTarget;
+use crate::transcripts;
 
 /// Moves the data of a legacy gateway to agent-gateway, and checks that both behave the same.
 ///
@@ -32,6 +33,8 @@ enum Command {
     Import(ImportArgs),
     /// Compare agent-gateway with the recorded contract of the legacy gateway, and with live URLs.
     Parity(ParityArgs),
+    /// Idempotently import NDJSON transcripts from a side-by-side legacy gateway during cutover.
+    Transcripts(TranscriptArgs),
 }
 
 #[derive(Debug, Args)]
@@ -106,6 +109,38 @@ struct ParityArgs {
     candidate_url: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct TranscriptArgs {
+    /// Path to an NDJSON file of ExternalTranscriptIngest records.
+    #[arg(long, value_name = "FILE")]
+    input: PathBuf,
+
+    /// Default source_gateway label applied when a record omits it (e.g. ergon-gateway).
+    #[arg(long, value_name = "NAME")]
+    source_gateway: Option<String>,
+
+    /// Postgres URL of agent-gateway.
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "GATEWAY_MIGRATE_TARGET_PG_URL",
+        hide_env_values = true
+    )]
+    target_pg_url: Option<String>,
+
+    /// Validate and simulate deduplication without writing to Postgres. This is the default.
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+
+    /// Write deduplicated transcripts to --target-pg-url.
+    #[arg(long, requires = "target_pg_url")]
+    apply: bool,
+
+    /// Continue importing remaining lines if a line fails validation.
+    #[arg(long)]
+    skip_rejected: bool,
+}
+
 /// The result of a command that ran to its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -146,6 +181,24 @@ pub async fn run(cli: Cli) -> Result<Status, MigrateError> {
                 Outcome::Pass => Status::Success,
                 Outcome::Unsupported => Status::Incomplete,
                 Outcome::Fail => Status::Failure,
+            })
+        }
+        Command::Transcripts(args) => {
+            let report = transcripts::import_transcripts_ndjson(
+                &args.input,
+                args.source_gateway.as_deref(),
+                args.target_pg_url.as_deref(),
+                args.apply,
+                args.skip_rejected,
+            )
+            .await?;
+            print(&report)?;
+            Ok(if report.rejected > 0 && !args.skip_rejected {
+                Status::Failure
+            } else if report.dry_run {
+                Status::Incomplete
+            } else {
+                Status::Success
             })
         }
     }

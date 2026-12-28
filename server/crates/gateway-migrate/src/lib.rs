@@ -22,6 +22,7 @@ pub mod source;
 pub mod target;
 pub mod target_postgres;
 pub mod text;
+pub mod transcripts;
 pub mod usage;
 
 pub use error::MigrateError;
