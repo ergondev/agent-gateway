@@ -353,12 +353,14 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 		allAuthModes = append(allAuthModes, input.AuthMode)
 	}
 	allAuthModes = append(allAuthModes, input.AuthModes...)
+	seenAuthModes := make(map[string]struct{}, len(allAuthModes))
 	for _, rawMode := range allAuthModes {
 		trimmed := strings.TrimSpace(rawMode)
 		if trimmed == "" {
 			continue
 		}
-		if !isAllowedDirectHTTPAuthMode(trimmed) {
+		normalized := strings.ToLower(trimmed)
+		if !isAllowedDirectHTTPAuthMode(normalized) {
 			return NewGatewayClientError(
 				ErrorCodeOAuthDirectHTTPForbidden,
 				fmt.Sprintf("Direct HTTP inference is forbidden for authMode %q. Use the official provider SDK or unmodified CLI adapter instead.", trimmed),
@@ -366,6 +368,15 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 				WithModel(input.Model),
 			)
 		}
+		seenAuthModes[normalized] = struct{}{}
+	}
+	if len(seenAuthModes) > 1 {
+		return NewGatewayClientError(
+			ErrorCodeOAuthDirectHTTPForbidden,
+			"Conflicting authMode values detected in direct HTTP configuration.",
+			WithProvider(input.Provider),
+			WithModel(input.Model),
+		)
 	}
 
 	allCredTypes := make([]string, 0, 1+len(input.CredentialTypes))
@@ -373,12 +384,14 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 		allCredTypes = append(allCredTypes, input.CredentialType)
 	}
 	allCredTypes = append(allCredTypes, input.CredentialTypes...)
+	seenCredTypes := make(map[string]struct{}, len(allCredTypes))
 	for _, rawType := range allCredTypes {
 		trimmed := strings.TrimSpace(rawType)
 		if trimmed == "" {
 			continue
 		}
-		if !isAllowedDirectHTTPCredentialType(trimmed) {
+		normalized := strings.ToLower(trimmed)
+		if !isAllowedDirectHTTPCredentialType(normalized) {
 			return NewGatewayClientError(
 				ErrorCodeOAuthDirectHTTPForbidden,
 				fmt.Sprintf("Direct HTTP inference is forbidden for credentialType %q. Use the official provider SDK or unmodified CLI adapter instead.", trimmed),
@@ -386,6 +399,15 @@ func AssertDirectHTTPAllowed(input OAuthGuardInput) error {
 				WithModel(input.Model),
 			)
 		}
+		seenCredTypes[normalized] = struct{}{}
+	}
+	if len(seenCredTypes) > 1 {
+		return NewGatewayClientError(
+			ErrorCodeOAuthDirectHTTPForbidden,
+			"Conflicting credentialType values detected in direct HTTP configuration.",
+			WithProvider(input.Provider),
+			WithModel(input.Model),
+		)
 	}
 
 	if ContainsEmbeddedOAuthToken(input.APIKey) {
