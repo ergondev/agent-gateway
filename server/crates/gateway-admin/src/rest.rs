@@ -58,6 +58,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
         (name = "apps", description = "Apps, their tokens, caps, and allowlists"),
         (name = "usage", description = "Usage and cost"),
         (name = "pricing", description = "Live model pricing catalog and upstream sync"),
+        (name = "transcripts", description = "Forever raw and normalised transcript storage"),
         (name = "runaway", description = "Runaway circuit breakers"),
     )
 )]
@@ -103,6 +104,12 @@ fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) 
         .routes(routes!(list_usage_ledger))
         .routes(routes!(get_pricing))
         .routes(routes!(refresh_pricing))
+        .routes(routes!(list_transcripts))
+        .routes(routes!(get_transcript_stats))
+        .routes(routes!(export_transcripts))
+        .routes(routes!(ingest_transcript))
+        .routes(routes!(get_transcript))
+        .routes(routes!(get_transcript_raw))
         .routes(routes!(list_breakers, reset_breaker))
         .routes(routes!(trip_breaker))
         .split_for_parts()
@@ -907,4 +914,230 @@ async fn get_pricing(State(service): Service) -> ApiResult<PricingSnapshot> {
 )]
 async fn refresh_pricing(State(service): Service) -> ApiResult<PricingStatusResponse> {
     Ok(Json(service.refresh_pricing().await?))
+}
+
+// ---------------------------------------------------------------- Transcripts
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct TranscriptListParams {
+    /// Filter by source gateway (`agent-gateway`, `ergon-gateway`, etc.).
+    source_gateway: Option<String>,
+    app_id: Option<String>,
+    project: Option<String>,
+    issue_id: Option<String>,
+    session_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    modality: Option<String>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct TranscriptExportParams {
+    source_gateway: Option<String>,
+    app_id: Option<String>,
+    project: Option<String>,
+    issue_id: Option<String>,
+    session_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    modality: Option<String>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    /// Include base64-encoded exact raw request/response payloads (default `true`).
+    include_raw: Option<bool>,
+}
+
+fn parse_transcript_modality(
+    raw: Option<String>,
+) -> Result<Option<gateway_transcripts::TranscriptModality>, AdminError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    gateway_transcripts::TranscriptModality::parse(&s)
+        .map(Some)
+        .map_err(|err| AdminError::invalid(err.to_string()))
+}
+
+/// List stored transcripts across all gateways and providers, newest first
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts",
+    tag = "transcripts",
+    params(TranscriptListParams),
+    responses((status = 200, description = "One page of transcript summaries", body = gateway_transcripts::TranscriptPage), Common)
+)]
+async fn list_transcripts(
+    State(service): Service,
+    Params(params): Params<TranscriptListParams>,
+) -> ApiResult<gateway_transcripts::TranscriptPage> {
+    let filter = gateway_transcripts::TranscriptFilter {
+        source_gateway: params.source_gateway,
+        app_id: params.app_id,
+        project: params.project,
+        issue_id: params.issue_id,
+        session_id: params.session_id,
+        provider: params.provider,
+        model: params.model,
+        modality: parse_transcript_modality(params.modality)?,
+        from: params.from,
+        to: params.to,
+        limit: params.limit.unwrap_or(50),
+        offset: params.offset.unwrap_or(0),
+    };
+    Ok(Json(service.list_transcripts(&filter).await?))
+}
+
+/// Read forever-retention transcript storage, compression, and per-gateway statistics
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/stats",
+    tag = "transcripts",
+    responses((status = 200, description = "Transcript storage and deduplication stats", body = gateway_transcripts::TranscriptStorageStats), Common)
+)]
+async fn get_transcript_stats(
+    State(service): Service,
+) -> ApiResult<gateway_transcripts::TranscriptStorageStats> {
+    Ok(Json(service.transcript_stats().await?))
+}
+
+/// Export matching transcripts as NDJSON for cold archiving or offline replay
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/export",
+    tag = "transcripts",
+    params(TranscriptExportParams),
+    responses((status = 200, description = "NDJSON stream of transcript export records", content_type = "application/x-ndjson"), Common)
+)]
+async fn export_transcripts(
+    State(service): Service,
+    Params(params): Params<TranscriptExportParams>,
+) -> Result<Response, ApiError> {
+    let filter = gateway_transcripts::TranscriptFilter {
+        source_gateway: params.source_gateway,
+        app_id: params.app_id,
+        project: params.project,
+        issue_id: params.issue_id,
+        session_id: params.session_id,
+        provider: params.provider,
+        model: params.model,
+        modality: parse_transcript_modality(params.modality)?,
+        from: params.from,
+        to: params.to,
+        limit: params.limit.unwrap_or(200),
+        offset: params.offset.unwrap_or(0),
+    };
+    let include_raw = params.include_raw.unwrap_or(true);
+    let items = service.export_transcripts(&filter, include_raw).await?;
+    let mut out = String::new();
+    for item in items {
+        let line = serde_json::to_string(&item).map_err(|e| {
+            AdminError::Backend(format!("failed to serialize transcript export item: {e}"))
+        })?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let mut response = (StatusCode::OK, out).into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    Ok(response)
+}
+
+/// Idempotently ingest a transcript from a side-by-side gateway during cutover
+///
+/// Deduplicates on `(source_gateway, source_record_id)` so partial dual-track cutovers never
+/// double-count records.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/transcripts/ingest",
+    tag = "transcripts",
+    request_body = gateway_transcripts::ExternalTranscriptIngest,
+    responses(
+        (status = 201, description = "Transcript ingested", body = gateway_transcripts::IngestOutcome),
+        (status = 200, description = "Duplicate record already stored (idempotent no-op)", body = gateway_transcripts::IngestOutcome),
+        Common
+    )
+)]
+async fn ingest_transcript(
+    State(service): Service,
+    Body(ingest): Body<gateway_transcripts::ExternalTranscriptIngest>,
+) -> Result<Response, ApiError> {
+    let outcome = service.ingest_transcript(ingest).await?;
+    let status = if outcome.inserted {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(outcome)).into_response())
+}
+
+/// Read one full transcript record (normalised schema + raw payload descriptors)
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/{id}",
+    tag = "transcripts",
+    params(("id" = String, Path, description = "Transcript record ID")),
+    responses((status = 200, description = "Transcript record", body = gateway_transcripts::TranscriptRecord), Missing, Common)
+)]
+async fn get_transcript(
+    State(service): Service,
+    Path(id): Path<String>,
+) -> ApiResult<gateway_transcripts::TranscriptRecord> {
+    Ok(Json(service.get_transcript(&id).await?))
+}
+
+/// Download the exact lossless raw request or response payload for a transcript
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/{id}/raw/{direction}",
+    tag = "transcripts",
+    params(
+        ("id" = String, Path, description = "Transcript record ID"),
+        ("direction" = String, Path, description = "Payload direction: request or response")
+    ),
+    responses(
+        (status = 200, description = "Exact raw payload bytes"),
+        Missing,
+        Common
+    )
+)]
+async fn get_transcript_raw(
+    State(service): Service,
+    Path((id, direction)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let direction = match direction.trim().to_ascii_lowercase().as_str() {
+        "request" => gateway_transcripts::RawPayloadDirection::Request,
+        "response" => gateway_transcripts::RawPayloadDirection::Response,
+        other => {
+            return Err(AdminError::invalid(format!(
+                "invalid raw payload direction \"{other}\" (expected \"request\" or \"response\")"
+            ))
+            .into());
+        }
+    };
+    let (content_type, sha256, bytes) = service.get_transcript_raw(&id, direction).await?;
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let ct = content_type
+        .as_deref()
+        .and_then(|s| HeaderValue::from_str(s).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    response.headers_mut().insert(CONTENT_TYPE, ct);
+    if let Ok(hash_header) = HeaderValue::from_str(&sha256) {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-transcript-sha256"),
+            hash_header,
+        );
+    }
+    Ok(response)
 }

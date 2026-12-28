@@ -22,6 +22,10 @@ use gateway_server::{
     PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH, LEASE_RECONCILE_INTERVAL,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
+use gateway_transcripts::{
+    InMemoryTranscriptStore, PostgresTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
+    DEFAULT_SOURCE_GATEWAY,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -121,6 +125,10 @@ const REQUIRED_SCHEMA_TABLES: &[&str] = &[
     "usage_ledger_v2",
     "app_daily_usage_ict",
     "runaway_circuit_states",
+    // 0006_transcript_storage.sql
+    "transcript_blobs",
+    "transcript_payloads",
+    "transcript_records",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -273,9 +281,11 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
         );
         metering_store.run_migrations().await?;
+        let transcript_store = Arc::new(PostgresTranscriptStore::from_pool(pg.pool().clone()));
+        transcript_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0005) in migrate-only mode"
+            "applied all gateway migrations (0001-0006) in migrate-only mode"
         );
         return Ok(());
     }
@@ -372,6 +382,24 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             info!("applied metering migration 0004");
         }
 
+        let transcript_store = Arc::new(PostgresTranscriptStore::from_pool(pg.pool().clone()));
+        if run_migrations {
+            transcript_store.run_migrations().await?;
+            info!("applied transcript storage migration 0006");
+        }
+        let source_gateway = std::env::var("GATEWAY_SOURCE_GATEWAY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SOURCE_GATEWAY.to_string());
+        let transcripts = TranscriptRecorder::new(
+            transcript_store,
+            TranscriptRecorderConfig {
+                source_gateway,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
         // Separate small pool strictly for read-only admin usage reports (H2 / PR #14 M1).
         let report_opts = PostgresOptions {
             max_size: Some(REPORT_POOL_MAX_SIZE),
@@ -413,7 +441,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
-            .with_metering(meter, breaker, report_store);
+            .with_metering(meter, breaker, report_store)
+            .with_transcripts(transcripts);
     } else {
         eprintln!(
             "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
@@ -453,10 +482,15 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             mem_metering.clone(),
             mem_breaker.clone(),
         );
+        let mem_transcripts = TranscriptRecorder::new(
+            Arc::new(InMemoryTranscriptStore::new()),
+            TranscriptRecorderConfig::default(),
+        );
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime)
-            .with_metering(mem_meter, mem_breaker, mem_metering);
+            .with_metering(mem_meter, mem_breaker, mem_metering)
+            .with_transcripts(mem_transcripts);
     }
 
     if let Some(connect_proxy) = build_connect_proxy(
@@ -481,6 +515,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     let breaker = state.breaker.clone();
     let meter = state.meter.clone();
     let runner = state.runner.clone();
+    let transcripts = state.transcripts.clone();
     let stream_cancel = state.stream_cancel.clone();
     let watch_cancel = CancellationToken::new();
     // Keep abandonment threshold well past total upstream + request/response timeouts and the
@@ -667,6 +702,12 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             reconciler_abort.abort();
             warn!("Class B lease reconciler timed out on shutdown; aborted");
         }
+    }
+
+    // Drain any in-flight transcript writes before draining the circuit breaker.
+    let transcript_budget = remaining_before_breaker().min(Duration::from_secs(3));
+    if !transcript_budget.is_zero() {
+        transcripts.drain(transcript_budget).await;
     }
 
     // Drain any in-flight breaker settlements within the dedicated reserved budget.

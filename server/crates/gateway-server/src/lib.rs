@@ -34,6 +34,7 @@ use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
 use gateway_runner::{class_b_router, ClassBState, ConnectProxy, Runner};
 use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
+use gateway_transcripts::{InMemoryTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig};
 use http_body::{Frame, SizeHint};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
@@ -82,6 +83,7 @@ pub struct AppState {
     pub class_b: Option<ClassBState>,
     pub runner: Option<Runner>,
     pub connect_proxy: Option<ConnectProxy>,
+    pub transcripts: TranscriptRecorder,
 }
 
 impl AppState {
@@ -112,6 +114,10 @@ impl AppState {
         let pricing = LivePriceCatalog::empty();
         let meter =
             Meter::with_live_prices(pricing.clone(), metering_store.clone(), breaker.clone());
+        let transcripts = TranscriptRecorder::new(
+            Arc::new(InMemoryTranscriptStore::new()),
+            TranscriptRecorderConfig::default(),
+        );
         Self {
             config: config_arc,
             drain,
@@ -132,6 +138,7 @@ impl AppState {
             class_b: None,
             runner: None,
             connect_proxy: None,
+            transcripts,
         }
     }
 
@@ -159,6 +166,10 @@ impl AppState {
         let pricing = LivePriceCatalog::empty();
         let meter =
             Meter::with_live_prices(pricing.clone(), metering_store.clone(), breaker.clone());
+        let transcripts = TranscriptRecorder::new(
+            Arc::new(InMemoryTranscriptStore::new()),
+            TranscriptRecorderConfig::default(),
+        );
         Self {
             config,
             drain,
@@ -179,6 +190,7 @@ impl AppState {
             class_b: None,
             runner: None,
             connect_proxy: None,
+            transcripts,
         }
     }
 
@@ -256,6 +268,11 @@ impl AppState {
 
     pub fn with_connect_proxy(mut self, connect_proxy: ConnectProxy) -> Self {
         self.connect_proxy = Some(connect_proxy);
+        self
+    }
+
+    pub fn with_transcripts(mut self, transcripts: TranscriptRecorder) -> Self {
+        self.transcripts = transcripts;
         self
     }
 }
@@ -369,6 +386,105 @@ impl gateway_admin::PricingControl for LivePricingControl {
     }
 }
 
+struct LiveTranscriptControl {
+    recorder: TranscriptRecorder,
+}
+
+fn map_transcript_err(err: gateway_transcripts::TranscriptError) -> gateway_admin::AdminError {
+    match err {
+        gateway_transcripts::TranscriptError::InvalidInput(msg) => {
+            gateway_admin::AdminError::invalid(msg)
+        }
+        gateway_transcripts::TranscriptError::NotFound(msg) => {
+            gateway_admin::AdminError::NotFound(msg)
+        }
+        gateway_transcripts::TranscriptError::ColdArchived { archive_ref } => {
+            gateway_admin::AdminError::ServiceUnavailable {
+                code: "transcript_cold_archived",
+                message: format!("raw payload is stored in cold archive: {archive_ref}"),
+            }
+        }
+        gateway_transcripts::TranscriptError::Integrity(msg)
+        | gateway_transcripts::TranscriptError::Store(msg) => {
+            gateway_admin::AdminError::Backend(msg)
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl gateway_admin::TranscriptControl for LiveTranscriptControl {
+    async fn list(
+        &self,
+        filter: &gateway_transcripts::TranscriptFilter,
+    ) -> Result<gateway_transcripts::TranscriptPage, gateway_admin::AdminError> {
+        self.recorder
+            .store()
+            .list(filter)
+            .await
+            .map_err(map_transcript_err)
+    }
+
+    async fn get(
+        &self,
+        id: &str,
+    ) -> Result<Option<gateway_transcripts::TranscriptRecord>, gateway_admin::AdminError> {
+        self.recorder
+            .store()
+            .get(id)
+            .await
+            .map_err(map_transcript_err)
+    }
+
+    async fn get_raw_payload(
+        &self,
+        id: &str,
+        direction: gateway_transcripts::RawPayloadDirection,
+    ) -> Result<Option<(Option<String>, String, Vec<u8>)>, gateway_admin::AdminError> {
+        let Some((bytes, content_type)) = self
+            .recorder
+            .store()
+            .get_raw_payload(id, direction)
+            .await
+            .map_err(map_transcript_err)?
+        else {
+            return Ok(None);
+        };
+        let sha256 = gateway_transcripts::sha256_hex(&bytes);
+        Ok(Some((content_type, sha256, bytes)))
+    }
+
+    async fn stats(
+        &self,
+    ) -> Result<gateway_transcripts::TranscriptStorageStats, gateway_admin::AdminError> {
+        self.recorder
+            .store()
+            .stats()
+            .await
+            .map_err(map_transcript_err)
+    }
+
+    async fn ingest(
+        &self,
+        ingest: gateway_transcripts::ExternalTranscriptIngest,
+    ) -> Result<gateway_transcripts::IngestOutcome, gateway_admin::AdminError> {
+        self.recorder
+            .ingest_external(ingest)
+            .await
+            .map_err(map_transcript_err)
+    }
+
+    async fn export(
+        &self,
+        filter: &gateway_transcripts::TranscriptFilter,
+        include_raw: bool,
+    ) -> Result<Vec<gateway_transcripts::TranscriptExportItem>, gateway_admin::AdminError> {
+        self.recorder
+            .export_batch(filter, include_raw)
+            .await
+            .map_err(map_transcript_err)
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let replica_id = resolve_replica_id_from_env(state.config.replica_id.as_deref());
     let provider = gateway_admin::StoreAdminProvider::new(
@@ -390,6 +506,9 @@ pub fn build_router(state: AppState) -> Router {
     .with_pricing(Arc::new(LivePricingControl {
         live: state.pricing.clone(),
         syncer: state.pricing_syncer.clone(),
+    }))
+    .with_transcripts(Arc::new(LiveTranscriptControl {
+        recorder: state.transcripts.clone(),
     }));
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)

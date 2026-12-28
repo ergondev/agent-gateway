@@ -25,6 +25,10 @@ use gateway_proxy::{
     validate_gemini_model_path, ApiDialect, ByteStream, Caller, ProxyError, ProxyRequest,
     ProxyResponseBody, TokenUsage, HEADER_GATEWAY_TRANSLATE, HEADER_GATEWAY_UPSTREAM,
 };
+use gateway_transcripts::{
+    redact_header_map, RawCapture, TranscriptDialect, TranscriptModality, TranscriptRecorder,
+    TranscriptUsage,
+};
 use http_body_util::LengthLimitError;
 use serde_json::{json, Value};
 use tokio::sync::{watch, Semaphore};
@@ -246,6 +250,30 @@ impl Route {
             request: Caps::default(),
         };
 
+        let started_at = Utc::now();
+        let started_instant = Instant::now();
+        let transcript_http_method = request.method.as_str().to_string();
+        let transcript_path = request.path.clone();
+        let transcript_query = request.query.clone();
+        let transcript_req_headers = redact_header_map(&request.headers);
+        let transcript_req_ct = request
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let transcript_req_body = request.body.clone();
+        let transcript_dialect = match (self.dialect, transcript_path.as_str()) {
+            (Some(ApiDialect::AnthropicMessages), _) => TranscriptDialect::AnthropicMessages,
+            (Some(ApiDialect::OpenAiChat), _) => TranscriptDialect::OpenAiChat,
+            (Some(ApiDialect::GeminiGenerateContent), _) => {
+                TranscriptDialect::GeminiGenerateContent
+            }
+            (None, "/v1/responses") => TranscriptDialect::OpenAiResponses,
+            (None, _) => TranscriptDialect::Unknown,
+        };
+        let transcript_attr = request_attribution.clone();
+        let transcript_requested_model = requested_model.clone();
+
         let attribution = Attribution::new(
             request_attribution,
             target_provider,
@@ -316,13 +344,14 @@ impl Route {
         };
 
         let served_model = answer.model.clone().unwrap_or(model);
+        let turn_id = turn.id();
         if let Some(account_ref) = candidate_accounts.remove(&answer.upstream_name) {
             spawn_proxy_quota_report(state, account_ref, &answer.quota_headers, requested_model);
         }
         if let Err(refusal) = turn.served_by(
             answer.provider,
             Some(answer.upstream_name.clone()),
-            served_model,
+            served_model.clone(),
         ) {
             if let Err(err) = turn.settle(TurnReport::interrupted(), Utc::now()).await {
                 tracing::warn!(%err, "failed to settle refused failover turn");
@@ -330,8 +359,16 @@ impl Route {
             return refusal_response(state, &refusal);
         }
 
+        let transcript_resp_headers = redact_header_map(&answer.headers);
+        let transcript_resp_ct = answer
+            .headers
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
         let body = match answer.body {
             ProxyResponseBody::Buffered(bytes) => {
+                let mut captured_usage = TranscriptUsage::default();
                 let report = if answer.status.is_success() {
                     let bill = if is_count_tokens {
                         gateway_metering::Bill::Nothing
@@ -339,7 +376,11 @@ impl Route {
                         serde_json::from_slice::<Value>(&bytes)
                             .ok()
                             .and_then(|json| extract_usage(&json))
-                            .map(|u| token_usage_to_metering(u, answer.provider))
+                            .map(|u| {
+                                let m = token_usage_to_metering(u, answer.provider);
+                                captured_usage = metering_usage_to_transcript(&m);
+                                m
+                            })
                             .map_or(
                                 gateway_metering::Bill::Unknown,
                                 gateway_metering::Bill::Usage,
@@ -353,9 +394,41 @@ impl Route {
                 } else {
                     TurnReport::refused(answer.status.as_u16())
                 };
-                if let Err(err) = turn.settle(report, Utc::now()).await {
+                let completed_at = Utc::now();
+                if let Err(err) = turn.settle(report, completed_at).await {
                     tracing::warn!(%err, "failed to settle buffered turn");
                 }
+                state.transcripts.record_background(RawCapture {
+                    source_record_id: Some(format!("proxy:{turn_id}")),
+                    usage_ledger_v2_id: None,
+                    recorded_at: started_at,
+                    completed_at: Some(completed_at),
+                    app_id: app.app_name.clone(),
+                    project: transcript_attr.project,
+                    issue_id: transcript_attr.issue,
+                    agent_id: transcript_attr.agent,
+                    session_id: transcript_attr.session,
+                    provider: answer.provider.as_str().to_string(),
+                    account_id: Some(answer.upstream_name.clone()),
+                    model: served_model,
+                    requested_model: transcript_requested_model,
+                    modality: TranscriptModality::Text,
+                    track: Track::DirectHttp.as_str().to_string(),
+                    dialect: transcript_dialect,
+                    http_method: Some(transcript_http_method),
+                    request_path: Some(transcript_path),
+                    request_query: transcript_query,
+                    status_code: Some(i32::from(answer.status.as_u16())),
+                    latency_ms: Some(started_instant.elapsed().as_millis() as i64),
+                    streaming: false,
+                    usage: captured_usage,
+                    raw_request_headers: transcript_req_headers,
+                    raw_response_headers: transcript_resp_headers,
+                    raw_request_body: Some(transcript_req_body.to_vec()),
+                    raw_request_content_type: transcript_req_ct,
+                    raw_response_body: Some(bytes.to_vec()),
+                    raw_response_content_type: transcript_resp_ct,
+                });
                 Body::from(bytes)
             }
             ProxyResponseBody::Streaming(stream) => metered_stream_body(
@@ -367,6 +440,30 @@ impl Route {
                 answer.status,
                 answer.provider,
                 is_count_tokens,
+                StreamTranscriptCapture {
+                    recorder: state.transcripts.clone(),
+                    source_record_id: format!("proxy:{turn_id}"),
+                    recorded_at: started_at,
+                    started_instant,
+                    app_id: app.app_name.clone(),
+                    attribution: transcript_attr,
+                    provider: answer.provider,
+                    account_id: answer.upstream_name.clone(),
+                    model: served_model,
+                    requested_model: transcript_requested_model,
+                    dialect: transcript_dialect,
+                    http_method: transcript_http_method,
+                    request_path: transcript_path,
+                    request_query: transcript_query,
+                    status_code: i32::from(answer.status.as_u16()),
+                    raw_request_headers: transcript_req_headers,
+                    raw_response_headers: transcript_resp_headers,
+                    raw_request_body: transcript_req_body,
+                    raw_request_content_type: transcript_req_ct,
+                    raw_response_content_type: transcript_resp_ct,
+                    response_chunks: Vec::new(),
+                    flushed: false,
+                },
             ),
         };
 
@@ -674,6 +771,106 @@ pub(crate) fn token_usage_to_metering(usage: TokenUsage, provider: ProviderKind)
     }
 }
 
+fn metering_usage_to_transcript(usage: &Usage) -> TranscriptUsage {
+    TranscriptUsage {
+        input_tokens: usage.input_tokens as i64,
+        output_tokens: usage.output_tokens as i64,
+        cache_read_tokens: usage.cache_read_tokens as i64,
+        cache_write_tokens: usage.cache_write_tokens as i64,
+        reasoning_tokens: usage.reasoning_tokens as i64,
+        audio_input_ms: usage.audio_input_ms as i64,
+        audio_output_ms: usage.audio_output_ms as i64,
+        tts_characters: usage.tts_characters as i64,
+        cost_usd_micros: Some(0),
+    }
+}
+
+struct StreamTranscriptCapture {
+    recorder: TranscriptRecorder,
+    source_record_id: String,
+    recorded_at: chrono::DateTime<Utc>,
+    started_instant: Instant,
+    app_id: String,
+    attribution: RequestAttribution,
+    provider: ProviderKind,
+    account_id: String,
+    model: String,
+    requested_model: Option<String>,
+    dialect: TranscriptDialect,
+    http_method: String,
+    request_path: String,
+    request_query: Option<String>,
+    status_code: i32,
+    raw_request_headers: std::collections::BTreeMap<String, Vec<String>>,
+    raw_response_headers: std::collections::BTreeMap<String, Vec<String>>,
+    raw_request_body: Bytes,
+    raw_request_content_type: Option<String>,
+    raw_response_content_type: Option<String>,
+    response_chunks: Vec<u8>,
+    flushed: bool,
+}
+
+impl StreamTranscriptCapture {
+    fn push_chunk(&mut self, bytes: &[u8]) {
+        self.response_chunks.extend_from_slice(bytes);
+    }
+
+    fn flush(&mut self, latest_usage: &TokenUsage) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        let completed_at = Utc::now();
+        let usage = if latest_usage.is_empty() {
+            TranscriptUsage::default()
+        } else {
+            let m = token_usage_to_metering(latest_usage.clone(), self.provider);
+            metering_usage_to_transcript(&m)
+        };
+        let raw_response_body =
+            (!self.response_chunks.is_empty()).then(|| std::mem::take(&mut self.response_chunks));
+        self.recorder.record_background(RawCapture {
+            source_record_id: Some(std::mem::take(&mut self.source_record_id)),
+            usage_ledger_v2_id: None,
+            recorded_at: self.recorded_at,
+            completed_at: Some(completed_at),
+            app_id: std::mem::take(&mut self.app_id),
+            project: self.attribution.project.take(),
+            issue_id: self.attribution.issue.take(),
+            agent_id: self.attribution.agent.take(),
+            session_id: self.attribution.session.take(),
+            provider: self.provider.as_str().to_string(),
+            account_id: Some(std::mem::take(&mut self.account_id)),
+            model: std::mem::take(&mut self.model),
+            requested_model: self.requested_model.take(),
+            modality: TranscriptModality::Text,
+            track: Track::DirectHttp.as_str().to_string(),
+            dialect: self.dialect,
+            http_method: Some(std::mem::take(&mut self.http_method)),
+            request_path: Some(std::mem::take(&mut self.request_path)),
+            request_query: self.request_query.take(),
+            status_code: Some(self.status_code),
+            latency_ms: Some(self.started_instant.elapsed().as_millis() as i64),
+            streaming: true,
+            usage,
+            raw_request_headers: std::mem::take(&mut self.raw_request_headers),
+            raw_response_headers: std::mem::take(&mut self.raw_response_headers),
+            raw_request_body: Some(self.raw_request_body.to_vec()),
+            raw_request_content_type: self.raw_request_content_type.take(),
+            raw_response_body,
+            raw_response_content_type: self.raw_response_content_type.take(),
+        });
+    }
+}
+
+impl Drop for StreamTranscriptCapture {
+    fn drop(&mut self) {
+        if !self.flushed {
+            self.flush(&TokenUsage::default());
+        }
+    }
+}
+
 struct MeteredStreamState {
     stream: ByteStream,
     turn: Option<Turn>,
@@ -687,6 +884,7 @@ struct MeteredStreamState {
     last_covered_at: Option<Instant>,
     last_covered_tokens: u64,
     done: bool,
+    transcript: StreamTranscriptCapture,
 }
 
 impl MeteredStreamState {
@@ -696,6 +894,7 @@ impl MeteredStreamState {
                 tracing::warn!(%err, "failed to settle streaming turn");
             }
         }
+        self.transcript.flush(&self.latest_usage);
     }
 
     fn should_cover(&self, now: Instant, total_tokens: u64) -> bool {
@@ -723,6 +922,7 @@ fn metered_stream_body(
     status: StatusCode,
     provider: ProviderKind,
     is_count_tokens: bool,
+    transcript: StreamTranscriptCapture,
 ) -> Body {
     let state = MeteredStreamState {
         stream,
@@ -737,6 +937,7 @@ fn metered_stream_body(
         last_covered_at: None,
         last_covered_tokens: 0,
         done: false,
+        transcript,
     };
 
     let out_stream = futures_util::stream::unfold(state, |mut st| async move {
@@ -804,7 +1005,10 @@ fn metered_stream_body(
         }
 
         match next_part {
-            Some(Ok(bytes)) => Some((Ok(bytes), st)),
+            Some(Ok(bytes)) => {
+                st.transcript.push_chunk(&bytes);
+                Some((Ok(bytes), st))
+            }
             Some(Err(err)) => {
                 st.done = true;
                 st.settle_now(TurnReport::interrupted()).await;

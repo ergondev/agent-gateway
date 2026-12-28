@@ -25,6 +25,9 @@ use gateway_runner::{
     RunnerError, StartError, TargetKind, Turn, TurnHandle, UnsafePath, Verdict,
 };
 use gateway_store::{AppTokenStore, StoreError};
+use gateway_transcripts::{
+    RawCapture, TranscriptDialect, TranscriptModality, TranscriptRecorder, TranscriptUsage,
+};
 
 /// Default session name used when a Class B turn carries neither session nor agent attribution,
 /// matching the HTTP proxy so the runaway circuit breaker always tracks the scope.
@@ -795,6 +798,67 @@ pub async fn start_runner_turn(
     turn.runaway_abort = Some(running.abort_token());
     let handle = runner.start(turn)?;
     Ok((handle, running))
+}
+
+/// Records a completed Class B runner turn (both raw CLI request/output and normalised record)
+/// into the gateway's forever transcript store.
+#[allow(clippy::too_many_arguments)]
+pub fn record_runner_transcript(
+    recorder: &TranscriptRecorder,
+    turn_id: &str,
+    attribution: &RequestAttribution,
+    engine: Engine,
+    account_id: Option<String>,
+    model: String,
+    recorded_at: DateTime<Utc>,
+    completed_at: DateTime<Utc>,
+    raw_request_json: Vec<u8>,
+    raw_output_bytes: Vec<u8>,
+    usage: TranscriptUsage,
+) {
+    let provider = match engine {
+        Engine::Agy => "gemini",
+        Engine::Claude => "anthropic",
+        Engine::Codex => "openai",
+        Engine::Grok => "xai",
+    };
+    let latency_ms = completed_at
+        .signed_duration_since(recorded_at)
+        .num_milliseconds()
+        .max(0);
+    recorder.record_background(RawCapture {
+        source_record_id: Some(format!("runner:{turn_id}")),
+        usage_ledger_v2_id: None,
+        recorded_at,
+        completed_at: Some(completed_at),
+        app_id: attribution.app_name.clone(),
+        project: attribution.project.clone(),
+        issue_id: attribution.issue.clone(),
+        agent_id: attribution.agent.clone(),
+        session_id: attribution.session.clone(),
+        provider: provider.to_string(),
+        account_id,
+        model: model.clone(),
+        requested_model: Some(model),
+        modality: TranscriptModality::Runner,
+        track: gateway_core::Track::OAuthOfficialSdkCli
+            .as_str()
+            .to_string(),
+        dialect: TranscriptDialect::RunnerCli,
+        http_method: None,
+        request_path: Some(format!("runner://{}", engine.as_str())),
+        request_query: None,
+        status_code: Some(200),
+        latency_ms: Some(latency_ms),
+        streaming: true,
+        usage,
+        raw_request_headers: BTreeMap::new(),
+        raw_response_headers: BTreeMap::new(),
+        raw_request_body: Some(raw_request_json),
+        raw_request_content_type: Some("application/json".to_string()),
+        raw_response_body: Some(raw_output_bytes),
+        raw_response_content_type: Some("application/x-ndjson".to_string()),
+    });
 }
 
 /// Classifies an upstream request path and judges whether an account cooldown or failover applies.

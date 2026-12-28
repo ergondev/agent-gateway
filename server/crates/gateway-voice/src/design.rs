@@ -123,9 +123,12 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         ..VoiceUsage::default()
     };
     let modality = Operation::VoiceDesign.modality();
-    let account = gateway
+    let mut account = gateway
         .open(&caller, &upstream, model, modality, estimate)
         .await?;
+    if let Ok(raw_req) = serde_json::to_vec(&request) {
+        account.record_raw_request(Some("application/json"), &raw_req);
+    }
     to_the_end(async move {
         // The slot stays taken until the provider ends.
         let _caller = caller;
@@ -136,6 +139,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         .await;
         match result {
             Ok((content_type, body)) => {
+                account.record_raw_response_chunk(content_type.to_str().ok(), &body);
                 account.settle(served(measure(&body, estimate))).await;
                 Ok(respond(content_type, body))
             }

@@ -72,9 +72,12 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         ..VoiceUsage::default()
     };
     let modality = Operation::Speech.modality();
-    let account = gateway
+    let mut account = gateway
         .open(&caller, &upstream, &request.model, modality, usage)
         .await?;
+    if let Ok(raw_req) = serde_json::to_vec(&request) {
+        account.record_raw_request(Some("application/json"), &raw_req);
+    }
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
     let drain = gateway.drain();

@@ -1,17 +1,22 @@
 //! Adapter connecting `gateway-voice` to `gateway-metering` and `gateway-server` policy.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use gateway_core::{
-    ConfigError, ProviderKind, Track, VoiceConfig as CoreVoiceConfig,
+    ConfigError, ProviderKind, RequestAttribution, Track, VoiceConfig as CoreVoiceConfig,
     VoiceLimitsConfig as CoreVoiceLimitsConfig, VoiceRouteConfig as CoreVoiceRouteConfig,
 };
 use gateway_metering::{
     AppPolicy, Attribution, Bill, Caps, Meter, MeteringError, Modality, Outcome, Refusal, Turn,
     TurnReport, TurnRequest, Usage,
+};
+use gateway_transcripts::{
+    RawCapture, TranscriptDialect, TranscriptModality, TranscriptRecorder, TranscriptUsage,
 };
 use gateway_voice::{
     VoiceBill, VoiceBudgetGuard, VoiceBudgetSession, VoiceConfig, VoiceGateway, VoiceLimits,
@@ -37,6 +42,7 @@ pub struct MeteringVoiceBudgetGuard {
     allowed_providers: Vec<ProviderKind>,
     deny_by_default_models: bool,
     shutdown: CancellationToken,
+    transcripts: Option<TranscriptRecorder>,
 }
 
 impl MeteringVoiceBudgetGuard {
@@ -51,7 +57,13 @@ impl MeteringVoiceBudgetGuard {
             allowed_providers,
             deny_by_default_models,
             shutdown,
+            transcripts: None,
         }
+    }
+
+    pub fn with_transcripts(mut self, transcripts: TranscriptRecorder) -> Self {
+        self.transcripts = Some(transcripts);
+        self
     }
 
     pub fn from_state(state: &AppState) -> Self {
@@ -61,6 +73,7 @@ impl MeteringVoiceBudgetGuard {
             state.deny_by_default_models,
             state.stream_cancel.clone(),
         )
+        .with_transcripts(state.transcripts.clone())
     }
 }
 
@@ -95,6 +108,7 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
             request: Caps::default(),
         };
 
+        let attribution_for_transcript = request_attribution.clone();
         let mut attribution = Attribution::new(
             request_attribution,
             request.provider,
@@ -111,11 +125,25 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
         };
 
         let now = Utc::now();
+        let started_instant = Instant::now();
         match self.meter.admit(turn_req, &policy, now).await {
             Ok(turn) => Ok(Box::new(MeteringVoiceSession {
                 turn,
                 shutdown: self.shutdown.clone(),
                 stopped: None,
+                transcripts: self.transcripts.clone(),
+                app_id: app.app_name.clone(),
+                attribution: attribution_for_transcript,
+                provider: request.provider,
+                upstream: request.upstream.to_string(),
+                model: request.model.to_string(),
+                modality: request.modality,
+                recorded_at: now,
+                started_instant,
+                raw_request_content_type: None,
+                raw_request_body: None,
+                raw_response_content_type: None,
+                raw_response_body: Vec::new(),
             })),
             Err(MeteringError::Refused(refusal)) => Err(refusal_to_voice(&refusal, now)),
             Err(MeteringError::Store(err)) => {
@@ -137,10 +165,39 @@ pub struct MeteringVoiceSession {
     /// Latched only for terminal breaker trips so `Account::cover` can still retry a smaller
     /// frame amount after a `daily_cap_reached` refusal on the look-ahead reservation.
     stopped: Option<VoiceRefusal>,
+    transcripts: Option<TranscriptRecorder>,
+    app_id: String,
+    attribution: RequestAttribution,
+    provider: ProviderKind,
+    upstream: String,
+    model: String,
+    modality: VoiceModality,
+    recorded_at: DateTime<Utc>,
+    started_instant: Instant,
+    raw_request_content_type: Option<String>,
+    raw_request_body: Option<Vec<u8>>,
+    raw_response_content_type: Option<String>,
+    raw_response_body: Vec<u8>,
 }
 
 #[async_trait]
 impl VoiceBudgetSession for MeteringVoiceSession {
+    fn record_raw_request(&mut self, content_type: Option<&str>, body: &[u8]) {
+        if let Some(ct) = content_type {
+            self.raw_request_content_type = Some(ct.to_string());
+        }
+        self.raw_request_body = Some(body.to_vec());
+    }
+
+    fn record_raw_response_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {
+        if self.raw_response_content_type.is_none() {
+            if let Some(ct) = content_type {
+                self.raw_response_content_type = Some(ct.to_string());
+            }
+        }
+        self.raw_response_body.extend_from_slice(chunk);
+    }
+
     async fn cover(&mut self, total: &VoiceUsage) -> Result<(), VoiceRefusal> {
         if let Some(refusal) = self.stopped() {
             return Err(refusal);
@@ -189,9 +246,83 @@ impl VoiceBudgetSession for MeteringVoiceSession {
 
     async fn settle(self: Box<Self>, report: VoiceReport) {
         let turn_id = self.turn.id();
+        let completed_at = Utc::now();
+        let latency_ms = self.started_instant.elapsed().as_millis() as i64;
+        let transcripts = self.transcripts;
+        let voice_usage = match report.bill {
+            VoiceBill::Usage(u) => TranscriptUsage {
+                input_tokens: u.input_tokens as i64,
+                output_tokens: u.output_tokens as i64,
+                audio_input_ms: u.audio_input_ms as i64,
+                audio_output_ms: u.audio_output_ms as i64,
+                tts_characters: u.tts_characters as i64,
+                ..TranscriptUsage::default()
+            },
+            VoiceBill::Nothing | VoiceBill::Unknown => TranscriptUsage::default(),
+        };
+        let status_code = report.status_code.map(i32::from);
         let turn_report = voice_report_to_metering(report);
-        if let Err(err) = self.turn.settle(turn_report, Utc::now()).await {
+        if let Err(err) = self.turn.settle(turn_report, completed_at).await {
             tracing::error!(turn_id, %err, "metering store error while settling voice session");
+        }
+        if let Some(recorder) = transcripts {
+            let (modality, dialect, path) = match self.modality {
+                VoiceModality::Speech => (
+                    TranscriptModality::Tts,
+                    TranscriptDialect::VoiceSpeech,
+                    "/v1/audio/speech",
+                ),
+                VoiceModality::Transcription => (
+                    TranscriptModality::Stt,
+                    TranscriptDialect::VoiceTranscription,
+                    "/v1/audio/transcriptions",
+                ),
+                VoiceModality::VoiceDesign => (
+                    TranscriptModality::VoiceDesign,
+                    TranscriptDialect::VoiceDesign,
+                    "/v1/voice/design",
+                ),
+                VoiceModality::Realtime => (
+                    TranscriptModality::Realtime,
+                    TranscriptDialect::VoiceRealtime,
+                    "/v1/realtime",
+                ),
+            };
+            recorder.record_background(RawCapture {
+                source_record_id: Some(format!("voice:{turn_id}")),
+                usage_ledger_v2_id: None,
+                recorded_at: self.recorded_at,
+                completed_at: Some(completed_at),
+                app_id: self.app_id,
+                project: self.attribution.project,
+                issue_id: self.attribution.issue,
+                agent_id: self.attribution.agent,
+                session_id: self.attribution.session,
+                provider: self.provider.as_str().to_string(),
+                account_id: Some(self.upstream),
+                model: self.model.clone(),
+                requested_model: Some(self.model),
+                modality,
+                track: Track::DirectHttp.as_str().to_string(),
+                dialect,
+                http_method: Some("POST".to_string()),
+                request_path: Some(path.to_string()),
+                request_query: None,
+                status_code,
+                latency_ms: Some(latency_ms),
+                streaming: matches!(
+                    self.modality,
+                    VoiceModality::Speech | VoiceModality::Realtime
+                ),
+                usage: voice_usage,
+                raw_request_headers: BTreeMap::new(),
+                raw_response_headers: BTreeMap::new(),
+                raw_request_body: self.raw_request_body,
+                raw_request_content_type: self.raw_request_content_type,
+                raw_response_body: (!self.raw_response_body.is_empty())
+                    .then_some(self.raw_response_body),
+                raw_response_content_type: self.raw_response_content_type,
+            });
         }
     }
 }
