@@ -12,6 +12,7 @@ members = [
     "crates/gateway-voice",
     "crates/gateway-pools",
     "crates/gateway-runner",
+    "crates/gateway-transcripts",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 deadpool-postgres = "0.14"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 getrandom = "0.2"
 hex = "0.4"

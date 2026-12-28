@@ -28,6 +28,15 @@ pub enum Track {
     OAuthOfficialSdkCli,
 }
 
+impl Track {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectHttp => "direct_http",
+            Self::OAuthOfficialSdkCli => "oauth_official_sdk_cli",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialKind {
