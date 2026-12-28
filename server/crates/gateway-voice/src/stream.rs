@@ -260,6 +260,11 @@ impl Job {
             held.extend_from_slice(&part);
             let part = self.upstream.clean_part(&mut held, ended);
             if !part.is_empty() {
+                let ct = answer
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok());
+                self.account.record_raw_response_chunk(ct, &part);
                 tokio::select! {
                     biased;
                     () = self.drain.wait_for_stopped() => {

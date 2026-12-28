@@ -489,3 +489,379 @@ upstream = "openai-voice"
     let missing_upstream = toml_cfg.replace("upstream = \"openai-voice\"", "upstream = \"nope\"");
     assert!(GatewayConfig::from_toml_str(&missing_upstream).is_err());
 }
+
+#[tokio::test]
+async fn live_websocket_captures_bidirectional_realtime_transcript_frames() {
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, RawPayloadDirection, TranscriptFilter, TranscriptRecorder,
+        TranscriptRecorderConfig, TranscriptStore,
+    };
+    use std::sync::Arc;
+
+    let upstream = MockWsUpstream::start_echo().await;
+    let cfg = gateway_config(upstream.upstream_config("openai-voice", ProviderKind::LocalLlm));
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig::default(),
+    );
+    let state =
+        AppState::new(cfg).with_transcript_stores(recorder.clone(), transcript_store.clone());
+    setup_app(&state, "rt-cap-app", APP_TOKEN, Vec::new(), None).await;
+    let (addr, shutdown_tx, server_task) = spawn_gateway(state.clone()).await;
+
+    let mut ws = connect_realtime(addr, APP_TOKEN, MODEL, Some("sess-rt-cap")).await;
+    let created = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(created.is_text());
+
+    let client_msg = json!({
+        "type": "conversation.item.create",
+        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello realtime"}]}
+    });
+    ws.send(ClientMessage::Text(client_msg.to_string().into()))
+        .await
+        .unwrap();
+    let echoed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(echoed.is_text());
+    ws.close(None).await.unwrap();
+
+    let _rows = wait_for_settled_rows(&state, 1).await;
+    recorder.drain(Duration::from_secs(5)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let summary = &page.items[0];
+    let rec = transcript_store
+        .get(&summary.id)
+        .await
+        .unwrap()
+        .expect("full transcript record present");
+    assert_eq!(rec.app_id, "rt-cap-app");
+    assert_eq!(rec.http_method.as_deref(), Some("GET"));
+    assert_eq!(rec.api_dialect, "voice_realtime");
+    assert!(
+        !rec.raw_request_headers
+            .contains_key("x-gateway-raw-request-reconstructed"),
+        "realtime transcript captures live wire frames, not reconstructed HTTP bodies"
+    );
+
+    let (req_bytes, req_ct) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .expect("realtime client frames recorded");
+    assert_eq!(req_ct.as_deref(), Some("application/x-ndjson"));
+    let req_text = String::from_utf8(req_bytes).unwrap();
+    assert!(req_text.contains("hello realtime"));
+    assert!(req_text.contains("\"direction\":\"client\""));
+
+    let (resp_bytes, resp_ct) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Response)
+        .await
+        .unwrap()
+        .expect("realtime upstream frames recorded");
+    assert_eq!(resp_ct.as_deref(), Some("application/x-ndjson"));
+    let resp_text = String::from_utf8(resp_bytes).unwrap();
+    assert!(resp_text.contains("session.created"));
+    assert!(resp_text.contains("\"direction\":\"upstream\""));
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_websocket_realtime_segments_over_16mib_without_truncation() {
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, RawPayloadDirection, TranscriptFilter, TranscriptRecorder,
+        TranscriptRecorderConfig, TranscriptStore,
+    };
+    use std::sync::Arc;
+
+    let upstream = MockWsUpstream::start_echo().await;
+    let cfg = gateway_config(upstream.upstream_config("openai-voice", ProviderKind::LocalLlm));
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig {
+            max_queued_bytes: 128 * 1024 * 1024,
+            ..TranscriptRecorderConfig::default()
+        },
+    );
+    let state =
+        AppState::new(cfg).with_transcript_stores(recorder.clone(), transcript_store.clone());
+    setup_app(&state, "rt-seg-app", APP_TOKEN, Vec::new(), None).await;
+    let (addr, shutdown_tx, server_task) = spawn_gateway(state.clone()).await;
+
+    let mut ws = connect_realtime(addr, APP_TOKEN, MODEL, Some("sess-rt-seg")).await;
+    let _created = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Send 20 x ~900 KiB frames (~18 MiB client + ~18 MiB echoed upstream = ~36 MiB total > 16 MiB).
+    let filler = "x".repeat(900 * 1024);
+    for idx in 0..20usize {
+        let msg = json!({
+            "type": "input_audio_buffer.append",
+            "seq": idx,
+            "audio": filler,
+        });
+        ws.send(ClientMessage::Text(msg.to_string().into()))
+            .await
+            .unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(echoed.is_text());
+    }
+    ws.close(None).await.unwrap();
+
+    let _rows = wait_for_settled_rows(&state, 1).await;
+    recorder.drain(Duration::from_secs(10)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter {
+            limit: 100,
+            ..TranscriptFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.items.len() >= 10,
+        "expected >= 10 segments for ~36 MiB session, got {}",
+        page.items.len()
+    );
+
+    let mut total_req_bytes = 0usize;
+    let mut total_resp_bytes = 0usize;
+    let mut saw_final = false;
+    for summary in &page.items {
+        let rec = transcript_store
+            .get(&summary.id)
+            .await
+            .unwrap()
+            .expect("segment record");
+        assert!(
+            !rec.raw_request_headers
+                .contains_key("x-gateway-transcript-request-truncated"),
+            "long realtime session must segment instead of truncating request"
+        );
+        assert!(
+            !rec.raw_response_headers
+                .contains_key("x-gateway-transcript-response-truncated"),
+            "long realtime session must segment instead of truncating response"
+        );
+        assert!(
+            !rec.raw_request_headers
+                .contains_key("x-gateway-transcript-segment-gap"),
+            "no gap expected under healthy budget"
+        );
+        if rec
+            .raw_request_headers
+            .get("x-gateway-realtime-segment-final")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            == Some("true")
+        {
+            saw_final = true;
+        }
+        if let Some((b, _)) = transcript_store
+            .get_raw_payload(&rec.id, RawPayloadDirection::Request)
+            .await
+            .unwrap()
+        {
+            total_req_bytes += b.len();
+        }
+        if let Some((b, _)) = transcript_store
+            .get_raw_payload(&rec.id, RawPayloadDirection::Response)
+            .await
+            .unwrap()
+        {
+            total_resp_bytes += b.len();
+        }
+    }
+    assert!(saw_final, "expected final realtime segment marker");
+    assert!(
+        total_req_bytes > 16 * 1024 * 1024,
+        "expected >16 MiB total request bytes captured across segments, got {total_req_bytes}"
+    );
+    assert!(
+        total_resp_bytes > 16 * 1024 * 1024,
+        "expected >16 MiB total response bytes captured across segments, got {total_resp_bytes}"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn live_websocket_realtime_recovers_after_temporary_live_budget_pressure() {
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, RawPayloadDirection, TranscriptFilter, TranscriptRecorder,
+        TranscriptRecorderConfig, TranscriptStore,
+    };
+    use std::sync::Arc;
+
+    let upstream = MockWsUpstream::start_echo().await;
+    let cfg = gateway_config(upstream.upstream_config("openai-voice", ProviderKind::LocalLlm));
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig {
+            max_live_bytes: 128 * 1024,
+            max_live_bytes_per_app: 128 * 1024,
+            ..TranscriptRecorderConfig::default()
+        },
+    );
+    let state =
+        AppState::new(cfg).with_transcript_stores(recorder.clone(), transcript_store.clone());
+    setup_app(&state, "rt-recover-app", APP_TOKEN, Vec::new(), None).await;
+    let (addr, shutdown_tx, server_task) = spawn_gateway(state.clone()).await;
+
+    let mut ws = connect_realtime(addr, APP_TOKEN, MODEL, Some("sess-rt-rec")).await;
+    let _created = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // 1. Send initial frame under normal budget.
+    ws.send(ClientMessage::Text(
+        json!({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "before-pressure"}]}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let reply1 = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reply1.is_text());
+
+    // 2. Exhaust almost all global live budget from another app so a 16 KiB frame cannot fit
+    // even after flushing the current segment.
+    assert!(recorder.try_reserve_live_bytes_for_app("other-app", 120 * 1024));
+    let pressure_msg = json!({
+        "type": "input_audio_buffer.append",
+        "audio": "p".repeat(16 * 1024),
+    });
+    ws.send(ClientMessage::Text(pressure_msg.to_string().into()))
+        .await
+        .unwrap();
+    let reply2 = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reply2.is_text());
+
+    // 3. Release external pressure and send a follow-up frame; capture must resume cleanly.
+    recorder.release_live_bytes_for_app("other-app", 120 * 1024);
+    ws.send(ClientMessage::Text(
+        json!({
+            "type": "conversation.item.create",
+            "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "after-pressure-recovered"}]}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let reply3 = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(reply3.is_text());
+
+    ws.close(None).await.unwrap();
+    let _rows = wait_for_settled_rows(&state, 1).await;
+    recorder.drain(Duration::from_secs(5)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter {
+            limit: 50,
+            ..TranscriptFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        page.items.len() >= 2,
+        "expected pressure flush to emit >= 2 segments, got {}",
+        page.items.len()
+    );
+
+    let mut saw_before = false;
+    let mut saw_after_recovered = false;
+    let mut saw_gap_header = false;
+    for summary in &page.items {
+        let rec = transcript_store
+            .get(&summary.id)
+            .await
+            .unwrap()
+            .expect("segment record");
+        assert!(
+            !rec.raw_request_headers
+                .contains_key("x-gateway-transcript-request-truncated"),
+            "realtime must not permanently latch request truncation on transient budget pressure"
+        );
+        assert!(
+            !rec.raw_response_headers
+                .contains_key("x-gateway-transcript-response-truncated"),
+            "realtime must not permanently latch response truncation on transient budget pressure"
+        );
+        if rec
+            .raw_request_headers
+            .get("x-gateway-transcript-segment-gap")
+            .and_then(|v| v.first())
+            .map(String::as_str)
+            == Some("true")
+        {
+            saw_gap_header = true;
+        }
+        if let Some((b, _)) = transcript_store
+            .get_raw_payload(&rec.id, RawPayloadDirection::Request)
+            .await
+            .unwrap()
+        {
+            let text = String::from_utf8_lossy(&b);
+            if text.contains("before-pressure") {
+                saw_before = true;
+            }
+            if text.contains("after-pressure-recovered") {
+                saw_after_recovered = true;
+            }
+        }
+    }
+    assert!(saw_before, "initial frame before pressure must be captured");
+    assert!(
+        saw_after_recovered,
+        "frame after pressure subsided must be captured (no latched truncation)"
+    );
+    assert!(
+        saw_gap_header,
+        "segment following dropped pressure frame must carry x-gateway-transcript-segment-gap: true"
+    );
+
+    let _ = shutdown_tx.send(());
+    server_task.await.unwrap();
+}

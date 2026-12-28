@@ -23,7 +23,12 @@ async fn documented_routes(gateway: &Gateway) -> Vec<(Method, String)> {
     for (path, operations) in document["paths"].as_object().unwrap() {
         for method in operations.as_object().unwrap().keys() {
             let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
-            routes.push((method, path.replace("{name}", "x").replace("{id}", "x")));
+            routes.push((
+                method,
+                path.replace("{name}", "x")
+                    .replace("{id}", "x")
+                    .replace("{direction}", "request"),
+            ));
         }
     }
     routes
@@ -33,7 +38,7 @@ async fn documented_routes(gateway: &Gateway) -> Vec<(Method, String)> {
 async fn every_route_needs_the_admin_token() {
     let gateway = Gateway::new();
     let routes = documented_routes(&gateway).await;
-    assert_eq!(routes.len(), 26);
+    assert_eq!(routes.len(), 32);
     let headers = [
         None,
         Some(String::new()),

@@ -101,6 +101,26 @@ groups:
           summary: "Elevated credential/provider guard rejections ({{ $labels.track }}/{{ $labels.reason }})"
           description: "Guard rejections for track={{ $labels.track }} reason={{ $labels.reason }} exceed 0.5/s over 5 minutes."
 
+      - alert: AgentGatewayTranscriptsDropped
+        expr: increase(agent_gateway_transcripts_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway dropped transcript records"
+          description: "Instance {{ $labels.instance }} dropped {{ $value }} transcript record(s) in the last 5 minutes (primary Postgres write and disk spool both failed or shutdown drain timed out)."
+
+      - alert: AgentGatewayTranscriptsSpooled
+        expr: increase(agent_gateway_transcripts_spooled_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway is spooling transcripts to disk"
+          description: "Instance {{ $labels.instance }} spooled {{ $value }} transcript record(s) to local disk in the last 5 minutes; replay with agent-gateway-migrate transcripts once Postgres recovers."
+
   - name: agent-gateway.latency
     rules:
       - alert: AgentGatewayHighLatencyP95

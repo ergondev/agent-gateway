@@ -2,10 +2,11 @@
 
 use std::sync::Arc;
 
-use axum::body::Bytes;
-use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
+use axum::body::{Body as AxumBody, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, PRAGMA, WWW_AUTHENTICATE,
+    X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode};
@@ -58,6 +59,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
         (name = "apps", description = "Apps, their tokens, caps, and allowlists"),
         (name = "usage", description = "Usage and cost"),
         (name = "pricing", description = "Live model pricing catalog and upstream sync"),
+        (name = "transcripts", description = "Forever raw and normalised transcript storage"),
         (name = "runaway", description = "Runaway circuit breakers"),
     )
 )]
@@ -85,8 +87,15 @@ impl Modify for AdminBearer {
 #[derive(Clone)]
 struct OpenApiJson(Bytes);
 
+/// Body size limit for `POST /v1/admin/transcripts/ingest` (48 MiB).
+/// Covers 16 MiB raw request + 16 MiB raw response with base64 (~4/3x) overhead plus JSON metadata.
+const TRANSCRIPT_INGEST_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
+
 /// Routes and their documentation come from the same list, so they cannot drift apart.
 fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) {
+    let ingest_route = OpenApiRouter::new()
+        .routes(routes!(ingest_transcript))
+        .layer(DefaultBodyLimit::max(TRANSCRIPT_INGEST_MAX_BODY_BYTES));
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(get_openapi))
         .routes(routes!(get_overview))
@@ -103,6 +112,12 @@ fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) 
         .routes(routes!(list_usage_ledger))
         .routes(routes!(get_pricing))
         .routes(routes!(refresh_pricing))
+        .routes(routes!(list_transcripts))
+        .routes(routes!(get_transcript_stats))
+        .routes(routes!(export_transcripts))
+        .merge(ingest_route)
+        .routes(routes!(get_transcript))
+        .routes(routes!(get_transcript_raw))
         .routes(routes!(list_breakers, reset_breaker))
         .routes(routes!(trip_breaker))
         .split_for_parts()
@@ -907,4 +922,312 @@ async fn get_pricing(State(service): Service) -> ApiResult<PricingSnapshot> {
 )]
 async fn refresh_pricing(State(service): Service) -> ApiResult<PricingStatusResponse> {
     Ok(Json(service.refresh_pricing().await?))
+}
+
+// ---------------------------------------------------------------- Transcripts
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct TranscriptListParams {
+    /// Filter by source gateway (`agent-gateway`, `ergon-gateway`, etc.).
+    source_gateway: Option<String>,
+    app_id: Option<String>,
+    project: Option<String>,
+    issue_id: Option<String>,
+    session_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    modality: Option<String>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    /// Opaque keyset pagination cursor (`next_cursor` from the previous page).
+    cursor: Option<String>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+#[serde(deny_unknown_fields)]
+struct TranscriptExportParams {
+    source_gateway: Option<String>,
+    app_id: Option<String>,
+    project: Option<String>,
+    issue_id: Option<String>,
+    session_id: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    modality: Option<String>,
+    from: Option<DateTime<Utc>>,
+    to: Option<DateTime<Utc>>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+    /// Opaque keyset pagination cursor (`x-next-cursor` response header from the previous export).
+    cursor: Option<String>,
+    /// Include base64-encoded exact raw request/response payloads (default `true`).
+    include_raw: Option<bool>,
+}
+
+fn parse_transcript_modality(
+    raw: Option<String>,
+) -> Result<Option<gateway_transcripts::TranscriptModality>, AdminError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    gateway_transcripts::TranscriptModality::parse(&s)
+        .map(Some)
+        .map_err(|err| AdminError::invalid(err.to_string()))
+}
+
+fn parse_transcript_cursor(
+    cursor: Option<&str>,
+) -> Result<(Option<DateTime<Utc>>, Option<String>), AdminError> {
+    let Some(raw) = cursor.filter(|s| !s.trim().is_empty()) else {
+        return Ok((None, None));
+    };
+    let (at, id) = gateway_transcripts::decode_cursor(raw)
+        .map_err(|err| AdminError::invalid(err.to_string()))?;
+    Ok((Some(at), Some(id)))
+}
+
+/// List stored transcripts across all gateways and providers, newest first
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts",
+    tag = "transcripts",
+    params(TranscriptListParams),
+    responses((status = 200, description = "One page of transcript summaries", body = gateway_transcripts::TranscriptPage), Common)
+)]
+async fn list_transcripts(
+    State(service): Service,
+    Params(params): Params<TranscriptListParams>,
+) -> ApiResult<gateway_transcripts::TranscriptPage> {
+    let (cursor_before_at, cursor_before_id) = parse_transcript_cursor(params.cursor.as_deref())?;
+    let filter = gateway_transcripts::TranscriptFilter {
+        source_gateway: params.source_gateway,
+        app_id: params.app_id,
+        project: params.project,
+        issue_id: params.issue_id,
+        session_id: params.session_id,
+        provider: params.provider,
+        model: params.model,
+        modality: parse_transcript_modality(params.modality)?,
+        from: params.from,
+        to: params.to,
+        limit: params.limit.unwrap_or(50),
+        offset: params.offset.unwrap_or(0),
+        cursor_before_at,
+        cursor_before_id,
+        skip_count: false,
+    };
+    Ok(Json(service.list_transcripts(&filter).await?))
+}
+
+/// Read forever-retention transcript storage, compression, and per-gateway statistics
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/stats",
+    tag = "transcripts",
+    responses((status = 200, description = "Transcript storage and deduplication stats", body = gateway_transcripts::TranscriptStorageStats), Common)
+)]
+async fn get_transcript_stats(
+    State(service): Service,
+) -> ApiResult<gateway_transcripts::TranscriptStorageStats> {
+    Ok(Json(service.transcript_stats().await?))
+}
+
+/// Export matching transcripts as a streamed NDJSON response for cold archiving or offline replay
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/export",
+    tag = "transcripts",
+    params(TranscriptExportParams),
+    responses((status = 200, description = "NDJSON stream of transcript export records", content_type = "application/x-ndjson"), Common)
+)]
+async fn export_transcripts(
+    State(service): Service,
+    Params(params): Params<TranscriptExportParams>,
+) -> Result<Response, ApiError> {
+    let (cursor_before_at, cursor_before_id) = parse_transcript_cursor(params.cursor.as_deref())?;
+    let filter = gateway_transcripts::TranscriptFilter {
+        source_gateway: params.source_gateway,
+        app_id: params.app_id,
+        project: params.project,
+        issue_id: params.issue_id,
+        session_id: params.session_id,
+        provider: params.provider,
+        model: params.model,
+        modality: parse_transcript_modality(params.modality)?,
+        from: params.from,
+        to: params.to,
+        limit: params.limit.unwrap_or(200),
+        offset: params.offset.unwrap_or(0),
+        cursor_before_at,
+        cursor_before_id,
+        skip_count: true,
+    };
+    let include_raw = params.include_raw.unwrap_or(true);
+    let page = service.list_transcripts(&filter).await?;
+    let next_cursor = page.next_cursor.clone();
+    let ids: Vec<String> = page.items.into_iter().map(|item| item.id).collect();
+
+    // Stream one transcript record at a time with bounded backpressure (H6) so large exports
+    // never buffer all base64 payloads in memory at once.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(2);
+    let export_service = Arc::clone(&service);
+    tokio::spawn(async move {
+        for id in ids {
+            match export_service.export_transcript_one(&id, include_raw).await {
+                Ok(Some(item)) => match serde_json::to_vec(&item) {
+                    Ok(mut line) => {
+                        line.push(b'\n');
+                        if tx.send(Ok(Bytes::from(line))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(format!(
+                                "failed to serialize transcript export item: {err}"
+                            ))))
+                            .await;
+                        break;
+                    }
+                },
+                Ok(None) => continue,
+                Err(err) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(err.public_message())))
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut response = Response::new(AxumBody::from_stream(stream));
+    *response.status_mut() = StatusCode::OK;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-ndjson"),
+    );
+    if let Some(cursor) = next_cursor {
+        if let Ok(val) = HeaderValue::from_str(&cursor) {
+            response.headers_mut().insert(
+                axum::http::header::HeaderName::from_static("x-next-cursor"),
+                val,
+            );
+        }
+    }
+    Ok(response)
+}
+
+/// Idempotently ingest a transcript from a side-by-side gateway during cutover
+///
+/// Deduplicates on `(source_gateway, source_record_id)` so partial dual-track cutovers never
+/// double-count records. Returns `409 Conflict` if the same key already exists with different content.
+#[utoipa::path(
+    post,
+    path = "/v1/admin/transcripts/ingest",
+    tag = "transcripts",
+    request_body = gateway_transcripts::ExternalTranscriptIngest,
+    responses(
+        (status = 201, description = "Transcript ingested", body = gateway_transcripts::IngestOutcome),
+        (status = 200, description = "Duplicate record already stored (idempotent no-op)", body = gateway_transcripts::IngestOutcome),
+        Conflict,
+        Common
+    )
+)]
+async fn ingest_transcript(
+    State(service): Service,
+    Body(ingest): Body<gateway_transcripts::ExternalTranscriptIngest>,
+) -> Result<Response, ApiError> {
+    let outcome = service.ingest_transcript(ingest).await?;
+    let status = if outcome.inserted {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(outcome)).into_response())
+}
+
+/// Read one full transcript record (normalised schema + raw payload descriptors)
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/{id}",
+    tag = "transcripts",
+    params(("id" = String, Path, description = "Transcript record ID")),
+    responses((status = 200, description = "Transcript record", body = gateway_transcripts::TranscriptRecord), Missing, Common)
+)]
+async fn get_transcript(
+    State(service): Service,
+    Path(id): Path<String>,
+) -> ApiResult<gateway_transcripts::TranscriptRecord> {
+    Ok(Json(service.get_transcript(&id).await?))
+}
+
+/// Download the exact lossless raw request or response payload for a transcript
+#[utoipa::path(
+    get,
+    path = "/v1/admin/transcripts/{id}/raw/{direction}",
+    tag = "transcripts",
+    params(
+        ("id" = String, Path, description = "Transcript record ID"),
+        ("direction" = String, Path, description = "Payload direction: request or response")
+    ),
+    responses(
+        (status = 200, description = "Exact raw payload bytes"),
+        Missing,
+        Common
+    )
+)]
+async fn get_transcript_raw(
+    State(service): Service,
+    Path((id, direction)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let (direction_enum, dir_label) = match direction.trim().to_ascii_lowercase().as_str() {
+        "request" => (gateway_transcripts::RawPayloadDirection::Request, "request"),
+        "response" => (
+            gateway_transcripts::RawPayloadDirection::Response,
+            "response",
+        ),
+        other => {
+            return Err(AdminError::invalid(format!(
+                "invalid raw payload direction \"{other}\" (expected \"request\" or \"response\")"
+            ))
+            .into());
+        }
+    };
+    let (content_type, sha256, bytes) = service.get_transcript_raw(&id, direction_enum).await?;
+    let mut response = (StatusCode::OK, bytes).into_response();
+    let ct = content_type
+        .as_deref()
+        .and_then(|s| HeaderValue::from_str(s).ok())
+        .unwrap_or_else(|| HeaderValue::from_static("application/octet-stream"));
+    response.headers_mut().insert(CONTENT_TYPE, ct);
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(64)
+        .collect();
+    let filename = if safe_id.is_empty() {
+        format!("transcript-{dir_label}.bin")
+    } else {
+        format!("transcript-{safe_id}-{dir_label}.bin")
+    };
+    if let Ok(disposition) = HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+    {
+        response
+            .headers_mut()
+            .insert(CONTENT_DISPOSITION, disposition);
+    }
+    if let Ok(hash_header) = HeaderValue::from_str(&sha256) {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-transcript-sha256"),
+            hash_header,
+        );
+    }
+    Ok(response)
 }

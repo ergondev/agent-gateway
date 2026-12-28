@@ -8,6 +8,10 @@ use chrono::{DateTime, Utc};
 use gateway_core::{CredentialKind, ModelPolicyMode, ProviderKind, Track};
 use gateway_metering::{PriceCatalogStatus, PriceEntry};
 use gateway_store::AppTokenStore;
+use gateway_transcripts::{
+    ExternalTranscriptIngest, IngestOutcome, RawPayloadDirection, TranscriptExportItem,
+    TranscriptFilter, TranscriptPage, TranscriptRecord, TranscriptStorageStats,
+};
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -32,6 +36,10 @@ pub trait AdminDataProvider: Send + Sync + 'static {
     fn runaway(&self) -> Option<&dyn RunawayControl>;
 
     fn pricing(&self) -> Option<&dyn PricingControl> {
+        None
+    }
+
+    fn transcripts(&self) -> Option<&dyn TranscriptControl> {
         None
     }
 
@@ -246,6 +254,39 @@ pub trait PricingControl: Send + Sync {
     /// Triggers an on-demand upstream catalog refresh, returning the updated status on success.
     /// Implementations must retain the last-good catalog on error.
     async fn refresh_now(&self) -> Result<PriceCatalogStatus, AdminError>;
+}
+
+/// Forever transcript storage inspection, export, and dual-track ingestion.
+///
+/// Intentionally exposes no delete/prune operations: transcripts are retained forever.
+#[async_trait]
+pub trait TranscriptControl: Send + Sync {
+    async fn list(&self, filter: &TranscriptFilter) -> Result<TranscriptPage, AdminError>;
+
+    async fn get(&self, id: &str) -> Result<Option<TranscriptRecord>, AdminError>;
+
+    async fn get_raw_payload(
+        &self,
+        id: &str,
+        direction: RawPayloadDirection,
+    ) -> Result<Option<(Option<String>, String, Vec<u8>)>, AdminError>;
+
+    async fn stats(&self) -> Result<TranscriptStorageStats, AdminError>;
+
+    async fn ingest(&self, ingest: ExternalTranscriptIngest) -> Result<IngestOutcome, AdminError>;
+
+    async fn export(
+        &self,
+        filter: &TranscriptFilter,
+        include_raw: bool,
+    ) -> Result<Vec<TranscriptExportItem>, AdminError>;
+
+    /// Exports a single transcript record by ID for streaming NDJSON export (H6).
+    async fn export_one(
+        &self,
+        id: &str,
+        include_raw: bool,
+    ) -> Result<Option<TranscriptExportItem>, AdminError>;
 }
 
 /// The gateway replicas and their drain state.

@@ -22,6 +22,10 @@ use gateway_server::{
     PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH, LEASE_RECONCILE_INTERVAL,
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
+use gateway_transcripts::{
+    InMemoryTranscriptStore, PostgresTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
+    DEFAULT_SOURCE_GATEWAY,
+};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -30,15 +34,24 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 /// Main pool size for gateway store, pool runtime, and Class B operations.
-/// Keeps total max connections per pod at 16 + 16 + 4 = 36 so 3 surge pods stay under a 120 role limit.
+/// Keeps total max connections per pod at 16 + 16 + 4 + 4 = 40 so 3 surge pods stay at <= 120 role limit.
 const MAIN_POOL_MAX_SIZE: usize = 16;
 /// Small pool size for `--migrate-only` one-shot jobs.
 const MIGRATE_POOL_MAX_SIZE: usize = 2;
 /// Dedicated pool size for live metering admissions, raises, settlements, and circuit breaker.
 const METERING_POOL_MAX_SIZE: usize = 16;
-/// Separate small pool strictly for read-only admin usage reports so slow reports never block
-/// live admissions or circuit-breaker checks (H2 / PR #14 M1).
+/// Separate small pool strictly for read-only admin usage reports and transcript admin reads/exports
+/// so slow reports never block live admissions or request auth (H2 / PR #14 M1 / PR #31 H4).
 const REPORT_POOL_MAX_SIZE: usize = 4;
+/// Dedicated pool for background transcript writes and external ingest so transcript persistence
+/// never starves request authentication on `MAIN_POOL` (PR #31 H4).
+const TRANSCRIPT_POOL_MAX_SIZE: usize = 4;
+/// Transcript background writer concurrency strictly below `TRANSCRIPT_POOL_MAX_SIZE`.
+const TRANSCRIPT_MAX_CONCURRENT_WRITES: usize = 3;
+/// Statement timeout for transcript writes.
+const TRANSCRIPT_STATEMENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Lock timeout for transcript writes.
+const TRANSCRIPT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Breaker background concurrency strictly below `METERING_POOL_MAX_SIZE` (3 semaphores * 4 = 12 < 16).
 const BREAKER_MAX_CONCURRENCY: usize = 4;
 /// Explicit Postgres statement timeout shorter than the store answer timeout.
@@ -52,6 +65,9 @@ const ABANDONED_REAP_INTERVAL: Duration = Duration::from_secs(60);
 /// Upper bound reserved for `CircuitBreaker::drain` during shutdown so neither the runner nor the
 /// breaker starves the other inside Kubernetes's 30s default termination grace period.
 const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
+/// Upper bound reserved for `TranscriptRecorder::drain` during shutdown so open streams cannot
+/// consume the entire pre-breaker budget and skip transcript flushing (PR #31 H5).
+const MAX_TRANSCRIPT_DRAIN_BUDGET: Duration = Duration::from_secs(3);
 
 struct StartupEnv {
     config: GatewayConfig,
@@ -121,6 +137,10 @@ const REQUIRED_SCHEMA_TABLES: &[&str] = &[
     "usage_ledger_v2",
     "app_daily_usage_ict",
     "runaway_circuit_states",
+    // 0006_transcript_storage.sql
+    "transcript_blobs",
+    "transcript_payloads",
+    "transcript_records",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -198,10 +218,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runner_shutdown_budget = if !migrate_only && config.class_b.enabled {
         let runner_config = runner_config_from_settings(&config.class_b)?;
         let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
+        let transcript_reserve = shutdown_budgets
+            .total
+            .saturating_sub(breaker_reserve)
+            .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
         Some(validate_class_b_shutdown_budget(
             shutdown_budgets.total,
             runner_config.stop_grace,
-            breaker_reserve,
+            breaker_reserve + transcript_reserve,
         )?)
     } else {
         None
@@ -273,9 +297,11 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
         );
         metering_store.run_migrations().await?;
+        let transcript_store = Arc::new(PostgresTranscriptStore::from_pool(pg.pool().clone()));
+        transcript_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0005) in migrate-only mode"
+            "applied all gateway migrations (0001-0006) in migrate-only mode"
         );
         return Ok(());
     }
@@ -285,6 +311,11 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     let shutdown_grace = Duration::from_secs(config.shutdown_grace_secs);
     let shutdown_budgets = compute_shutdown_budgets(shutdown_grace);
     let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
+    let transcript_reserve = shutdown_budgets
+        .total
+        .saturating_sub(breaker_reserve)
+        .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
+    let post_serve_reserve = breaker_reserve + transcript_reserve;
     let limits = config.limits.clone();
 
     if admin_token.is_none() {
@@ -372,7 +403,40 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             info!("applied metering migration 0004");
         }
 
-        // Separate small pool strictly for read-only admin usage reports (H2 / PR #14 M1).
+        // Dedicated small pool for background transcript writes and external ingest (PR #31 H4).
+        let transcript_opts = PostgresOptions {
+            max_size: Some(TRANSCRIPT_POOL_MAX_SIZE),
+            statement_timeout: Some(TRANSCRIPT_STATEMENT_TIMEOUT),
+            lock_timeout: Some(TRANSCRIPT_LOCK_TIMEOUT),
+            ..PostgresOptions::default()
+        };
+        let transcript_pool = create_pool(&database_url, &transcript_opts)?;
+        let transcript_store = Arc::new(PostgresTranscriptStore::from_pool(transcript_pool));
+        if run_migrations {
+            transcript_store.run_migrations().await?;
+            info!("applied transcript storage migration 0006");
+        }
+        let source_gateway = std::env::var("GATEWAY_SOURCE_GATEWAY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SOURCE_GATEWAY.to_string());
+        let spool_dir = std::env::var("GATEWAY_TRANSCRIPT_SPOOL_DIR")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let transcripts = TranscriptRecorder::new(
+            transcript_store,
+            TranscriptRecorderConfig {
+                source_gateway,
+                max_concurrent_writes: TRANSCRIPT_MAX_CONCURRENT_WRITES,
+                spool_dir,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
+        // Separate small pool strictly for read-only admin usage reports and transcript admin reads/exports (H2 / PR #14 M1 / PR #31 H4).
         let report_opts = PostgresOptions {
             max_size: Some(REPORT_POOL_MAX_SIZE),
             statement_timeout: Some(METERING_STATEMENT_TIMEOUT),
@@ -380,6 +444,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             ..PostgresOptions::default()
         };
         let report_pool = create_pool(&database_url, &report_opts)?;
+        let report_transcripts = Arc::new(PostgresTranscriptStore::from_pool(report_pool.clone()));
         let report_store = Arc::new(
             PostgresMeteringStore::from_pool(report_pool)
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
@@ -413,7 +478,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
-            .with_metering(meter, breaker, report_store);
+            .with_metering(meter, breaker, report_store)
+            .with_transcript_stores(transcripts, report_transcripts);
     } else {
         eprintln!(
             "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
@@ -453,10 +519,15 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             mem_metering.clone(),
             mem_breaker.clone(),
         );
+        let mem_transcripts = TranscriptRecorder::new(
+            Arc::new(InMemoryTranscriptStore::new()),
+            TranscriptRecorderConfig::default(),
+        );
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime)
-            .with_metering(mem_meter, mem_breaker, mem_metering);
+            .with_metering(mem_meter, mem_breaker, mem_metering)
+            .with_transcripts(mem_transcripts);
     }
 
     if let Some(connect_proxy) = build_connect_proxy(
@@ -481,6 +552,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     let breaker = state.breaker.clone();
     let meter = state.meter.clone();
     let runner = state.runner.clone();
+    let transcripts = state.transcripts.clone();
     let stream_cancel = state.stream_cancel.clone();
     let watch_cancel = CancellationToken::new();
     // Keep abandonment threshold well past total upstream + request/response timeouts and the
@@ -527,7 +599,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     ));
 
     let runner_budget_on_signal = runner_shutdown_budget
-        .unwrap_or_else(|| shutdown_budgets.total.saturating_sub(breaker_reserve));
+        .unwrap_or_else(|| shutdown_budgets.total.saturating_sub(post_serve_reserve));
     let (shutdown_start, mut runner_shutdown_task) = tokio::select! {
         () = &mut serve => {
             let started = Instant::now();
@@ -539,7 +611,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             // Start Class B Runner::shutdown concurrently with HTTP drain as soon as SIGTERM
             // arrives so CLIs have their full stop_grace + persistence overhead inside the budget.
             let task = spawn_runner_shutdown(runner.clone(), runner_budget_on_signal);
-            let serve_deadline = started + shutdown_budgets.total.saturating_sub(breaker_reserve);
+            let serve_deadline = started + shutdown_budgets.total.saturating_sub(post_serve_reserve);
             let serve_budget = shutdown_budgets
                 .serve
                 .min(serve_deadline.saturating_duration_since(Instant::now()));
@@ -574,18 +646,23 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
 
     let shutdown_deadline = shutdown_start + shutdown_budgets.total;
     let non_breaker_deadline = shutdown_deadline - breaker_reserve;
+    let pre_transcript_deadline = non_breaker_deadline - transcript_reserve;
     let remaining_total = || shutdown_deadline.saturating_duration_since(Instant::now());
     let remaining_before_breaker =
         || non_breaker_deadline.saturating_duration_since(Instant::now());
+    let remaining_before_transcript =
+        || pre_transcript_deadline.saturating_duration_since(Instant::now());
 
-    let maint_budget = shutdown_budgets.maintenance.min(remaining_before_breaker());
+    let maint_budget = shutdown_budgets
+        .maintenance
+        .min(remaining_before_transcript());
     let _ = maintenance.shutdown(maint_budget).await;
 
     if let Some(refresh_manager) = refresh_manager {
-        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining_before_breaker());
+        let drain_budget = shutdown_budgets.refresh_drain_budget(remaining_before_transcript());
         let drained = refresh_manager.drain(drain_budget).await;
         if !drained.unstored.is_empty() {
-            let persist_budget = remaining_before_breaker();
+            let persist_budget = remaining_before_transcript();
             let report = persist_unstored_refreshes(
                 refresh_manager.as_ref(),
                 &drained.unstored,
@@ -667,6 +744,19 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             reconciler_abort.abort();
             warn!("Class B lease reconciler timed out on shutdown; aborted");
         }
+    }
+
+    // Drain all in-flight transcript writes within the dedicated reserved budget (PR #31 H5).
+    let transcript_budget = remaining_before_breaker().min(MAX_TRANSCRIPT_DRAIN_BUDGET);
+    let unfinished_transcripts = transcripts.drain(transcript_budget).await;
+    if unfinished_transcripts > 0 {
+        warn!(
+            unfinished_transcripts,
+            transcript_budget_ms = transcript_budget.as_millis(),
+            "transcript drain finished with unfinished writes"
+        );
+    } else {
+        info!("transcript recorder drained cleanly");
     }
 
     // Drain any in-flight breaker settlements within the dedicated reserved budget.

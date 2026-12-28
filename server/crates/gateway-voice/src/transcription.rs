@@ -187,9 +187,10 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
         openai(&upstream, upload, file_format, &caller.headers)?
     };
     let modality = Operation::Transcription.modality();
-    let account = gateway
+    let mut account = gateway
         .open(&caller, &upstream, &model, modality, usage)
         .await?;
+    account.record_raw_request(Some("application/octet-stream"), &audio_for_validation);
     let max_line_bytes = gateway.limits().max_response_bytes;
     let idle_timeout = gateway.limits().idle_timeout();
     let drain = gateway.drain();
@@ -239,6 +240,7 @@ async fn serve(gateway: &VoiceGateway, request: Request) -> Result<Response, Voi
                 return Err(error);
             }
         };
+        account.record_raw_response_chunk(content_type.to_str().ok(), &body);
         let (response, usage) = if deepgram_result {
             deepgram_transcript(&body, format, usage)
         } else {

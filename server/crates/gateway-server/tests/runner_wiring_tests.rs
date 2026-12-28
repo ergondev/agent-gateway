@@ -2245,3 +2245,120 @@ async fn breaker_lease_gate_start_lease_bounds_stalled_store_lookup_by_store_tim
     drop(guard_b);
     assert_eq!(gate.active_count(), 1);
 }
+
+#[tokio::test]
+async fn recorded_runner_turn_captures_prompt_and_streamed_events_into_transcript_store() {
+    use gateway_server::start_runner_turn_recorded;
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, RawPayloadDirection, TranscriptFilter, TranscriptRecorder,
+        TranscriptRecorderConfig, TranscriptStore,
+    };
+
+    let (_tmp, dir) = scratch_dir();
+    let settings = all_fake_cli_settings(&dir);
+    let store = Arc::new(InMemoryClassBStore::default());
+    let app_store = Arc::new(InMemoryStore::new());
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let (class_b_state, runner) = build_class_b_runtime(
+        store,
+        test_keyring(),
+        &settings,
+        app_store,
+        AdminToken::new("adm"),
+        Arc::new(gateway_core::MetricsRegistry::new()),
+        breaker.clone(),
+    )
+    .expect("build class b runtime");
+
+    let login = ValidatedLogin::parse(
+        Engine::Claude,
+        &claude_login_json("vendor-access-token-rec"),
+    )
+    .expect("parse login");
+    class_b_state
+        .custody
+        .enrol("acct-rec", &login, false)
+        .await
+        .expect("enrol login");
+
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig::default(),
+    );
+
+    let t = Turn {
+        engine: Engine::Claude,
+        model: "claude-sonnet-4-5".to_string(),
+        prompt: "hello from class b".to_string(),
+        account_id: Some("acct-rec".to_string()),
+        attribution: RequestAttribution::from_raw_headers(
+            "app-rec",
+            Some("proj-rec"),
+            Some("mo-jd4400"),
+            Some("agent-1"),
+            Some("sess-rec"),
+        )
+        .expect("valid attribution"),
+        runaway_abort: None,
+    };
+
+    let (mut handle, _running) = start_runner_turn_recorded(
+        &runner,
+        &breaker,
+        &recorder,
+        "app-rec",
+        "turn-rec-1",
+        t,
+        Utc::now(),
+    )
+    .await
+    .expect("start recorded runner turn");
+
+    let mut events = 0usize;
+    while let Some(_ev) = tokio::time::timeout(Duration::from_secs(10), handle.next())
+        .await
+        .expect("turn event within timeout")
+    {
+        events += 1;
+    }
+    assert!(events > 0, "expected at least one runner event");
+
+    recorder.drain(Duration::from_secs(5)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let rec = transcript_store
+        .get(&page.items[0].id)
+        .await
+        .unwrap()
+        .expect("full runner transcript record");
+    assert_eq!(rec.app_id, "app-rec");
+    assert_eq!(rec.track, "oauth_official_sdk_cli");
+    assert_eq!(rec.api_dialect, "runner_cli");
+    assert_eq!(rec.project.as_deref(), Some("proj-rec"));
+    assert_eq!(rec.issue_id.as_deref(), Some("mo-jd4400"));
+
+    let (req_bytes, _) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .expect("runner prompt captured");
+    assert!(String::from_utf8(req_bytes)
+        .unwrap()
+        .contains("hello from class b"));
+
+    let (resp_bytes, resp_ct) = transcript_store
+        .get_raw_payload(&rec.id, RawPayloadDirection::Response)
+        .await
+        .unwrap()
+        .expect("runner events captured");
+    assert_eq!(resp_ct.as_deref(), Some("application/x-ndjson"));
+    assert!(!resp_bytes.is_empty());
+
+    assert!(shutdown_runner_bounded(&runner, Duration::from_secs(5)).await);
+}

@@ -1017,6 +1017,89 @@ impl AdminService {
     pub(crate) fn is_draining(&self) -> bool {
         self.provider.replicas().is_draining()
     }
+
+    // ------------------------------------------------------------ Transcripts
+
+    pub(crate) async fn list_transcripts(
+        &self,
+        filter: &gateway_transcripts::TranscriptFilter,
+    ) -> Result<gateway_transcripts::TranscriptPage, AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        transcripts.list(filter).await
+    }
+
+    pub(crate) async fn get_transcript(
+        &self,
+        id: &str,
+    ) -> Result<gateway_transcripts::TranscriptRecord, AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        transcripts
+            .get(id)
+            .await?
+            .ok_or_else(|| AdminError::NotFound(format!("transcript {id} not found")))
+    }
+
+    pub(crate) async fn get_transcript_raw(
+        &self,
+        id: &str,
+        direction: gateway_transcripts::RawPayloadDirection,
+    ) -> Result<(Option<String>, String, Vec<u8>), AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        let dir_label = match direction {
+            gateway_transcripts::RawPayloadDirection::Request => "request",
+            gateway_transcripts::RawPayloadDirection::Response => "response",
+        };
+        transcripts
+            .get_raw_payload(id, direction)
+            .await?
+            .ok_or_else(|| {
+                AdminError::NotFound(format!(
+                    "raw {dir_label} payload for transcript {id} not found"
+                ))
+            })
+    }
+
+    pub(crate) async fn transcript_stats(
+        &self,
+    ) -> Result<gateway_transcripts::TranscriptStorageStats, AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        transcripts.stats().await
+    }
+
+    pub(crate) async fn ingest_transcript(
+        &self,
+        ingest: gateway_transcripts::ExternalTranscriptIngest,
+    ) -> Result<gateway_transcripts::IngestOutcome, AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        transcripts.ingest(ingest).await
+    }
+
+    pub(crate) async fn export_transcript_one(
+        &self,
+        id: &str,
+        include_raw: bool,
+    ) -> Result<Option<gateway_transcripts::TranscriptExportItem>, AdminError> {
+        let transcripts = self
+            .provider
+            .transcripts()
+            .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
+        transcripts.export_one(id, include_raw).await
+    }
 }
 
 /// Maximum time span allowed for a single admin usage query (90 days).

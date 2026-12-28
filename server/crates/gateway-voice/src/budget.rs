@@ -222,6 +222,15 @@ pub trait VoiceBudgetSession: Send {
     /// The gateway asks before each frame and each second, so this must not wait.
     fn stopped(&self) -> Option<VoiceRefusal>;
 
+    /// Optional hook to capture the raw request payload for forever transcript storage.
+    fn record_raw_request(&mut self, _content_type: Option<&str>, _body: &[u8]) {}
+
+    /// Optional hook to append a raw request chunk (used by realtime WebSocket relays).
+    fn record_raw_request_chunk(&mut self, _content_type: Option<&str>, _chunk: &[u8]) {}
+
+    /// Optional hook to capture raw response chunks for forever transcript storage.
+    fn record_raw_response_chunk(&mut self, _content_type: Option<&str>, _chunk: &[u8]) {}
+
     /// Records the real use. It can be more than a cap, because the money is spent.
     ///
     /// The gateway calls this once, and does not know if it worked. So the implementation must:
@@ -300,6 +309,18 @@ impl Account {
             Some(refusal) => Err(refusal),
             None => answer(self.limit, self.session.cover(&self.approved)).await,
         }
+    }
+
+    pub(crate) fn record_raw_request(&mut self, content_type: Option<&str>, body: &[u8]) {
+        self.session.record_raw_request(content_type, body);
+    }
+
+    pub(crate) fn record_raw_request_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {
+        self.session.record_raw_request_chunk(content_type, chunk);
+    }
+
+    pub(crate) fn record_raw_response_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {
+        self.session.record_raw_response_chunk(content_type, chunk);
     }
 
     pub(crate) async fn settle(self, report: VoiceReport) {
