@@ -384,7 +384,6 @@ impl Route {
                 .proxy
                 .forward_admitted_with_abort(permit, request, Some(abort.clone())) => res,
         };
-        pre_answer_guard.disarm();
         let answer = match answer {
             Ok(answer) => answer,
             Err(ProxyError::Aborted) => {
@@ -393,6 +392,7 @@ impl Route {
                 if let Err(err) = turn.settle(TurnReport::interrupted(), completed_at).await {
                     tracing::warn!(%err, "failed to settle aborted turn");
                 }
+                pre_answer_guard.disarm();
                 let mut raw_response_headers = std::collections::BTreeMap::new();
                 raw_response_headers.insert(
                     "x-gateway-transcript-outcome".to_string(),
@@ -440,6 +440,7 @@ impl Route {
                 if let Err(err) = turn.settle(report, completed_at).await {
                     tracing::warn!(%err, "failed to settle failed turn");
                 }
+                pre_answer_guard.disarm();
                 let resp = proxy_error_response(state, &error);
                 let mut raw_response_headers = std::collections::BTreeMap::new();
                 raw_response_headers.insert(
@@ -497,6 +498,7 @@ impl Route {
             if let Err(err) = turn.settle(TurnReport::interrupted(), completed_at).await {
                 tracing::warn!(%err, "failed to settle refused failover turn");
             }
+            pre_answer_guard.disarm();
             let mut raw_response_headers = std::collections::BTreeMap::new();
             raw_response_headers.insert(
                 "x-gateway-transcript-outcome".to_string(),
@@ -539,6 +541,7 @@ impl Route {
             return refusal_response(state, &refusal);
         }
 
+        pre_answer_guard.disarm();
         let transcript_resp_headers = redact_header_map(&answer.headers);
         let transcript_resp_ct = answer
             .headers
@@ -1025,13 +1028,16 @@ impl StreamTranscriptCapture {
             );
         }
         if take > 0 {
-            if self.recorder.try_reserve_live_bytes(take) {
+            if self
+                .recorder
+                .try_reserve_live_bytes_for_app(&self.app_id, take)
+            {
                 self.reserved_live_bytes = self.reserved_live_bytes.saturating_add(take);
                 self.response_chunks.extend_from_slice(&bytes[..take]);
             } else {
                 self.response_truncated = true;
                 tracing::warn!(
-                    "streaming proxy transcript response exceeded global capture byte budget; truncating"
+                    "streaming proxy transcript response exceeded live capture byte budget; truncating"
                 );
             }
         }
@@ -1039,7 +1045,8 @@ impl StreamTranscriptCapture {
 
     fn release_reserved_bytes(&mut self) {
         if self.reserved_live_bytes > 0 {
-            self.recorder.release_live_bytes(self.reserved_live_bytes);
+            self.recorder
+                .release_live_bytes_for_app(&self.app_id, self.reserved_live_bytes);
             self.reserved_live_bytes = 0;
         }
     }

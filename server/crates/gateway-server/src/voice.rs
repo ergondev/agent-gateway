@@ -147,6 +147,7 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
                 raw_response_body: Vec::new(),
                 raw_response_truncated: false,
                 reserved_live_bytes: 0,
+                realtime_segment_index: 0,
             })),
             Err(MeteringError::Refused(refusal)) => Err(refusal_to_voice(&refusal, now)),
             Err(MeteringError::Store(err)) => {
@@ -161,8 +162,12 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
     }
 }
 
-/// Maximum raw response bytes buffered in memory for a single voice transcript capture (16 MiB, H3).
+/// Maximum raw response bytes buffered in memory for a single HTTP voice transcript capture (16 MiB, H3).
 const MAX_VOICE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+/// Flush threshold for long-running Realtime WebSocket sessions (2 MiB, R3-1).
+/// Emitting segmented transcript records keeps per-session memory small and prevents truncating
+/// hour-long Realtime sessions at 16 MiB.
+const REALTIME_SEGMENT_FLUSH_BYTES: usize = 2 * 1024 * 1024;
 
 fn random_voice_capture_suffix() -> String {
     let mut bytes = [0u8; 8];
@@ -193,6 +198,7 @@ pub struct MeteringVoiceSession {
     raw_response_body: Vec<u8>,
     raw_response_truncated: bool,
     reserved_live_bytes: usize,
+    realtime_segment_index: u32,
 }
 
 impl MeteringVoiceSession {
@@ -201,7 +207,7 @@ impl MeteringVoiceSession {
             return true;
         }
         if let Some(ref recorder) = self.transcripts {
-            if !recorder.try_reserve_live_bytes(bytes) {
+            if !recorder.try_reserve_live_bytes_for_app(&self.app_id, bytes) {
                 return false;
             }
         }
@@ -212,10 +218,80 @@ impl MeteringVoiceSession {
     fn release_reserved_bytes(&mut self) {
         if self.reserved_live_bytes > 0 {
             if let Some(ref recorder) = self.transcripts {
-                recorder.release_live_bytes(self.reserved_live_bytes);
+                recorder.release_live_bytes_for_app(&self.app_id, self.reserved_live_bytes);
             }
             self.reserved_live_bytes = 0;
         }
+    }
+
+    /// Flushes buffered Realtime WebSocket frames as an ordered transcript segment and releases
+    /// the reserved live-buffer bytes so long sessions never accumulate >2 MiB in memory (R3-1).
+    fn maybe_flush_realtime_segment(&mut self) {
+        if self.modality != VoiceModality::Realtime {
+            return;
+        }
+        let req_len = self.raw_request_body.as_ref().map_or(0, Vec::len);
+        let resp_len = self.raw_response_body.len();
+        if req_len.saturating_add(resp_len) < REALTIME_SEGMENT_FLUSH_BYTES {
+            return;
+        }
+        let Some(recorder) = self.transcripts.clone() else {
+            return;
+        };
+        let Some(turn_id) = self.turn.as_ref().map(Turn::id) else {
+            return;
+        };
+        let seg_idx = self.realtime_segment_index;
+        self.realtime_segment_index = self.realtime_segment_index.saturating_add(1);
+        let req_body = self.raw_request_body.take();
+        let resp_body = (!self.raw_response_body.is_empty())
+            .then(|| std::mem::take(&mut self.raw_response_body));
+        self.release_reserved_bytes();
+
+        let mut raw_request_headers = BTreeMap::new();
+        raw_request_headers.insert(
+            "x-gateway-realtime-segment".to_string(),
+            vec![seg_idx.to_string()],
+        );
+        raw_request_headers.insert(
+            "x-gateway-realtime-segment-final".to_string(),
+            vec!["false".to_string()],
+        );
+        let now = Utc::now();
+        recorder.record_background(RawCapture {
+            source_record_id: Some(format!(
+                "voice:{turn_id}:seg-{seg_idx}:{}",
+                random_voice_capture_suffix()
+            )),
+            usage_ledger_v2_id: Some(turn_id),
+            recorded_at: now,
+            completed_at: Some(now),
+            app_id: self.app_id.clone(),
+            project: self.attribution.project.clone(),
+            issue_id: self.attribution.issue.clone(),
+            agent_id: self.attribution.agent.clone(),
+            session_id: self.attribution.session.clone(),
+            provider: self.provider.as_str().to_string(),
+            account_id: Some(self.upstream.clone()),
+            model: self.model.clone(),
+            requested_model: Some(self.model.clone()),
+            modality: TranscriptModality::Realtime,
+            track: Track::DirectHttp.as_str().to_string(),
+            dialect: TranscriptDialect::VoiceRealtime,
+            http_method: Some("GET".to_string()),
+            request_path: Some("/v1/realtime".to_string()),
+            request_query: None,
+            status_code: Some(101),
+            latency_ms: Some(self.started_instant.elapsed().as_millis() as i64),
+            streaming: true,
+            usage: TranscriptUsage::default(),
+            raw_request_headers,
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: req_body,
+            raw_request_content_type: self.raw_request_content_type.clone(),
+            raw_response_body: resp_body,
+            raw_response_content_type: self.raw_response_content_type.clone(),
+        });
     }
 }
 
@@ -273,6 +349,7 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                 self.raw_request_body
                     .get_or_insert_with(Vec::new)
                     .extend_from_slice(&chunk[..take]);
+                self.maybe_flush_realtime_segment();
             } else {
                 self.raw_request_truncated = true;
                 tracing::warn!(
@@ -303,6 +380,7 @@ impl VoiceBudgetSession for MeteringVoiceSession {
         if take > 0 {
             if self.reserve_bytes(take) {
                 self.raw_response_body.extend_from_slice(&chunk[..take]);
+                self.maybe_flush_realtime_segment();
             } else {
                 self.raw_response_truncated = true;
                 tracing::warn!(
@@ -417,6 +495,16 @@ impl VoiceBudgetSession for MeteringVoiceSession {
             if self.raw_request_body.is_some() && self.modality != VoiceModality::Realtime {
                 raw_request_headers.insert(
                     "x-gateway-raw-request-reconstructed".to_string(),
+                    vec!["true".to_string()],
+                );
+            }
+            if self.modality == VoiceModality::Realtime && self.realtime_segment_index > 0 {
+                raw_request_headers.insert(
+                    "x-gateway-realtime-segment".to_string(),
+                    vec![self.realtime_segment_index.to_string()],
+                );
+                raw_request_headers.insert(
+                    "x-gateway-realtime-segment-final".to_string(),
                     vec!["true".to_string()],
                 );
             }

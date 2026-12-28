@@ -821,6 +821,8 @@ pub struct RecordedTurnHandle {
     reserved_live_bytes: usize,
     usage: TranscriptUsage,
     status_code: Option<i32>,
+    saw_done: bool,
+    saw_error: bool,
     flushed: bool,
 }
 
@@ -846,9 +848,11 @@ impl RecordedTurnHandle {
                     TurnEventKind::Done { usage, .. } => {
                         self.usage = session_usage_to_transcript(usage);
                         self.status_code = Some(200);
+                        self.saw_done = true;
                     }
                     TurnEventKind::Error { .. } => {
                         self.status_code = Some(502);
+                        self.saw_error = true;
                     }
                     _ => {}
                 }
@@ -862,7 +866,10 @@ impl RecordedTurnHandle {
                             self.response_truncated = true;
                         }
                         if take > 0 {
-                            if self.recorder.try_reserve_live_bytes(take) {
+                            if self
+                                .recorder
+                                .try_reserve_live_bytes_for_app(&self.attribution.app_name, take)
+                            {
                                 self.reserved_live_bytes =
                                     self.reserved_live_bytes.saturating_add(take);
                                 self.raw_output_bytes.extend_from_slice(&line[..take]);
@@ -883,7 +890,8 @@ impl RecordedTurnHandle {
 
     fn release_reserved_bytes(&mut self) {
         if self.reserved_live_bytes > 0 {
-            self.recorder.release_live_bytes(self.reserved_live_bytes);
+            self.recorder
+                .release_live_bytes_for_app(&self.attribution.app_name, self.reserved_live_bytes);
             self.reserved_live_bytes = 0;
         }
     }
@@ -917,7 +925,12 @@ impl RecordedTurnHandle {
             .num_milliseconds()
             .max(0);
         self.recorder.record_background(RawCapture {
-            source_record_id: Some(format!("runner:{}", self.turn_id)),
+            source_record_id: Some(format!(
+                "runner:{}:{}:{}",
+                self.attribution.app_name,
+                self.turn_id,
+                random_runner_capture_suffix()
+            )),
             usage_ledger_v2_id: None,
             recorded_at: self.recorded_at,
             completed_at: Some(completed_at),
@@ -955,11 +968,24 @@ impl RecordedTurnHandle {
 impl Drop for RecordedTurnHandle {
     fn drop(&mut self) {
         if !self.flushed {
-            self.flush("dropped_before_completion");
+            let outcome = if self.saw_done {
+                "completed"
+            } else if self.saw_error {
+                "error"
+            } else {
+                "dropped_before_completion"
+            };
+            self.flush(outcome);
         } else {
             self.release_reserved_bytes();
         }
     }
+}
+
+fn random_runner_capture_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::getrandom(&mut bytes);
+    hex::encode(bytes)
 }
 
 fn session_usage_to_transcript(usage: &SessionUsage) -> TranscriptUsage {
@@ -1014,6 +1040,8 @@ pub async fn start_runner_turn_recorded(
             reserved_live_bytes: 0,
             usage: TranscriptUsage::default(),
             status_code: None,
+            saw_done: false,
+            saw_error: false,
             flushed: false,
         },
         running,
@@ -1048,7 +1076,11 @@ pub fn record_runner_transcript(
         .num_milliseconds()
         .max(0);
     recorder.record_background(RawCapture {
-        source_record_id: Some(format!("runner:{turn_id}")),
+        source_record_id: Some(format!(
+            "runner:{}:{turn_id}:{}",
+            attribution.app_name,
+            random_runner_capture_suffix()
+        )),
         usage_ledger_v2_id: None,
         recorded_at,
         completed_at: Some(completed_at),

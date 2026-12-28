@@ -38,8 +38,13 @@ pub struct TranscriptRecorderConfig {
     pub max_concurrent_writes: usize,
     pub write_timeout: Duration,
     /// Maximum total bytes of raw request/response payloads allowed in the in-memory background
-    /// capture queue before overflowing to `spool_dir` (or dropping with metric increment).
+    /// write queue before overflowing to `spool_dir` (or dropping with metric increment).
     pub max_queued_bytes: usize,
+    /// Separate maximum total bytes allowed for live in-flight streaming/voice/runner capture
+    /// buffers so long-lived sessions can never starve the background write queue (R3-1).
+    pub max_live_bytes: usize,
+    /// Maximum live capture buffer bytes a single app may hold simultaneously (R3-1).
+    pub max_live_bytes_per_app: usize,
     /// Optional local directory where captures are spooled as NDJSON if Postgres writes fail
     /// after retries, if the memory budget is exceeded, or if shutdown drain times out.
     pub spool_dir: Option<PathBuf>,
@@ -55,7 +60,9 @@ impl Default for TranscriptRecorderConfig {
             source_gateway: DEFAULT_SOURCE_GATEWAY.to_string(),
             max_concurrent_writes: 6,
             write_timeout: Duration::from_secs(15),
-            max_queued_bytes: 64 * 1024 * 1024, // 64 MiB
+            max_queued_bytes: 64 * 1024 * 1024,       // 64 MiB
+            max_live_bytes: 64 * 1024 * 1024,         // 64 MiB (isolated from write queue)
+            max_live_bytes_per_app: 16 * 1024 * 1024, // 16 MiB per app
             spool_dir: None,
             max_spool_bytes: 256 * 1024 * 1024, // 256 MiB
             max_retries: 5,
@@ -78,6 +85,7 @@ struct RecorderCounters {
     spooled_total: AtomicU64,
     dropped_total: AtomicU64,
     queued_bytes: AtomicUsize,
+    live_bytes: AtomicUsize,
 }
 
 struct ByteBudgetGuard {
@@ -138,7 +146,10 @@ pub struct TranscriptRecorder {
     config: TranscriptRecorderConfig,
     permits: Arc<Semaphore>,
     inflight: Arc<Mutex<JoinSet<()>>>,
+    spool_tasks: Arc<Mutex<JoinSet<()>>>,
+    spool_permits: Arc<Semaphore>,
     pending_captures: Arc<Mutex<HashMap<u64, RawCapture>>>,
+    live_bytes_by_app: Arc<Mutex<HashMap<String, usize>>>,
     next_seq: Arc<AtomicU64>,
     spool_lock: Arc<Mutex<()>>,
     closed: Arc<AtomicBool>,
@@ -153,7 +164,10 @@ impl TranscriptRecorder {
             config,
             permits,
             inflight: Arc::new(Mutex::new(JoinSet::new())),
+            spool_tasks: Arc::new(Mutex::new(JoinSet::new())),
+            spool_permits: Arc::new(Semaphore::new(64)),
             pending_captures: Arc::new(Mutex::new(HashMap::new())),
+            live_bytes_by_app: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicU64::new(1)),
             spool_lock: Arc::new(Mutex::new(())),
             closed: Arc::new(AtomicBool::new(false)),
@@ -178,20 +192,21 @@ impl TranscriptRecorder {
         }
     }
 
-    /// Reserves `bytes` against the shared in-memory capture byte budget (`max_queued_bytes`)
-    /// for live streaming/voice capture buffers (H3). Returns `false` if the budget is full.
+    /// Reserves `bytes` against the dedicated live-buffer byte budget (`max_live_bytes`),
+    /// completely isolated from `max_queued_bytes` so live streams/voice sessions cannot starve
+    /// background transcript persistence (R3-1).
     pub fn try_reserve_live_bytes(&self, bytes: usize) -> bool {
         if bytes == 0 {
             return true;
         }
-        let max_bytes = self.config.max_queued_bytes.max(1);
-        let mut current = self.counters.queued_bytes.load(Ordering::Relaxed);
+        let max_bytes = self.config.max_live_bytes.max(1);
+        let mut current = self.counters.live_bytes.load(Ordering::Relaxed);
         loop {
             let next = current.saturating_add(bytes);
             if next > max_bytes {
                 return false;
             }
-            match self.counters.queued_bytes.compare_exchange_weak(
+            match self.counters.live_bytes.compare_exchange_weak(
                 current,
                 next,
                 Ordering::AcqRel,
@@ -203,13 +218,66 @@ impl TranscriptRecorder {
         }
     }
 
-    /// Releases previously reserved live capture bytes back to the shared byte budget.
+    /// Releases previously reserved live capture bytes back to the live-buffer budget.
     pub fn release_live_bytes(&self, bytes: usize) {
         if bytes > 0 {
-            self.counters
-                .queued_bytes
-                .fetch_sub(bytes, Ordering::Relaxed);
+            self.counters.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
         }
+    }
+
+    /// Reserves `bytes` against both the per-app live-buffer cap (`max_live_bytes_per_app`) and
+    /// the global live-buffer cap (`max_live_bytes`) so one app cannot starve others (R3-1).
+    pub fn try_reserve_live_bytes_for_app(&self, app_id: &str, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let per_app_cap = self.config.max_live_bytes_per_app.max(1);
+        {
+            let mut map = self
+                .live_bytes_by_app
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = map.entry(app_id.to_string()).or_insert(0);
+            let next = entry.saturating_add(bytes);
+            if next > per_app_cap {
+                return false;
+            }
+            *entry = next;
+        }
+        if !self.try_reserve_live_bytes(bytes) {
+            let mut map = self
+                .live_bytes_by_app
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(app_id) {
+                *entry = entry.saturating_sub(bytes);
+                if *entry == 0 {
+                    map.remove(app_id);
+                }
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Releases previously reserved live capture bytes for `app_id`.
+    pub fn release_live_bytes_for_app(&self, app_id: &str, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        {
+            let mut map = self
+                .live_bytes_by_app
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = map.get_mut(app_id) {
+                *entry = entry.saturating_sub(bytes);
+                if *entry == 0 {
+                    map.remove(app_id);
+                }
+            }
+        }
+        self.release_live_bytes(bytes);
     }
 
     /// Synchronously builds, compresses, normalises, and persists a captured turn.
@@ -233,7 +301,7 @@ impl TranscriptRecorder {
     pub fn record_background(&self, capture: RawCapture) {
         let approx_bytes = estimate_capture_bytes(&capture);
         if self.closed.load(Ordering::Acquire) {
-            self.spool_or_drop(&capture, "recorder closed during shutdown");
+            self.spool_or_drop_background(capture, "recorder closed during shutdown");
             return;
         }
 
@@ -243,7 +311,7 @@ impl TranscriptRecorder {
         loop {
             let next = current.saturating_add(approx_bytes);
             if next > max_bytes {
-                self.spool_or_drop(&capture, "in-memory capture byte budget exceeded");
+                self.spool_or_drop_background(capture, "in-memory capture byte budget exceeded");
                 return;
             }
             match self.counters.queued_bytes.compare_exchange_weak(
@@ -279,7 +347,7 @@ impl TranscriptRecorder {
         if self.closed.load(Ordering::Acquire) {
             drop(set);
             drop(budget_guard);
-            self.spool_or_drop(&capture, "recorder closed during shutdown");
+            self.spool_or_drop_background(capture, "recorder closed during shutdown");
             return;
         }
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
@@ -421,16 +489,45 @@ impl TranscriptRecorder {
         });
     }
 
-    fn spool_or_drop(&self, capture: &RawCapture, reason: &str) {
-        spool_or_drop_static(
-            capture,
-            &self.config.source_gateway,
-            self.config.spool_dir.as_deref(),
-            self.config.max_spool_bytes,
-            &self.spool_lock,
-            &self.counters,
-            reason,
-        );
+    /// Offloads overflow or post-close spooling onto a bounded, drain-tracked blocking task so
+    /// Tokio async worker threads never run base64/JSON/file I/O or wait on `spool_lock` (R3-2).
+    fn spool_or_drop_background(&self, capture: RawCapture, reason: &'static str) {
+        if self.config.spool_dir.is_none() {
+            warn!(reason, "transcript dropped (no spool_dir configured)");
+            self.counters.dropped_total.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.spool_permits).try_acquire_owned() else {
+            warn!(
+                reason,
+                "overflow spool task queue saturated; transcript dropped"
+            );
+            self.counters.dropped_total.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let source_gateway = self.config.source_gateway.clone();
+        let spool_dir = self.config.spool_dir.clone();
+        let max_spool_bytes = self.config.max_spool_bytes;
+        let spool_lock = Arc::clone(&self.spool_lock);
+        let counters = Arc::clone(&self.counters);
+        let mut spool_set = self
+            .spool_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while spool_set.try_join_next().is_some() {}
+        spool_set.spawn(async move {
+            let _permit = permit;
+            spool_or_drop_async(
+                capture,
+                source_gateway,
+                spool_dir,
+                max_spool_bytes,
+                spool_lock,
+                counters,
+                reason.to_string(),
+            )
+            .await;
+        });
     }
 
     /// Persists an externally ingested record (for dual-track cutover with legacy `ergon-gateway`).
@@ -501,7 +598,11 @@ impl TranscriptRecorder {
     /// Closes the recorder to new background writes and waits up to `budget` for all in-flight
     /// background transcript writes to complete (H5). Returns the number of unfinished tasks if
     /// the budget expired.
+    /// Drains all queued/in-flight transcript writes and overflow spool tasks within `budget`.
+    /// Returns the number of unfinished writes that were aborted (and spooled if `spool_dir` is
+    /// configured, or dropped otherwise).
     pub async fn drain(&self, budget: Duration) -> usize {
+        let start = std::time::Instant::now();
         self.closed.store(true, Ordering::Release);
         let mut set = {
             let mut guard = self
@@ -510,10 +611,9 @@ impl TranscriptRecorder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
-        if set.is_empty() {
-            return 0;
-        }
-        if budget.is_zero() {
+        let unfinished = if set.is_empty() {
+            0
+        } else if budget.is_zero() {
             let remaining = set.len();
             set.abort_all();
             while set.join_next().await.is_some() {}
@@ -521,26 +621,46 @@ impl TranscriptRecorder {
                 remaining,
                 "transcript drain skipped due to zero shutdown budget"
             );
-            return self
-                .spool_unfinished_after_drain(remaining, "zero shutdown drain budget")
-                .await;
+            self.spool_unfinished_after_drain(remaining, "zero shutdown drain budget")
+                .await
+        } else {
+            let finished =
+                tokio::time::timeout(budget, async { while set.join_next().await.is_some() {} })
+                    .await;
+            if finished.is_err() {
+                let remaining = set.len();
+                set.abort_all();
+                while set.join_next().await.is_some() {}
+                warn!(
+                    remaining,
+                    budget_ms = budget.as_millis() as u64,
+                    "transcript drain timed out with unfinished writes"
+                );
+                self.spool_unfinished_after_drain(remaining, "shutdown drain timeout")
+                    .await
+            } else {
+                0
+            }
+        };
+
+        // Drain any background overflow spool tasks spawned before or during shutdown (R3-2).
+        let mut spool_set = {
+            let mut guard = self
+                .spool_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if !spool_set.is_empty() {
+            let remaining_budget = budget
+                .saturating_sub(start.elapsed())
+                .max(Duration::from_secs(1));
+            let _ = tokio::time::timeout(remaining_budget, async {
+                while spool_set.join_next().await.is_some() {}
+            })
+            .await;
         }
-        let finished =
-            tokio::time::timeout(budget, async { while set.join_next().await.is_some() {} }).await;
-        if finished.is_err() {
-            let remaining = set.len();
-            set.abort_all();
-            while set.join_next().await.is_some() {}
-            warn!(
-                remaining,
-                budget_ms = budget.as_millis() as u64,
-                "transcript drain timed out with unfinished writes"
-            );
-            return self
-                .spool_unfinished_after_drain(remaining, "shutdown drain timeout")
-                .await;
-        }
-        0
+        unfinished
     }
 
     async fn spool_unfinished_after_drain(&self, remaining: usize, reason: &str) -> usize {
@@ -717,7 +837,10 @@ fn write_spool_line(
     #[cfg(unix)]
     opts.mode(0o600);
     let mut file = opts.open(path)?;
-    file.write_all(&buf)?;
+    if let Err(err) = file.write_all(&buf) {
+        let _ = file.set_len(current_len);
+        return Err(err);
+    }
     Ok(())
 }
 
@@ -1182,24 +1305,59 @@ mod tests {
             store,
             TranscriptRecorderConfig {
                 max_queued_bytes: 100,
+                max_live_bytes: 100,
+                max_live_bytes_per_app: 80,
                 spool_dir: Some(spool_dir.clone()),
                 max_spool_bytes: 512,
                 ..TranscriptRecorderConfig::default()
             },
         );
 
-        // Live byte reservation shares the global max_queued_bytes budget.
-        assert!(recorder.try_reserve_live_bytes(60));
-        assert!(!recorder.try_reserve_live_bytes(50));
-        recorder.release_live_bytes(60);
+        // Live byte reservation enforces both per-app and global live caps.
+        assert!(recorder.try_reserve_live_bytes_for_app("app-a", 60));
+        assert!(!recorder.try_reserve_live_bytes_for_app("app-a", 30)); // exceeds per-app 80
+        assert!(recorder.try_reserve_live_bytes_for_app("app-b", 40)); // global now 100/100
+        assert!(!recorder.try_reserve_live_bytes_for_app("app-c", 1)); // exceeds global 100
+        recorder.release_live_bytes_for_app("app-a", 60);
+        recorder.release_live_bytes_for_app("app-b", 40);
         assert!(recorder.try_reserve_live_bytes(100));
         recorder.release_live_bytes(100);
 
-        // Oversized capture overflows directly to spool; a huge payload exceeds max_spool_bytes
-        // and must be dropped rather than filling disk.
+        // Oversized capture overflows directly to background spool; a huge payload exceeds
+        // max_spool_bytes and must be dropped rather than filling disk.
         recorder.record_background(sample_capture("too-big-for-spool", 2048));
         recorder.drain(Duration::from_secs(2)).await;
         let health = recorder.metrics();
         assert_eq!(health.dropped_total, 1);
+    }
+
+    #[tokio::test]
+    async fn full_live_buffers_do_not_starve_background_persistence() {
+        let store = Arc::new(crate::InMemoryTranscriptStore::new());
+        let recorder = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+
+        // Fill the entire 64 MiB default live-buffer budget (e.g. 4 x 16 MiB Realtime sessions).
+        for i in 0..4 {
+            assert!(recorder
+                .try_reserve_live_bytes_for_app(&format!("voice-app-{i}"), 16 * 1024 * 1024));
+        }
+        assert!(!recorder.try_reserve_live_bytes_for_app("voice-app-4", 1));
+
+        // Background persistence for other apps uses its own isolated write-queue budget and
+        // must persist all 10 turns with 0 drops.
+        for i in 0..10 {
+            let mut cap = sample_capture(&format!("small-turn-{i}"), 64);
+            cap.app_id = "other-app".to_string();
+            recorder.record_background(cap);
+        }
+        recorder.drain(Duration::from_secs(5)).await;
+
+        let health = recorder.metrics();
+        assert_eq!(health.persisted_total, 10);
+        assert_eq!(health.dropped_total, 0);
+
+        for i in 0..4 {
+            recorder.release_live_bytes_for_app(&format!("voice-app-{i}"), 16 * 1024 * 1024);
+        }
     }
 }
