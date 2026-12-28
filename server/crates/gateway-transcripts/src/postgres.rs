@@ -6,11 +6,12 @@ use deadpool_postgres::Pool;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Row, Transaction};
 
-use crate::codec::{reconstruct_payload, CompressionCodec, EncodedPayload};
+use crate::codec::{reconstruct_payload, ChunkBlob, CompressionCodec, EncodedPayload};
 use crate::model::{
-    IngestOutcome, NormalisedTranscript, PayloadDescriptor, RawPayloadDirection,
-    SourceGatewayStats, StorageTier, TranscriptError, TranscriptFilter, TranscriptModality,
-    TranscriptPage, TranscriptRecord, TranscriptStorageStats, TranscriptSummary, TranscriptUsage,
+    encode_cursor, sanitize_json_value, sanitize_pg_text, IngestOutcome, NormalisedTranscript,
+    PayloadDescriptor, RawPayloadDirection, SourceGatewayStats, StorageTier, TranscriptError,
+    TranscriptFilter, TranscriptModality, TranscriptPage, TranscriptRecord, TranscriptStorageStats,
+    TranscriptSummary, TranscriptUsage,
 };
 use crate::store::{StorableTranscript, TranscriptStore};
 
@@ -55,44 +56,82 @@ impl PostgresTranscriptStore {
         Ok(())
     }
 
-    async fn upsert_payload(
+    /// Batch-upserts all deduplicated chunks and payload manifests across all payloads of a turn
+    /// in deterministic SHA-256 ascending order to prevent concurrent PostgreSQL deadlocks (H2)
+    /// and collapse per-chunk round trips into two batch statements (H4).
+    async fn upsert_all_payloads(
         tx: &Transaction<'_>,
-        payload: &EncodedPayload,
+        payloads: &[&EncodedPayload],
     ) -> Result<(), TranscriptError> {
-        for chunk in &payload.chunks {
+        let mut chunks_by_sha: BTreeMap<&str, &ChunkBlob> = BTreeMap::new();
+        let mut payloads_by_sha: BTreeMap<&str, &EncodedPayload> = BTreeMap::new();
+        for p in payloads {
+            payloads_by_sha.entry(p.sha256.as_str()).or_insert(*p);
+            for chunk in &p.chunks {
+                chunks_by_sha.entry(chunk.sha256.as_str()).or_insert(chunk);
+            }
+        }
+
+        if !chunks_by_sha.is_empty() {
+            let mut shas: Vec<&str> = Vec::with_capacity(chunks_by_sha.len());
+            let mut codecs: Vec<&str> = Vec::with_capacity(chunks_by_sha.len());
+            let mut raw_sizes: Vec<i64> = Vec::with_capacity(chunks_by_sha.len());
+            let mut comp_sizes: Vec<i64> = Vec::with_capacity(chunks_by_sha.len());
+            let mut data: Vec<&[u8]> = Vec::with_capacity(chunks_by_sha.len());
+            for chunk in chunks_by_sha.values() {
+                shas.push(chunk.sha256.as_str());
+                codecs.push(chunk.codec.as_str());
+                raw_sizes.push(chunk.raw_bytes as i64);
+                comp_sizes.push(chunk.compressed_bytes as i64);
+                data.push(chunk.payload.as_slice());
+            }
             tx.execute(
                 "INSERT INTO transcript_blobs \
                  (sha256, codec, raw_bytes, compressed_bytes, payload, storage_tier) \
-                 VALUES ($1, $2, $3, $4, $5, 'hot_pg') \
+                 SELECT sha256, codec, raw_bytes, compressed_bytes, payload, 'hot_pg' \
+                 FROM UNNEST($1::text[], $2::text[], $3::bigint[], $4::bigint[], $5::bytea[]) \
+                 AS t(sha256, codec, raw_bytes, compressed_bytes, payload) \
+                 ON CONFLICT (sha256) DO NOTHING",
+                &[&shas, &codecs, &raw_sizes, &comp_sizes, &data],
+            )
+            .await
+            .map_err(|e| {
+                TranscriptError::Store(format!("batch insert transcript_blobs failed: {e}"))
+            })?;
+        }
+
+        for p in payloads_by_sha.values() {
+            let ct = p.content_type.as_deref().map(sanitize_pg_text);
+            tx.execute(
+                "INSERT INTO transcript_payloads \
+                 (sha256, raw_bytes, stored_bytes, chunk_hashes, content_type) \
+                 VALUES ($1, $2, $3, $4, $5) \
                  ON CONFLICT (sha256) DO NOTHING",
                 &[
-                    &chunk.sha256,
-                    &chunk.codec.as_str(),
-                    &(chunk.raw_bytes as i64),
-                    &(chunk.compressed_bytes as i64),
-                    &chunk.payload,
+                    &p.sha256,
+                    &(p.raw_bytes as i64),
+                    &(p.stored_bytes as i64),
+                    &p.chunk_hashes,
+                    &ct,
                 ],
             )
             .await
-            .map_err(|e| TranscriptError::Store(format!("insert transcript_blobs failed: {e}")))?;
+            .map_err(|e| {
+                TranscriptError::Store(format!("insert transcript_payloads failed: {e}"))
+            })?;
         }
-        tx.execute(
-            "INSERT INTO transcript_payloads \
-             (sha256, raw_bytes, stored_bytes, chunk_hashes, content_type) \
-             VALUES ($1, $2, $3, $4, $5) \
-             ON CONFLICT (sha256) DO NOTHING",
-            &[
-                &payload.sha256,
-                &(payload.raw_bytes as i64),
-                &(payload.stored_bytes as i64),
-                &payload.chunk_hashes,
-                &payload.content_type,
-            ],
-        )
-        .await
-        .map_err(|e| TranscriptError::Store(format!("insert transcript_payloads failed: {e}")))?;
         Ok(())
     }
+}
+
+fn serialize_pg_json<T: serde::Serialize>(val: &T) -> Result<String, TranscriptError> {
+    let mut v = serde_json::to_value(val)
+        .map_err(|e| TranscriptError::Store(format!("json encode failed: {e}")))?;
+    sanitize_json_value(&mut v);
+    let s = serde_json::to_string(&v)
+        .map_err(|e| TranscriptError::Store(format!("json stringify failed: {e}")))?;
+    // Defensive guard against any literal \u0000 escape sequence inside JSONB.
+    Ok(s.replace("\\u0000", "\\ufffd").replace('\0', "\u{FFFD}"))
 }
 
 #[async_trait]
@@ -108,39 +147,59 @@ impl TranscriptStore for PostgresTranscriptStore {
             .await
             .map_err(|e| TranscriptError::Store(format!("begin tx failed: {e}")))?;
 
+        let mut all_payloads: Vec<&EncodedPayload> = Vec::with_capacity(4);
         if let Some(ref p) = item.raw_request {
-            Self::upsert_payload(&tx, p).await?;
+            all_payloads.push(p);
         }
         if let Some(ref p) = item.raw_response {
-            Self::upsert_payload(&tx, p).await?;
+            all_payloads.push(p);
         }
         if let Some(ref p) = item.system_prompt_payload {
-            Self::upsert_payload(&tx, p).await?;
+            all_payloads.push(p);
         }
         if let Some(ref p) = item.tools_payload {
-            Self::upsert_payload(&tx, p).await?;
+            all_payloads.push(p);
         }
+        Self::upsert_all_payloads(&tx, &all_payloads).await?;
 
         let r = &item.record;
-        let raw_req_headers_json = serde_json::to_string(&r.raw_request_headers)
-            .map_err(|e| TranscriptError::Store(format!("serialize req headers failed: {e}")))?;
-        let raw_resp_headers_json = serde_json::to_string(&r.raw_response_headers)
-            .map_err(|e| TranscriptError::Store(format!("serialize resp headers failed: {e}")))?;
-        let normalised_json = serde_json::to_string(&r.normalised)
-            .map_err(|e| TranscriptError::Store(format!("serialize normalised failed: {e}")))?;
+        let raw_req_headers_json = serialize_pg_json(&r.raw_request_headers)?;
+        let raw_resp_headers_json = serialize_pg_json(&r.raw_response_headers)?;
+        let normalised_json = serialize_pg_json(&r.normalised)?;
+
+        let id = sanitize_pg_text(&r.id);
+        let source_gateway = sanitize_pg_text(&r.source_gateway);
+        let source_record_id = sanitize_pg_text(&r.source_record_id);
+        let app_id = sanitize_pg_text(&r.app_id);
+        let project = r.project.as_deref().map(sanitize_pg_text);
+        let issue_id = r.issue_id.as_deref().map(sanitize_pg_text);
+        let agent_id = r.agent_id.as_deref().map(sanitize_pg_text);
+        let session_id = r.session_id.as_deref().map(sanitize_pg_text);
+        let provider = sanitize_pg_text(&r.provider);
+        let account_id = r.account_id.as_deref().map(sanitize_pg_text);
+        let model = sanitize_pg_text(&r.model);
+        let requested_model = r.requested_model.as_deref().map(sanitize_pg_text);
+        let track = sanitize_pg_text(&r.track);
+        let api_dialect = sanitize_pg_text(&r.api_dialect);
+        let http_method = r.http_method.as_deref().map(sanitize_pg_text);
+        let request_path = r.request_path.as_deref().map(sanitize_pg_text);
+        let finish_reason = r.finish_reason.as_deref().map(sanitize_pg_text);
+        let archive_ref = r.archive_ref.as_deref().map(sanitize_pg_text);
 
         let raw_req_sha = r.raw_request.as_ref().map(|p| p.sha256.as_str());
         let raw_req_bytes = r.raw_request.as_ref().map_or(0, |p| p.raw_bytes);
         let raw_req_ct = r
             .raw_request
             .as_ref()
-            .and_then(|p| p.content_type.as_deref());
+            .and_then(|p| p.content_type.as_deref())
+            .map(sanitize_pg_text);
         let raw_resp_sha = r.raw_response.as_ref().map(|p| p.sha256.as_str());
         let raw_resp_bytes = r.raw_response.as_ref().map_or(0, |p| p.raw_bytes);
         let raw_resp_ct = r
             .raw_response
             .as_ref()
-            .and_then(|p| p.content_type.as_deref());
+            .and_then(|p| p.content_type.as_deref())
+            .map(sanitize_pg_text);
 
         let inserted_row = tx
             .query_opt(
@@ -167,30 +226,30 @@ impl TranscriptStore for PostgresTranscriptStore {
                  ) ON CONFLICT (source_gateway, source_record_id) DO NOTHING \
                  RETURNING id",
                 &[
-                    &r.id,
-                    &r.source_gateway,
-                    &r.source_record_id,
+                    &id,
+                    &source_gateway,
+                    &source_record_id,
                     &r.usage_ledger_v2_id,
                     &r.recorded_at,
                     &r.completed_at,
-                    &r.app_id,
-                    &r.project,
-                    &r.issue_id,
-                    &r.agent_id,
-                    &r.session_id,
-                    &r.provider,
-                    &r.account_id,
-                    &r.model,
-                    &r.requested_model,
+                    &app_id,
+                    &project,
+                    &issue_id,
+                    &agent_id,
+                    &session_id,
+                    &provider,
+                    &account_id,
+                    &model,
+                    &requested_model,
                     &r.modality.as_str(),
-                    &r.track,
-                    &r.api_dialect,
-                    &r.http_method,
-                    &r.request_path,
+                    &track,
+                    &api_dialect,
+                    &http_method,
+                    &request_path,
                     &r.status_code,
                     &r.latency_ms,
                     &r.streaming,
-                    &r.finish_reason,
+                    &finish_reason,
                     &r.usage.input_tokens,
                     &r.usage.output_tokens,
                     &r.usage.cache_read_tokens,
@@ -214,7 +273,7 @@ impl TranscriptStore for PostgresTranscriptStore {
                     &normalised_json,
                     &r.redaction_applied,
                     &r.storage_tier.as_str(),
-                    &r.archive_ref,
+                    &archive_ref,
                 ],
             )
             .await
@@ -228,13 +287,28 @@ impl TranscriptStore for PostgresTranscriptStore {
         } else {
             let existing = tx
                 .query_one(
-                    "SELECT id FROM transcript_records WHERE source_gateway = $1 AND source_record_id = $2",
-                    &[&r.source_gateway, &r.source_record_id],
+                    "SELECT id, app_id, raw_request_sha256, raw_response_sha256 \
+                     FROM transcript_records WHERE source_gateway = $1 AND source_record_id = $2",
+                    &[&source_gateway, &source_record_id],
                 )
                 .await
-                .map_err(|e| TranscriptError::Store(format!("lookup existing transcript failed: {e}")))?;
+                .map_err(|e| {
+                    TranscriptError::Store(format!("lookup existing transcript failed: {e}"))
+                })?;
+            let existing_id: String = existing.get(0);
+            let existing_app: String = existing.get(1);
+            let existing_req_sha: Option<String> = existing.get(2);
+            let existing_resp_sha: Option<String> = existing.get(3);
+            if existing_app != app_id
+                || existing_req_sha.as_deref() != raw_req_sha
+                || existing_resp_sha.as_deref() != raw_resp_sha
+            {
+                return Err(TranscriptError::Conflict(format!(
+                    "transcript key ({source_gateway}, {source_record_id}) already exists with different content"
+                )));
+            }
             IngestOutcome {
-                id: existing.get(0),
+                id: existing_id,
                 inserted: false,
             }
         };
@@ -312,8 +386,30 @@ impl TranscriptStore for PostgresTranscriptStore {
         } else {
             filter.limit.min(500) as i64
         };
-        let offset = filter.offset as i64;
-        params.push(Box::new(limit));
+        let fetch_limit = limit + 1;
+
+        let mut page_clauses = clauses.clone();
+        if let (Some(cursor_at), Some(ref cursor_id)) =
+            (filter.cursor_before_at, &filter.cursor_before_id)
+        {
+            params.push(Box::new(cursor_at));
+            let ts_idx = params.len();
+            params.push(Box::new(cursor_id.clone()));
+            let id_idx = params.len();
+            page_clauses.push(format!("(recorded_at, id) < (${ts_idx}, ${id_idx})"));
+        }
+        let page_where_sql = if page_clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", page_clauses.join(" AND "))
+        };
+
+        let offset = if filter.cursor_before_at.is_some() {
+            0i64
+        } else {
+            filter.offset as i64
+        };
+        params.push(Box::new(fetch_limit));
         let limit_idx = params.len();
         params.push(Box::new(offset));
         let offset_idx = params.len();
@@ -325,7 +421,7 @@ impl TranscriptStore for PostgresTranscriptStore {
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, \
                     reasoning_tokens, tts_characters, audio_input_ms, audio_output_ms, cost_usd_micros, \
                     raw_request_bytes, raw_response_bytes, storage_tier \
-             FROM transcript_records {where_sql} \
+             FROM transcript_records {page_where_sql} \
              ORDER BY recorded_at DESC, id DESC \
              LIMIT ${limit_idx} OFFSET ${offset_idx}"
         );
@@ -338,14 +434,24 @@ impl TranscriptStore for PostgresTranscriptStore {
             .await
             .map_err(|e| TranscriptError::Store(format!("list transcripts failed: {e}")))?;
 
-        let items = rows
+        let mut items = rows
             .iter()
             .map(row_to_summary)
             .collect::<Result<Vec<_>, _>>()?;
+        let has_more = items.len() > limit as usize;
+        if has_more {
+            items.truncate(limit as usize);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| encode_cursor(r.recorded_at, &r.id))
+        } else {
+            None
+        };
 
         Ok(TranscriptPage {
             items,
             total: total.max(0) as u64,
+            next_cursor,
         })
     }
 
@@ -385,13 +491,13 @@ impl TranscriptStore for PostgresTranscriptStore {
             .get()
             .await
             .map_err(|e| TranscriptError::Store(format!("postgres pool error: {e}")))?;
-        let col = match direction {
-            RawPayloadDirection::Request => "raw_request_sha256",
-            RawPayloadDirection::Response => "raw_response_sha256",
+        let (sha_col, ct_col) = match direction {
+            RawPayloadDirection::Request => ("raw_request_sha256", "raw_request_content_type"),
+            RawPayloadDirection::Response => ("raw_response_sha256", "raw_response_content_type"),
         };
         let row = client
             .query_opt(
-                &format!("SELECT {col} FROM transcript_records WHERE id = $1"),
+                &format!("SELECT {sha_col}, {ct_col} FROM transcript_records WHERE id = $1"),
                 &[&id],
             )
             .await
@@ -402,6 +508,7 @@ impl TranscriptStore for PostgresTranscriptStore {
         let Some(payload_sha256): Option<String> = row.get(0) else {
             return Ok(None);
         };
+        let record_content_type: Option<String> = row.get(1);
 
         let manifest = client
             .query_opt(
@@ -414,7 +521,8 @@ impl TranscriptStore for PostgresTranscriptStore {
                 TranscriptError::Integrity(format!("missing payload manifest {payload_sha256}"))
             })?;
         let chunk_hashes: Vec<String> = manifest.get(0);
-        let content_type: Option<String> = manifest.get(1);
+        let payload_content_type: Option<String> = manifest.get(1);
+        let content_type = record_content_type.or(payload_content_type);
 
         let blob_rows = client
             .query(

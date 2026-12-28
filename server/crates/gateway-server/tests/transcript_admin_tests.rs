@@ -113,9 +113,25 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
         .with_transcripts(recorder.clone());
     let router = build_router(state);
 
-    // 1. Auth is required on all transcript admin endpoints.
-    let (status, _, _) = send(&router, Method::GET, "/v1/admin/transcripts", None, None).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // 1. Auth is required on ALL SIX transcript admin endpoints (M9).
+    for (method, path) in [
+        (Method::GET, "/v1/admin/transcripts".to_string()),
+        (Method::GET, "/v1/admin/transcripts/stats".to_string()),
+        (Method::GET, "/v1/admin/transcripts/export".to_string()),
+        (Method::POST, "/v1/admin/transcripts/ingest".to_string()),
+        (Method::GET, format!("/v1/admin/transcripts/{}", outcome.id)),
+        (
+            Method::GET,
+            format!("/v1/admin/transcripts/{}/raw/request", outcome.id),
+        ),
+    ] {
+        let (status, _, _) = send(&router, method.clone(), &path, None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {path} must require admin auth"
+        );
+    }
 
     // 2. List transcripts returns the captured turn.
     let (status, _, body) = send(
@@ -153,7 +169,7 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
         .unwrap()
         .is_empty());
 
-    // 4. Get raw request/response bytes returns exact bytes + X-Transcript-Sha256.
+    // 4. Get raw request/response bytes returns exact bytes + X-Transcript-Sha256 + Content-Disposition: attachment (L2).
     let (status, resp_headers, bytes) = send(
         &router,
         Method::GET,
@@ -164,6 +180,13 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(bytes, raw_req);
+    assert!(
+        resp_headers
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("attachment;")),
+        "L2: raw download must set Content-Disposition: attachment"
+    );
     assert_eq!(
         resp_headers
             .get("x-transcript-sha256")
@@ -247,6 +270,54 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
     let replayed: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(replayed["inserted"], false);
     assert_eq!(replayed["id"], created["id"]);
+
+    // 5b. M4: Same (source_gateway, source_record_id) with different content returns 409 Conflict.
+    let mut conflicting = ingest.clone();
+    conflicting.raw_request_base64 = Some(STANDARD.encode(b"{\"tampered\":true}"));
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/v1/admin/transcripts/ingest",
+        Some(ADMIN_TOKEN),
+        Some(serde_json::to_vec(&conflicting).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // 5c. L3: Oversized ID or negative usage returns 400 Bad Request (never 500).
+    let mut bad_id = ingest.clone();
+    bad_id.source_record_id = "x".repeat(512);
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/v1/admin/transcripts/ingest",
+        Some(ADMIN_TOKEN),
+        Some(serde_json::to_vec(&bad_id).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut neg_usage = ingest.clone();
+    neg_usage.source_record_id = "legacy-neg".to_string();
+    neg_usage.usage.input_tokens = -5;
+    let (status, _, _) = send(
+        &router,
+        Method::POST,
+        "/v1/admin/transcripts/ingest",
+        Some(ADMIN_TOKEN),
+        Some(serde_json::to_vec(&neg_usage).unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 5d. H2: /metrics exposes transcript health counters.
+    let (status, _, metrics_body) = send(&router, Method::GET, "/metrics", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let metrics_text = String::from_utf8(metrics_body).unwrap();
+    assert!(metrics_text.contains("agent_gateway_transcripts_persisted_total"));
+    assert!(metrics_text.contains("agent_gateway_transcripts_spooled_total"));
+    assert!(metrics_text.contains("agent_gateway_transcripts_dropped_total"));
+    assert!(metrics_text.contains("agent_gateway_transcripts_queued_bytes"));
 
     // 6. Export NDJSON includes both records and round-trips raw payloads.
     let (status, resp_headers, body) = send(

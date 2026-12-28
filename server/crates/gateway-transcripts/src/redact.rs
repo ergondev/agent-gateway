@@ -19,9 +19,15 @@ const SENSITIVE_HEADERS: &[&str] = &[
     "api-key",
     "anthropic-api-key",
     "cf-aig-authorization",
+    "x-auth-key",
     "x-auth-token",
+    "x-auth-secret",
     "x-access-token",
     "x-gateway-token",
+    "x-csrf-token",
+    "x-xsrf-token",
+    "x-session-token",
+    "x-session-id",
     "cookie",
     "set-cookie",
     "xi-api-key",
@@ -32,6 +38,10 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "key",
     "api_key",
     "apikey",
+    "api-key",
+    "x-api-key",
+    "x_api_key",
+    "x-auth-key",
     "access_token",
     "oauth_token",
     "id_token",
@@ -42,6 +52,13 @@ const SENSITIVE_QUERY_PARAMS: &[&str] = &[
     "bearer",
     "secret",
     "client_secret",
+    "sig",
+    "signature",
+    "password",
+    "passwd",
+    "pwd",
+    "credential",
+    "credentials",
 ];
 
 pub fn is_sensitive_header_name(name: &str) -> bool {
@@ -52,6 +69,7 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
         || lower.contains("authorization")
         || lower.ends_with("-secret")
         || lower.ends_with("-token")
+        || lower.ends_with("-key")
 }
 
 /// Converts an `http::HeaderMap` into a sorted map with auth headers and secret-shaped header
@@ -95,17 +113,56 @@ pub fn redact_headers_btree(
     out
 }
 
+fn percent_decode_lossy(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 /// Redacts sensitive query parameter values in a path+query string while keeping the path intact.
 pub fn redact_path_query(path: &str, query: Option<&str>) -> String {
-    let Some(q) = query.filter(|s| !s.is_empty()) else {
-        return path.to_string();
+    let (base_path, inline_query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let effective_query = query
+        .filter(|s| !s.is_empty())
+        .or_else(|| inline_query.filter(|s| !s.is_empty()));
+    let Some(q) = effective_query else {
+        return base_path.to_string();
     };
     let redacted_pairs: Vec<String> = q
         .split('&')
         .map(|pair| {
             if let Some((k, v)) = pair.split_once('=') {
-                let lower = k.trim().to_ascii_lowercase();
-                if SENSITIVE_QUERY_PARAMS.contains(&lower.as_str()) {
+                let decoded_key = percent_decode_lossy(k).trim().to_ascii_lowercase();
+                if SENSITIVE_QUERY_PARAMS.contains(&decoded_key.as_str())
+                    || decoded_key.contains("token")
+                    || decoded_key.contains("secret")
+                    || decoded_key.contains("api_key")
+                    || decoded_key.contains("api-key")
+                {
                     format!("{k}={REDACTED_VALUE}")
                 } else {
                     format!("{k}={}", redact_secrets(v, &[]))
@@ -115,7 +172,7 @@ pub fn redact_path_query(path: &str, query: Option<&str>) -> String {
             }
         })
         .collect();
-    format!("{path}?{}", redacted_pairs.join("&"))
+    format!("{base_path}?{}", redacted_pairs.join("&"))
 }
 
 #[cfg(test)]

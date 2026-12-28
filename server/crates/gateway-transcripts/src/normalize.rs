@@ -98,10 +98,12 @@ pub fn normalize_turn(
                 );
             }
             if let Some(resp) = response_body {
-                if streaming || is_sse(response_content_type, resp) {
+                if is_sse(response_content_type, resp) {
                     normalised.output = extract_anthropic_sse_response(resp);
                 } else if let Ok(v) = serde_json::from_slice::<Value>(resp) {
                     normalised.output = extract_anthropic_json_response(&v);
+                } else if streaming {
+                    normalised.output = extract_anthropic_sse_response(resp);
                 }
             }
         }
@@ -115,10 +117,12 @@ pub fn normalize_turn(
                 );
             }
             if let Some(resp) = response_body {
-                if streaming || is_sse(response_content_type, resp) {
+                if is_sse(response_content_type, resp) {
                     normalised.output = extract_openai_chat_sse_response(resp);
                 } else if let Ok(v) = serde_json::from_slice::<Value>(resp) {
                     normalised.output = extract_openai_chat_json_response(&v);
+                } else if streaming {
+                    normalised.output = extract_openai_chat_sse_response(resp);
                 }
             }
         }
@@ -132,10 +136,12 @@ pub fn normalize_turn(
                 );
             }
             if let Some(resp) = response_body {
-                if streaming || is_sse(response_content_type, resp) {
+                if is_sse(response_content_type, resp) {
                     normalised.output = extract_openai_responses_sse_response(resp);
                 } else if let Ok(v) = serde_json::from_slice::<Value>(resp) {
                     normalised.output = extract_openai_responses_json_response(&v);
+                } else if streaming {
+                    normalised.output = extract_openai_responses_sse_response(resp);
                 }
             }
         }
@@ -149,10 +155,16 @@ pub fn normalize_turn(
                 );
             }
             if let Some(resp) = response_body {
-                if streaming || is_sse(response_content_type, resp) {
+                if is_sse(response_content_type, resp) {
                     normalised.output = extract_gemini_sse_response(resp);
                 } else if let Ok(v) = serde_json::from_slice::<Value>(resp) {
-                    normalised.output = extract_gemini_json_response(&v);
+                    if let Some(arr) = v.as_array() {
+                        normalised.output = extract_gemini_json_stream_array(arr);
+                    } else {
+                        normalised.output = extract_gemini_json_response(&v);
+                    }
+                } else if streaming {
+                    normalised.output = extract_gemini_sse_response(resp);
                 }
             }
         }
@@ -799,16 +811,58 @@ fn extract_openai_responses_request(
         }),
         Some(Value::Array(items)) => {
             for item in items {
-                let role = match item.get("role").and_then(Value::as_str) {
-                    Some("system") => NormalisedRole::System,
-                    Some("developer") => NormalisedRole::Developer,
-                    Some("assistant") => NormalisedRole::Assistant,
-                    Some("tool") => NormalisedRole::Tool,
-                    _ => NormalisedRole::User,
-                };
-                let parts = parse_openai_content(item.get("content"));
-                if !parts.is_empty() {
-                    out.messages.push(NormalisedMessage { role, parts });
+                match item.get("type").and_then(Value::as_str) {
+                    Some("function_call") => {
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let arguments = item.get("arguments").cloned().unwrap_or(Value::Null);
+                        out.messages.push(NormalisedMessage {
+                            role: NormalisedRole::Assistant,
+                            parts: vec![NormalisedContentPart::ToolCall {
+                                id,
+                                name,
+                                arguments,
+                            }],
+                        });
+                    }
+                    Some("function_call_output") => {
+                        let tool_call_id = item
+                            .get("call_id")
+                            .or_else(|| item.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let content = item.get("output").cloned().unwrap_or(Value::Null);
+                        out.messages.push(NormalisedMessage {
+                            role: NormalisedRole::Tool,
+                            parts: vec![NormalisedContentPart::ToolResult {
+                                tool_call_id,
+                                name: None,
+                                content,
+                                is_error: false,
+                            }],
+                        });
+                    }
+                    _ => {
+                        let role = match item.get("role").and_then(Value::as_str) {
+                            Some("system") => NormalisedRole::System,
+                            Some("developer") => NormalisedRole::Developer,
+                            Some("assistant") => NormalisedRole::Assistant,
+                            Some("tool") => NormalisedRole::Tool,
+                            _ => NormalisedRole::User,
+                        };
+                        let parts = parse_openai_content(item.get("content"));
+                        if !parts.is_empty() {
+                            out.messages.push(NormalisedMessage { role, parts });
+                        }
+                    }
                 }
             }
         }
@@ -1083,8 +1137,16 @@ fn extract_gemini_json_response(v: &Value) -> NormalisedOutput {
     }
 }
 
+fn extract_gemini_json_stream_array(events: &[Value]) -> NormalisedOutput {
+    extract_gemini_events(events)
+}
+
 fn extract_gemini_sse_response(body: &[u8]) -> NormalisedOutput {
     let events = parse_sse_json_events(body);
+    extract_gemini_events(&events)
+}
+
+fn extract_gemini_events(events: &[Value]) -> NormalisedOutput {
     let mut text = String::new();
     let mut thinking = String::new();
     let mut other_parts = Vec::new();
@@ -1092,10 +1154,10 @@ fn extract_gemini_sse_response(body: &[u8]) -> NormalisedOutput {
     let mut error = None;
 
     for ev in events {
-        if let Some(err) = extract_error_message(&ev) {
+        if let Some(err) = extract_error_message(ev) {
             error = Some(err);
         }
-        let parsed = extract_gemini_json_response(&ev);
+        let parsed = extract_gemini_json_response(ev);
         if parsed.finish_reason.is_some() {
             finish_reason = parsed.finish_reason;
         }

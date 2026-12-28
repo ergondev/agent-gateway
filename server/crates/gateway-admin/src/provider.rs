@@ -280,6 +280,13 @@ pub trait TranscriptControl: Send + Sync {
         filter: &TranscriptFilter,
         include_raw: bool,
     ) -> Result<Vec<TranscriptExportItem>, AdminError>;
+
+    /// Exports a single transcript record by ID for streaming NDJSON export (H6).
+    async fn export_one(
+        &self,
+        id: &str,
+        include_raw: bool,
+    ) -> Result<Option<TranscriptExportItem>, AdminError>;
 }
 
 /// The gateway replicas and their drain state.

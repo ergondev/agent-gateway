@@ -16,6 +16,10 @@ pub const METRIC_DRAIN_PHASE: &str = "agent_gateway_drain_phase";
 pub const METRIC_GUARD_REJECTIONS_TOTAL: &str = "agent_gateway_guard_rejections_total";
 pub const METRIC_STREAM_ERRORS_TOTAL: &str = "agent_gateway_stream_errors_total";
 pub const METRIC_UPSTREAMS_CONFIGURED: &str = "agent_gateway_upstreams_configured";
+pub const METRIC_TRANSCRIPTS_PERSISTED_TOTAL: &str = "agent_gateway_transcripts_persisted_total";
+pub const METRIC_TRANSCRIPTS_SPOOLED_TOTAL: &str = "agent_gateway_transcripts_spooled_total";
+pub const METRIC_TRANSCRIPTS_DROPPED_TOTAL: &str = "agent_gateway_transcripts_dropped_total";
+pub const METRIC_TRANSCRIPTS_QUEUED_BYTES: &str = "agent_gateway_transcripts_queued_bytes";
 
 /// Single source of truth for every exported Prometheus metric family name.
 pub const METRIC_NAMES: &[&str] = &[
@@ -27,6 +31,10 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_GUARD_REJECTIONS_TOTAL,
     METRIC_STREAM_ERRORS_TOTAL,
     METRIC_UPSTREAMS_CONFIGURED,
+    METRIC_TRANSCRIPTS_PERSISTED_TOTAL,
+    METRIC_TRANSCRIPTS_SPOOLED_TOTAL,
+    METRIC_TRANSCRIPTS_DROPPED_TOTAL,
+    METRIC_TRANSCRIPTS_QUEUED_BYTES,
 ];
 
 /// Maps HTTP method strings to a fixed low-cardinality allowlist.
@@ -105,6 +113,10 @@ struct MetricsInner {
 pub struct MetricsRegistry {
     inner: Mutex<MetricsInner>,
     upstreams_configured: AtomicU64,
+    transcripts_persisted: AtomicU64,
+    transcripts_spooled: AtomicU64,
+    transcripts_dropped: AtomicU64,
+    transcripts_queued_bytes: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -118,12 +130,32 @@ impl MetricsRegistry {
         Self {
             inner: Mutex::new(MetricsInner::default()),
             upstreams_configured: AtomicU64::new(0),
+            transcripts_persisted: AtomicU64::new(0),
+            transcripts_spooled: AtomicU64::new(0),
+            transcripts_dropped: AtomicU64::new(0),
+            transcripts_queued_bytes: AtomicU64::new(0),
         }
     }
 
     pub fn set_upstreams_configured(&self, count: usize) {
         self.upstreams_configured
             .store(count as u64, Ordering::Relaxed);
+    }
+
+    /// Synchronises transcript recorder counters/gauges from the live `TranscriptRecorder`.
+    pub fn set_transcript_stats(
+        &self,
+        persisted: u64,
+        spooled: u64,
+        dropped: u64,
+        queued_bytes: u64,
+    ) {
+        self.transcripts_persisted
+            .store(persisted, Ordering::Relaxed);
+        self.transcripts_spooled.store(spooled, Ordering::Relaxed);
+        self.transcripts_dropped.store(dropped, Ordering::Relaxed);
+        self.transcripts_queued_bytes
+            .store(queued_bytes, Ordering::Relaxed);
     }
 
     pub fn record_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
@@ -290,6 +322,50 @@ impl MetricsRegistry {
             out,
             "{METRIC_UPSTREAMS_CONFIGURED} {}",
             self.upstreams_configured.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_TRANSCRIPTS_PERSISTED_TOTAL} Total transcript records persisted to primary storage."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_TRANSCRIPTS_PERSISTED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_TRANSCRIPTS_PERSISTED_TOTAL} {}",
+            self.transcripts_persisted.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_TRANSCRIPTS_SPOOLED_TOTAL} Total transcript records spooled to local disk after primary store failure or queue overflow."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_TRANSCRIPTS_SPOOLED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_TRANSCRIPTS_SPOOLED_TOTAL} {}",
+            self.transcripts_spooled.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_TRANSCRIPTS_DROPPED_TOTAL} Total transcript records lost because neither primary storage nor disk spooling succeeded."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_TRANSCRIPTS_DROPPED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_TRANSCRIPTS_DROPPED_TOTAL} {}",
+            self.transcripts_dropped.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_TRANSCRIPTS_QUEUED_BYTES} Current bytes held in memory by queued or in-flight transcript captures."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_TRANSCRIPTS_QUEUED_BYTES} gauge");
+        let _ = writeln!(
+            out,
+            "{METRIC_TRANSCRIPTS_QUEUED_BYTES} {}",
+            self.transcripts_queued_bytes.load(Ordering::Relaxed)
         );
 
         out

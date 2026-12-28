@@ -66,3 +66,39 @@ async fn dry_run_import_deduplicates_and_handles_skip_rejected() {
     assert_eq!(report.rejected, 1);
     assert_eq!(report.errors.len(), 1);
 }
+
+#[tokio::test]
+async fn dry_run_omitted_source_gateway_uses_default_and_redacts_json_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("omitted_source_gateway.ndjson");
+
+    // M3: `source_gateway` field is completely omitted from the JSON object.
+    let omitted_line = serde_json::json!({
+        "source_record_id": "legacy-omitted-1",
+        "recorded_at": Utc::now(),
+        "app_id": "app-cutover",
+        "provider": "openai",
+        "model": "gpt-5",
+        "modality": "text",
+        "track": "direct_http",
+        "api_dialect": "openai_chat"
+    });
+    // L4: Invalid JSON containing a secret token must be redacted in report.errors.
+    let secret_bad_line = "{\"bad\": Bearer sk-ant-api03-verysecretvalue1234567890}";
+
+    let mut file = std::fs::File::create(&path).unwrap();
+    writeln!(file, "{}", serde_json::to_string(&omitted_line).unwrap()).unwrap();
+    writeln!(file, "{secret_bad_line}").unwrap();
+
+    let report = import_transcripts_ndjson(&path, Some("ergon-gateway-legacy"), None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(report.total_lines, 2);
+    assert_eq!(report.inserted, 1);
+    assert_eq!(report.rejected, 1);
+    assert!(
+        !report.errors[0].contains("sk-ant-api03-verysecretvalue1234567890"),
+        "JSON parse error must redact secrets: {}",
+        report.errors[0]
+    );
+}

@@ -144,6 +144,7 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
                 raw_request_body: None,
                 raw_response_content_type: None,
                 raw_response_body: Vec::new(),
+                raw_response_truncated: false,
             })),
             Err(MeteringError::Refused(refusal)) => Err(refusal_to_voice(&refusal, now)),
             Err(MeteringError::Store(err)) => {
@@ -156,6 +157,15 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
             }
         }
     }
+}
+
+/// Maximum raw response bytes buffered in memory for a single voice transcript capture (16 MiB, H3).
+const MAX_VOICE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+fn random_voice_capture_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    let _ = getrandom::getrandom(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// Active voice turn backed by a `gateway-metering` [`Turn`].
@@ -178,6 +188,7 @@ pub struct MeteringVoiceSession {
     raw_request_body: Option<Vec<u8>>,
     raw_response_content_type: Option<String>,
     raw_response_body: Vec<u8>,
+    raw_response_truncated: bool,
 }
 
 #[async_trait]
@@ -186,7 +197,8 @@ impl VoiceBudgetSession for MeteringVoiceSession {
         if let Some(ct) = content_type {
             self.raw_request_content_type = Some(ct.to_string());
         }
-        self.raw_request_body = Some(body.to_vec());
+        let capped = &body[..body.len().min(MAX_VOICE_CAPTURE_BYTES)];
+        self.raw_request_body = Some(capped.to_vec());
     }
 
     fn record_raw_response_chunk(&mut self, content_type: Option<&str>, chunk: &[u8]) {
@@ -195,7 +207,21 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                 self.raw_response_content_type = Some(ct.to_string());
             }
         }
-        self.raw_response_body.extend_from_slice(chunk);
+        if self.raw_response_truncated {
+            return;
+        }
+        let remaining = MAX_VOICE_CAPTURE_BYTES.saturating_sub(self.raw_response_body.len());
+        if chunk.len() <= remaining {
+            self.raw_response_body.extend_from_slice(chunk);
+        } else {
+            self.raw_response_body
+                .extend_from_slice(&chunk[..remaining]);
+            self.raw_response_truncated = true;
+            tracing::warn!(
+                max_bytes = MAX_VOICE_CAPTURE_BYTES,
+                "voice transcript response body exceeded capture cap; truncating"
+            );
+        }
     }
 
     async fn cover(&mut self, total: &VoiceUsage) -> Result<(), VoiceRefusal> {
@@ -288,9 +314,28 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                     "/v1/realtime",
                 ),
             };
+            let mut raw_request_headers = BTreeMap::new();
+            // M6: Voice HTTP handlers capture reconstructed JSON or uploaded audio bytes rather
+            // than the raw wire multipart/HTTP request. Mark this explicitly for audit/replay.
+            if self.raw_request_body.is_some() {
+                raw_request_headers.insert(
+                    "x-gateway-raw-request-reconstructed".to_string(),
+                    vec!["true".to_string()],
+                );
+            }
+            let mut raw_response_headers = BTreeMap::new();
+            if self.raw_response_truncated {
+                raw_response_headers.insert(
+                    "x-gateway-transcript-response-truncated".to_string(),
+                    vec!["true".to_string()],
+                );
+            }
             recorder.record_background(RawCapture {
-                source_record_id: Some(format!("voice:{turn_id}")),
-                usage_ledger_v2_id: None,
+                source_record_id: Some(format!(
+                    "voice:{turn_id}:{}",
+                    random_voice_capture_suffix()
+                )),
+                usage_ledger_v2_id: Some(turn_id),
                 recorded_at: self.recorded_at,
                 completed_at: Some(completed_at),
                 app_id: self.app_id,
@@ -315,8 +360,8 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                     VoiceModality::Speech | VoiceModality::Realtime
                 ),
                 usage: voice_usage,
-                raw_request_headers: BTreeMap::new(),
-                raw_response_headers: BTreeMap::new(),
+                raw_request_headers,
+                raw_response_headers,
                 raw_request_body: self.raw_request_body,
                 raw_request_content_type: self.raw_request_content_type,
                 raw_response_body: (!self.raw_response_body.is_empty())

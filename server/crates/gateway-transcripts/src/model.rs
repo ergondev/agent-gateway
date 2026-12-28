@@ -26,6 +26,9 @@ pub enum TranscriptError {
     #[error("transcript integrity error: {0}")]
     Integrity(String),
 
+    #[error("transcript conflict: {0}")]
+    Conflict(String),
+
     #[error("payload is archived in cold storage ({archive_ref}) and not locally readable")]
     ColdArchived { archive_ref: String },
 }
@@ -317,6 +320,9 @@ pub struct TranscriptFilter {
     pub source_gateway: Option<String>,
     pub from: Option<DateTime<Utc>>,
     pub to: Option<DateTime<Utc>>,
+    /// Keyset cursor `(recorded_at, id)` for stable pagination/export without OFFSET drift.
+    pub cursor_before_at: Option<DateTime<Utc>>,
+    pub cursor_before_id: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
@@ -325,6 +331,8 @@ pub struct TranscriptFilter {
 pub struct TranscriptPage {
     pub items: Vec<TranscriptSummary>,
     pub total: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -353,6 +361,7 @@ pub struct TranscriptStorageStats {
 /// legacy `ergon-gateway` (or external transcript shippers).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct ExternalTranscriptIngest {
+    #[serde(default)]
     pub source_gateway: String,
     pub source_record_id: String,
     pub recorded_at: DateTime<Utc>,
@@ -444,4 +453,68 @@ pub fn new_transcript_id() -> String {
     let mut bytes = [0u8; 16];
     getrandom::getrandom(&mut bytes).expect("OS CSPRNG unavailable");
     format!("tr_{}", hex::encode(bytes))
+}
+
+/// Replaces NUL bytes (`\0`) with U+FFFD so PostgreSQL `TEXT` and `JSONB` columns never reject
+/// a transcript record while raw payload bytes remain byte-exact.
+pub fn sanitize_pg_text(input: &str) -> String {
+    if input.contains('\0') {
+        input.replace('\0', "\u{FFFD}")
+    } else {
+        input.to_string()
+    }
+}
+
+/// Recursively strips NUL bytes from a `serde_json::Value` tree before JSONB persistence.
+pub fn sanitize_json_value(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if s.contains('\0') {
+                *s = s.replace('\0', "\u{FFFD}");
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                sanitize_json_value(item);
+            }
+        }
+        Value::Object(map) => {
+            let needs_key_fix = map.keys().any(|k| k.contains('\0'));
+            if needs_key_fix {
+                let old = std::mem::take(map);
+                for (k, mut v) in old {
+                    sanitize_json_value(&mut v);
+                    map.insert(sanitize_pg_text(&k), v);
+                }
+            } else {
+                for v in map.values_mut() {
+                    sanitize_json_value(v);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Encodes a keyset pagination cursor `(recorded_at, id)`.
+pub fn encode_cursor(recorded_at: DateTime<Utc>, id: &str) -> String {
+    format!("{}|{id}", recorded_at.to_rfc3339())
+}
+
+/// Decodes a keyset pagination cursor produced by [`encode_cursor`].
+pub fn decode_cursor(cursor: &str) -> Result<(DateTime<Utc>, String), TranscriptError> {
+    let Some((ts, id)) = cursor.split_once('|') else {
+        return Err(TranscriptError::InvalidInput(
+            "invalid cursor format; expected '<rfc3339>|<id>'".to_string(),
+        ));
+    };
+    if id.is_empty() || id.len() > 256 {
+        return Err(TranscriptError::InvalidInput(
+            "invalid cursor id".to_string(),
+        ));
+    }
+    let dt = DateTime::parse_from_rfc3339(ts)
+        .map_err(|_| TranscriptError::InvalidInput("invalid cursor timestamp".to_string()))?
+        .with_timezone(&Utc);
+    Ok((dt, id.to_string()))
 }

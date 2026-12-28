@@ -432,5 +432,270 @@ async fn postgres_transcript_storage_dedup_idempotency_and_constraints() {
         .expect_err("invalid storage_tier must fail CHECK constraint");
     assert_eq!(err.code(), Some(&SqlState::CHECK_VIOLATION));
 
+    // H1: NUL bytes inside prompt/tool result must NOT abort Postgres JSONB insert, and raw bytes
+    // must remain byte-for-byte exact (including the NUL).
+    let nul_req = b"{\"model\":\"claude-sonnet-4-5\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\\u0000world\"}]}".to_vec();
+    let nul_resp = b"{\"id\":\"msg_nul\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"ok\\u0000done\"}],\"stop_reason\":\"end_turn\"}".to_vec();
+    let nul_out = recorder
+        .record_now(RawCapture {
+            source_record_id: Some("turn-nul-h1".to_string()),
+            usage_ledger_v2_id: Some(9001),
+            recorded_at: now + chrono::Duration::seconds(5),
+            completed_at: Some(now + chrono::Duration::seconds(5)),
+            app_id: "app-alpha".to_string(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "anthropic".to_string(),
+            account_id: None,
+            model: "claude-sonnet-4-5".to_string(),
+            requested_model: None,
+            modality: TranscriptModality::Text,
+            track: "direct_http".to_string(),
+            dialect: TranscriptDialect::AnthropicMessages,
+            http_method: Some("POST".to_string()),
+            request_path: Some("/v1/messages".to_string()),
+            request_query: None,
+            status_code: Some(200),
+            latency_ms: Some(10),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: Some(nul_req.clone()),
+            raw_request_content_type: Some("application/json".to_string()),
+            raw_response_body: Some(nul_resp.clone()),
+            raw_response_content_type: Some("application/json".to_string()),
+        })
+        .await
+        .expect("H1: NUL characters in prompt/response must succeed in Postgres");
+    assert!(nul_out.inserted);
+    let (nul_raw_back, _) = store
+        .get_raw_payload(&nul_out.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(nul_raw_back, nul_req);
+
+    // M4: Conflicting (source_gateway, source_record_id) with different payload returns Conflict.
+    let conflict_err = recorder
+        .record_now(RawCapture {
+            source_record_id: Some("turn-1".to_string()),
+            usage_ledger_v2_id: None,
+            recorded_at: now,
+            completed_at: Some(now),
+            app_id: "app-alpha".to_string(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "anthropic".to_string(),
+            account_id: None,
+            model: "claude-sonnet-4-5".to_string(),
+            requested_model: None,
+            modality: TranscriptModality::Text,
+            track: "direct_http".to_string(),
+            dialect: TranscriptDialect::AnthropicMessages,
+            http_method: Some("POST".to_string()),
+            request_path: Some("/v1/messages".to_string()),
+            request_query: None,
+            status_code: Some(200),
+            latency_ms: Some(1),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: Some(b"{\"different\":true}".to_vec()),
+            raw_request_content_type: Some("application/json".to_string()),
+            raw_response_body: Some(b"{\"different\":true}".to_vec()),
+            raw_response_content_type: Some("application/json".to_string()),
+        })
+        .await
+        .expect_err("M4: conflicting content for existing source_record_id must fail");
+    assert!(
+        matches!(
+            conflict_err,
+            gateway_transcripts::TranscriptError::Conflict(_)
+        ),
+        "expected Conflict, got {conflict_err:?}"
+    );
+
+    // L2: Identical raw bytes stored under two records with different content-types keep each
+    // record's own content-type.
+    let shared_bytes = b"identical-payload-bytes-for-l2".to_vec();
+    let l2_a = recorder
+        .record_now(RawCapture {
+            source_record_id: Some("turn-l2-a".to_string()),
+            usage_ledger_v2_id: None,
+            recorded_at: now + chrono::Duration::seconds(6),
+            completed_at: Some(now + chrono::Duration::seconds(6)),
+            app_id: "app-alpha".to_string(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "openai".to_string(),
+            account_id: None,
+            model: "gpt-5".to_string(),
+            requested_model: None,
+            modality: TranscriptModality::Text,
+            track: "direct_http".to_string(),
+            dialect: TranscriptDialect::Unknown,
+            http_method: Some("POST".to_string()),
+            request_path: Some("/v1/test".to_string()),
+            request_query: None,
+            status_code: Some(200),
+            latency_ms: Some(1),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: Some(shared_bytes.clone()),
+            raw_request_content_type: Some("text/plain".to_string()),
+            raw_response_body: None,
+            raw_response_content_type: None,
+        })
+        .await
+        .unwrap();
+    let l2_b = recorder
+        .record_now(RawCapture {
+            source_record_id: Some("turn-l2-b".to_string()),
+            usage_ledger_v2_id: None,
+            recorded_at: now + chrono::Duration::seconds(7),
+            completed_at: Some(now + chrono::Duration::seconds(7)),
+            app_id: "app-alpha".to_string(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "openai".to_string(),
+            account_id: None,
+            model: "gpt-5".to_string(),
+            requested_model: None,
+            modality: TranscriptModality::Text,
+            track: "direct_http".to_string(),
+            dialect: TranscriptDialect::Unknown,
+            http_method: Some("POST".to_string()),
+            request_path: Some("/v1/test".to_string()),
+            request_query: None,
+            status_code: Some(200),
+            latency_ms: Some(1),
+            streaming: false,
+            usage: TranscriptUsage::default(),
+            raw_request_headers: BTreeMap::new(),
+            raw_response_headers: BTreeMap::new(),
+            raw_request_body: Some(shared_bytes.clone()),
+            raw_request_content_type: Some("application/x-custom".to_string()),
+            raw_response_body: None,
+            raw_response_content_type: None,
+        })
+        .await
+        .unwrap();
+    let (_, ct_a) = store
+        .get_raw_payload(&l2_a.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, ct_b) = store
+        .get_raw_payload(&l2_b.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ct_a.as_deref(), Some("text/plain"));
+    assert_eq!(ct_b.as_deref(), Some("application/x-custom"));
+
+    // H2: Concurrent inserts of overlapping chunks in opposite order must not deadlock.
+    let block_a: Vec<u8> = (0..40_000).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+    let block_b: Vec<u8> = (0..40_000).map(|i| ((i * 53 + 13) % 241) as u8).collect();
+    let mut ab = Vec::with_capacity(block_a.len() + block_b.len());
+    ab.extend_from_slice(&block_a);
+    ab.extend_from_slice(&block_b);
+    let mut ba = Vec::with_capacity(block_a.len() + block_b.len());
+    ba.extend_from_slice(&block_b);
+    ba.extend_from_slice(&block_a);
+
+    let mut handles = Vec::new();
+    for i in 0..8usize {
+        let rec = recorder.clone();
+        let req_bytes = if i % 2 == 0 { ab.clone() } else { ba.clone() };
+        let resp_bytes = if i % 2 == 0 { ba.clone() } else { ab.clone() };
+        handles.push(tokio::spawn(async move {
+            rec.record_now(RawCapture {
+                source_record_id: Some(format!("concurrent-h2-{i}")),
+                usage_ledger_v2_id: None,
+                recorded_at: now + chrono::Duration::seconds(10 + i as i64),
+                completed_at: Some(now + chrono::Duration::seconds(10 + i as i64)),
+                app_id: "app-concurrent".to_string(),
+                project: None,
+                issue_id: None,
+                agent_id: None,
+                session_id: None,
+                provider: "openai".to_string(),
+                account_id: None,
+                model: "gpt-5".to_string(),
+                requested_model: None,
+                modality: TranscriptModality::Text,
+                track: "direct_http".to_string(),
+                dialect: TranscriptDialect::Unknown,
+                http_method: Some("POST".to_string()),
+                request_path: Some("/v1/concurrent".to_string()),
+                request_query: None,
+                status_code: Some(200),
+                latency_ms: Some(1),
+                streaming: false,
+                usage: TranscriptUsage::default(),
+                raw_request_headers: BTreeMap::new(),
+                raw_response_headers: BTreeMap::new(),
+                raw_request_body: Some(req_bytes),
+                raw_request_content_type: Some("application/octet-stream".to_string()),
+                raw_response_body: Some(resp_bytes),
+                raw_response_content_type: Some("application/octet-stream".to_string()),
+            })
+            .await
+        }));
+    }
+    for h in handles {
+        let res = h
+            .await
+            .unwrap()
+            .expect("H2: concurrent insert must not deadlock");
+        assert!(res.inserted);
+    }
+
+    // H6: Keyset cursor pagination returns every record once in strict descending order.
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (cursor_before_at, cursor_before_id) = match cursor.as_deref() {
+            Some(c) => {
+                let (at, id) = gateway_transcripts::decode_cursor(c).unwrap();
+                (Some(at), Some(id))
+            }
+            None => (None, None),
+        };
+        let page = store
+            .list(&TranscriptFilter {
+                limit: 3,
+                cursor_before_at,
+                cursor_before_id,
+                ..TranscriptFilter::default()
+            })
+            .await
+            .unwrap();
+        for item in &page.items {
+            assert!(
+                seen_ids.insert(item.id.clone()),
+                "cursor pagination must not repeat ID {}",
+                item.id
+            );
+        }
+        if page.next_cursor.is_none() {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    assert_eq!(seen_ids.len(), 14);
+
     recorder.drain(Duration::from_secs(2)).await;
 }

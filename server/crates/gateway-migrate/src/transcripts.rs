@@ -5,16 +5,17 @@
 //! store. Every record is deduplicated on `(source_gateway, source_record_id)` so repeated runs
 //! never double-count records and never drop raw payloads.
 
+use std::collections::HashSet;
 use std::fmt::{self, Display};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::sync::Arc;
 
+use gateway_core::redact_secrets;
 use gateway_store::{create_pool, PostgresOptions};
 use gateway_transcripts::{
-    ExternalTranscriptIngest, InMemoryTranscriptStore, PostgresTranscriptStore, TranscriptRecorder,
-    TranscriptRecorderConfig,
+    ExternalTranscriptIngest, PostgresTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
 };
 use serde::Serialize;
 
@@ -44,9 +45,11 @@ impl Display for TranscriptImportReport {
 
 /// Imports an NDJSON file of [`ExternalTranscriptIngest`] records.
 ///
-/// When `target_pg_url` is `Some` and `apply` is `true`, writes directly into Postgres after
-/// ensuring migration `0006_transcript_storage.sql` is applied. Otherwise validates and simulates
-/// deduplication against an ephemeral in-memory store without modifying Postgres.
+/// When `apply` is `true`, writes directly into Postgres after ensuring migration
+/// `0006_transcript_storage.sql` is applied. When `apply` is `false` (dry-run), validates every
+/// line and simulates deduplication using a lightweight key set (never retaining payloads in
+/// memory); if `target_pg_url` is provided, also checks read-only Postgres connectivity without
+/// mutating data.
 pub async fn import_transcripts_ndjson(
     input_path: &Path,
     default_source_gateway: Option<&str>,
@@ -72,13 +75,26 @@ pub async fn import_transcripts_ndjson(
         pg.run_migrations().await.map_err(|err| {
             MigrateError::Target(format!("failed to apply transcript migration 0006: {err}"))
         })?;
-        TranscriptRecorder::new(pg, TranscriptRecorderConfig::default())
-    } else {
-        TranscriptRecorder::new(
-            Arc::new(InMemoryTranscriptStore::new()),
+        Some(TranscriptRecorder::new(
+            pg,
             TranscriptRecorderConfig::default(),
-        )
+        ))
+    } else {
+        if let Some(url) = target_pg_url {
+            let pool = create_pool(url, &PostgresOptions::default()).map_err(|err| {
+                MigrateError::Target(format!("cannot create Postgres pool: {err}"))
+            })?;
+            let client = pool.get().await.map_err(|err| {
+                MigrateError::Target(format!("cannot connect to target Postgres: {err}"))
+            })?;
+            client.simple_query("SELECT 1").await.map_err(|err| {
+                MigrateError::Target(format!("target Postgres readiness check failed: {err}"))
+            })?;
+        }
+        None
     };
+
+    let mut dry_run_keys: HashSet<(String, String)> = HashSet::new();
 
     let mut report = TranscriptImportReport {
         dry_run: !apply,
@@ -106,9 +122,10 @@ pub async fn import_transcripts_ndjson(
             Ok(parsed) => parsed,
             Err(err) => {
                 report.rejected += 1;
+                let safe_err = redact_secrets(&err.to_string(), &[]);
                 report
                     .errors
-                    .push(format!("line {line_no}: invalid JSON ({err})"));
+                    .push(format!("line {line_no}: invalid JSON ({safe_err})"));
                 if !skip_rejected {
                     break;
                 }
@@ -120,19 +137,46 @@ pub async fn import_transcripts_ndjson(
                 item.source_gateway = default_gw.to_string();
             }
         }
-        match recorder.ingest_external(item).await {
-            Ok(outcome) => {
-                if outcome.inserted {
-                    report.inserted += 1;
-                } else {
-                    report.deduplicated += 1;
+        if let Some(ref recorder) = recorder {
+            match recorder.ingest_external(item).await {
+                Ok(outcome) => {
+                    if outcome.inserted {
+                        report.inserted += 1;
+                    } else {
+                        report.deduplicated += 1;
+                    }
+                }
+                Err(err) => {
+                    report.rejected += 1;
+                    let safe_err = redact_secrets(&err.to_string(), &[]);
+                    report.errors.push(format!("line {line_no}: {safe_err}"));
+                    if !skip_rejected {
+                        break;
+                    }
                 }
             }
-            Err(err) => {
-                report.rejected += 1;
-                report.errors.push(format!("line {line_no}: {err}"));
-                if !skip_rejected {
-                    break;
+        } else {
+            // Dry-run: validate the record and track deduplication by key only so large
+            // imports never hold payload bytes in memory (L4).
+            match gateway_transcripts::validate_external_ingest(&item) {
+                Ok(()) => {
+                    let key = (
+                        item.source_gateway.trim().to_string(),
+                        item.source_record_id.trim().to_string(),
+                    );
+                    if dry_run_keys.insert(key) {
+                        report.inserted += 1;
+                    } else {
+                        report.deduplicated += 1;
+                    }
+                }
+                Err(err) => {
+                    report.rejected += 1;
+                    let safe_err = redact_secrets(&err.to_string(), &[]);
+                    report.errors.push(format!("line {line_no}: {safe_err}"));
+                    if !skip_rejected {
+                        break;
+                    }
                 }
             }
         }

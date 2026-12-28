@@ -28,6 +28,7 @@ pub use codec::{
     CompressionCodec, EncodedPayload,
 };
 pub use model::{
+    decode_cursor, encode_cursor, new_transcript_id, sanitize_json_value, sanitize_pg_text,
     ExternalTranscriptIngest, IngestOutcome, NormalisedContentPart, NormalisedMessage,
     NormalisedOutput, NormalisedRole, NormalisedTranscript, PayloadDescriptor, RawPayloadDirection,
     SourceGatewayStats, StorageTier, TranscriptError, TranscriptExportItem, TranscriptFilter,
@@ -36,6 +37,9 @@ pub use model::{
 };
 pub use normalize::{normalize_turn, NormaliseOutput, TranscriptDialect};
 pub use postgres::{PostgresTranscriptStore, TRANSCRIPT_SCHEMA_SQL};
-pub use recorder::{RawCapture, TranscriptRecorder, TranscriptRecorderConfig};
+pub use recorder::{
+    validate_external_ingest, RawCapture, TranscriptRecorder, TranscriptRecorderConfig,
+    TranscriptRecorderMetrics,
+};
 pub use redact::{redact_header_map, redact_headers_btree, redact_path_query};
 pub use store::{InMemoryTranscriptStore, TranscriptStore};

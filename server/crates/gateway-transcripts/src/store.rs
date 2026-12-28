@@ -5,8 +5,9 @@ use async_trait::async_trait;
 
 use crate::codec::{reconstruct_payload, ChunkBlob, EncodedPayload};
 use crate::model::{
-    IngestOutcome, RawPayloadDirection, SourceGatewayStats, StorageTier, TranscriptError,
-    TranscriptFilter, TranscriptPage, TranscriptRecord, TranscriptStorageStats, TranscriptSummary,
+    encode_cursor, IngestOutcome, RawPayloadDirection, SourceGatewayStats, StorageTier,
+    TranscriptError, TranscriptFilter, TranscriptPage, TranscriptRecord, TranscriptStorageStats,
+    TranscriptSummary,
 };
 
 /// Bundle of a transcript record and its pre-chunked, compressed payloads ready for atomic storage.
@@ -98,6 +99,18 @@ impl TranscriptStore for InMemoryTranscriptStore {
             item.record.source_record_id.clone(),
         );
         if let Some(existing_id) = inner.by_source_key.get(&source_key) {
+            if let Some(existing) = inner.records.get(existing_id) {
+                let req_same = existing.raw_request.as_ref().map(|p| p.sha256.as_str())
+                    == item.record.raw_request.as_ref().map(|p| p.sha256.as_str());
+                let resp_same = existing.raw_response.as_ref().map(|p| p.sha256.as_str())
+                    == item.record.raw_response.as_ref().map(|p| p.sha256.as_str());
+                if !req_same || !resp_same || existing.app_id != item.record.app_id {
+                    return Err(TranscriptError::Conflict(format!(
+                        "transcript key ({}, {}) already exists with different content",
+                        item.record.source_gateway, item.record.source_record_id
+                    )));
+                }
+            }
             return Ok(IngestOutcome {
                 id: existing_id.clone(),
                 inserted: false,
@@ -165,19 +178,43 @@ impl TranscriptStore for InMemoryTranscriptStore {
         });
 
         let total = matched.len() as u64;
+        if let (Some(cursor_at), Some(cursor_id)) =
+            (filter.cursor_before_at, filter.cursor_before_id.as_deref())
+        {
+            matched.retain(|r| (r.recorded_at, r.id.as_str()) < (cursor_at, cursor_id));
+        }
+
         let limit = if filter.limit == 0 {
             50
         } else {
             filter.limit.min(500)
         };
-        let items = matched
+        let skip = if filter.cursor_before_at.is_some() {
+            0
+        } else {
+            filter.offset
+        };
+        let mut items: Vec<TranscriptSummary> = matched
             .into_iter()
-            .skip(filter.offset)
-            .take(limit)
+            .skip(skip)
+            .take(limit + 1)
             .map(TranscriptSummary::from)
             .collect();
+        let has_more = items.len() > limit;
+        if has_more {
+            items.truncate(limit);
+        }
+        let next_cursor = if has_more {
+            items.last().map(|r| encode_cursor(r.recorded_at, &r.id))
+        } else {
+            None
+        };
 
-        Ok(TranscriptPage { items, total })
+        Ok(TranscriptPage {
+            items,
+            total,
+            next_cursor,
+        })
     }
 
     async fn get(&self, id: &str) -> Result<Option<TranscriptRecord>, TranscriptError> {
@@ -222,7 +259,8 @@ impl TranscriptStore for InMemoryTranscriptStore {
             chunks.push((blob.sha256.as_str(), blob.codec, blob.payload.as_slice()));
         }
         let raw = reconstruct_payload(&desc.sha256, chunks)?;
-        Ok(Some((raw, content_type.clone())))
+        let effective_ct = desc.content_type.clone().or_else(|| content_type.clone());
+        Ok(Some((raw, effective_ct)))
     }
 
     async fn stats(&self) -> Result<TranscriptStorageStats, TranscriptError> {

@@ -1089,16 +1089,16 @@ impl AdminService {
         transcripts.ingest(ingest).await
     }
 
-    pub(crate) async fn export_transcripts(
+    pub(crate) async fn export_transcript_one(
         &self,
-        filter: &gateway_transcripts::TranscriptFilter,
+        id: &str,
         include_raw: bool,
-    ) -> Result<Vec<gateway_transcripts::TranscriptExportItem>, AdminError> {
+    ) -> Result<Option<gateway_transcripts::TranscriptExportItem>, AdminError> {
         let transcripts = self
             .provider
             .transcripts()
             .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
-        transcripts.export(filter, include_raw).await
+        transcripts.export_one(id, include_raw).await
     }
 }
 
