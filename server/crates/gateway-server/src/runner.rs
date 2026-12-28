@@ -882,9 +882,20 @@ impl RecordedTurnHandle {
                 Some(event)
             }
             None => {
-                self.flush("completed");
+                let outcome = self.final_outcome(true);
+                self.flush(outcome);
                 None
             }
+        }
+    }
+
+    fn final_outcome(&self, stream_ended: bool) -> &'static str {
+        if self.saw_error {
+            "error"
+        } else if self.saw_done || stream_ended {
+            "completed"
+        } else {
+            "dropped_before_completion"
         }
     }
 
@@ -968,13 +979,7 @@ impl RecordedTurnHandle {
 impl Drop for RecordedTurnHandle {
     fn drop(&mut self) {
         if !self.flushed {
-            let outcome = if self.saw_done {
-                "completed"
-            } else if self.saw_error {
-                "error"
-            } else {
-                "dropped_before_completion"
-            };
+            let outcome = self.final_outcome(false);
             self.flush(outcome);
         } else {
             self.release_reserved_bytes();

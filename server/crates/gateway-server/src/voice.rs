@@ -148,6 +148,7 @@ impl VoiceBudgetGuard for MeteringVoiceBudgetGuard {
                 raw_response_truncated: false,
                 reserved_live_bytes: 0,
                 realtime_segment_index: 0,
+                realtime_segment_gap: false,
             })),
             Err(MeteringError::Refused(refusal)) => Err(refusal_to_voice(&refusal, now)),
             Err(MeteringError::Store(err)) => {
@@ -199,6 +200,7 @@ pub struct MeteringVoiceSession {
     raw_response_truncated: bool,
     reserved_live_bytes: usize,
     realtime_segment_index: u32,
+    realtime_segment_gap: bool,
 }
 
 impl MeteringVoiceSession {
@@ -235,17 +237,32 @@ impl MeteringVoiceSession {
         if req_len.saturating_add(resp_len) < REALTIME_SEGMENT_FLUSH_BYTES {
             return;
         }
+        self.flush_realtime_segment_now();
+    }
+
+    /// Immediately flushes any buffered Realtime WebSocket frames as a segment and releases the
+    /// session's reserved live-buffer bytes (R4-1). Returns `true` if a segment was flushed.
+    fn flush_realtime_segment_now(&mut self) -> bool {
+        if self.modality != VoiceModality::Realtime {
+            return false;
+        }
+        let req_len = self.raw_request_body.as_ref().map_or(0, Vec::len);
+        let resp_len = self.raw_response_body.len();
+        if req_len == 0 && resp_len == 0 {
+            return false;
+        }
         let Some(recorder) = self.transcripts.clone() else {
-            return;
+            return false;
         };
         let Some(turn_id) = self.turn.as_ref().map(Turn::id) else {
-            return;
+            return false;
         };
         let seg_idx = self.realtime_segment_index;
         self.realtime_segment_index = self.realtime_segment_index.saturating_add(1);
         let req_body = self.raw_request_body.take();
         let resp_body = (!self.raw_response_body.is_empty())
             .then(|| std::mem::take(&mut self.raw_response_body));
+        let had_gap = std::mem::take(&mut self.realtime_segment_gap);
         self.release_reserved_bytes();
 
         let mut raw_request_headers = BTreeMap::new();
@@ -257,6 +274,12 @@ impl MeteringVoiceSession {
             "x-gateway-realtime-segment-final".to_string(),
             vec!["false".to_string()],
         );
+        if had_gap {
+            raw_request_headers.insert(
+                "x-gateway-transcript-segment-gap".to_string(),
+                vec!["true".to_string()],
+            );
+        }
         let now = Utc::now();
         recorder.record_background(RawCapture {
             source_record_id: Some(format!(
@@ -292,6 +315,19 @@ impl MeteringVoiceSession {
             raw_response_body: resp_body,
             raw_response_content_type: self.raw_response_content_type.clone(),
         });
+        true
+    }
+
+    /// Reserves `bytes` for a Realtime frame, flushing the current segment first to reclaim this
+    /// session's held bytes on budget pressure before giving up on the frame (R4-1).
+    fn reserve_realtime_bytes(&mut self, bytes: usize) -> bool {
+        if self.reserve_bytes(bytes) {
+            return true;
+        }
+        if self.flush_realtime_segment_now() && self.reserve_bytes(bytes) {
+            return true;
+        }
+        false
     }
 }
 
@@ -331,6 +367,35 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                 self.raw_request_content_type = Some(ct.to_string());
             }
         }
+        if self.modality == VoiceModality::Realtime {
+            let take = chunk.len().min(MAX_VOICE_CAPTURE_BYTES);
+            if take < chunk.len() {
+                self.realtime_segment_gap = true;
+                tracing::warn!(
+                    max_bytes = MAX_VOICE_CAPTURE_BYTES,
+                    "realtime transcript request frame exceeded capture cap; truncating frame"
+                );
+            }
+            if take == 0 {
+                return;
+            }
+            let current_len = self.raw_request_body.as_ref().map_or(0, Vec::len);
+            if current_len.saturating_add(take) > MAX_VOICE_CAPTURE_BYTES {
+                self.flush_realtime_segment_now();
+            }
+            if self.reserve_realtime_bytes(take) {
+                self.raw_request_body
+                    .get_or_insert_with(Vec::new)
+                    .extend_from_slice(&chunk[..take]);
+                self.maybe_flush_realtime_segment();
+            } else {
+                self.realtime_segment_gap = true;
+                tracing::warn!(
+                    "realtime transcript request frame exceeded live capture budget; recording gap and continuing"
+                );
+            }
+            return;
+        }
         if self.raw_request_truncated {
             return;
         }
@@ -349,7 +414,6 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                 self.raw_request_body
                     .get_or_insert_with(Vec::new)
                     .extend_from_slice(&chunk[..take]);
-                self.maybe_flush_realtime_segment();
             } else {
                 self.raw_request_truncated = true;
                 tracing::warn!(
@@ -364,6 +428,32 @@ impl VoiceBudgetSession for MeteringVoiceSession {
             if let Some(ct) = content_type {
                 self.raw_response_content_type = Some(ct.to_string());
             }
+        }
+        if self.modality == VoiceModality::Realtime {
+            let take = chunk.len().min(MAX_VOICE_CAPTURE_BYTES);
+            if take < chunk.len() {
+                self.realtime_segment_gap = true;
+                tracing::warn!(
+                    max_bytes = MAX_VOICE_CAPTURE_BYTES,
+                    "realtime transcript response frame exceeded capture cap; truncating frame"
+                );
+            }
+            if take == 0 {
+                return;
+            }
+            if self.raw_response_body.len().saturating_add(take) > MAX_VOICE_CAPTURE_BYTES {
+                self.flush_realtime_segment_now();
+            }
+            if self.reserve_realtime_bytes(take) {
+                self.raw_response_body.extend_from_slice(&chunk[..take]);
+                self.maybe_flush_realtime_segment();
+            } else {
+                self.realtime_segment_gap = true;
+                tracing::warn!(
+                    "realtime transcript response frame exceeded live capture budget; recording gap and continuing"
+                );
+            }
+            return;
         }
         if self.raw_response_truncated {
             return;
@@ -380,7 +470,6 @@ impl VoiceBudgetSession for MeteringVoiceSession {
         if take > 0 {
             if self.reserve_bytes(take) {
                 self.raw_response_body.extend_from_slice(&chunk[..take]);
-                self.maybe_flush_realtime_segment();
             } else {
                 self.raw_response_truncated = true;
                 tracing::warn!(
@@ -505,6 +594,12 @@ impl VoiceBudgetSession for MeteringVoiceSession {
                 );
                 raw_request_headers.insert(
                     "x-gateway-realtime-segment-final".to_string(),
+                    vec!["true".to_string()],
+                );
+            }
+            if self.realtime_segment_gap {
+                raw_request_headers.insert(
+                    "x-gateway-transcript-segment-gap".to_string(),
                     vec!["true".to_string()],
                 );
             }

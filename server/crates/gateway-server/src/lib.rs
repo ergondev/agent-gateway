@@ -713,6 +713,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
         tm.spooled_total,
         tm.dropped_total,
         tm.queued_bytes as u64,
+        tm.spool_queued_bytes as u64,
     );
     let body = state.metrics.render_prometheus(&state.drain);
     let mut resp = (StatusCode::OK, body).into_response();

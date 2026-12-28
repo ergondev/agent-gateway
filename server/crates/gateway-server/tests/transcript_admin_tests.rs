@@ -319,6 +319,7 @@ async fn admin_transcript_routes_enforce_auth_preserve_raw_and_deduplicate_dual_
     assert!(metrics_text.contains("agent_gateway_transcripts_spooled_total"));
     assert!(metrics_text.contains("agent_gateway_transcripts_dropped_total"));
     assert!(metrics_text.contains("agent_gateway_transcripts_queued_bytes"));
+    assert!(metrics_text.contains("agent_gateway_transcripts_spool_queued_bytes"));
 
     // 6. Export NDJSON includes both records and round-trips raw payloads.
     let (status, resp_headers, body) = send(

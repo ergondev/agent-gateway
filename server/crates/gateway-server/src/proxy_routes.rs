@@ -332,12 +332,12 @@ impl Route {
         let answer = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                pre_answer_guard.disarm();
                 abort.cancel();
                 let completed_at = Utc::now();
                 if let Err(err) = turn.settle(TurnReport::interrupted(), completed_at).await {
                     tracing::warn!(%err, "failed to settle turn cancelled by shutdown");
                 }
+                pre_answer_guard.disarm();
                 let mut raw_response_headers = std::collections::BTreeMap::new();
                 raw_response_headers.insert(
                     "x-gateway-transcript-outcome".to_string(),
@@ -541,7 +541,6 @@ impl Route {
             return refusal_response(state, &refusal);
         }
 
-        pre_answer_guard.disarm();
         let transcript_resp_headers = redact_header_map(&answer.headers);
         let transcript_resp_ct = answer
             .headers
@@ -581,6 +580,7 @@ impl Route {
                 if let Err(err) = turn.settle(report, completed_at).await {
                     tracing::warn!(%err, "failed to settle buffered turn");
                 }
+                pre_answer_guard.disarm();
                 state.transcripts.record_background(RawCapture {
                     source_record_id: Some(format!(
                         "proxy:{turn_id}:{}",
@@ -617,44 +617,50 @@ impl Route {
                 });
                 Body::from(bytes)
             }
-            ProxyResponseBody::Streaming(stream) => metered_stream_body(
-                stream,
-                turn,
-                answer.stream_usage,
-                abort,
-                shutdown,
-                answer.status,
-                answer.provider,
-                is_count_tokens,
-                StreamTranscriptCapture {
-                    recorder: state.transcripts.clone(),
-                    source_record_id: format!("proxy:{turn_id}:{}", random_proxy_capture_suffix()),
-                    usage_ledger_v2_id: Some(turn_id),
-                    recorded_at: started_at,
-                    started_instant,
-                    app_id: app.app_name.clone(),
-                    attribution: transcript_attr,
-                    provider: answer.provider,
-                    account_id: answer.upstream_name.clone(),
-                    model: served_model,
-                    requested_model: transcript_requested_model,
-                    dialect: transcript_dialect,
-                    http_method: transcript_http_method,
-                    request_path: transcript_path,
-                    request_query: transcript_query,
-                    status_code: i32::from(answer.status.as_u16()),
-                    raw_request_headers: transcript_req_headers,
-                    raw_response_headers: transcript_resp_headers,
-                    raw_request_body: transcript_req_body,
-                    raw_request_content_type: transcript_req_ct,
-                    raw_response_content_type: transcript_resp_ct,
-                    response_chunks: Vec::new(),
-                    response_truncated: false,
-                    reserved_live_bytes: 0,
-                    latest_usage: TokenUsage::default(),
-                    flushed: false,
-                },
-            ),
+            ProxyResponseBody::Streaming(stream) => {
+                pre_answer_guard.disarm();
+                metered_stream_body(
+                    stream,
+                    turn,
+                    answer.stream_usage,
+                    abort,
+                    shutdown,
+                    answer.status,
+                    answer.provider,
+                    is_count_tokens,
+                    StreamTranscriptCapture {
+                        recorder: state.transcripts.clone(),
+                        source_record_id: format!(
+                            "proxy:{turn_id}:{}",
+                            random_proxy_capture_suffix()
+                        ),
+                        usage_ledger_v2_id: Some(turn_id),
+                        recorded_at: started_at,
+                        started_instant,
+                        app_id: app.app_name.clone(),
+                        attribution: transcript_attr,
+                        provider: answer.provider,
+                        account_id: answer.upstream_name.clone(),
+                        model: served_model,
+                        requested_model: transcript_requested_model,
+                        dialect: transcript_dialect,
+                        http_method: transcript_http_method,
+                        request_path: transcript_path,
+                        request_query: transcript_query,
+                        status_code: i32::from(answer.status.as_u16()),
+                        raw_request_headers: transcript_req_headers,
+                        raw_response_headers: transcript_resp_headers,
+                        raw_request_body: transcript_req_body,
+                        raw_request_content_type: transcript_req_ct,
+                        raw_response_content_type: transcript_resp_ct,
+                        response_chunks: Vec::new(),
+                        response_truncated: false,
+                        reserved_live_bytes: 0,
+                        latest_usage: TokenUsage::default(),
+                        flushed: false,
+                    },
+                )
+            }
         };
 
         let mut response = Response::new(body);

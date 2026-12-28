@@ -50,6 +50,8 @@ pub struct TranscriptRecorderConfig {
     pub spool_dir: Option<PathBuf>,
     /// Maximum size in bytes of the local spool file before further overflow captures are dropped.
     pub max_spool_bytes: u64,
+    /// Maximum total bytes of raw payloads queued for background overflow spooling (R4-2).
+    pub max_spool_queued_bytes: usize,
     /// Number of retry attempts for transient store errors before spooling/dropping.
     pub max_retries: usize,
 }
@@ -64,7 +66,8 @@ impl Default for TranscriptRecorderConfig {
             max_live_bytes: 64 * 1024 * 1024,         // 64 MiB (isolated from write queue)
             max_live_bytes_per_app: 16 * 1024 * 1024, // 16 MiB per app
             spool_dir: None,
-            max_spool_bytes: 256 * 1024 * 1024, // 256 MiB
+            max_spool_bytes: 256 * 1024 * 1024,       // 256 MiB
+            max_spool_queued_bytes: 32 * 1024 * 1024, // 32 MiB
             max_retries: 5,
         }
     }
@@ -77,6 +80,7 @@ pub struct TranscriptRecorderMetrics {
     pub spooled_total: u64,
     pub dropped_total: u64,
     pub queued_bytes: usize,
+    pub spool_queued_bytes: usize,
 }
 
 #[derive(Default)]
@@ -85,6 +89,7 @@ struct RecorderCounters {
     spooled_total: AtomicU64,
     dropped_total: AtomicU64,
     queued_bytes: AtomicUsize,
+    spool_queued_bytes: AtomicUsize,
     live_bytes: AtomicUsize,
 }
 
@@ -97,6 +102,19 @@ impl Drop for ByteBudgetGuard {
     fn drop(&mut self) {
         self.counters
             .queued_bytes
+            .fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+struct SpoolByteBudgetGuard {
+    counters: Arc<RecorderCounters>,
+    bytes: usize,
+}
+
+impl Drop for SpoolByteBudgetGuard {
+    fn drop(&mut self) {
+        self.counters
+            .spool_queued_bytes
             .fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
@@ -148,6 +166,7 @@ pub struct TranscriptRecorder {
     inflight: Arc<Mutex<JoinSet<()>>>,
     spool_tasks: Arc<Mutex<JoinSet<()>>>,
     spool_permits: Arc<Semaphore>,
+    spool_encode_permits: Arc<Semaphore>,
     pending_captures: Arc<Mutex<HashMap<u64, RawCapture>>>,
     live_bytes_by_app: Arc<Mutex<HashMap<String, usize>>>,
     next_seq: Arc<AtomicU64>,
@@ -166,6 +185,7 @@ impl TranscriptRecorder {
             inflight: Arc::new(Mutex::new(JoinSet::new())),
             spool_tasks: Arc::new(Mutex::new(JoinSet::new())),
             spool_permits: Arc::new(Semaphore::new(64)),
+            spool_encode_permits: Arc::new(Semaphore::new(2)),
             pending_captures: Arc::new(Mutex::new(HashMap::new())),
             live_bytes_by_app: Arc::new(Mutex::new(HashMap::new())),
             next_seq: Arc::new(AtomicU64::new(1)),
@@ -189,6 +209,7 @@ impl TranscriptRecorder {
             spooled_total: self.counters.spooled_total.load(Ordering::Relaxed),
             dropped_total: self.counters.dropped_total.load(Ordering::Relaxed),
             queued_bytes: self.counters.queued_bytes.load(Ordering::Relaxed),
+            spool_queued_bytes: self.counters.spool_queued_bytes.load(Ordering::Relaxed),
         }
     }
 
@@ -489,15 +510,46 @@ impl TranscriptRecorder {
         });
     }
 
-    /// Offloads overflow or post-close spooling onto a bounded, drain-tracked blocking task so
-    /// Tokio async worker threads never run base64/JSON/file I/O or wait on `spool_lock` (R3-2).
+    /// Offloads overflow or post-close spooling onto a bounded, byte-budgeted, drain-tracked
+    /// blocking task so Tokio async worker threads never run base64/JSON/file I/O or wait on
+    /// `spool_lock`, and overflow memory stays strictly bounded (R3-2, R4-2).
     fn spool_or_drop_background(&self, capture: RawCapture, reason: &'static str) {
         if self.config.spool_dir.is_none() {
             warn!(reason, "transcript dropped (no spool_dir configured)");
             self.counters.dropped_total.fetch_add(1, Ordering::Relaxed);
             return;
         }
+        let approx_bytes = estimate_capture_bytes(&capture);
+        let max_spool_queued = self.config.max_spool_queued_bytes.max(1);
+        let mut current = self.counters.spool_queued_bytes.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(approx_bytes);
+            if next > max_spool_queued {
+                warn!(
+                    reason,
+                    approx_bytes,
+                    max_spool_queued,
+                    "overflow spool byte budget exceeded; transcript dropped"
+                );
+                self.counters.dropped_total.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            match self.counters.spool_queued_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        let spool_budget_guard = SpoolByteBudgetGuard {
+            counters: Arc::clone(&self.counters),
+            bytes: approx_bytes,
+        };
         let Ok(permit) = Arc::clone(&self.spool_permits).try_acquire_owned() else {
+            drop(spool_budget_guard);
             warn!(
                 reason,
                 "overflow spool task queue saturated; transcript dropped"
@@ -505,6 +557,7 @@ impl TranscriptRecorder {
             self.counters.dropped_total.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        let encode_permits = Arc::clone(&self.spool_encode_permits);
         let source_gateway = self.config.source_gateway.clone();
         let spool_dir = self.config.spool_dir.clone();
         let max_spool_bytes = self.config.max_spool_bytes;
@@ -516,7 +569,13 @@ impl TranscriptRecorder {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         while spool_set.try_join_next().is_some() {}
         spool_set.spawn(async move {
+            let _budget_guard = spool_budget_guard;
             let _permit = permit;
+            // Limit concurrent base64/JSON encoding so memory never spikes before `spool_lock` (R4-2).
+            let Ok(_encode_permit) = encode_permits.acquire_owned().await else {
+                counters.dropped_total.fetch_add(1, Ordering::Relaxed);
+                return;
+            };
             spool_or_drop_async(
                 capture,
                 source_gateway,
@@ -643,7 +702,7 @@ impl TranscriptRecorder {
             }
         };
 
-        // Drain any background overflow spool tasks spawned before or during shutdown (R3-2).
+        // Drain any background overflow spool tasks spawned before or during shutdown (R3-2, R4-5).
         let mut spool_set = {
             let mut guard = self
                 .spool_tasks
@@ -651,16 +710,35 @@ impl TranscriptRecorder {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             std::mem::take(&mut *guard)
         };
+        let mut lost_spool = 0usize;
         if !spool_set.is_empty() {
-            let remaining_budget = budget
-                .saturating_sub(start.elapsed())
-                .max(Duration::from_secs(1));
-            let _ = tokio::time::timeout(remaining_budget, async {
+            let remaining_budget = budget.saturating_sub(start.elapsed());
+            let timed_out = if remaining_budget.is_zero() {
+                true
+            } else {
+                tokio::time::timeout(remaining_budget, async {
+                    while spool_set.join_next().await.is_some() {}
+                })
+                .await
+                .is_err()
+            };
+            if timed_out {
+                lost_spool = spool_set.len();
+                spool_set.abort_all();
                 while spool_set.join_next().await.is_some() {}
-            })
-            .await;
+                if lost_spool > 0 {
+                    warn!(
+                        lost_spool,
+                        budget_ms = budget.as_millis() as u64,
+                        "transcript drain timed out with unfinished overflow spool tasks"
+                    );
+                    self.counters
+                        .dropped_total
+                        .fetch_add(lost_spool as u64, Ordering::Relaxed);
+                }
+            }
         }
-        unfinished
+        unfinished.saturating_add(lost_spool)
     }
 
     async fn spool_unfinished_after_drain(&self, remaining: usize, reason: &str) -> usize {
@@ -1359,5 +1437,81 @@ mod tests {
         for i in 0..4 {
             recorder.release_live_bytes_for_app(&format!("voice-app-{i}"), 16 * 1024 * 1024);
         }
+    }
+
+    #[tokio::test]
+    async fn overflow_spool_byte_budget_bounds_memory_and_drops_excess() {
+        let dir = TestTempDir::new("agw-spool-queue-cap");
+        let spool_dir = dir.path().join("spool-qcap");
+        let store = Arc::new(crate::InMemoryTranscriptStore::new());
+        let recorder = TranscriptRecorder::new(
+            store,
+            TranscriptRecorderConfig {
+                max_queued_bytes: 100, // force every capture to overflow to spool
+                max_spool_queued_bytes: 6000,
+                spool_dir: Some(spool_dir.clone()),
+                max_spool_bytes: 10 * 1024 * 1024,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
+        // Hold spool_lock so queued overflow spool tasks remain in flight while we enqueue a burst.
+        let guard = recorder.spool_lock.lock().unwrap();
+        for i in 0..10 {
+            recorder.record_background(sample_capture(&format!("burst-{i}"), 2048));
+        }
+        let during = recorder.metrics();
+        assert!(
+            during.spool_queued_bytes > 0 && during.spool_queued_bytes <= 6000,
+            "expected spool_queued_bytes in (0, 6000], got {}",
+            during.spool_queued_bytes
+        );
+        assert_eq!(
+            during.dropped_total, 9,
+            "9 of 10 oversized overflow captures must be dropped immediately by max_spool_queued_bytes"
+        );
+        drop(guard);
+
+        let unfinished = recorder.drain(Duration::from_secs(2)).await;
+        assert_eq!(unfinished, 0);
+        let after = recorder.metrics();
+        assert_eq!(after.spooled_total, 1);
+        assert_eq!(after.dropped_total, 9);
+        assert_eq!(after.spool_queued_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn drain_counts_unfinished_overflow_spool_tasks_as_dropped() {
+        let dir = TestTempDir::new("agw-spool-drain-timeout");
+        let spool_dir = dir.path().join("spool-timeout");
+        let store = Arc::new(crate::InMemoryTranscriptStore::new());
+        let recorder = TranscriptRecorder::new(
+            store,
+            TranscriptRecorderConfig {
+                max_queued_bytes: 100, // force overflow to spool_tasks
+                max_spool_queued_bytes: 1024 * 1024,
+                spool_dir: Some(spool_dir),
+                max_spool_bytes: 10 * 1024 * 1024,
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
+        let lock_for_thread = Arc::clone(&recorder.spool_lock);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = lock_for_thread.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+
+        recorder.record_background(sample_capture("stuck-spool", 2048));
+        // Drain with a tiny budget while spool_lock is held; must abort and count as dropped.
+        let unfinished = recorder.drain(Duration::from_millis(20)).await;
+        assert_eq!(unfinished, 1);
+        assert_eq!(recorder.metrics().dropped_total, 1);
+        let _ = release_tx.send(());
+        holder.join().unwrap();
     }
 }

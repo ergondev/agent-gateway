@@ -20,6 +20,8 @@ pub const METRIC_TRANSCRIPTS_PERSISTED_TOTAL: &str = "agent_gateway_transcripts_
 pub const METRIC_TRANSCRIPTS_SPOOLED_TOTAL: &str = "agent_gateway_transcripts_spooled_total";
 pub const METRIC_TRANSCRIPTS_DROPPED_TOTAL: &str = "agent_gateway_transcripts_dropped_total";
 pub const METRIC_TRANSCRIPTS_QUEUED_BYTES: &str = "agent_gateway_transcripts_queued_bytes";
+#[rustfmt::skip]
+pub const METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES: &str = "agent_gateway_transcripts_spool_queued_bytes";
 
 /// Single source of truth for every exported Prometheus metric family name.
 pub const METRIC_NAMES: &[&str] = &[
@@ -35,6 +37,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_TRANSCRIPTS_SPOOLED_TOTAL,
     METRIC_TRANSCRIPTS_DROPPED_TOTAL,
     METRIC_TRANSCRIPTS_QUEUED_BYTES,
+    METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES,
 ];
 
 /// Maps HTTP method strings to a fixed low-cardinality allowlist.
@@ -117,6 +120,7 @@ pub struct MetricsRegistry {
     transcripts_spooled: AtomicU64,
     transcripts_dropped: AtomicU64,
     transcripts_queued_bytes: AtomicU64,
+    transcripts_spool_queued_bytes: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -134,6 +138,7 @@ impl MetricsRegistry {
             transcripts_spooled: AtomicU64::new(0),
             transcripts_dropped: AtomicU64::new(0),
             transcripts_queued_bytes: AtomicU64::new(0),
+            transcripts_spool_queued_bytes: AtomicU64::new(0),
         }
     }
 
@@ -149,6 +154,7 @@ impl MetricsRegistry {
         spooled: u64,
         dropped: u64,
         queued_bytes: u64,
+        spool_queued_bytes: u64,
     ) {
         self.transcripts_persisted
             .store(persisted, Ordering::Relaxed);
@@ -156,6 +162,8 @@ impl MetricsRegistry {
         self.transcripts_dropped.store(dropped, Ordering::Relaxed);
         self.transcripts_queued_bytes
             .store(queued_bytes, Ordering::Relaxed);
+        self.transcripts_spool_queued_bytes
+            .store(spool_queued_bytes, Ordering::Relaxed);
     }
 
     pub fn record_request(&self, method: &str, route: &str, status: u16, duration: Duration) {
@@ -366,6 +374,17 @@ impl MetricsRegistry {
             out,
             "{METRIC_TRANSCRIPTS_QUEUED_BYTES} {}",
             self.transcripts_queued_bytes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES} Current bytes held in memory by queued background overflow spool tasks."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES} gauge");
+        let _ = writeln!(
+            out,
+            "{METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES} {}",
+            self.transcripts_spool_queued_bytes.load(Ordering::Relaxed)
         );
 
         out
