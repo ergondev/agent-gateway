@@ -26,6 +26,7 @@ repository = "https://github.com/ergondev/agent-gateway"
 unsafe_code = "forbid"
 
 [workspace.dependencies]
+agent-identities-core = { git = "https://github.com/ergondev/agent-identities", rev = "b2f99a16d726b1a73dd4ae37473277d39e75887d" }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"

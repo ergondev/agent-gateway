@@ -11,6 +11,7 @@ description = "Cluster-wide account pools, cooldowns, quota windows, session aff
 workspace = true
 
 [dependencies]
+agent-identities-core.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true

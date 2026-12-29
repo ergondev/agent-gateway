@@ -2,14 +2,13 @@
 
 use std::fmt;
 
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
+use agent_identities_core::{CoreError, EncryptedEnvelope, EnvelopeKeyring, KeyMaterial};
 use chrono::{DateTime, Utc};
 use gateway_core::{
     assert_direct_http_allowed, assert_oauth_track_allowed, hash_token, CredentialKind,
     OAuthGuardInput,
 };
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN};
+use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM, NONCE_LEN as LEGACY_NONCE_LEN};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,8 +17,16 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::hash::hex;
 use crate::model::{check_name, AccountRef};
 
-const FORMAT: u8 = 1;
-const KEY_LEN: usize = 32;
+/// Legacy binary envelope format (AES-256-GCM via `ring`). Read-only for backward compatibility.
+const LEGACY_FORMAT: u8 = 1;
+/// Canonical envelope format wrapping `agent_identities_core::EncryptedEnvelope` (XChaCha20-Poly1305).
+const CORE_FORMAT: u8 = 2;
+/// Fixed AAD field label passed to `agent_identities_core::EnvelopeKeyring`.
+const CORE_AAD_FIELD: &str = "credentials";
+/// Fixed AAD generation passed to `agent_identities_core::EnvelopeKeyring`.
+const CORE_AAD_GENERATION: u64 = 1;
+#[cfg(test)]
+const KEY_LEN: usize = agent_identities_core::envelope::KEY_LEN;
 
 /// Environment variable holding envelope keys as `id:base64[,id:base64...]`.
 /// The first entry is the sealing key; subsequent entries open older envelopes.
@@ -152,9 +159,39 @@ pub struct SealedCredentials {
 impl SealedCredentials {
     /// Id of the key that sealed the envelope. Empty when the envelope is damaged.
     pub fn key_id(&self) -> &str {
-        split(&self.envelope)
+        if let Some((&CORE_FORMAT, rest)) = self.envelope.split_first() {
+            return serde_json::from_slice::<EncryptedEnvelope>(rest)
+                .ok()
+                .map(|env| env.kid)
+                .and_then(|kid| {
+                    // Find the slice inside rest to return a borrowed &str without allocating.
+                    let needle = format!("\"kid\":\"{kid}\"");
+                    if let Some(pos) = rest
+                        .windows(needle.len())
+                        .position(|w| w == needle.as_bytes())
+                    {
+                        let start = pos + "\"kid\":\"".len();
+                        let end = start + kid.len();
+                        std::str::from_utf8(&rest[start..end]).ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+        }
+        split_legacy(&self.envelope)
             .and_then(|(id, ..)| std::str::from_utf8(id).ok())
             .unwrap_or_default()
+    }
+
+    /// True when the envelope uses the canonical `agent-identities-core` XChaCha20-Poly1305 format.
+    pub fn is_core_format(&self) -> bool {
+        self.envelope.first() == Some(&CORE_FORMAT)
+    }
+
+    /// True when the envelope uses the legacy AES-256-GCM format and should be resealed.
+    pub fn is_legacy_format(&self) -> bool {
+        self.envelope.first() == Some(&LEGACY_FORMAT)
     }
 }
 
@@ -186,12 +223,14 @@ pub enum EnvelopeError {
     Random,
 }
 
-struct EnvelopeKey {
+struct LegacyKey {
     id: String,
     key: LessSafeKey,
 }
 
-/// Seals and opens credentials with AES-256-GCM.
+/// Seals and opens credentials using [`agent_identities_core::EnvelopeKeyring`]
+/// (XChaCha20-Poly1305, format v2), while transparently decrypting legacy format v1
+/// (AES-256-GCM) envelopes for backward compatibility during migration.
 ///
 /// All replicas share the stored credentials, so every replica must be able to open what any other
 /// one seals. Replace a key in this order, and wait after each step until all replicas have it:
@@ -199,19 +238,27 @@ struct EnvelopeKey {
 /// 1. Add the new key with [`EnvelopeKeys::also_open_with`]. The old key still seals.
 /// 2. Make the new key the sealing key, and keep the old one with `also_open_with`.
 /// 3. Call [`crate::OAuthRefreshManager::reseal`] on one replica. It seals every login and every API
-///    key again. Without it, API keys would keep the old key for good.
+///    key again in the canonical `agent-identities-core` format. Without it, API keys would keep
+///    the old key (or legacy format) for good.
 /// 4. Remove the old key, when `reseal` reports no failures.
 pub struct EnvelopeKeys {
-    sealing: EnvelopeKey,
-    older: Vec<EnvelopeKey>,
+    keyring: EnvelopeKeyring,
+    /// Legacy AES-256-GCM decryption keys kept only to open format v1 envelopes.
+    legacy_keys: Vec<LegacyKey>,
     random: SystemRandom,
 }
 
 impl fmt::Debug for EnvelopeKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let older: Vec<&str> = self.older.iter().map(|k| k.id.as_str()).collect();
+        let active = self.keyring.active_kid();
+        let older: Vec<&str> = self
+            .keyring
+            .key_ids()
+            .into_iter()
+            .filter(|id| *id != active)
+            .collect();
         f.debug_struct("EnvelopeKeys")
-            .field("sealing", &self.sealing.id)
+            .field("sealing", &active)
             .field("older", &older)
             .finish_non_exhaustive()
     }
@@ -244,9 +291,12 @@ impl Drop for Payload {
 impl EnvelopeKeys {
     /// `key` is 32 random bytes in base64.
     pub fn new(id: &str, key: &Secret) -> Result<Self, EnvelopeError> {
+        let (material, legacy) = parse_key(id, key)?;
+        let keyring = EnvelopeKeyring::new(id, material)
+            .map_err(|_| EnvelopeError::InvalidKey("the id is not valid"))?;
         Ok(Self {
-            sealing: parse_key(id, key)?,
-            older: Vec::new(),
+            keyring,
+            legacy_keys: vec![legacy],
             random: SystemRandom::new(),
         })
     }
@@ -254,10 +304,8 @@ impl EnvelopeKeys {
     /// Generates an ephemeral random in-process key. For tests and ephemeral in-memory dev mode
     /// only — never use with a persistent database.
     pub fn ephemeral() -> Result<Self, EnvelopeError> {
-        let random = SystemRandom::new();
-        let mut raw = Zeroizing::new([0u8; KEY_LEN]);
-        random.fill(&mut *raw).map_err(|_| EnvelopeError::Random)?;
-        let encoded = Secret::new(STANDARD.encode(*raw));
+        let material = KeyMaterial::generate();
+        let encoded = Secret::new(material.to_base64());
         Self::new("ephemeral", &encoded)
     }
 
@@ -308,16 +356,30 @@ impl EnvelopeKeys {
     }
 
     pub fn also_open_with(mut self, id: &str, key: &Secret) -> Result<Self, EnvelopeError> {
-        if self.sealing.id == id || self.older.iter().any(|k| k.id == id) {
+        if self.keyring.key_ids().contains(&id) {
             return Err(EnvelopeError::InvalidKey("two keys have the same id"));
         }
-        self.older.push(parse_key(id, key)?);
+        let (material, legacy) = parse_key(id, key)?;
+        self.keyring
+            .insert_key(id, material)
+            .map_err(|err| match err {
+                CoreError::KeyConflict { .. } => {
+                    EnvelopeError::InvalidKey("two keys have the same id")
+                }
+                _ => EnvelopeError::InvalidKey("the id is not valid"),
+            })?;
+        self.legacy_keys.push(legacy);
         Ok(self)
     }
 
     /// Id of the key that seals.
     pub fn sealing_key_id(&self) -> &str {
-        &self.sealing.id
+        self.keyring.active_kid()
+    }
+
+    /// Borrow the underlying [`agent_identities_core::EnvelopeKeyring`].
+    pub fn keyring(&self) -> &EnvelopeKeyring {
+        &self.keyring
     }
 
     /// Seals credentials for one account, after the guards have checked them. No other account can
@@ -343,6 +405,8 @@ impl EnvelopeKeys {
     }
 
     /// [`EnvelopeKeys::seal`] without the guards.
+    ///
+    /// Always seals using the canonical `agent-identities-core` XChaCha20-Poly1305 format (v2).
     pub(crate) fn encrypt(
         &self,
         account: &AccountRef,
@@ -367,26 +431,18 @@ impl EnvelopeKeys {
             serde_json::to_vec(&payload).map_err(|_| EnvelopeError::Invalid("not serialisable"))?,
         );
 
-        let mut nonce = [0u8; NONCE_LEN];
-        self.random
-            .fill(&mut nonce)
-            .map_err(|_| EnvelopeError::Random)?;
-        let mut sealed = Zeroizing::new(plain.to_vec());
-        let tag = self
-            .sealing
-            .key
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(associated_data(account)),
-                &mut sealed,
-            )
-            .map_err(|_| EnvelopeError::Invalid("too long"))?;
+        let aad_id = core_account_id(account);
+        let core_env = self
+            .keyring
+            .encrypt(&aad_id, CORE_AAD_FIELD, CORE_AAD_GENERATION, &plain)
+            .map_err(|_| EnvelopeError::Invalid("encryption failed"))?;
+        let env_json = serde_json::to_vec(&core_env)
+            .map_err(|_| EnvelopeError::Invalid("not serialisable"))?;
 
-        let id = self.sealing.id.as_bytes();
-        let mut envelope = vec![FORMAT, id.len() as u8];
-        for part in [id, &nonce, &sealed, tag.as_ref()] {
-            envelope.extend_from_slice(part);
-        }
+        let mut envelope = Vec::with_capacity(1 + env_json.len());
+        envelope.push(CORE_FORMAT);
+        envelope.extend_from_slice(&env_json);
+
         Ok(SealedCredentials {
             kind: credentials.kind(),
             envelope,
@@ -409,27 +465,31 @@ impl EnvelopeKeys {
 
     /// [`EnvelopeKeys::open`] without the guards. Whoever hands a secret on must ask
     /// [`check_secret`] first.
+    ///
+    /// Supports both canonical format v2 (`agent-identities-core` XChaCha20-Poly1305) and
+    /// legacy format v1 (AES-256-GCM) envelopes.
     pub(crate) fn decrypt(
         &self,
         account: &AccountRef,
         sealed: &SealedCredentials,
     ) -> Result<Credentials, EnvelopeError> {
-        let (key_id, nonce, body) = split(&sealed.envelope).ok_or(EnvelopeError::CannotOpen)?;
-        let key = std::iter::once(&self.sealing)
-            .chain(&self.older)
-            .find(|k| k.id.as_bytes() == key_id)
-            .ok_or(EnvelopeError::UnknownKey)?;
-        let mut buffer = Zeroizing::new(body.to_vec());
-        let plain = key
-            .key
-            .open_in_place(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(associated_data(account)),
-                &mut buffer,
-            )
-            .map_err(|_| EnvelopeError::CannotOpen)?;
+        let plain = match sealed.envelope.split_first() {
+            Some((&CORE_FORMAT, rest)) => {
+                let core_env: EncryptedEnvelope =
+                    serde_json::from_slice(rest).map_err(|_| EnvelopeError::CannotOpen)?;
+                let aad_id = core_account_id(account);
+                self.keyring
+                    .decrypt(&aad_id, CORE_AAD_FIELD, CORE_AAD_GENERATION, &core_env)
+                    .map_err(|err| match err {
+                        CoreError::UnknownKeyId { .. } => EnvelopeError::UnknownKey,
+                        _ => EnvelopeError::CannotOpen,
+                    })?
+            }
+            Some((&LEGACY_FORMAT, _)) => self.decrypt_legacy(account, &sealed.envelope)?,
+            _ => return Err(EnvelopeError::CannotOpen),
+        };
         let mut payload: Payload =
-            serde_json::from_slice(plain).map_err(|_| EnvelopeError::CannotOpen)?;
+            serde_json::from_slice(&plain).map_err(|_| EnvelopeError::CannotOpen)?;
         let credentials = match (payload.api_key.take(), payload.access_token.take()) {
             (Some(key), None) => Credentials::ApiKey(Secret::new(key)),
             (None, Some(access)) => Credentials::OAuth(OAuthTokens {
@@ -445,28 +505,68 @@ impl EnvelopeKeys {
         }
         Ok(credentials)
     }
-}
 
-fn parse_key(id: &str, key: &Secret) -> Result<EnvelopeKey, EnvelopeError> {
-    check_name("key id", id).map_err(|_| EnvelopeError::InvalidKey("the id is not valid"))?;
-    let bytes = Zeroizing::new(
-        STANDARD
-            .decode(key.expose().trim())
-            .map_err(|_| EnvelopeError::InvalidKey("the key is not base64"))?,
-    );
-    if bytes.len() != KEY_LEN {
-        return Err(EnvelopeError::InvalidKey("the key is not 32 bytes long"));
+    fn decrypt_legacy(
+        &self,
+        account: &AccountRef,
+        envelope: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, EnvelopeError> {
+        let (key_id, nonce, body) = split_legacy(envelope).ok_or(EnvelopeError::CannotOpen)?;
+        let key = self
+            .legacy_keys
+            .iter()
+            .find(|k| k.id.as_bytes() == key_id)
+            .ok_or(EnvelopeError::UnknownKey)?;
+        let mut buffer = Zeroizing::new(body.to_vec());
+        let plain = key
+            .key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(legacy_associated_data(account)),
+                &mut buffer,
+            )
+            .map_err(|_| EnvelopeError::CannotOpen)?;
+        Ok(Zeroizing::new(plain.to_vec()))
     }
-    let key = UnboundKey::new(&AES_256_GCM, &bytes)
-        .map_err(|_| EnvelopeError::InvalidKey("the key is not usable"))?;
-    Ok(EnvelopeKey {
-        id: id.to_string(),
-        key: LessSafeKey::new(key),
-    })
 }
 
-/// Binds an envelope to its account. The lengths keep two accounts from having the same data.
-fn associated_data(account: &AccountRef) -> Vec<u8> {
+fn parse_key(id: &str, key: &Secret) -> Result<(KeyMaterial, LegacyKey), EnvelopeError> {
+    check_name("key id", id).map_err(|_| EnvelopeError::InvalidKey("the id is not valid"))?;
+    let material = KeyMaterial::from_base64(key.expose()).map_err(|err| match err {
+        CoreError::Encryption(msg) if msg.contains("bytes") => {
+            EnvelopeError::InvalidKey("the key is not 32 bytes long")
+        }
+        _ => EnvelopeError::InvalidKey("the key is not base64"),
+    })?;
+    let unbound = UnboundKey::new(&AES_256_GCM, material.as_bytes())
+        .map_err(|_| EnvelopeError::InvalidKey("the key is not usable"))?;
+    Ok((
+        material,
+        LegacyKey {
+            id: id.to_string(),
+            key: LessSafeKey::new(unbound),
+        },
+    ))
+}
+
+/// Deterministic, length-prefixed account binding string passed as `account_id` into
+/// `agent_identities_core::build_aad`. Uses hex encoding so no control characters can appear.
+fn core_account_id(account: &AccountRef) -> String {
+    let mut data = b"agent-gateway/credentials/".to_vec();
+    for part in [
+        account.id.as_str(),
+        account.uid.as_str(),
+        account.provider.as_str(),
+        account.auth_class.as_str(),
+    ] {
+        data.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        data.extend_from_slice(part.as_bytes());
+    }
+    hex(&data)
+}
+
+/// Legacy v1 AAD format (AES-256-GCM). Kept strictly for decrypting existing v1 envelopes.
+fn legacy_associated_data(account: &AccountRef) -> Vec<u8> {
     let mut data = b"agent-gateway/credentials/".to_vec();
     for part in [
         account.id.as_str(),
@@ -480,17 +580,18 @@ fn associated_data(account: &AccountRef) -> Vec<u8> {
     data
 }
 
-/// Key id, nonce, and ciphertext with tag.
-fn split(envelope: &[u8]) -> Option<(&[u8], [u8; NONCE_LEN], &[u8])> {
+/// Legacy v1 envelope parser: key id, nonce, and ciphertext with tag.
+fn split_legacy(envelope: &[u8]) -> Option<(&[u8], [u8; LEGACY_NONCE_LEN], &[u8])> {
     let (&[format, id_len], rest) = envelope.split_first_chunk::<2>()?;
     let (id, rest) = rest.split_at_checked(usize::from(id_len))?;
-    let (nonce, body) = rest.split_first_chunk::<NONCE_LEN>()?;
-    (format == FORMAT).then_some((id, *nonce, body))
+    let (nonce, body) = rest.split_first_chunk::<LEGACY_NONCE_LEN>()?;
+    (format == LEGACY_FORMAT).then_some((id, *nonce, body))
 }
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+    use base64::Engine as _;
     use gateway_core::ProviderKind;
 
     use super::*;
@@ -697,5 +798,130 @@ mod tests {
         assert!(!text.contains("SECRET"), "{text}");
         assert!(!text.contains(&STANDARD.encode([1; KEY_LEN])));
         assert!(!sealed.envelope.windows(6).any(|w| w == b"SECRET"));
+    }
+
+    fn seal_legacy_v1(
+        key_id: &str,
+        key_bytes: [u8; KEY_LEN],
+        account: &AccountRef,
+        credentials: &Credentials,
+    ) -> SealedCredentials {
+        let copy = |s: &Secret| Some(s.expose().to_string());
+        let payload = match credentials {
+            Credentials::ApiKey(key) => Payload {
+                api_key: copy(key),
+                access_token: None,
+                refresh_token: None,
+                expires_at: None,
+            },
+            Credentials::OAuth(tokens) => Payload {
+                api_key: None,
+                access_token: copy(&tokens.access_token),
+                refresh_token: tokens.refresh_token.as_ref().and_then(copy),
+                expires_at: tokens.expires_at,
+            },
+        };
+        let plain = serde_json::to_vec(&payload).expect("serialize legacy payload");
+        let nonce = [7u8; LEGACY_NONCE_LEN];
+        let unbound = UnboundKey::new(&AES_256_GCM, &key_bytes).expect("valid legacy key");
+        let less_safe = LessSafeKey::new(unbound);
+        let mut ciphertext = plain;
+        let tag = less_safe
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(legacy_associated_data(account)),
+                &mut ciphertext,
+            )
+            .expect("legacy seal");
+        let id = key_id.as_bytes();
+        let mut envelope = vec![LEGACY_FORMAT, id.len() as u8];
+        for part in [id, &nonce, &ciphertext, tag.as_ref()] {
+            envelope.extend_from_slice(part);
+        }
+        SealedCredentials {
+            kind: credentials.kind(),
+            envelope,
+            expires_at: credentials.expires_at(),
+            refresh_fingerprint: match credentials {
+                Credentials::OAuth(tokens) => tokens.refresh_token.as_ref().map(fingerprint),
+                Credentials::ApiKey(_) => None,
+            },
+        }
+    }
+
+    #[test]
+    fn new_envelopes_use_canonical_core_format_and_legacy_v1_still_opens() {
+        let keys = keys();
+        let owner = oauth("legacy-acct");
+        let creds = login();
+
+        // New seals always emit the canonical agent-identities-core XChaCha20-Poly1305 format.
+        let core_sealed = keys.seal(&owner, &creds).expect("core seal");
+        assert!(core_sealed.is_core_format());
+        assert!(!core_sealed.is_legacy_format());
+        assert_eq!(core_sealed.key_id(), "k1");
+        assert_eq!(keys.open(&owner, &core_sealed).expect("open core"), creds);
+
+        // Existing legacy format v1 (AES-256-GCM) envelopes continue to decrypt cleanly.
+        let legacy_sealed = seal_legacy_v1("k1", [1u8; KEY_LEN], &owner, &creds);
+        assert!(legacy_sealed.is_legacy_format());
+        assert!(!legacy_sealed.is_core_format());
+        assert_eq!(legacy_sealed.key_id(), "k1");
+        assert_eq!(
+            keys.open(&owner, &legacy_sealed).expect("open legacy"),
+            creds
+        );
+
+        // Legacy envelope refuses wrong account.
+        let mut other = owner.clone();
+        other.uid = "different-uid".to_string();
+        assert_eq!(
+            keys.open(&other, &legacy_sealed),
+            Err(EnvelopeError::CannotOpen)
+        );
+
+        // Legacy envelope opens across key rotation and reseals into canonical core format.
+        let rotated = EnvelopeKeys::new("k2", &key(2))
+            .expect("k2")
+            .also_open_with("k1", &key(1))
+            .expect("k1");
+        let opened = rotated
+            .open(&owner, &legacy_sealed)
+            .expect("open legacy after rotation");
+        assert_eq!(opened, creds);
+        let resealed = rotated.seal(&owner, &opened).expect("reseal");
+        assert!(resealed.is_core_format());
+        assert_eq!(resealed.key_id(), "k2");
+        assert_eq!(
+            rotated.open(&owner, &resealed).expect("open resealed"),
+            creds
+        );
+    }
+
+    #[test]
+    fn canonical_envelope_is_interoperable_with_agent_identities_keyring() {
+        let keys = keys();
+        let owner = oauth("interop-acct");
+        let creds = login();
+        let sealed = keys.seal(&owner, &creds).expect("seal");
+        assert_eq!(sealed.envelope[0], CORE_FORMAT);
+
+        let parsed: EncryptedEnvelope =
+            serde_json::from_slice(&sealed.envelope[1..]).expect("core envelope json");
+        assert_eq!(parsed.version, agent_identities_core::ENVELOPE_VERSION);
+        assert_eq!(parsed.kid, "k1");
+
+        let plain = keys
+            .keyring()
+            .decrypt(
+                &core_account_id(&owner),
+                CORE_AAD_FIELD,
+                CORE_AAD_GENERATION,
+                &parsed,
+            )
+            .expect("decrypt with raw agent-identities-core keyring");
+        let payload: Payload = serde_json::from_slice(&plain).expect("payload json");
+        assert_eq!(payload.access_token.as_deref(), Some("access-SECRET-1"));
+        assert_eq!(payload.refresh_token.as_deref(), Some("refresh-SECRET-1"));
     }
 }
