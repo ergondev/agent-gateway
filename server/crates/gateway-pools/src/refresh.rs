@@ -222,8 +222,18 @@ impl From<StoreError> for RefreshError {
     }
 }
 
-/// A result that the store has not confirmed. The tokens in it are sealed, so it can be kept
-/// anywhere. Only the owner of the envelope keys can open them.
+/// A result that the store has not confirmed. The tokens in it are sealed with the converged
+/// `agent-identities-core` [`EnvelopeKeyring`](agent_identities_core::EnvelopeKeyring) (and legacy
+/// format v1 envelopes remain readable during rotation), so it can be kept anywhere (such as the
+/// `GATEWAY_UNSTORED_REFRESH_PATH` durable fallback file). Only a holder of the envelope keys can
+/// open them.
+///
+/// Write-ahead / recovery semantics mirror `agent-identities-core::RotationCoordinator`:
+/// - Fresh refresh tokens are sealed before leaving memory and inserted into `running.unstored`
+///   *before* calling `finish_refresh`, so a shutdown drain or store failure never loses the only
+///   valid rotating token.
+/// - Replaying via [`OAuthRefreshManager::resume`] is idempotent: superseded tickets are dropped
+///   safely without regressing newer stored credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnstoredRefresh {
     pub ticket: RefreshTicket,
@@ -498,7 +508,9 @@ impl OAuthRefreshManager {
         let (store, keys) = (&self.inner.store, &self.inner.keys);
         let owner = owner(account)?;
         let mut stored = Some(stored);
-        while let Some(old) = stored.filter(|s| s.sealed.key_id() != keys.sealing_key_id()) {
+        while let Some(old) = stored
+            .filter(|s| s.sealed.key_id() != keys.sealing_key_id() || !s.sealed.is_core_format())
+        {
             // The content stays the same, so this is not the place to ask the guards.
             let credentials = keys.decrypt(&owner, &old.sealed)?;
             let new = keys.encrypt(&owner, &credentials)?;
@@ -568,7 +580,9 @@ impl OAuthRefreshManager {
     }
 
     /// Verifies the cryptographic authenticity and metadata binding of a sealed
-    /// [`UnstoredRefresh`] before replaying it into the store.
+    /// [`UnstoredRefresh`] via [`EnvelopeKeys::open`] (delegating to
+    /// `agent-identities-core::EnvelopeKeyring` for canonical v2 envelopes, with transparent v1
+    /// legacy read support) before replaying it into the store.
     pub fn verify_unstored(&self, refresh: &UnstoredRefresh) -> Result<(), EnvelopeError> {
         if let RefreshResult::Renewed(sealed) = &refresh.result {
             let credentials = self.inner.keys.open(&refresh.ticket.account, sealed)?;
