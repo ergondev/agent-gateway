@@ -700,6 +700,15 @@ pub async fn recover_unstored_refreshes(
                     );
                     still_pending.push(entry);
                 }
+                EnvelopeError::UnsupportedVersion(version) => {
+                    warn!(
+                        account = %entry.refresh.ticket.account.id,
+                        version,
+                        error = %err,
+                        "sealed unstored OAuth refresh uses an unsupported envelope format version; retaining on disk"
+                    );
+                    still_pending.push(entry);
+                }
                 _ => {
                     error!(
                         account = %entry.refresh.ticket.account.id,

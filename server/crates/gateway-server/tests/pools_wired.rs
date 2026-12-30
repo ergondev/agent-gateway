@@ -2135,6 +2135,100 @@ async fn recover_unstored_refreshes_retains_unknown_key_until_restored() {
     }
 }
 
+#[tokio::test]
+async fn recover_unstored_refreshes_retains_unsupported_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let fallback_path = dir.path().join("unstored-unsupported-version.json");
+    let keys =
+        Arc::new(EnvelopeKeys::parse("k1:ERERERERERERERERERERERERERERERERERERERERERE=").unwrap());
+
+    let runtime = PoolRuntime::in_memory(
+        "pod-uv",
+        Some(keys.clone()),
+        Arc::new(DelegatedTokenRefresher::new()),
+    );
+    let now = Utc::now();
+    runtime
+        .pool_store()
+        .create_pool(
+            &Pool::new("pool-uv", ProviderKind::Anthropic, Strategy::Priority),
+            now,
+        )
+        .await
+        .unwrap();
+    let acc = Account::new(
+        "acc-uv",
+        "pool-uv",
+        ProviderKind::Anthropic,
+        CredentialKind::OAuth,
+    );
+    let initial_creds = Credentials::OAuth(OAuthTokens {
+        access_token: Secret::new("at-old-uv"),
+        refresh_token: Some(Secret::new("rt-old-uv")),
+        expires_at: Some(now - TimeDelta::minutes(5)),
+    });
+    runtime
+        .pool_store()
+        .create_account_with_credential(&acc, Some((keys.as_ref(), &initial_creds)), now)
+        .await
+        .unwrap();
+    let acc_ref = runtime
+        .pool_store()
+        .account("acc-uv")
+        .await
+        .unwrap()
+        .unwrap()
+        .reference()
+        .unwrap();
+    let mut sealed = keys
+        .seal(
+            &acc_ref,
+            &Credentials::OAuth(OAuthTokens {
+                access_token: Secret::new("at-uv"),
+                refresh_token: Some(Secret::new("rt-uv")),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+            }),
+        )
+        .unwrap();
+    // Simulate a future envelope format version written before a rollback.
+    sealed.envelope[0] = 9;
+
+    let entry = UnstoredRefresh {
+        ticket: RefreshTicket {
+            account: acc_ref,
+            attempt_id: "attempt-uv".to_string(),
+            fingerprint: sealed.refresh_fingerprint.clone().unwrap(),
+            failures: 0,
+        },
+        result: RefreshResult::Renewed(sealed),
+    };
+    let failing_mgr = OAuthRefreshManager::with_shared_keys(
+        Arc::new(FailingCredentialStore),
+        Arc::new(DelegatedTokenRefresher::new()),
+        keys.clone(),
+        RefreshConfig::default(),
+    );
+    let report = persist_unstored_refreshes(
+        &failing_mgr,
+        &[entry],
+        Duration::from_millis(500),
+        Some(&fallback_path),
+    )
+    .await;
+    assert_eq!(report.written_to_fallback, vec!["acc-uv"]);
+
+    let recovered =
+        recover_unstored_refreshes(runtime.refresh_manager().unwrap().as_ref(), &fallback_path)
+            .await;
+    assert_eq!(recovered, 0);
+    assert!(
+        fallback_path.is_file(),
+        "entry with unsupported envelope version must remain on disk"
+    );
+    let retained = std::fs::read_to_string(&fallback_path).unwrap();
+    assert!(retained.contains("acc-uv"));
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn persist_unstored_refreshes_respects_deadline_when_lock_held() {
