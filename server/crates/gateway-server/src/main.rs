@@ -10,7 +10,7 @@ use gateway_metering::{
     CircuitBreaker, InMemoryMeteringStore, LivePriceCatalog, Meter, PostgresMeteringStore,
     PriceCatalogSyncer, PriceSyncConfig, RunawayLimits,
 };
-use gateway_pools::{EnvelopeKeys, PostgresPoolStore};
+use gateway_pools::{EnvelopeKeys, EnvelopeWriteFormat, PostgresPoolStore};
 use gateway_runner::{harden_process, InMemoryClassBStore, PostgresClassBStore, Runner};
 use gateway_server::serve::serve;
 use gateway_server::{
@@ -208,6 +208,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let envelope_keys = if migrate_only {
         None
     } else {
+        // Validate GATEWAY_CREDENTIAL_ENVELOPE_FORMAT eagerly even if no envelope keys are set.
+        let _ = EnvelopeWriteFormat::from_env()?;
         EnvelopeKeys::from_env()?.map(Arc::new)
     };
     let class_b_keys = if migrate_only {

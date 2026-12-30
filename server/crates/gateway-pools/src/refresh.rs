@@ -14,7 +14,8 @@ use tokio::time::{sleep, timeout, Instant};
 
 use crate::cooldown::{add, to_delta, Backoff};
 use crate::envelope::{
-    fingerprint, Credentials, EnvelopeError, EnvelopeKeys, OAuthTokens, SealedCredentials, Secret,
+    fingerprint, Credentials, EnvelopeError, EnvelopeKeys, EnvelopeWriteFormat, OAuthTokens,
+    SealedCredentials, Secret,
 };
 use crate::hash::fraction;
 use crate::model::{Account, AccountRef};
@@ -222,8 +223,18 @@ impl From<StoreError> for RefreshError {
     }
 }
 
-/// A result that the store has not confirmed. The tokens in it are sealed, so it can be kept
-/// anywhere. Only the owner of the envelope keys can open them.
+/// A result that the store has not confirmed. The tokens in it are sealed with the converged
+/// `agent-identities-core` [`EnvelopeKeyring`](agent_identities_core::EnvelopeKeyring) (and legacy
+/// format v1 envelopes remain readable during rotation), so it can be kept anywhere (such as the
+/// `GATEWAY_UNSTORED_REFRESH_PATH` durable fallback file). Only a holder of the envelope keys can
+/// open them.
+///
+/// Write-ahead / recovery semantics mirror `agent-identities-core::RotationCoordinator`:
+/// - Fresh refresh tokens are sealed before leaving memory and inserted into `running.unstored`
+///   *before* calling `finish_refresh`, so a shutdown drain or store failure never loses the only
+///   valid rotating token.
+/// - Replaying via [`OAuthRefreshManager::resume`] is idempotent: superseded tickets are dropped
+///   safely without regressing newer stored credentials.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnstoredRefresh {
     pub ticket: RefreshTicket,
@@ -498,7 +509,11 @@ impl OAuthRefreshManager {
         let (store, keys) = (&self.inner.store, &self.inner.keys);
         let owner = owner(account)?;
         let mut stored = Some(stored);
-        while let Some(old) = stored.filter(|s| s.sealed.key_id() != keys.sealing_key_id()) {
+        let needs_reseal = |s: &StoredCredentials| {
+            s.sealed.key_id() != keys.sealing_key_id()
+                || (keys.write_format() == EnvelopeWriteFormat::V2 && !s.sealed.is_core_format())
+        };
+        while let Some(old) = stored.filter(needs_reseal) {
             // The content stays the same, so this is not the place to ask the guards.
             let credentials = keys.decrypt(&owner, &old.sealed)?;
             let new = keys.encrypt(&owner, &credentials)?;
@@ -568,7 +583,9 @@ impl OAuthRefreshManager {
     }
 
     /// Verifies the cryptographic authenticity and metadata binding of a sealed
-    /// [`UnstoredRefresh`] before replaying it into the store.
+    /// [`UnstoredRefresh`] via [`EnvelopeKeys::open`] (delegating to
+    /// `agent-identities-core::EnvelopeKeyring` for canonical v2 envelopes, with transparent v1
+    /// legacy read support) before replaying it into the store.
     pub fn verify_unstored(&self, refresh: &UnstoredRefresh) -> Result<(), EnvelopeError> {
         if let RefreshResult::Renewed(sealed) = &refresh.result {
             let credentials = self.inner.keys.open(&refresh.ticket.account, sealed)?;
@@ -987,5 +1004,114 @@ struct RunningEntry<'a> {
 impl Drop for RunningEntry<'_> {
     fn drop(&mut self) {
         self.manager.running().refreshes.remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    use super::*;
+    use crate::{InMemoryPoolStore, Pool, PoolStore, Strategy};
+
+    struct NoopRefresher;
+
+    #[async_trait]
+    impl TokenRefresher for NoopRefresher {
+        async fn refresh(
+            &self,
+            _account: &Account,
+            _refresh_token: &Secret,
+        ) -> Result<OAuthTokens, RefreshFailure> {
+            Err(RefreshFailure::not_sent("unused"))
+        }
+    }
+
+    fn test_key(fill: u8) -> Secret {
+        Secret::new(STANDARD.encode([fill; 32]))
+    }
+
+    #[tokio::test]
+    async fn reseal_respects_envelope_write_format() {
+        let store = Arc::new(InMemoryPoolStore::new());
+        let now = Utc::now();
+        store
+            .create_pool(
+                &Pool::new("p1", ProviderKind::Anthropic, Strategy::Priority),
+                now,
+            )
+            .await
+            .expect("create pool");
+        let account = Account::new(
+            "acct-1",
+            "p1",
+            ProviderKind::Anthropic,
+            CredentialKind::OAuth,
+        );
+        let creds = Credentials::OAuth(OAuthTokens {
+            access_token: Secret::new("sk-ant-oat01-access-1"),
+            refresh_token: Some(Secret::new("sk-ant-ort01-refresh-1")),
+            expires_at: None,
+        });
+
+        let v1_keys = EnvelopeKeys::new("k1", &test_key(1)).expect("v1 keys");
+        store
+            .create_account_with_credential(&account, Some((&v1_keys, &creds)), now)
+            .await
+            .expect("create account");
+        let stored_account = store
+            .account("acct-1")
+            .await
+            .expect("read account")
+            .expect("account present");
+        let owner = stored_account.reference().expect("account ref");
+
+        let v1_mgr = OAuthRefreshManager::new(
+            store.clone(),
+            Arc::new(NoopRefresher),
+            v1_keys,
+            RefreshConfig::default(),
+        );
+
+        let before = store
+            .credentials(&owner)
+            .await
+            .expect("read")
+            .expect("present");
+        assert!(before.sealed.is_legacy_format());
+        assert_eq!(before.sealed.key_id(), "k1");
+
+        // Under V1 write format with the same key_id, reseal leaves v1 untouched.
+        let r_v1 = v1_mgr.reseal().await.expect("reseal v1");
+        assert_eq!(r_v1.resealed, 0);
+        assert!(r_v1.left.is_empty());
+        let after_v1 = store
+            .credentials(&owner)
+            .await
+            .expect("read")
+            .expect("present");
+        assert!(after_v1.sealed.is_legacy_format());
+
+        // Under V2 write format with the same key_id, reseal upgrades v1 -> v2.
+        let v2_keys = EnvelopeKeys::new("k1", &test_key(1))
+            .expect("v2 keys")
+            .with_write_format(EnvelopeWriteFormat::V2);
+        let v2_mgr = OAuthRefreshManager::new(
+            store.clone(),
+            Arc::new(NoopRefresher),
+            v2_keys,
+            RefreshConfig::default(),
+        );
+        let r_v2 = v2_mgr.reseal().await.expect("reseal v2");
+        assert_eq!(r_v2.resealed, 1);
+        assert!(r_v2.left.is_empty());
+        let after_v2 = store
+            .credentials(&owner)
+            .await
+            .expect("read")
+            .expect("present");
+        assert!(after_v2.sealed.is_core_format());
+        assert_eq!(after_v2.sealed.key_id(), "k1");
     }
 }

@@ -52,8 +52,8 @@ mod transaction;
 pub use affinity::{AffinityStore, Binding, SessionKey};
 pub use cooldown::{Backoff, Cooldown, CooldownPolicy, Failure, FailureKind};
 pub use envelope::{
-    Credentials, EnvelopeError, EnvelopeKeys, OAuthTokens, SealedCredentials, Secret,
-    ENV_ENVELOPE_KEYS, ENV_ENVELOPE_KEYS_FILE,
+    Credentials, EnvelopeError, EnvelopeKeys, EnvelopeWriteFormat, OAuthTokens, SealedCredentials,
+    Secret, ENV_ENVELOPE_FORMAT, ENV_ENVELOPE_KEYS, ENV_ENVELOPE_KEYS_FILE,
 };
 pub use memory::InMemoryPoolStore;
 pub use model::{
