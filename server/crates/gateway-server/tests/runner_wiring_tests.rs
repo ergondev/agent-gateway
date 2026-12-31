@@ -919,6 +919,8 @@ async fn start_runner_turn_checks_breaker_first_and_aborts_hanging_cli_with_runa
         "other-app",
         "t-mismatch",
         turn("app-a", "hang", "sess-mismatch"),
+        None,
+        false,
         Utc::now(),
     )
     .await;
@@ -926,6 +928,25 @@ async fn start_runner_turn_checks_breaker_first_and_aborts_hanging_cli_with_runa
         mismatch,
         Err(gateway_server::RunnerTurnError::Start(
             gateway_runner::StartError::InvalidTurn(_)
+        ))
+    ));
+
+    // Strict require_explicit_project must reject missing project header before touching runner/breaker.
+    let missing_proj = start_runner_turn(
+        &runner,
+        &breaker,
+        "app-a",
+        "t-missing-proj",
+        turn("app-a", "hang", "sess-strict"),
+        Some("default-proj"),
+        true,
+        Utc::now(),
+    )
+    .await;
+    assert!(matches!(
+        missing_proj,
+        Err(gateway_server::RunnerTurnError::Attribution(
+            gateway_core::AttributionError::MissingProjectAttribution
         ))
     ));
 
@@ -945,6 +966,8 @@ async fn start_runner_turn_checks_breaker_first_and_aborts_hanging_cli_with_runa
         "app-a",
         "t-blocked",
         turn("app-a", "hang", "sess-blocked"),
+        None,
+        false,
         Utc::now(),
     )
     .await;
@@ -960,6 +983,8 @@ async fn start_runner_turn_checks_breaker_first_and_aborts_hanging_cli_with_runa
         "app-a",
         "t-hang",
         turn("app-a", "hang", "sess-ok"),
+        None,
+        false,
         Utc::now(),
     )
     .await
@@ -2313,6 +2338,8 @@ async fn recorded_runner_turn_captures_prompt_and_streamed_events_into_transcrip
         "app-rec",
         "turn-rec-1",
         t,
+        Some("default-rec-proj"),
+        false,
         Utc::now(),
     )
     .await
@@ -2361,6 +2388,94 @@ async fn recorded_runner_turn_captures_prompt_and_streamed_events_into_transcrip
         .expect("runner events captured");
     assert_eq!(resp_ct.as_deref(), Some("application/x-ndjson"));
     assert!(!resp_bytes.is_empty());
+
+    assert!(shutdown_runner_bounded(&runner, Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn recorded_runner_turn_resolves_missing_project_before_recording() {
+    use gateway_server::start_runner_turn_recorded;
+    use gateway_transcripts::{
+        InMemoryTranscriptStore, TranscriptFilter, TranscriptRecorder, TranscriptRecorderConfig,
+        TranscriptStore,
+    };
+
+    let (_tmp, dir) = scratch_dir();
+    let settings = all_fake_cli_settings(&dir);
+    let store = Arc::new(InMemoryClassBStore::default());
+    let app_store = Arc::new(InMemoryStore::new());
+    let metering_store = Arc::new(InMemoryMeteringStore::new());
+    let breaker = CircuitBreaker::new(metering_store, RunawayLimits::default());
+    let (class_b_state, runner) = build_class_b_runtime(
+        store,
+        test_keyring(),
+        &settings,
+        app_store,
+        AdminToken::new("adm"),
+        Arc::new(gateway_core::MetricsRegistry::new()),
+        breaker.clone(),
+    )
+    .expect("build class b runtime");
+
+    let login = ValidatedLogin::parse(
+        Engine::Claude,
+        &claude_login_json("vendor-access-token-rec-default"),
+    )
+    .expect("parse login");
+    class_b_state
+        .custody
+        .enrol("acct-rec-default", &login, false)
+        .await
+        .expect("enrol login");
+
+    let transcript_store = Arc::new(InMemoryTranscriptStore::new());
+    let recorder = TranscriptRecorder::new(
+        transcript_store.clone(),
+        TranscriptRecorderConfig::default(),
+    );
+
+    let t = Turn {
+        engine: Engine::Claude,
+        model: "claude-sonnet-4-5".to_string(),
+        prompt: "hello without explicit project".to_string(),
+        account_id: Some("acct-rec-default".to_string()),
+        attribution: RequestAttribution::from_raw_headers("app-rec", None, None, None, None)
+            .expect("valid attribution"),
+        runaway_abort: None,
+    };
+
+    let (mut handle, _running) = start_runner_turn_recorded(
+        &runner,
+        &breaker,
+        &recorder,
+        "app-rec",
+        "turn-rec-default-1",
+        t,
+        Some("default-rec-proj"),
+        false,
+        Utc::now(),
+    )
+    .await
+    .expect("start recorded runner turn with default project");
+
+    while let Some(_ev) = tokio::time::timeout(Duration::from_secs(10), handle.next())
+        .await
+        .expect("turn event within timeout")
+    {}
+
+    recorder.drain(Duration::from_secs(5)).await;
+
+    let page = transcript_store
+        .list(&TranscriptFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let rec = transcript_store
+        .get(&page.items[0].id)
+        .await
+        .unwrap()
+        .expect("full runner transcript record");
+    assert_eq!(rec.project.as_deref(), Some("default-rec-proj"));
 
     assert!(shutdown_runner_bounded(&runner, Duration::from_secs(5)).await);
 }

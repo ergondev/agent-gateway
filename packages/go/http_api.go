@@ -36,6 +36,9 @@ type HttpProviderEndpointConfig struct {
 	Headers          map[string]string
 	CredentialType   string
 	AnthropicVersion string
+	// IsGateway explicitly marks this endpoint as an agent-gateway instance so
+	// x-gateway-* attribution headers are sent. Defaults to false.
+	IsGateway *bool
 }
 
 // HttpApiAdapterOptions configures HttpApiAdapter.
@@ -45,6 +48,9 @@ type HttpApiAdapterOptions struct {
 	DefaultAPIKey  string
 	DefaultDialect HttpProtocolDialect
 	DefaultHeaders map[string]string
+	// DefaultIsGateway explicitly marks DefaultBaseURL as an agent-gateway instance
+	// so x-gateway-* attribution headers are sent. Defaults to false.
+	DefaultIsGateway bool
 	Pricing        map[string]ModelPricing
 	// DANGEROUS OVERRIDE: Allows direct HTTP requests with OAuth tokens or authMode "oauth".
 	// Default: false (hard P0 OAuth guard active).
@@ -295,6 +301,47 @@ type resolvedEndpoint struct {
 	AuthModes        []string
 	CredentialTypes  []string
 	AnthropicVersion string
+	IsGateway        bool
+}
+
+const maxAttributionHeaderBytes = 128
+
+func isAllowedAttributionByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '.' || b == '_' || b == ':' || b == '/' || b == '-'
+}
+
+func validateAttributionHeaderValue(headerName, rawValue string) (string, error) {
+	for i := 0; i < len(rawValue); i++ {
+		b := rawValue[i]
+		if b < 0x20 || b == 0x7f {
+			return "", NewGatewayClientError(
+				ErrorCodeInvalidRequest,
+				fmt.Sprintf("Invalid attribution header %q: contains forbidden control or newline character", headerName),
+			)
+		}
+	}
+	trimmed := strings.TrimSpace(rawValue)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxAttributionHeaderBytes {
+		return "", NewGatewayClientError(
+			ErrorCodeInvalidRequest,
+			fmt.Sprintf("Invalid attribution header %q: exceeds max length of %d bytes", headerName, maxAttributionHeaderBytes),
+		)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if !isAllowedAttributionByte(trimmed[i]) {
+			return "", NewGatewayClientError(
+				ErrorCodeInvalidRequest,
+				fmt.Sprintf("Invalid attribution header %q: may only contain printable ASCII slug characters [A-Za-z0-9._:/-]", headerName),
+			)
+		}
+	}
+	return trimmed, nil
 }
 
 // HttpApiAdapter performs direct HTTP streaming for genuine paid API keys and local endpoints ONLY.
@@ -564,6 +611,17 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 		anthropicVersion = "2023-06-01"
 	}
 
+	isGateway := false
+	if !dropConfiguredAuthAndHeaders {
+		if providerCfg.IsGateway != nil {
+			isGateway = *providerCfg.IsGateway
+		} else if a.opts.DefaultBaseURL != "" && a.opts.DefaultIsGateway {
+			if parsedDefault, parseErr := url.Parse(a.opts.DefaultBaseURL); parseErr == nil && urlOrigin(parsedDefault) == urlOrigin(parsedTarget) {
+				isGateway = true
+			}
+		}
+	}
+
 	return &resolvedEndpoint{
 		BaseURL:          strings.TrimRight(baseURL, "/"),
 		Dialect:          dialect,
@@ -572,6 +630,7 @@ func (a *HttpApiAdapter) resolveEndpoint(req InferenceRequest) (*resolvedEndpoin
 		AuthModes:        authModes,
 		CredentialTypes:  credTypes,
 		AnthropicVersion: anthropicVersion,
+		IsGateway:        isGateway,
 	}, nil
 }
 
@@ -593,7 +652,7 @@ func (a *HttpApiAdapter) buildRequest(req InferenceRequest, endpoint *resolvedEn
 	for k, v := range endpoint.Headers {
 		headers[k] = v
 	}
-	if req.Metadata != nil {
+	if endpoint.IsGateway && req.Metadata != nil {
 		attrs := [][2]string{
 			{"x-gateway-project", req.Metadata.Project},
 			{"x-gateway-issue", req.Metadata.Issue},
@@ -605,15 +664,12 @@ func (a *HttpApiAdapter) buildRequest(req InferenceRequest, endpoint *resolvedEn
 			if rawValue == "" {
 				continue
 			}
-			if strings.ContainsAny(rawValue, "\r\n\x00") {
-				return "", nil, nil, NewGatewayClientError(
-					ErrorCodeInvalidRequest,
-					fmt.Sprintf("Invalid attribution header %q: must not contain CR, LF, or NUL characters", headerName),
-				)
+			validated, err := validateAttributionHeaderValue(headerName, rawValue)
+			if err != nil {
+				return "", nil, nil, err
 			}
-			trimmed := strings.TrimSpace(rawValue)
-			if trimmed != "" && !hasHeaderCaseInsensitive(headers, headerName) {
-				headers[headerName] = trimmed
+			if validated != "" && !hasHeaderCaseInsensitive(headers, headerName) {
+				headers[headerName] = validated
 			}
 		}
 	}

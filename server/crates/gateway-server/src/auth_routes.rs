@@ -337,6 +337,7 @@ pub async fn app_auth_middleware(
     ) {
         Ok(source) => source,
         Err(AttributionError::MissingProjectAttribution) => {
+            state.metrics.record_project_attribution_rejected();
             return json_error(
                 StatusCode::BAD_REQUEST,
                 "missing_project_attribution",

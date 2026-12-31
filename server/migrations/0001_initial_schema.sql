@@ -10,7 +10,14 @@ CREATE TABLE IF NOT EXISTS app_tokens (
     allowed_models TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
     daily_token_cap BIGINT CHECK (daily_token_cap IS NULL OR daily_token_cap >= 0),
     daily_usd_micros_cap BIGINT CHECK (daily_usd_micros_cap IS NULL OR daily_usd_micros_cap >= 0),
-    default_project TEXT,
+    default_project TEXT CHECK (
+        default_project IS NULL
+        OR (
+            char_length(btrim(default_project)) BETWEEN 1 AND 128
+            AND default_project !~ '[[:cntrl:]]'
+            AND btrim(default_project) ~ '^[A-Za-z0-9._:/-]+$'
+        )
+    ),
     require_explicit_project BOOLEAN NOT NULL DEFAULT FALSE,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),

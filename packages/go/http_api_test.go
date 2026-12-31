@@ -365,10 +365,11 @@ func TestHttpApiSecurityHardening(t *testing.T) {
 }
 
 func TestHttpApiAdapterSendsGatewayAttributionHeaders(t *testing.T) {
+	isGW := true
 	var captured http.Header
 	adapter := NewHttpApiAdapter(HttpApiAdapterOptions{
 		Providers: map[ProviderId]HttpProviderEndpointConfig{
-			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1"},
+			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1", IsGateway: &isGW},
 		},
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			captured = r.Header.Clone()
@@ -407,11 +408,63 @@ func TestHttpApiAdapterSendsGatewayAttributionHeaders(t *testing.T) {
 		t.Errorf("X-Gateway-Session = %q, want sess-123", got)
 	}
 
-	badReq := req
-	badReq.Metadata = &RequestMetadata{Project: "bad\r\nheader"}
-	ev := collectAllEvents(adapter.Stream(context.Background(), badReq))
-	last := ev[len(ev)-1]
-	if last.Type != EventTypeError || last.Error == nil || last.Error.Code != ErrorCodeInvalidRequest {
-		t.Fatalf("expected invalid_request for CRLF attribution header, got %+v", last)
+	for _, badProject := range []string{"bad\r\nheader", "bad\x0bheader", "has space", "non-ascii-é", strings.Repeat("a", 129)} {
+		badReq := req
+		badReq.Metadata = &RequestMetadata{Project: badProject}
+		ev := collectAllEvents(adapter.Stream(context.Background(), badReq))
+		last := ev[len(ev)-1]
+		if last.Type != EventTypeError || last.Error == nil || last.Error.Code != ErrorCodeInvalidRequest {
+			t.Fatalf("expected invalid_request for attribution header %q, got %+v", badProject, last)
+		}
+	}
+
+	// Default vendor endpoints must NOT receive x-gateway-* headers.
+	vendorAdapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderOpenAI:    {APIKey: "sk-test"},
+			ProviderAnthropic: {APIKey: "sk-ant"},
+			ProviderGemini:    {APIKey: "AIza"},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	for _, provider := range []ProviderId{ProviderOpenAI, ProviderAnthropic, ProviderGemini} {
+		captured = nil
+		vreq := InferenceRequest{
+			Provider: provider,
+			Model:    "test-model",
+			Prompt:   "hi",
+			AuthMode: AuthModeAPIKey,
+			Metadata: req.Metadata,
+		}
+		_, _ = CollectInferenceResponse(context.Background(), vreq, vendorAdapter.Stream(context.Background(), vreq), nil)
+		for _, hdr := range []string{"X-Gateway-Project", "X-Gateway-Issue", "X-Gateway-Agent", "X-Gateway-Session"} {
+			if got := captured.Get(hdr); got != "" {
+				t.Errorf("vendor %s leaked %s=%q", provider, hdr, got)
+			}
+		}
+	}
+
+	// Cross-origin per-request override must NOT receive x-gateway-* headers.
+	overrideAdapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		AllowPerRequestBaseURL: true,
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1", IsGateway: &isGW},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	captured = nil
+	oreq := req
+	oreq.AdapterOptions = map[string]any{"baseUrl": "https://other.example.com/v1"}
+	_, _ = CollectInferenceResponse(context.Background(), oreq, overrideAdapter.Stream(context.Background(), oreq), nil)
+	for _, hdr := range []string{"X-Gateway-Project", "X-Gateway-Issue", "X-Gateway-Agent", "X-Gateway-Session"} {
+		if got := captured.Get(hdr); got != "" {
+			t.Errorf("cross-origin override leaked %s=%q", hdr, got)
+		}
 	}
 }

@@ -50,7 +50,7 @@ use self::policy::{Allowed, ConnectPolicy, Refusal};
 use self::relay::{relay, TunnelError};
 use self::slots::{Slot, Slots};
 use crate::api_error::ApiError;
-use crate::auth::{authenticate, AuthError};
+use crate::auth::{authenticate, resolve_caller_project, AuthError};
 
 /// Scope an app token must list before it can open a tunnel.
 pub const CONNECT_SCOPE: &str = "connect-proxy";
@@ -178,13 +178,14 @@ impl ConnectProxy {
     }
 
     async fn serve(self, request: Request) -> Response {
-        let token = proxy_token(request.headers());
+        let headers = request.headers().clone();
+        let token = proxy_token(&headers);
         let authority = request.uri().authority().cloned();
         // A shutdown waits for this guard. It comes before the look at the phase, so a drain either
         // sees this request or is seen by it.
         let inflight = self.0.drain.acquire();
         let admitted = match self.check_drain() {
-            Ok(()) => self.admit(token, authority).await,
+            Ok(()) => self.admit(token, authority, &headers).await,
             Err(refusal) => Err(refusal),
         };
         // The checks can take long enough for a drain to start, or even to give up on this request.
@@ -259,7 +260,7 @@ impl ConnectProxy {
             sleep(interval).await;
             let check = authenticate(self.0.app_tokens.as_ref(), Some(token), CONNECT_SCOPE);
             match timeout(interval, check).await {
-                Ok(Ok(owner)) if owner == app => {}
+                Ok(Ok(owner)) if owner.app_name == app => {}
                 Ok(Err(AuthError::Store(err))) => {
                     tracing::warn!(%app, error = %err, "cannot check the token of an open tunnel");
                 }
@@ -276,9 +277,10 @@ impl ConnectProxy {
         &self,
         token: Option<String>,
         authority: Option<Authority>,
+        headers: &HeaderMap,
     ) -> Result<Admitted, ApiError> {
         let token = token.map(Zeroizing::new);
-        let app = authenticate(
+        let caller = authenticate(
             self.0.app_tokens.as_ref(),
             token.as_ref().map(|token| token.as_str()),
             CONNECT_SCOPE,
@@ -292,6 +294,8 @@ impl ConnectProxy {
             ),
             other => other.into(),
         })?;
+        let _attribution = resolve_caller_project(&caller, headers)?;
+        let app = caller.app_name;
         let (host, port) = authority
             .as_ref()
             .filter(|authority| !authority.as_str().contains('@'))

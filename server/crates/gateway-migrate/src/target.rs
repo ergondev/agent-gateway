@@ -50,6 +50,7 @@ pub enum Entity {
         model_policy_mode: ModelPolicyMode,
         allowed_models: Vec<String>,
         daily_token_cap: Option<i64>,
+        default_project: Option<String>,
         enabled: bool,
         /// Written once. A difference is not a change.
         created_at: DateTime<Utc>,
@@ -106,6 +107,7 @@ impl Entity {
                 model_policy_mode,
                 allowed_models,
                 daily_token_cap,
+                default_project,
                 enabled,
                 created_at: _,
             } => hasher
@@ -113,6 +115,7 @@ impl Entity {
                 .text(model_policy_mode.as_str())
                 .list(allowed_models)
                 .opt_int(*daily_token_cap)
+                .opt_text(default_project.as_deref())
                 .flag(*enabled),
         }
         .finish()
@@ -282,6 +285,7 @@ mod tests {
             model_policy_mode: ModelPolicyMode::Allowlist,
             allowed_models: vec!["gpt-5".to_string()],
             daily_token_cap: None,
+            default_project: None,
             enabled: true,
             created_at: now,
         };
@@ -290,6 +294,7 @@ mod tests {
             model_policy_mode: ModelPolicyMode::Denylist,
             allowed_models: vec!["gpt-5".to_string()],
             daily_token_cap: None,
+            default_project: None,
             enabled: true,
             created_at: now,
         };

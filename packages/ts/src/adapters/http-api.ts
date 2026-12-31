@@ -42,6 +42,8 @@ export interface HttpProviderEndpointConfig {
   readonly headers?: Readonly<Record<string, string>>;
   readonly credentialType?: "api_key" | "local" | "none" | "oauth" | string;
   readonly anthropicVersion?: string;
+  /** Explicitly mark this endpoint as an agent-gateway instance so `x-gateway-*` attribution headers are sent. Default: false. */
+  readonly isGateway?: boolean;
 }
 
 export interface HttpApiAdapterOptions {
@@ -52,6 +54,8 @@ export interface HttpApiAdapterOptions {
   readonly defaultApiKey?: string;
   readonly defaultDialect?: HttpProtocolDialect;
   readonly defaultHeaders?: Readonly<Record<string, string>>;
+  /** Explicitly mark `defaultBaseUrl` as an agent-gateway instance so `x-gateway-*` attribution headers are sent. Default: false. */
+  readonly defaultIsGateway?: boolean;
   /** Optional per-model pricing map for costUsdMicros calculation. */
   readonly pricing?: Readonly<Record<string, ModelPricing>>;
   /**
@@ -85,6 +89,45 @@ interface ResolvedEndpoint {
   readonly credentialTypes: readonly (string | undefined)[];
   readonly overrideAuthModes: readonly (string | undefined)[];
   readonly anthropicVersion: string;
+  readonly isGateway: boolean;
+}
+
+const MAX_ATTRIBUTION_HEADER_BYTES = 128;
+const ALLOWED_ATTRIBUTION_RE = /^[A-Za-z0-9._:/-]+$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function validateAttributionHeaderValue(
+  headerName: string,
+  rawValue: string,
+  provider: ProviderId,
+  model: string,
+): string | undefined {
+  if (CONTROL_CHAR_RE.test(rawValue)) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Invalid attribution header "${headerName}": contains forbidden control or newline character`,
+      { provider, model },
+    );
+  }
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (new TextEncoder().encode(trimmed).byteLength > MAX_ATTRIBUTION_HEADER_BYTES) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Invalid attribution header "${headerName}": exceeds max length of ${MAX_ATTRIBUTION_HEADER_BYTES} bytes`,
+      { provider, model },
+    );
+  }
+  if (!ALLOWED_ATTRIBUTION_RE.test(trimmed)) {
+    throw new GatewayClientError(
+      "invalid_request",
+      `Invalid attribution header "${headerName}": may only contain printable ASCII slug characters [A-Za-z0-9._:/-]`,
+      { provider, model },
+    );
+  }
+  return trimmed;
 }
 
 const DEFAULT_MAX_ERROR_BODY_BYTES = 8_192;
@@ -816,6 +859,10 @@ export class HttpApiAdapter implements GatewayAdapter {
         reqAuthModeSnake,
       ],
       anthropicVersion: providerCfg?.anthropicVersion ?? "2023-06-01",
+      isGateway:
+        !isCrossOriginOverride &&
+        (providerCfg?.isGateway ??
+          (defaultOriginMatchesTarget ? (this.options.defaultIsGateway ?? false) : false)),
     };
   }
 
@@ -830,24 +877,24 @@ export class HttpApiAdapter implements GatewayAdapter {
       ...endpoint.headers,
     };
 
-    const attributionEntries: readonly (readonly [string, string | undefined])[] = [
-      ["x-gateway-project", request.metadata?.project],
-      ["x-gateway-issue", request.metadata?.issue],
-      ["x-gateway-agent", request.metadata?.agent],
-      ["x-gateway-session", request.metadata?.sessionId],
-    ];
-    for (const [headerName, rawValue] of attributionEntries) {
-      if (rawValue === undefined) continue;
-      if (/[\r\n\0]/.test(rawValue)) {
-        throw new GatewayClientError(
-          "invalid_request",
-          `Invalid attribution header "${headerName}": must not contain CR, LF, or NUL characters`,
-          { provider: request.provider, model: request.model },
+    if (endpoint.isGateway) {
+      const attributionEntries: readonly (readonly [string, string | undefined])[] = [
+        ["x-gateway-project", request.metadata?.project],
+        ["x-gateway-issue", request.metadata?.issue],
+        ["x-gateway-agent", request.metadata?.agent],
+        ["x-gateway-session", request.metadata?.sessionId],
+      ];
+      for (const [headerName, rawValue] of attributionEntries) {
+        if (rawValue === undefined) continue;
+        const validated = validateAttributionHeaderValue(
+          headerName,
+          rawValue,
+          request.provider,
+          request.model,
         );
-      }
-      const trimmed = rawValue.trim();
-      if (trimmed.length > 0 && !hasHeaderCaseInsensitive(headers, headerName)) {
-        headers[headerName] = trimmed;
+        if (validated !== undefined && !hasHeaderCaseInsensitive(headers, headerName)) {
+          headers[headerName] = validated;
+        }
       }
     }
 

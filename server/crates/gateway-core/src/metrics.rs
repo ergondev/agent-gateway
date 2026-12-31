@@ -215,7 +215,7 @@ impl MetricsRegistry {
         *inner.stream_errors.entry(provider.to_string()).or_insert(0) += count;
     }
 
-    /// Counts how each admitted request resolved its `project` attribution (`header`, `app_default`, `app_id`).
+    /// Counts how each request resolved its `project` attribution (`header`, `app_default`, `app_id`, `rejected_missing`).
     pub fn record_project_attribution(&self, source: crate::attribution::ProjectAttributionSource) {
         let mut inner = self
             .inner
@@ -224,6 +224,18 @@ impl MetricsRegistry {
         *inner
             .project_attribution
             .entry(source.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Counts a request rejected for missing required `x-gateway-project` attribution (`source="rejected_missing"`).
+    pub fn record_project_attribution_rejected(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *inner
+            .project_attribution
+            .entry("rejected_missing".to_string())
             .or_insert(0) += 1;
     }
 
@@ -404,7 +416,7 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
-            "# HELP {METRIC_PROJECT_ATTRIBUTION_TOTAL} Total admitted requests by project attribution source (header, app_default, app_id)."
+            "# HELP {METRIC_PROJECT_ATTRIBUTION_TOTAL} Total requests by project attribution outcome (header, app_default, app_id, rejected_missing)."
         );
         let _ = writeln!(out, "# TYPE {METRIC_PROJECT_ATTRIBUTION_TOTAL} counter");
         for (source, count) in &inner.project_attribution {

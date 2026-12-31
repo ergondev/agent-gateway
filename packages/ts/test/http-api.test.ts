@@ -262,7 +262,7 @@ describe("HttpApiAdapter", () => {
     }
   });
 
-  it("sends x-gateway-* attribution headers from request metadata", async () => {
+  it("sends x-gateway-* attribution headers only to configured gateway endpoints", async () => {
     let capturedHeaders: Record<string, string> = {};
     const fetchSpy = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
       capturedHeaders = (init?.headers as Record<string, string>) ?? {};
@@ -275,7 +275,7 @@ describe("HttpApiAdapter", () => {
     const adapter = new HttpApiAdapter({
       fetch: fetchSpy,
       providers: {
-        local: { baseUrl: "http://127.0.0.1:8080/v1" },
+        local: { baseUrl: "http://127.0.0.1:8080/v1", isGateway: true },
       },
     });
 
@@ -298,27 +298,92 @@ describe("HttpApiAdapter", () => {
     expect(capturedHeaders["x-gateway-issue"]).toBe("mo-yrood0");
     expect(capturedHeaders["x-gateway-agent"]).toBe("worker-1");
     expect(capturedHeaders["x-gateway-session"]).toBe("sess-123");
-  });
 
-  it("rejects CR/LF in attribution headers", async () => {
-    const adapter = new HttpApiAdapter({
-      fetch: vi.fn<typeof globalThis.fetch>(),
-      providers: { local: { baseUrl: "http://127.0.0.1:8080/v1" } },
+    // Default vendor endpoints and cross-origin overrides must NOT receive x-gateway-* headers.
+    const vendorAdapter = new HttpApiAdapter({
+      fetch: fetchSpy,
+      allowPerRequestBaseUrl: true,
+      providers: {
+        openai: { apiKey: "sk-test" },
+        anthropic: { apiKey: "sk-ant-test" },
+        gemini: { apiKey: "AIza-test" },
+      },
     });
-    const events: StreamEvent[] = [];
-    for await (const ev of adapter.stream({
-      provider: "local",
+    for (const provider of ["openai", "anthropic", "gemini"] as const) {
+      capturedHeaders = {};
+      await collectInferenceResponse(
+        {
+          provider,
+          model: "test-model",
+          prompt: "hi",
+          authMode: "api_key",
+          metadata: { project: "ergondev/secret-proj", issue: "mo-1", agent: "a", sessionId: "s" },
+        },
+        vendorAdapter.stream({
+          provider,
+          model: "test-model",
+          prompt: "hi",
+          authMode: "api_key",
+          metadata: { project: "ergondev/secret-proj", issue: "mo-1", agent: "a", sessionId: "s" },
+        }),
+      );
+      expect(capturedHeaders["x-gateway-project"]).toBeUndefined();
+      expect(capturedHeaders["x-gateway-issue"]).toBeUndefined();
+      expect(capturedHeaders["x-gateway-agent"]).toBeUndefined();
+      expect(capturedHeaders["x-gateway-session"]).toBeUndefined();
+    }
+
+    // Cross-origin per-request override on a gateway provider must drop x-gateway-* headers.
+    const gwOverrideAdapter = new HttpApiAdapter({
+      fetch: fetchSpy,
+      allowPerRequestBaseUrl: true,
+      providers: {
+        local: { baseUrl: "http://127.0.0.1:8080/v1", isGateway: true },
+      },
+    });
+    capturedHeaders = {};
+    const overrideReq = {
+      provider: "local" as const,
       model: "qwen2.5-coder",
       prompt: "hi",
-      authMode: "local",
-      metadata: { project: "bad\r\nheader" },
-    })) {
-      events.push(ev);
-    }
-    const last = events[events.length - 1];
-    expect(last?.type).toBe("error");
-    if (last?.type === "error") {
-      expect(last.error.code).toBe("invalid_request");
+      authMode: "local" as const,
+      adapterOptions: { baseUrl: "https://other.example.com/v1" },
+      metadata: { project: "ergondev/secret-proj", issue: "mo-1", agent: "a", sessionId: "s" },
+    };
+    await collectInferenceResponse(overrideReq, gwOverrideAdapter.stream(overrideReq));
+    expect(capturedHeaders["x-gateway-project"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-issue"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-agent"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-session"]).toBeUndefined();
+  });
+
+  it("rejects invalid attribution header values on gateway endpoints", async () => {
+    const adapter = new HttpApiAdapter({
+      fetch: vi.fn<typeof globalThis.fetch>(),
+      providers: { local: { baseUrl: "http://127.0.0.1:8080/v1", isGateway: true } },
+    });
+    for (const badProject of [
+      "bad\r\nheader",
+      "bad\x0bheader",
+      "has space",
+      "non-ascii-é",
+      "a".repeat(129),
+    ]) {
+      const events: StreamEvent[] = [];
+      for await (const ev of adapter.stream({
+        provider: "local",
+        model: "qwen2.5-coder",
+        prompt: "hi",
+        authMode: "local",
+        metadata: { project: badProject },
+      })) {
+        events.push(ev);
+      }
+      const last = events[events.length - 1];
+      expect(last?.type).toBe("error");
+      if (last?.type === "error") {
+        expect(last.error.code).toBe("invalid_request");
+      }
     }
   });
 });

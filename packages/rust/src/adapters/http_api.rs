@@ -72,6 +72,8 @@ pub struct HttpProviderEndpointConfig {
     pub headers: BTreeMap<String, String>,
     pub credential_type: Option<String>,
     pub anthropic_version: Option<String>,
+    /// Explicitly mark this endpoint as an agent-gateway instance so `x-gateway-*` attribution headers are sent.
+    pub is_gateway: Option<bool>,
 }
 
 impl fmt::Debug for HttpProviderEndpointConfig {
@@ -92,6 +94,7 @@ impl fmt::Debug for HttpProviderEndpointConfig {
             .field("headers", &redacted_headers)
             .field("credential_type", &self.credential_type)
             .field("anthropic_version", &self.anthropic_version)
+            .field("is_gateway", &self.is_gateway)
             .finish()
     }
 }
@@ -215,6 +218,8 @@ pub struct HttpApiAdapterOptions {
     pub default_api_key: Option<String>,
     pub default_dialect: Option<HttpProtocolDialect>,
     pub default_headers: BTreeMap<String, String>,
+    /// Explicitly mark `default_base_url` as an agent-gateway instance so `x-gateway-*` attribution headers are sent.
+    pub default_is_gateway: bool,
     pub pricing: BTreeMap<String, ModelPricing>,
     /// DANGEROUS OVERRIDE: Allows direct HTTP requests with OAuth tokens or authMode "oauth".
     /// Default: false (hard P0 OAuth guard active).
@@ -237,6 +242,7 @@ impl Default for HttpApiAdapterOptions {
             default_api_key: None,
             default_dialect: None,
             default_headers: BTreeMap::new(),
+            default_is_gateway: false,
             pricing: BTreeMap::new(),
             unsafe_allow_oauth_direct_http: false,
             allow_per_request_base_url: false,
@@ -480,6 +486,59 @@ struct ResolvedEndpoint {
     credential_types: Vec<Option<String>>,
     anthropic_version: String,
     override_auth_modes: Vec<Option<String>>,
+    is_gateway: bool,
+}
+
+const MAX_ATTRIBUTION_HEADER_BYTES: usize = 128;
+
+fn is_allowed_attribution_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
+}
+
+fn validate_attribution_header_value(
+    header_name: &str,
+    raw_value: &str,
+    provider: ProviderId,
+    model: &str,
+) -> Result<Option<String>, GatewayClientError> {
+    if raw_value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b.is_ascii_control())
+    {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!(
+                "Invalid attribution header \"{header_name}\": contains forbidden control or newline character"
+            ),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
+    }
+    let trimmed = raw_value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_ATTRIBUTION_HEADER_BYTES {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!(
+                "Invalid attribution header \"{header_name}\": exceeds max length of {MAX_ATTRIBUTION_HEADER_BYTES} bytes"
+            ),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
+    }
+    if !trimmed.bytes().all(is_allowed_attribution_byte) {
+        return Err(GatewayClientError::new(
+            GatewayErrorCode::InvalidRequest,
+            format!(
+                "Invalid attribution header \"{header_name}\": may only contain printable ASCII slug characters [A-Za-z0-9._:/-]"
+            ),
+        )
+        .with_provider(provider.as_str())
+        .with_model(model));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Direct HTTP adapter for paid API keys and local/self-hosted endpoints ONLY.
@@ -666,6 +725,23 @@ impl HttpApiAdapter {
             GatewayErrorCode::OauthDirectHttpForbidden,
         )?;
 
+        let default_origin_matches_target = !is_cross_origin_override
+            && self
+                .options
+                .default_base_url
+                .as_deref()
+                .and_then(|u| Url::parse(u).ok())
+                .is_some_and(|u| u.origin() == parsed_target.origin());
+        let is_gateway = if is_cross_origin_override {
+            false
+        } else if let Some(flag) = provider_cfg.and_then(|c| c.is_gateway) {
+            flag
+        } else if default_origin_matches_target {
+            self.options.default_is_gateway
+        } else {
+            false
+        };
+
         Ok(ResolvedEndpoint {
             base_url: parsed_target.as_str().trim_end_matches('/').to_string(),
             dialect,
@@ -680,6 +756,7 @@ impl HttpApiAdapter {
                 .and_then(|c| c.anthropic_version.clone())
                 .unwrap_or_else(|| "2023-06-01".to_string()),
             override_auth_modes: vec![req_auth_mode_camel, req_auth_mode_snake],
+            is_gateway,
         })
     }
 
@@ -696,20 +773,23 @@ impl HttpApiAdapter {
             map.keys().any(|k| k.eq_ignore_ascii_case(target))
         };
 
-        if let Some(meta) = &request.metadata {
-            for (header_name, raw_value) in [
-                ("x-gateway-project", meta.project.as_deref()),
-                ("x-gateway-issue", meta.issue.as_deref()),
-                ("x-gateway-agent", meta.agent.as_deref()),
-                ("x-gateway-session", meta.session_id.as_deref()),
-            ] {
-                if let Some(raw) = raw_value {
-                    let trimmed = raw.trim();
-                    if !trimmed.is_empty()
-                        && !trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
-                        && !has_header_ci(&headers, header_name)
-                    {
-                        headers.insert(header_name.to_string(), trimmed.to_string());
+        if endpoint.is_gateway {
+            if let Some(meta) = &request.metadata {
+                for (header_name, raw_value) in [
+                    ("x-gateway-project", meta.project.as_deref()),
+                    ("x-gateway-issue", meta.issue.as_deref()),
+                    ("x-gateway-agent", meta.agent.as_deref()),
+                    ("x-gateway-session", meta.session_id.as_deref()),
+                ] {
+                    if let Some(raw) = raw_value {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty()
+                            && trimmed.len() <= MAX_ATTRIBUTION_HEADER_BYTES
+                            && trimmed.bytes().all(is_allowed_attribution_byte)
+                            && !has_header_ci(&headers, header_name)
+                        {
+                            headers.insert(header_name.to_string(), trimmed.to_string());
+                        }
                     }
                 }
             }
@@ -1066,23 +1146,21 @@ impl GatewayAdapter for HttpApiAdapter {
             }
         }
 
-        if let Some(meta) = &request.metadata {
-            for (header_name, raw_value) in [
-                ("x-gateway-project", meta.project.as_deref()),
-                ("x-gateway-issue", meta.issue.as_deref()),
-                ("x-gateway-agent", meta.agent.as_deref()),
-                ("x-gateway-session", meta.session_id.as_deref()),
-            ] {
-                if let Some(raw) = raw_value {
-                    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-                        return Err(GatewayClientError::new(
-                            GatewayErrorCode::InvalidRequest,
-                            format!(
-                                "Invalid attribution header \"{header_name}\": must not contain CR, LF, or NUL characters"
-                            ),
-                        )
-                        .with_provider(request.provider.as_str())
-                        .with_model(&request.model));
+        if endpoint.is_gateway {
+            if let Some(meta) = &request.metadata {
+                for (header_name, raw_value) in [
+                    ("x-gateway-project", meta.project.as_deref()),
+                    ("x-gateway-issue", meta.issue.as_deref()),
+                    ("x-gateway-agent", meta.agent.as_deref()),
+                    ("x-gateway-session", meta.session_id.as_deref()),
+                ] {
+                    if let Some(raw) = raw_value {
+                        let _ = validate_attribution_header_value(
+                            header_name,
+                            raw,
+                            request.provider,
+                            &request.model,
+                        )?;
                     }
                 }
             }

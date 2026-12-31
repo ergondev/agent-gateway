@@ -780,12 +780,15 @@ pub fn scope_for_class_b_turn(app_id: &str, attribution: &RequestAttribution) ->
 /// open, this returns `Err(RunnerTurnError::Breaker(_))` without touching `runner` or leasing a
 /// login. If `runner.start` fails afterwards, the `RunningTurn` is dropped and unregistered
 /// cleanly.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_runner_turn(
     runner: &Runner,
     breaker: &CircuitBreaker,
     app_id: &str,
     turn_id: impl Into<String>,
     mut turn: Turn,
+    default_project: Option<&str>,
+    require_explicit_project: bool,
     now: DateTime<Utc>,
 ) -> Result<(TurnHandle, RunningTurn), RunnerTurnError> {
     let canonical_app = turn.attribution.app_name.trim().to_string();
@@ -794,14 +797,8 @@ pub async fn start_runner_turn(
             "app_id must match turn attribution app_name",
         )));
     }
-    if turn
-        .attribution
-        .project
-        .as_deref()
-        .is_none_or(|p| p.trim().is_empty())
-    {
-        turn.attribution.project = Some(canonical_app.clone());
-    }
+    turn.attribution
+        .resolve_project(default_project, require_explicit_project)?;
     let scope = scope_for_class_b_turn(&canonical_app, &turn.attribution);
     let running = breaker.start(scope, turn_id, None, now).await?;
     turn.runaway_abort = Some(running.abort_token());
@@ -1014,16 +1011,22 @@ fn session_usage_to_transcript(usage: &SessionUsage) -> TranscriptUsage {
 
 /// Starts a Class B runner turn via [`start_runner_turn`] and wraps the returned handle in
 /// [`RecordedTurnHandle`] so raw prompt/CLI events and normalised transcripts are always persisted.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_runner_turn_recorded(
     runner: &Runner,
     breaker: &CircuitBreaker,
     recorder: &TranscriptRecorder,
     app_id: &str,
     turn_id: impl Into<String>,
-    turn: Turn,
+    mut turn: Turn,
+    default_project: Option<&str>,
+    require_explicit_project: bool,
     now: DateTime<Utc>,
 ) -> Result<(RecordedTurnHandle, RunningTurn), RunnerTurnError> {
     let turn_id_str = turn_id.into();
+    // Resolve project BEFORE cloning attribution so recorded transcripts never persist project = None.
+    turn.attribution
+        .resolve_project(default_project, require_explicit_project)?;
     let attribution = turn.attribution.clone();
     let engine = turn.engine;
     let account_id = turn.account_id.clone();
@@ -1035,8 +1038,17 @@ pub async fn start_runner_turn_recorded(
         "account_id": account_id,
     }))
     .unwrap_or_default();
-    let (handle, running) =
-        start_runner_turn(runner, breaker, app_id, turn_id_str.clone(), turn, now).await?;
+    let (handle, running) = start_runner_turn(
+        runner,
+        breaker,
+        app_id,
+        turn_id_str.clone(),
+        turn,
+        default_project,
+        require_explicit_project,
+        now,
+    )
+    .await?;
     Ok((
         RecordedTurnHandle {
             inner: handle,
@@ -1243,6 +1255,8 @@ pub enum RunnerWiringError {
 /// Errors returned by [`start_runner_turn`].
 #[derive(Debug, thiserror::Error)]
 pub enum RunnerTurnError {
+    #[error(transparent)]
+    Attribution(#[from] gateway_core::AttributionError),
     #[error(transparent)]
     Breaker(#[from] MeteringError),
     #[error(transparent)]

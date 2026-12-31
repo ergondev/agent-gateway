@@ -741,7 +741,7 @@ async fn project_attribution_policy_resolution_and_metrics() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = read_json(resp).await;
-    assert_eq!(body["error"]["code"], "missing_project_attribution");
+    assert_eq!(body["error"], "missing_project_attribution");
 
     // 5. require_explicit_project rejects blank header with 400 missing_project_attribution
     let resp = protected
@@ -758,7 +758,7 @@ async fn project_attribution_policy_resolution_and_metrics() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let body = read_json(resp).await;
-    assert_eq!(body["error"]["code"], "missing_project_attribution");
+    assert_eq!(body["error"], "missing_project_attribution");
 
     // 6. require_explicit_project allows explicit header
     let resp = protected
@@ -788,5 +788,9 @@ async fn project_attribution_policy_resolution_and_metrics() {
     assert!(
         metrics.contains("agent_gateway_project_attribution_total{source=\"app_id\"} 1"),
         "expected app_id=1 in metrics:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("agent_gateway_project_attribution_total{source=\"rejected_missing\"} 2"),
+        "expected rejected_missing=2 in metrics:\n{metrics}"
     );
 }
