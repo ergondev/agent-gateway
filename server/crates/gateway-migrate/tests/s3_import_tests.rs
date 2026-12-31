@@ -472,3 +472,35 @@ async fn transcripts_s3_import_writes_parquet_chunks_and_deduplicates_on_rerun()
     assert_eq!(second.deduplicated, 1);
     assert_eq!(second.rejected, 0);
 }
+
+#[tokio::test]
+async fn usage_s3_import_clamps_output_tokens_when_reasoning_exceeds_output() {
+    let (endpoint, _mock) = spawn_mock_s3().await;
+    let cfg = test_s3_config(endpoint);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gateway_apps.jsonl"), "").unwrap();
+    let usage_path = dir.path().join("gateway_usage.jsonl");
+    let mut f = std::fs::File::create(&usage_path).unwrap();
+    writeln!(
+        f,
+        r#"{{"ts":"2026-06-01T12:00:00Z","app":"demo-app","provider":"openai","identity":"alpha","model":"o3","input_tokens":100,"output_tokens":10,"cache_read_tokens":0,"cache_write_tokens":0,"reasoning_tokens":30,"est_cost_usd":0.001,"status":"ok","http_status":200,"latency_ms":100,"streamed":false,"project":"proj-clamp"}}"#
+    )
+    .unwrap();
+
+    let mut src = DirSource::open(dir.path()).unwrap();
+    let report = import_usage_to_s3(&mut src, cfg.clone(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(report.active_rows, 1);
+
+    let parity = verify_usage_s3_parity(dir.path(), cfg).await.unwrap();
+    assert!(
+        parity.passed,
+        "expected parity pass, got {:?}",
+        parity.mismatches
+    );
+    assert_eq!(parity.actual_totals.input_tokens, 100);
+    assert_eq!(parity.actual_totals.output_tokens, 0);
+    assert_eq!(parity.actual_totals.reasoning_tokens, 30);
+    assert_eq!(parity.actual_totals.charged_tokens, 130);
+}

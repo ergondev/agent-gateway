@@ -130,7 +130,7 @@ The report ends with what it does not cover. Read that list before a cutover.
 
 ## Direct-to-S3 / HoardDB Parquet Backfill and Parity
 
-To backfill historical usage and transcripts directly into Hive-partitioned S3 Parquet without writing historical usage rows or `BYTEA` blobs to Postgres, use the S3 target flags (or matching `GATEWAY_S3_*` environment variables):
+To backfill historical usage and transcripts directly into Hive-partitioned S3 Parquet without writing historical usage rows or `BYTEA` blobs to Postgres, use the S3 target flags (for `usage-s3` and `verify-usage-parity`, `GATEWAY_S3_*` environment variables are also read; for `transcripts`, pass `--target-s3` or an explicit `--s3-*` flag so ambient `GATEWAY_S3_*` variables never override `--target-pg-url`):
 
 ```sh
 # 1. Dry-run historical usage backfill from an export directory
@@ -166,6 +166,6 @@ For reporting parity in Athena, Trino, DuckDB, or HoardDB, load [`spec/sql/hoard
 
 ### Operational notes
 
-- **Memory sizing:** `usage-s3` and `verify-usage-parity` hold active legacy rows and deduplicated Parquet candidates in memory. Size host/pod memory for the export batch, or split large historical backfills by date range.
+- **Memory sizing:** `usage-s3` and `verify-usage-parity` hold active legacy rows and deduplicated Parquet candidates in memory. Size host/pod memory for the export batch, or split large historical backfills by date range (when splitting, use a dedicated `--s3-prefix` per split for per-split parity checks, or run `verify-usage-parity` against the full combined export when sharing a prefix).
 - **Prefix isolation for parity:** `verify-usage-parity` scans the entire `<prefix>/usage/` subtree. Run it before live gateway traffic shares the same prefix, or backfill into a dedicated prefix.
 - **Re-importing mutated exports:** Part filenames hash the encoded Parquet content and mapping version so corrected mappings never silently collide with stale parts. After changing an export or mapping, remove stale `part-import-*.parquet` objects under the affected partition prefix before running parity.

@@ -68,16 +68,19 @@ pub fn ict_day(ts: DateTime<Utc>) -> String {
 ///   `cache_write_tokens` are separate columns, so we subtract `cache_write_tokens` here.
 /// - Legacy `output_tokens` includes reasoning tokens, whereas live `usage_ledger` stores answer
 ///   tokens without reasoning (`gateway-metering/src/usage.rs`). We subtract `reasoning_tokens`
-///   with `saturating_sub` so Postgres import (`gateway-migrate/src/usage.rs`) and S3 import agree
-///   on which rows are accepted without double-counting reasoning tokens.
+///   and clamp at `0` so malformed legacy rows where `reasoning_tokens > output_tokens` never
+///   produce negative token counts.
 /// - `charged_tokens` follows `Usage::capped_tokens()`: all token classes except cache reads
 ///   (`input_tokens + cache_write_tokens + output_tokens + reasoning_tokens`).
 pub fn usage_record_to_parquet(row: &UsageRecord, ledger_id: i64) -> UsageParquetRecord {
-    let uncached_input = row.input_tokens.saturating_sub(row.cache_write_tokens);
-    let reasoning_tokens = row.reasoning_tokens.unwrap_or(0);
-    let answer_output = row.output_tokens.saturating_sub(reasoning_tokens);
+    let uncached_input = row
+        .input_tokens
+        .saturating_sub(row.cache_write_tokens)
+        .max(0);
+    let reasoning_tokens = row.reasoning_tokens.unwrap_or(0).max(0);
+    let answer_output = row.output_tokens.saturating_sub(reasoning_tokens).max(0);
     let charged_tokens = uncached_input
-        .saturating_add(row.cache_write_tokens)
+        .saturating_add(row.cache_write_tokens.max(0))
         .saturating_add(answer_output)
         .saturating_add(reasoning_tokens);
     let has_tokens = row.input_tokens > 0 || row.output_tokens > 0 || row.cached_tokens > 0;

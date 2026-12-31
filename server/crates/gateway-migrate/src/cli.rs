@@ -98,7 +98,6 @@ impl S3TargetArgs {
             .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
         let endpoint = non_empty(self.s3_endpoint)
-            .or_else(|| env_cfg.as_ref().map(|c| c.endpoint.clone()))
             .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_ENDPOINT"))
             .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
         let prefix = match non_empty(self.s3_prefix) {
