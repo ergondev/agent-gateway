@@ -4,7 +4,7 @@
 //! runaway circuit breaker state), while settled usage rows are buffered and flushed to
 //! `<prefix>/usage/dt=YYYY-MM-DD/app=<app>/part-*.parquet`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -17,7 +17,6 @@ use gateway_metering::{
 };
 use gateway_store::StoreError;
 use gateway_transcripts::{S3TranscriptStore, UsageParquetRecord};
-use tokio::sync::mpsc;
 use tracing::warn;
 
 const MAX_PENDING_TURNS: usize = 50_000;
@@ -78,101 +77,74 @@ impl PendingTurns {
     }
 }
 
-/// Bounded queue of recently reaped `ledger_id`s so a late `settle` arriving after
-/// `reap_abandoned` does not double-mirror the same row into S3.
-struct ReapedIds {
-    cap: usize,
-    set: HashSet<i64>,
-    order: VecDeque<i64>,
-}
-
-impl ReapedIds {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap: cap.max(1),
-            set: HashSet::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn record(&mut self, id: i64) {
-        if !self.set.insert(id) {
-            return;
-        }
-        self.order.push_back(id);
-        while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.set.remove(&old);
-            }
-        }
-    }
-
-    fn take(&mut self, id: i64) -> bool {
-        self.set.remove(&id)
-    }
-}
-
 /// Wraps an operational [`LedgerStore`] and mirrors every settled (or reaped) row into an
-/// [`S3TranscriptStore`] Parquet buffer via a bounded non-blocking channel so slow/hung S3 never
+/// [`S3TranscriptStore`] Parquet buffer via a bounded non-blocking queue so slow/hung S3 never
 /// stalls `settle` or starves Postgres write permits.
+///
+/// On shutdown, remaining queued rows are moved into the S3 Parquet buffer (never silently
+/// dropped) so `flush_with_deadline` can upload or spill them to `spool_dir`.
 pub struct ParquetSinkLedgerStore<S> {
     inner: Arc<S>,
     s3: Arc<S3TranscriptStore>,
     pending: Mutex<PendingTurns>,
-    reaped_ids: Mutex<ReapedIds>,
-    tx: mpsc::Sender<UsageParquetRecord>,
+    queue: Arc<Mutex<VecDeque<UsageParquetRecord>>>,
     closing: Arc<AtomicBool>,
     worker_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    drain_notify: Arc<tokio::sync::Notify>,
+    wake_notify: Arc<tokio::sync::Notify>,
 }
 
 impl<S> ParquetSinkLedgerStore<S> {
     pub fn new(inner: Arc<S>, s3: Arc<S3TranscriptStore>) -> Self {
-        let (tx, mut rx) = mpsc::channel::<UsageParquetRecord>(USAGE_MIRROR_QUEUE_CAPACITY);
+        let queue = Arc::new(Mutex::new(VecDeque::<UsageParquetRecord>::new()));
         let closing = Arc::new(AtomicBool::new(false));
-        let drain_notify = Arc::new(tokio::sync::Notify::new());
+        let wake_notify = Arc::new(tokio::sync::Notify::new());
 
         let worker_s3 = Arc::clone(&s3);
+        let worker_queue = Arc::clone(&queue);
         let worker_closing = Arc::clone(&closing);
-        let worker_notify = Arc::clone(&drain_notify);
+        let worker_notify = Arc::clone(&wake_notify);
         let handle = tokio::spawn(async move {
             loop {
-                let maybe_row = if worker_closing.load(Ordering::Acquire) {
-                    match rx.try_recv() {
-                        Ok(row) => Some(row),
-                        Err(mpsc::error::TryRecvError::Empty)
-                        | Err(mpsc::error::TryRecvError::Disconnected) => None,
-                    }
-                } else {
-                    tokio::select! {
-                        biased;
-                        () = worker_notify.notified() => {
-                            rx.try_recv().ok()
-                        }
-                        row = rx.recv() => row,
-                    }
+                // Register the notification listener BEFORE inspecting the queue and `closing`
+                // flag so a concurrent `notify_one()` / `notify_waiters()` cannot be missed.
+                let notified = worker_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let maybe_row = {
+                    let mut q = worker_queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.pop_front()
                 };
                 let Some(row) = maybe_row else {
-                    break;
+                    if worker_closing.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                    continue;
                 };
-                if let Err(err) = worker_s3.record_usage(row).await {
-                    worker_s3.record_mirror_dropped(1);
-                    warn!(%err, "failed to buffer usage row for S3 Parquet sink");
+                if worker_closing.load(Ordering::Acquire) {
+                    // During shutdown, buffer synchronously without triggering a blocking S3 flush
+                    // so every queued row reaches the buffer for `flush_with_deadline` / spill.
+                    worker_s3.buffer_usage(row);
+                    continue;
                 }
-            }
-            while let Ok(_rem) = rx.try_recv() {
-                worker_s3.record_mirror_dropped(1);
+                if let Err(err) = worker_s3.record_usage(row).await {
+                    // `record_usage` buffers the row before flushing; failed flushes re-queue,
+                    // spill, or increment `parquet_dropped_rows_total` themselves.
+                    warn!(%err, "S3 usage Parquet threshold flush failed after buffering row");
+                }
             }
         });
         Self {
             inner,
             s3,
             pending: Mutex::new(PendingTurns::default()),
-            reaped_ids: Mutex::new(ReapedIds::new(MAX_PENDING_TURNS)),
-            tx,
+            queue,
             closing,
             worker_handle: Mutex::new(Some(handle)),
-            drain_notify,
+            wake_notify,
         }
     }
 
@@ -180,10 +152,13 @@ impl<S> ParquetSinkLedgerStore<S> {
         &self.inner
     }
 
-    /// Drains queued usage mirror rows into the backing [`S3TranscriptStore`] before `deadline`.
+    /// Drains queued usage mirror rows into the backing [`S3TranscriptStore`] buffer before
+    /// `deadline`. If the background worker is stuck in an S3 flush past `deadline`, it is
+    /// aborted and all remaining queued rows are moved straight into the S3 Parquet buffer so
+    /// `flush_with_deadline` can spill them to `spool_dir`.
     pub async fn drain(&self, deadline: tokio::time::Instant) {
         self.closing.store(true, Ordering::Release);
-        self.drain_notify.notify_waiters();
+        self.wake_notify.notify_waiters();
         let handle = self
             .worker_handle
             .lock()
@@ -192,8 +167,21 @@ impl<S> ParquetSinkLedgerStore<S> {
         if let Some(mut h) = handle {
             if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
                 h.abort();
-                self.s3.record_mirror_dropped(1);
-                warn!("S3 usage Parquet mirror drain timed out on shutdown");
+                let remaining: Vec<UsageParquetRecord> = {
+                    let mut q = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    q.drain(..).collect()
+                };
+                let rescued = remaining.len();
+                if rescued > 0 {
+                    self.s3.buffer_usage_rows(remaining);
+                }
+                warn!(
+                    rescued,
+                    "S3 usage Parquet mirror drain timed out on shutdown; moved remaining queued rows to Parquet buffer"
+                );
             }
         }
     }
@@ -208,12 +196,25 @@ impl<S> ParquetSinkLedgerStore<S> {
             );
             return;
         }
-        if let Err(err) = self.tx.try_send(row) {
+        let pushed = {
+            let mut q = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.len() >= USAGE_MIRROR_QUEUE_CAPACITY {
+                false
+            } else {
+                q.push_back(row);
+                true
+            }
+        };
+        if pushed {
+            self.wake_notify.notify_one();
+        } else {
             self.s3.record_mirror_dropped(1);
             warn!(
-                reason = ?err,
                 ledger_id,
-                "S3 usage Parquet mirror queue full or closed; dropped usage row"
+                "S3 usage Parquet mirror queue full; dropped usage row"
             );
         }
     }
@@ -287,14 +288,6 @@ impl<S: LedgerStore + 'static> LedgerStore for ParquetSinkLedgerStore<S> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id);
-            let already_reaped = self
-                .reaped_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take(id);
-            if already_reaped {
-                return Ok(true);
-            }
             let row = UsageParquetRecord {
                 recorded_at: receipt.settled_at,
                 admitted_at: meta.as_ref().map(|m| m.admitted_at),
@@ -374,15 +367,9 @@ impl<S: LedgerStore + 'static> LedgerStore for ParquetSinkLedgerStore<S> {
                 .pending
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut reaped_ids = self
-                .reaped_ids
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for row in &rows {
                 let _ = pending.remove(row.id);
-                reaped_ids.record(row.id);
             }
-            drop(reaped_ids);
             drop(pending);
 
             for row in &rows {
@@ -449,11 +436,192 @@ mod tests {
         assert!(pending.order.is_empty());
     }
 
-    #[test]
-    fn reaped_ids_dedupes_late_settle() {
-        let mut reaped = ReapedIds::new(10);
-        reaped.record(42);
-        assert!(reaped.take(42));
-        assert!(!reaped.take(42));
+    fn r3_store(endpoint: String, spool: &std::path::Path, rows: usize) -> Arc<S3TranscriptStore> {
+        use gateway_transcripts::{ParquetBufferConfig, S3Client, S3Config};
+        Arc::new(S3TranscriptStore::new(
+            S3Client::new(S3Config {
+                endpoint,
+                region: "us-east-1".into(),
+                bucket: "b".into(),
+                prefix: "p".into(),
+                force_path_style: true,
+                access_key_id: "a".into(),
+                secret_access_key: "s".into(),
+                session_token: None,
+                head_check_enabled: true,
+                request_timeout: std::time::Duration::from_secs(30),
+            })
+            .unwrap(),
+            ParquetBufferConfig {
+                max_buffer_rows: rows,
+                spool_dir: Some(spool.to_path_buf()),
+                ..Default::default()
+            },
+        ))
+    }
+
+    fn r3_files(root: &std::path::Path) -> usize {
+        let mut n = 0;
+        let mut st = vec![root.to_path_buf()];
+        while let Some(d) = st.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    st.push(p);
+                } else {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    fn r3_row(id: i64) -> UsageParquetRecord {
+        UsageParquetRecord {
+            recorded_at: Utc::now(),
+            admitted_at: None,
+            ledger_id: id,
+            app_id: "a".into(),
+            project: None,
+            issue_id: None,
+            agent_id: None,
+            session_id: None,
+            provider: "p".into(),
+            account_id: None,
+            model: "m".into(),
+            modality: "text".into(),
+            track: "direct_http".into(),
+            status_code: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            tts_characters: 0,
+            audio_input_ms: 0,
+            audio_output_ms: 0,
+            cost_usd_micros: None,
+            charged_tokens: 0,
+            unpriced: false,
+            estimated: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn r3_usage_drain_preserves_or_counts_all_rows() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut v = vec![];
+            while let Ok((s, _)) = l.accept().await {
+                v.push(s);
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let s3 = r3_store(ep, tmp.path(), 1);
+        let sink = ParquetSinkLedgerStore::new(
+            Arc::new(gateway_metering::InMemoryMeteringStore::new()),
+            s3.clone(),
+        );
+        for i in 0..50 {
+            sink.enqueue_usage(r3_row(i));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let dl = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        sink.drain(dl).await;
+        // All 49 queued rows (everything not already in the stuck flush) must have been moved
+        // straight into S3's Parquet buffer rather than silently dropped on abort.
+        let buffered_after_drain = s3.buffered_usage_len();
+        assert!(
+            buffered_after_drain >= 49,
+            "expected >=49 queued usage rows rescued into S3 buffer, got {buffered_after_drain}"
+        );
+        let _ = s3.flush_with_deadline(dl).await;
+        let m = gateway_transcripts::TranscriptStore::s3_metrics(s3.as_ref());
+        let spilled_files = r3_files(tmp.path());
+        assert_eq!(
+            m.mirror_dropped_total + m.parquet_dropped_rows_total,
+            0,
+            "expected zero dropped usage rows (spilled_files={spilled_files})"
+        );
+        assert!(
+            spilled_files >= 1,
+            "expected rescued usage rows to spill to disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn r3_late_settle_after_reap_reaches_s3() {
+        use gateway_core::ProviderKind;
+        use gateway_metering::{Attribution, InMemoryMeteringStore, Modality, Usage};
+        let tmp = tempfile::tempdir().unwrap();
+        // Closed port: each flush fails fast and spills one file per flush.
+        let s3 = r3_store("http://127.0.0.1:1".into(), tmp.path(), 500);
+        let pg = Arc::new(InMemoryMeteringStore::new());
+        let sink = ParquetSinkLedgerStore::new(pg.clone(), s3.clone());
+        let t0 = Utc::now() - chrono::TimeDelta::hours(1);
+        let turn = NewTurn {
+            attribution: Attribution {
+                app_id: "a".into(),
+                project: None,
+                issue_id: None,
+                agent_id: None,
+                session_id: None,
+                provider: ProviderKind::Anthropic,
+                account_id: None,
+                model: "m".into(),
+                modality: Modality::Text,
+                track: Track::DirectHttp,
+            },
+            admitted_at: t0,
+            reserved: Charge {
+                usd_micros: 900,
+                tokens: 900,
+            },
+        };
+        let id = sink
+            .reserve(&turn, &Caps::default())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sink.reap_abandoned(Utc::now(), Utc::now()).await.unwrap(),
+            1
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = s3.flush_usage().await;
+        let after_reap = r3_files(tmp.path());
+        let ok = sink
+            .settle(
+                "a",
+                id,
+                &Receipt {
+                    settled_at: Utc::now(),
+                    provider: ProviderKind::Anthropic,
+                    account_id: None,
+                    model: "m".into(),
+                    usage: Usage {
+                        input_tokens: 10,
+                        ..Default::default()
+                    },
+                    cost_usd_micros: Some(5),
+                    charged_tokens: 10,
+                    unpriced: false,
+                    estimated: false,
+                    status_code: Some(200),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(ok);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let _ = s3.flush_usage().await;
+        let day = pg.daily_usage("a", IctDay::of(t0)).await.unwrap();
+        assert_eq!(day.settled.usd_micros, 5);
+        assert_eq!(
+            r3_files(tmp.path()),
+            after_reap + 1,
+            "authoritative settle after reap must be mirrored to S3"
+        );
     }
 }

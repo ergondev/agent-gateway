@@ -32,6 +32,8 @@ struct MockS3State {
     get_forbidden_access_denied: std::sync::atomic::AtomicBool,
     redirect_to: Mutex<Option<String>>,
     delay_put_ms: AtomicU64,
+    fail_records_once: std::sync::atomic::AtomicBool,
+    delay_parquet_ms: AtomicU64,
 }
 
 async fn mock_s3_handler(
@@ -62,6 +64,17 @@ async fn mock_s3_handler(
             let delay = state.delay_put_ms.load(Ordering::Relaxed);
             if delay > 0 {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if key.contains("/records/") && state.fail_records_once.swap(false, Ordering::SeqCst) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    HeaderMap::new(),
+                    Bytes::new(),
+                );
+            }
+            let pd = state.delay_parquet_ms.load(Ordering::Relaxed);
+            if pd > 0 && key.ends_with(".parquet") {
+                tokio::time::sleep(Duration::from_millis(pd)).await;
             }
             if state.fail_puts.load(Ordering::Relaxed) {
                 return (
@@ -1091,4 +1104,91 @@ async fn s3_get_403_nosuchkey_returns_none_while_access_denied_fails() {
         .store(true, Ordering::Relaxed);
     let err = client.get_object("agent-gateway/records/denied.json").await;
     assert!(err.is_err(), "expected 403 AccessDenied to return Err");
+}
+
+#[tokio::test]
+async fn r3_marker_before_record_preserves_transcript_on_transient_503() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let store = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let rec = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+    mock.fail_records_once.store(true, Ordering::SeqCst);
+    rec.record_background(make_capture(
+        "a",
+        "s",
+        b"{\"q\":1}".to_vec(),
+        b"{\"r\":1}".to_vec(),
+    ));
+    rec.drain(Duration::from_secs(10)).await;
+    store.flush().await.unwrap();
+    let keys: Vec<String> = mock.objects.lock().unwrap().keys().cloned().collect();
+    assert!(
+        keys.iter().any(|k| k.contains("/records/")),
+        "record metadata JSON should be written on retry"
+    );
+    assert!(
+        keys.iter().any(|k| k.ends_with(".parquet")),
+        "transcript Parquet row should not be lost after transient 503"
+    );
+}
+
+fn spilled_rows(root: &std::path::Path) -> usize {
+    let mut n = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                let b = Bytes::from(std::fs::read(p).unwrap());
+                n += ParquetRecordBatchReaderBuilder::try_new(b)
+                    .unwrap()
+                    .build()
+                    .unwrap()
+                    .map(|b| b.unwrap().num_rows())
+                    .sum::<usize>();
+            }
+        }
+    }
+    n
+}
+
+#[tokio::test]
+async fn r3_shutdown_spills_all_partitions_of_inflight_flush() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let spool = tempfile::tempdir().unwrap();
+    let store = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig {
+            spool_dir: Some(spool.path().to_path_buf()),
+            ..ParquetBufferConfig::default()
+        },
+    ));
+    let rec = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+    for app in ["a", "b", "c", "d", "e"] {
+        rec.record_now(make_capture(
+            app,
+            "s",
+            b"{\"q\":1}".to_vec(),
+            b"{\"r\":1}".to_vec(),
+        ))
+        .await
+        .unwrap();
+    }
+    mock.delay_parquet_ms.store(5_000, Ordering::Relaxed);
+    // Same path as main: recorder.drain() starts a detached flush, then the final deadline flush.
+    rec.drain(Duration::from_millis(200)).await;
+    let _ = store
+        .flush_with_deadline(tokio::time::Instant::now() + Duration::from_millis(200))
+        .await;
+    let spilled = spilled_rows(spool.path());
+    let dropped = store.s3_metrics().parquet_dropped_rows_total;
+    assert_eq!(
+        spilled as u64 + dropped,
+        5,
+        "all 5 partition rows must be spilled or explicitly counted as dropped"
+    );
 }

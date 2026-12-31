@@ -831,7 +831,7 @@ struct RecentIndex {
     current_bytes: usize,
     order: VecDeque<String>,
     entries: HashMap<String, RecentEntry>,
-    by_source_key: HashMap<(String, String), (String, String)>,
+    by_source_key: HashMap<(String, String, String), (String, String)>,
     manifests: HashMap<String, (PayloadManifest, usize)>,
     manifest_order: VecDeque<String>,
     manifest_refcount: HashMap<String, usize>,
@@ -952,6 +952,7 @@ impl RecentIndex {
         let entry = RecentEntry::from_record(record, content_digest.len());
         self.current_bytes = self.current_bytes.saturating_add(entry.approx_bytes);
         let source_key = (
+            entry.summary.app_id.clone(),
             entry.summary.source_gateway.clone(),
             entry.summary.source_record_id.clone(),
         );
@@ -966,7 +967,11 @@ impl RecentIndex {
             };
             if let Some(old) = self.entries.remove(&old_id) {
                 self.current_bytes = self.current_bytes.saturating_sub(old.approx_bytes);
-                let old_key = (old.summary.source_gateway, old.summary.source_record_id);
+                let old_key = (
+                    old.summary.app_id,
+                    old.summary.source_gateway,
+                    old.summary.source_record_id,
+                );
                 if self.by_source_key.get(&old_key).map(|(k, _)| k.as_str())
                     == Some(old_id.as_str())
                 {
@@ -987,10 +992,10 @@ impl RecentIndex {
 struct Buffers {
     transcripts: Vec<TranscriptParquetRow>,
     transcript_bytes: usize,
-    /// Tracks `(source_gateway, source_record_id) -> (id, content_digest)` for buffered rows.
-    buffered_by_source_key: HashMap<(String, String), (String, String)>,
-    /// Tracks `(source_gateway, source_record_id) -> (id, content_digest)` for in-flight uploads.
-    inflight_by_source_key: HashMap<(String, String), (String, String)>,
+    /// Tracks `(app_id, source_gateway, source_record_id) -> (id, content_digest)` for buffered rows.
+    buffered_by_source_key: HashMap<(String, String, String), (String, String)>,
+    /// Tracks `(app_id, source_gateway, source_record_id) -> (id, content_digest)` for in-flight uploads.
+    inflight_by_source_key: HashMap<(String, String, String), (String, String)>,
     /// Active in-flight transcript batches keyed by monotonic batch ID so shutdown can spill them
     /// atomically if S3 stalls past the shutdown deadline.
     inflight_transcript_batches: HashMap<u64, Vec<TranscriptParquetRow>>,
@@ -1010,6 +1015,7 @@ impl Buffers {
     fn clear_inflight_transcript_keys(&mut self, rows: &[TranscriptParquetRow]) {
         for row in rows {
             let key = (
+                row.record.app_id.clone(),
                 row.record.source_gateway.clone(),
                 row.record.source_record_id.clone(),
             );
@@ -1026,6 +1032,7 @@ impl Buffers {
 
     fn clear_buffered_transcript_keys(&mut self, row: &TranscriptParquetRow) {
         let key = (
+            row.record.app_id.clone(),
             row.record.source_gateway.clone(),
             row.record.source_record_id.clone(),
         );
@@ -1085,6 +1092,7 @@ impl S3StoreInner {
         let mut deduped_bytes = 0usize;
         for row in failed {
             let key = (
+                row.record.app_id.clone(),
                 row.record.source_gateway.clone(),
                 row.record.source_record_id.clone(),
             );
@@ -1260,7 +1268,7 @@ impl S3StoreInner {
             },
             None => self.flush_lock.lock().await,
         };
-        let rows = {
+        let batches: Vec<(u64, String, String, Vec<TranscriptParquetRow>)> = {
             let mut buf = self
                 .buffers
                 .lock()
@@ -1270,8 +1278,11 @@ impl S3StoreInner {
             }
             buf.transcript_bytes = 0;
             let taken = std::mem::take(&mut buf.transcripts);
-            for row in &taken {
+            let mut partitions: BTreeMap<(String, String), Vec<TranscriptParquetRow>> =
+                BTreeMap::new();
+            for row in taken {
                 let key = (
+                    row.record.app_id.clone(),
                     row.record.source_gateway.clone(),
                     row.record.source_record_id.clone(),
                 );
@@ -1282,28 +1293,33 @@ impl S3StoreInner {
                     buf.inflight_by_source_key
                         .insert(key, (row.record.id.clone(), digest));
                 }
+                let dt = row.record.recorded_at.format("%Y-%m-%d").to_string();
+                let app = sanitize_partition_value(&row.record.app_id);
+                partitions.entry((dt, app)).or_default().push(row);
             }
-            taken
+            // Register ALL partition batches as in-flight atomically under the same lock that
+            // drained `buf.transcripts` so a concurrent shutdown spill sees every waiting group.
+            let mut registered = Vec::with_capacity(partitions.len());
+            for ((dt, app), group) in partitions {
+                let id = buf.next_id();
+                buf.inflight_transcript_batches.insert(id, group.clone());
+                registered.push((id, dt, app, group));
+            }
+            registered
         };
 
-        let mut partitions: BTreeMap<(String, String), Vec<TranscriptParquetRow>> = BTreeMap::new();
-        for row in rows {
-            let dt = row.record.recorded_at.format("%Y-%m-%d").to_string();
-            let app = sanitize_partition_value(&row.record.app_id);
-            partitions.entry((dt, app)).or_default().push(row);
-        }
-
         let mut first_err: Option<TranscriptError> = None;
-        for ((dt, app), group) in partitions {
-            let batch_id = {
-                let mut buf = self
+        for (batch_id, dt, app, group) in batches {
+            {
+                let buf = self
                     .buffers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let id = buf.next_id();
-                buf.inflight_transcript_batches.insert(id, group.clone());
-                id
-            };
+                if !buf.inflight_transcript_batches.contains_key(&batch_id) {
+                    // Already claimed and spilled by a concurrent shutdown timeout handler.
+                    continue;
+                }
+            }
 
             let group_for_encode = group.clone();
             let bytes = match tokio::task::spawn_blocking(move || {
@@ -1568,7 +1584,7 @@ impl S3StoreInner {
             },
             None => self.flush_lock.lock().await,
         };
-        let rows = {
+        let batches: Vec<(u64, String, String, Vec<UsageParquetRecord>)> = {
             let mut buf = self
                 .buffers
                 .lock()
@@ -1577,27 +1593,37 @@ impl S3StoreInner {
                 return Ok(());
             }
             buf.usage_bytes = 0;
-            std::mem::take(&mut buf.usage)
+            let taken = std::mem::take(&mut buf.usage);
+            let mut partitions: BTreeMap<(String, String), Vec<UsageParquetRecord>> =
+                BTreeMap::new();
+            for row in taken {
+                let dt = row.recorded_at.format("%Y-%m-%d").to_string();
+                let app = sanitize_partition_value(&row.app_id);
+                partitions.entry((dt, app)).or_default().push(row);
+            }
+            // Register ALL partition batches as in-flight atomically under the same lock that
+            // drained `buf.usage` so a concurrent shutdown spill sees every waiting group.
+            let mut registered = Vec::with_capacity(partitions.len());
+            for ((dt, app), group) in partitions {
+                let id = buf.next_id();
+                buf.inflight_usage_batches.insert(id, group.clone());
+                registered.push((id, dt, app, group));
+            }
+            registered
         };
 
-        let mut partitions: BTreeMap<(String, String), Vec<UsageParquetRecord>> = BTreeMap::new();
-        for row in rows {
-            let dt = row.recorded_at.format("%Y-%m-%d").to_string();
-            let app = sanitize_partition_value(&row.app_id);
-            partitions.entry((dt, app)).or_default().push(row);
-        }
-
         let mut first_err: Option<TranscriptError> = None;
-        for ((dt, app), group) in partitions {
-            let batch_id = {
-                let mut buf = self
+        for (batch_id, dt, app, group) in batches {
+            {
+                let buf = self
                     .buffers
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let id = buf.next_id();
-                buf.inflight_usage_batches.insert(id, group.clone());
-                id
-            };
+                if !buf.inflight_usage_batches.contains_key(&batch_id) {
+                    // Already claimed and spilled by a concurrent shutdown timeout handler.
+                    continue;
+                }
+            }
 
             let group_for_encode = group.clone();
             let bytes =
@@ -1867,19 +1893,47 @@ impl S3TranscriptStore {
         Ok(manifest)
     }
 
-    /// Buffers a settled usage ledger row and flushes if row/byte thresholds are reached.
-    pub async fn record_usage(&self, row: UsageParquetRecord) -> Result<(), TranscriptError> {
-        let should_flush = {
-            let mut buf = self
-                .inner
-                .buffers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+    /// Buffers a settled usage ledger row without triggering an S3 flush (used during shutdown
+    /// drain so remaining queued rows move into the buffer for `flush_with_deadline` / spill).
+    pub fn buffer_usage(&self, row: UsageParquetRecord) -> bool {
+        let mut buf = self
+            .inner
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.usage_bytes = buf.usage_bytes.saturating_add(row.estimate_bytes());
+        buf.usage.push(row);
+        buf.usage.len() >= self.inner.config.max_buffer_rows
+            || buf.usage_bytes >= self.inner.config.max_buffer_bytes
+    }
+
+    /// Buffers multiple usage ledger rows without triggering an S3 flush.
+    pub fn buffer_usage_rows(&self, rows: impl IntoIterator<Item = UsageParquetRecord>) {
+        let mut buf = self
+            .inner
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for row in rows {
             buf.usage_bytes = buf.usage_bytes.saturating_add(row.estimate_bytes());
             buf.usage.push(row);
-            buf.usage.len() >= self.inner.config.max_buffer_rows
-                || buf.usage_bytes >= self.inner.config.max_buffer_bytes
-        };
+        }
+    }
+
+    /// Number of usage ledger rows currently sitting in the in-memory Parquet buffer (not yet
+    /// in-flight or flushed).
+    pub fn buffered_usage_len(&self) -> usize {
+        self.inner
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage
+            .len()
+    }
+
+    /// Buffers a settled usage ledger row and flushes if row/byte thresholds are reached.
+    pub async fn record_usage(&self, row: UsageParquetRecord) -> Result<(), TranscriptError> {
+        let should_flush = self.buffer_usage(row);
         if should_flush {
             self.flush_usage().await?;
         }
@@ -1960,7 +2014,7 @@ impl S3TranscriptStore {
 
     fn check_existing_source_key(
         &self,
-        source_key: &(String, String),
+        source_key: &(String, String, String),
         new_digest: &str,
     ) -> Result<Option<IngestOutcome>, TranscriptError> {
         let recent = self
@@ -1981,8 +2035,8 @@ impl S3TranscriptStore {
         {
             if existing_digest != new_digest {
                 return Err(TranscriptError::Conflict(format!(
-                    "transcript key ({}, {}) already exists with different content",
-                    source_key.0, source_key.1
+                    "transcript key ({}, {}, {}) already exists with different content",
+                    source_key.0, source_key.1, source_key.2
                 )));
             }
             return Ok(Some(IngestOutcome {
@@ -2122,35 +2176,43 @@ fn new_part_filename() -> String {
     format!("part-{epoch_ms}-{}.parquet", hex::encode(rand))
 }
 
-#[async_trait]
-impl TranscriptStore for S3TranscriptStore {
-    async fn insert(&self, item: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
+impl S3TranscriptStore {
+    /// Inserts a transcript and reports whether an error occurred *after* the row was already
+    /// buffered (in which case the flush path re-queues, spills, or counts the row separately).
+    async fn insert_with_flush_status(
+        &self,
+        item: StorableTranscript,
+    ) -> Result<IngestOutcome, (TranscriptError, bool)> {
         let source_key = (
+            item.record.app_id.clone(),
             item.record.source_gateway.clone(),
             item.record.source_record_id.clone(),
         );
         let new_digest = record_content_digest(&item.record);
 
         // Idempotency and conflict check against durable recent index, buffered, and in-flight rows.
-        if let Some(outcome) = self.check_existing_source_key(&source_key, &new_digest)? {
+        if let Some(outcome) = self
+            .check_existing_source_key(&source_key, &new_digest)
+            .map_err(|e| (e, false))?
+        {
             return Ok(outcome);
         }
 
         let req_manifest = if let Some(ref p) = item.raw_request {
-            Some(self.upload_payload(p).await?)
+            Some(self.upload_payload(p).await.map_err(|e| (e, false))?)
         } else {
             None
         };
         let resp_manifest = if let Some(ref p) = item.raw_response {
-            Some(self.upload_payload(p).await?)
+            Some(self.upload_payload(p).await.map_err(|e| (e, false))?)
         } else {
             None
         };
         if let Some(ref p) = item.system_prompt_payload {
-            let _ = self.upload_payload(p).await?;
+            let _ = self.upload_payload(p).await.map_err(|e| (e, false))?;
         }
         if let Some(ref p) = item.tools_payload {
-            let _ = self.upload_payload(p).await?;
+            let _ = self.upload_payload(p).await.map_err(|e| (e, false))?;
         }
 
         let mut record = item.record;
@@ -2160,10 +2222,12 @@ impl TranscriptStore for S3TranscriptStore {
             self.inner.client.config().bucket,
             self.inner.client.config().prefix
         ));
-        let id = record.id.clone();
+        let mut id = record.id.clone();
 
         // Cross-replica and post-restart idempotency / 409 Conflict enforcement via conditional
         // S3 PUT (`If-None-Match: *`) on `<prefix>/keys/<sha256(app_id + "\0" + source_key)>.json`.
+        // The marker acts as a reservation, not proof the record and Parquet row are stored:
+        // on retry after a transient failure, verify the record exists before deduplicating.
         if !record.source_record_id.is_empty() {
             let marker_source_key =
                 format!("{}\0{}", record.source_gateway, record.source_record_id);
@@ -2181,13 +2245,18 @@ impl TranscriptStore for S3TranscriptStore {
                 content_sha256: new_digest.clone(),
                 manifest_key,
             };
-            let marker_bytes = serde_json::to_vec(&marker)
-                .map_err(|e| TranscriptError::Store(format!("serialize source key marker: {e}")))?;
+            let marker_bytes = serde_json::to_vec(&marker).map_err(|e| {
+                (
+                    TranscriptError::Store(format!("serialize source key marker: {e}")),
+                    false,
+                )
+            })?;
             match self
                 .inner
                 .client
                 .put_object_if_none_match(&marker_key, marker_bytes, "application/json", &[])
-                .await?
+                .await
+                .map_err(|e| (e, false))?
             {
                 PutIfNoneMatchOutcome::Created => {}
                 PutIfNoneMatchOutcome::AlreadyExists => {
@@ -2195,27 +2264,61 @@ impl TranscriptStore for S3TranscriptStore {
                         .inner
                         .client
                         .get_object(&marker_key)
-                        .await?
+                        .await
+                        .map_err(|e| (e, false))?
                         .ok_or_else(|| {
-                            TranscriptError::Store(
-                                "S3 source key marker reported AlreadyExists but GET returned missing"
-                                    .to_string(),
+                            (
+                                TranscriptError::Store(
+                                    "S3 source key marker reported AlreadyExists but GET returned missing"
+                                        .to_string(),
+                                ),
+                                false,
                             )
                         })?;
                     let existing = serde_json::from_slice::<SourceKeyMarker>(&existing_bytes)
                         .map_err(|e| {
-                            TranscriptError::Integrity(format!("corrupt S3 source key marker: {e}"))
+                            (
+                                TranscriptError::Integrity(format!(
+                                    "corrupt S3 source key marker: {e}"
+                                )),
+                                false,
+                            )
                         })?;
                     if existing.content_sha256 != new_digest {
-                        return Err(TranscriptError::Conflict(format!(
-                            "transcript key ({}, {}) already exists with different content",
-                            source_key.0, source_key.1
-                        )));
+                        return Err((
+                            TranscriptError::Conflict(format!(
+                                "transcript key ({}, {}, {}) already exists with different content",
+                                source_key.0, source_key.1, source_key.2
+                            )),
+                            false,
+                        ));
                     }
-                    return Ok(IngestOutcome {
-                        id: existing.transcript_id,
-                        inserted: false,
-                    });
+                    if existing.transcript_id != id {
+                        let existing_record_key = self
+                            .inner
+                            .client
+                            .config()
+                            .record_key(&existing.transcript_id);
+                        let record_exists = self
+                            .inner
+                            .client
+                            .get_object(&existing_record_key)
+                            .await
+                            .map_err(|e| (e, false))?
+                            .is_some();
+                        if record_exists {
+                            return Ok(IngestOutcome {
+                                id: existing.transcript_id,
+                                inserted: false,
+                            });
+                        }
+                        // Marker existed from an interrupted insert whose record was never written;
+                        // finish persisting under the reserved `transcript_id`.
+                        id = existing.transcript_id;
+                        record.id = id.clone();
+                    }
+                    // If `existing.transcript_id == id`, this is a retry of our own reservation:
+                    // continue writing `records/<id>.json` and buffering the Parquet row.
                 }
             }
         }
@@ -2223,15 +2326,21 @@ impl TranscriptStore for S3TranscriptStore {
         // Persist lightweight record metadata JSON to S3 so `get` and `get_raw_payload` survive
         // restarts and cache evictions with zero Postgres `BYTEA`.
         let record_key = self.inner.client.config().record_key(&id);
-        let record_bytes = serde_json::to_vec(&record)
-            .map_err(|e| TranscriptError::Store(format!("serialize transcript record: {e}")))?;
+        let record_bytes = serde_json::to_vec(&record).map_err(|e| {
+            (
+                TranscriptError::Store(format!("serialize transcript record: {e}")),
+                false,
+            )
+        })?;
         self.inner
             .client
             .put_object(&record_key, record_bytes, "application/json", &[])
-            .await?;
+            .await
+            .map_err(|e| (e, false))?;
 
         let row =
-            TranscriptParquetRow::from_item(record, req_manifest.as_ref(), resp_manifest.as_ref())?;
+            TranscriptParquetRow::from_item(record, req_manifest.as_ref(), resp_manifest.as_ref())
+                .map_err(|e| (e, false))?;
         let should_flush = {
             let recent = self
                 .inner
@@ -2250,10 +2359,13 @@ impl TranscriptStore for S3TranscriptStore {
                 .or_else(|| buf.inflight_by_source_key.get(&source_key))
             {
                 if existing_digest != &new_digest {
-                    return Err(TranscriptError::Conflict(format!(
-                        "transcript key ({}, {}) already exists with different content",
-                        source_key.0, source_key.1
-                    )));
+                    return Err((
+                        TranscriptError::Conflict(format!(
+                            "transcript key ({}, {}, {}) already exists with different content",
+                            source_key.0, source_key.1, source_key.2
+                        )),
+                        false,
+                    ));
                 }
                 return Ok(IngestOutcome {
                     id: existing_id.clone(),
@@ -2269,10 +2381,19 @@ impl TranscriptStore for S3TranscriptStore {
         };
 
         if should_flush {
-            self.flush_transcripts().await?;
+            self.flush_transcripts().await.map_err(|e| (e, true))?;
         }
 
         Ok(IngestOutcome { id, inserted: true })
+    }
+}
+
+#[async_trait]
+impl TranscriptStore for S3TranscriptStore {
+    async fn insert(&self, item: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
+        self.insert_with_flush_status(item)
+            .await
+            .map_err(|(err, _buffered)| err)
     }
 
     async fn list(&self, filter: &TranscriptFilter) -> Result<TranscriptPage, TranscriptError> {
@@ -2633,9 +2754,13 @@ impl DualTranscriptStore {
                 let Some(entry) = maybe_item else {
                     break;
                 };
-                if let Err(err) = worker_s3.insert(entry.item).await {
-                    worker_s3.record_mirror_dropped(1);
-                    warn!(%err, "dual-write mirror to S3 Parquet store failed (primary Postgres write succeeded)");
+                if let Err((err, already_buffered)) =
+                    worker_s3.insert_with_flush_status(entry.item).await
+                {
+                    if !already_buffered {
+                        worker_s3.record_mirror_dropped(1);
+                    }
+                    warn!(%err, already_buffered, "dual-write mirror to S3 Parquet store failed (primary Postgres write succeeded)");
                 }
                 // Release byte budget only AFTER the mirror write completes (N1).
                 worker_bytes.fetch_sub(entry.bytes, Ordering::AcqRel);
@@ -2686,11 +2811,9 @@ impl DualTranscriptStore {
     }
 
     /// Drains the background mirror queue until `deadline`, counting any undrained items as
-    /// `mirror_dropped_total`, and then flushes the underlying S3 store with the same `deadline`.
-    pub async fn drain_and_flush(
-        &self,
-        deadline: tokio::time::Instant,
-    ) -> Result<(), TranscriptError> {
+    /// `mirror_dropped_total`. Callers may follow this with `s3.flush_with_deadline(deadline)`
+    /// (or use [`Self::drain_and_flush`] to run both).
+    pub async fn drain_mirror(&self, deadline: tokio::time::Instant) {
         self.closing.store(true, Ordering::Release);
         self.drain_notify.notify_waiters();
         let handle = self
@@ -2713,6 +2836,15 @@ impl DualTranscriptStore {
                 );
             }
         }
+    }
+
+    /// Drains the background mirror queue until `deadline`, counting any undrained items as
+    /// `mirror_dropped_total`, and then flushes the underlying S3 store with the same `deadline`.
+    pub async fn drain_and_flush(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), TranscriptError> {
+        self.drain_mirror(deadline).await;
         self.s3.flush_with_deadline(deadline).await
     }
 }

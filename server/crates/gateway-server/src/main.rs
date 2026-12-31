@@ -229,10 +229,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .total
             .saturating_sub(breaker_reserve)
             .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
+        let s3_reserve = shutdown_budgets
+            .total
+            .saturating_sub(breaker_reserve + transcript_reserve)
+            .min(MAX_S3_FINAL_FLUSH_BUDGET);
         Some(validate_class_b_shutdown_budget(
             shutdown_budgets.total,
             runner_config.stop_grace,
-            breaker_reserve + transcript_reserve,
+            breaker_reserve + transcript_reserve + s3_reserve,
         )?)
     } else {
         None
@@ -730,7 +734,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     };
 
     let shutdown_deadline = shutdown_start + shutdown_budgets.total;
-    let non_breaker_deadline = shutdown_deadline - breaker_reserve;
+    let non_breaker_deadline = shutdown_deadline - (breaker_reserve + s3_reserve);
     let pre_transcript_deadline = non_breaker_deadline - transcript_reserve;
     let remaining_total = || shutdown_deadline.saturating_duration_since(Instant::now());
     let remaining_before_breaker =
@@ -877,17 +881,24 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     if s3_store.is_some() {
         let s3_budget = remaining_total().min(MAX_S3_FINAL_FLUSH_BUDGET);
         let s3_deadline = tokio::time::Instant::now() + s3_budget;
-        if let Some(ref dual) = dual_transcript_store {
-            if let Err(err) = dual.drain_and_flush(s3_deadline).await {
-                warn!(
-                    %err,
-                    s3_budget_ms = s3_budget.as_millis(),
-                    "dual-write S3 mirror drain/flush finished with error (unflushed rows spilled or counted as dropped)"
+        // Drain both mirror queues BEFORE running the final S3 flush so neither can starve the
+        // other or eat the entire flush deadline before the second queue starts draining.
+        let mirror_budget = s3_budget / 2;
+        let mirror_deadline = tokio::time::Instant::now() + mirror_budget;
+        match (&dual_transcript_store, &usage_sink_drain) {
+            (Some(dual), Some(sink)) => {
+                tokio::join!(
+                    dual.drain_mirror(mirror_deadline),
+                    sink.drain(mirror_deadline)
                 );
             }
-        }
-        if let Some(ref sink) = usage_sink_drain {
-            sink.drain(s3_deadline).await;
+            (Some(dual), None) => {
+                dual.drain_mirror(mirror_deadline).await;
+            }
+            (None, Some(sink)) => {
+                sink.drain(mirror_deadline).await;
+            }
+            (None, None) => {}
         }
         if let Some(ref s3) = s3_store {
             if let Err(err) = s3.flush_with_deadline(s3_deadline).await {

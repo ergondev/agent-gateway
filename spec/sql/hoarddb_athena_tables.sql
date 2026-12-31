@@ -148,7 +148,7 @@ SELECT
 FROM (
     SELECT
         *,
-        ROW_NUMBER() OVER (PARTITION BY ledger_id ORDER BY recorded_at DESC) AS rn
+        ROW_NUMBER() OVER (PARTITION BY ledger_id ORDER BY estimated ASC, recorded_at DESC) AS rn
     FROM usage_ledger
 )
 WHERE rn = 1;
@@ -170,7 +170,7 @@ SELECT
     SUM(cache_read_tokens)                                  AS cache_read_tokens,
     SUM(charged_tokens)                                     AS charged_tokens,
     ROUND(SUM(COALESCE(cost_usd_micros, 0)) / 1000000.0, 4) AS spend_usd
-FROM usage_ledger
+FROM usage_ledger_deduped
 WHERE dt >= '2026-12-01'
 GROUP BY dt, app, COALESCE(project, 'unassigned'), provider, model
 ORDER BY dt DESC, spend_usd DESC;

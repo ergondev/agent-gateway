@@ -765,8 +765,9 @@ impl S3Client {
     /// Fetches object bytes from `key`, enforcing [`MAX_GET_OBJECT_BYTES`].
     ///
     /// Returns `Ok(None)` on HTTP 404, and also on HTTP 403 when the S3 XML error body explicitly
-    /// reports `NoSuchKey` (AWS S3 returns 403 instead of 404 for missing objects when credentials
-    /// lack `s3:ListBucket`). Other 403 responses (such as `AccessDenied`) still return `Err`.
+    /// reports `NoSuchKey` (some S3-compatible stores return 403 `NoSuchKey` for missing objects).
+    /// On AWS S3 without `s3:ListBucket`, missing objects return 403 `AccessDenied`, which
+    /// intentionally fails safely as `Err` alongside real permission errors.
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, TranscriptError> {
         let (url, host, canonical_uri) = self.build_object_url(key)?;
         let headers = self.sign_headers(
