@@ -1,8 +1,8 @@
-# agent-gateway
-
 <p align="center">
-  <img src="./favicon.svg" alt="agent-gateway icon" width="96" height="96" />
+  <img src="./banner.png" alt="agent-gateway" width="100%" />
 </p>
+
+# agent-gateway
 
 Unified LLM and agent API gateway under **Agent Foundry**.
 
