@@ -363,3 +363,108 @@ func TestHttpApiSecurityHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestHttpApiAdapterSendsGatewayAttributionHeaders(t *testing.T) {
+	isGW := true
+	var captured http.Header
+	adapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1", IsGateway: &isGW},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	req := InferenceRequest{
+		Provider: ProviderLocal,
+		Model:    "qwen2.5-coder",
+		Prompt:   "hi",
+		AuthMode: AuthModeLocal,
+		Metadata: &RequestMetadata{
+			Project:   "  ergondev/agent-gateway  ",
+			Issue:     "mo-yrood0",
+			Agent:     "worker-1",
+			SessionID: "sess-123",
+		},
+	}
+	resp, err := CollectInferenceResponse(context.Background(), req, adapter.Stream(context.Background(), req), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Text != "ok" {
+		t.Fatalf("text = %q, want ok", resp.Text)
+	}
+	if got := captured.Get("X-Gateway-Project"); got != "ergondev/agent-gateway" {
+		t.Errorf("X-Gateway-Project = %q, want ergondev/agent-gateway", got)
+	}
+	if got := captured.Get("X-Gateway-Issue"); got != "mo-yrood0" {
+		t.Errorf("X-Gateway-Issue = %q, want mo-yrood0", got)
+	}
+	if got := captured.Get("X-Gateway-Agent"); got != "worker-1" {
+		t.Errorf("X-Gateway-Agent = %q, want worker-1", got)
+	}
+	if got := captured.Get("X-Gateway-Session"); got != "sess-123" {
+		t.Errorf("X-Gateway-Session = %q, want sess-123", got)
+	}
+
+	for _, badProject := range []string{"bad\r\nheader", "bad\x0bheader", "has space", "non-ascii-é", strings.Repeat("a", 129)} {
+		badReq := req
+		badReq.Metadata = &RequestMetadata{Project: badProject}
+		ev := collectAllEvents(adapter.Stream(context.Background(), badReq))
+		last := ev[len(ev)-1]
+		if last.Type != EventTypeError || last.Error == nil || last.Error.Code != ErrorCodeInvalidRequest {
+			t.Fatalf("expected invalid_request for attribution header %q, got %+v", badProject, last)
+		}
+	}
+
+	// Default vendor endpoints must NOT receive x-gateway-* headers.
+	vendorAdapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderOpenAI:    {APIKey: "sk-test"},
+			ProviderAnthropic: {APIKey: "sk-ant"},
+			ProviderGemini:    {APIKey: "AIza"},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	for _, provider := range []ProviderId{ProviderOpenAI, ProviderAnthropic, ProviderGemini} {
+		captured = nil
+		vreq := InferenceRequest{
+			Provider: provider,
+			Model:    "test-model",
+			Prompt:   "hi",
+			AuthMode: AuthModeAPIKey,
+			Metadata: req.Metadata,
+		}
+		_, _ = CollectInferenceResponse(context.Background(), vreq, vendorAdapter.Stream(context.Background(), vreq), nil)
+		for _, hdr := range []string{"X-Gateway-Project", "X-Gateway-Issue", "X-Gateway-Agent", "X-Gateway-Session"} {
+			if got := captured.Get(hdr); got != "" {
+				t.Errorf("vendor %s leaked %s=%q", provider, hdr, got)
+			}
+		}
+	}
+
+	// Cross-origin per-request override must NOT receive x-gateway-* headers.
+	overrideAdapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		AllowPerRequestBaseURL: true,
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1", IsGateway: &isGW},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	captured = nil
+	oreq := req
+	oreq.AdapterOptions = map[string]any{"baseUrl": "https://other.example.com/v1"}
+	_, _ = CollectInferenceResponse(context.Background(), oreq, overrideAdapter.Stream(context.Background(), oreq), nil)
+	for _, hdr := range []string{"X-Gateway-Project", "X-Gateway-Issue", "X-Gateway-Agent", "X-Gateway-Session"} {
+		if got := captured.Get(hdr); got != "" {
+			t.Errorf("cross-origin override leaked %s=%q", hdr, got)
+		}
+	}
+}

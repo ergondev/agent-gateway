@@ -344,8 +344,8 @@ impl Target for PostgresTarget<'_> {
                      FROM provider_accounts"
                 }
                 EntityKind::App => {
-                    "SELECT app_name, model_policy_mode, allowed_models, daily_token_cap, enabled, \
-                            created_at \
+                    "SELECT app_name, model_policy_mode, allowed_models, daily_token_cap, \
+                            default_project, enabled, created_at \
                      FROM app_tokens"
                 }
             };
@@ -380,8 +380,9 @@ impl Target for PostgresTarget<'_> {
                             model_policy_mode,
                             allowed_models: row.get(2),
                             daily_token_cap: row.get(3),
-                            enabled: row.get(4),
-                            created_at: row.get(5),
+                            default_project: row.get(4),
+                            enabled: row.get(5),
+                            created_at: row.get(6),
                         }
                     }
                 };
@@ -451,19 +452,21 @@ impl Target for PostgresTarget<'_> {
                 model_policy_mode,
                 allowed_models,
                 daily_token_cap,
+                default_project,
                 enabled,
                 created_at,
             } => {
                 self.execute(
                     "INSERT INTO app_tokens (app_name, current_token_hash, model_policy_mode, \
-                         allowed_models, daily_token_cap, enabled, created_at) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                         allowed_models, daily_token_cap, default_project, enabled, created_at) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
                     &[
                         name,
                         &unissued_token_hash(name),
                         &model_policy_mode.as_str(),
                         allowed_models,
                         daily_token_cap,
+                        default_project,
                         enabled,
                         created_at,
                     ],
@@ -523,18 +526,20 @@ impl Target for PostgresTarget<'_> {
                 model_policy_mode,
                 allowed_models,
                 daily_token_cap,
+                default_project,
                 enabled,
                 created_at: _,
             } => {
                 self.execute(
                     "UPDATE app_tokens SET model_policy_mode = $2, allowed_models = $3, \
-                         daily_token_cap = $4, enabled = $5, updated_at = NOW() \
+                         daily_token_cap = $4, default_project = $5, enabled = $6, updated_at = NOW() \
                      WHERE app_name = $1",
                     &[
                         name,
                         &model_policy_mode.as_str(),
                         allowed_models,
                         daily_token_cap,
+                        default_project,
                         enabled,
                     ],
                     "update an app",

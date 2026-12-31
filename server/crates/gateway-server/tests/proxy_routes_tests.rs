@@ -70,6 +70,8 @@ async fn seed_app_token(state: &AppState) -> String {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: chrono::Utc::now(),
         })

@@ -529,11 +529,18 @@ async fn settings_without_a_target_column_and_missing_registries_are_reported() 
     assert_eq!(shop.default_project.as_deref(), Some("acme/shop"));
     let text = report.to_string();
     for lost in [
-        "app shop loses the reserve limit (90%), the default project (acme/shop)",
+        "app shop loses the reserve limit (90%)",
         "app tools loses the account (pin a)",
     ] {
         assert!(text.contains(lost), "{lost}: {text}");
     }
+    assert!(matches!(
+        app(&target, "shop"),
+        Entity::App {
+            default_project: Some(ref p),
+            ..
+        } if p == "acme/shop"
+    ));
     assert!(report
         .warnings
         .iter()

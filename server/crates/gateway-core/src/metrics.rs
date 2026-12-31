@@ -22,6 +22,7 @@ pub const METRIC_TRANSCRIPTS_DROPPED_TOTAL: &str = "agent_gateway_transcripts_dr
 pub const METRIC_TRANSCRIPTS_QUEUED_BYTES: &str = "agent_gateway_transcripts_queued_bytes";
 #[rustfmt::skip]
 pub const METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES: &str = "agent_gateway_transcripts_spool_queued_bytes";
+pub const METRIC_PROJECT_ATTRIBUTION_TOTAL: &str = "agent_gateway_project_attribution_total";
 
 /// Single source of truth for every exported Prometheus metric family name.
 pub const METRIC_NAMES: &[&str] = &[
@@ -38,6 +39,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_TRANSCRIPTS_DROPPED_TOTAL,
     METRIC_TRANSCRIPTS_QUEUED_BYTES,
     METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES,
+    METRIC_PROJECT_ATTRIBUTION_TOTAL,
 ];
 
 /// Maps HTTP method strings to a fixed low-cardinality allowlist.
@@ -111,6 +113,7 @@ struct MetricsInner {
     request_duration: BTreeMap<RouteKey, HistogramState>,
     guard_rejections: BTreeMap<GuardRejectionKey, u64>,
     stream_errors: BTreeMap<String, u64>,
+    project_attribution: BTreeMap<String, u64>,
 }
 
 pub struct MetricsRegistry {
@@ -210,6 +213,30 @@ impl MetricsRegistry {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *inner.stream_errors.entry(provider.to_string()).or_insert(0) += count;
+    }
+
+    /// Counts how each request resolved its `project` attribution (`header`, `app_default`, `app_id`, `rejected_missing`).
+    pub fn record_project_attribution(&self, source: crate::attribution::ProjectAttributionSource) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *inner
+            .project_attribution
+            .entry(source.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Counts a request rejected for missing required `x-gateway-project` attribution (`source="rejected_missing"`).
+    pub fn record_project_attribution_rejected(&self) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *inner
+            .project_attribution
+            .entry("rejected_missing".to_string())
+            .or_insert(0) += 1;
     }
 
     pub fn render_prometheus(&self, drain: &DrainController) -> String {
@@ -386,6 +413,19 @@ impl MetricsRegistry {
             "{METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES} {}",
             self.transcripts_spool_queued_bytes.load(Ordering::Relaxed)
         );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_PROJECT_ATTRIBUTION_TOTAL} Total requests by project attribution outcome (header, app_default, app_id, rejected_missing)."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_PROJECT_ATTRIBUTION_TOTAL} counter");
+        for (source, count) in &inner.project_attribution {
+            let _ = writeln!(
+                out,
+                "{METRIC_PROJECT_ATTRIBUTION_TOTAL}{{source=\"{}\"}} {count}",
+                escape_label(source),
+            );
+        }
 
         out
     }

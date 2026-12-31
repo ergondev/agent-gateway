@@ -352,3 +352,145 @@ async fn redacts_secrets_and_bounds_error_body_and_sse_line_size() {
     assert_eq!(err.code, GatewayErrorCode::UpstreamError);
     assert!(err.message.contains("SSE line exceeded maximum allowed size"));
 }
+
+#[tokio::test]
+async fn http_sends_gateway_attribution_headers_only_to_gateways_and_validates() {
+    let (transport, recorded) = MockTransport::new(|_| {
+        sse_response(
+            200,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        )
+    });
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        ProviderId::Local,
+        HttpProviderEndpointConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            is_gateway: Some(true),
+            ..Default::default()
+        },
+    );
+    let adapter = HttpApiAdapter::new(HttpApiAdapterOptions {
+        providers,
+        transport: Some(transport.clone()),
+        clock: system_clock(),
+        ..Default::default()
+    });
+    let mut req = InferenceRequest::new(ProviderId::Local, "qwen2.5-coder")
+        .with_prompt("hi")
+        .with_auth_mode(AuthMode::Local);
+    req.metadata = Some(agent_gateway::RequestMetadata {
+        project: Some("  ergondev/agent-gateway  ".into()),
+        issue: Some("mo-yrood0".into()),
+        agent: Some("worker-1".into()),
+        session_id: Some("sess-123".into()),
+        request_id: None,
+        tags: None,
+    });
+    let resp = collect_inference_response(&req, adapter.stream(req.clone()).unwrap(), &system_clock())
+        .await
+        .unwrap();
+    assert_eq!(resp.text, "ok");
+    {
+        let captured = recorded.lock().unwrap();
+        assert_eq!(
+            captured[0].headers.get("x-gateway-project").map(String::as_str),
+            Some("ergondev/agent-gateway")
+        );
+        assert_eq!(
+            captured[0].headers.get("x-gateway-issue").map(String::as_str),
+            Some("mo-yrood0")
+        );
+        assert_eq!(
+            captured[0].headers.get("x-gateway-agent").map(String::as_str),
+            Some("worker-1")
+        );
+        assert_eq!(
+            captured[0].headers.get("x-gateway-session").map(String::as_str),
+            Some("sess-123")
+        );
+    }
+
+    // Invalid attribution values must be rejected on gateway endpoints.
+    let too_long = "a".repeat(129);
+    for bad_project in ["bad\r\nheader", "bad\x0bheader", "has space", "non-ascii-é", too_long.as_str()] {
+        let mut bad_req = req.clone();
+        bad_req.metadata.as_mut().unwrap().project = Some(bad_project.into());
+        let err = adapter
+            .stream(bad_req)
+            .err()
+            .expect("invalid attribution header must fail");
+        assert_eq!(err.code, GatewayErrorCode::InvalidRequest);
+    }
+
+    // Default vendor endpoints must NOT receive x-gateway-* headers.
+    let (vtransport, vrecorded) = MockTransport::new(|_| {
+        sse_response(
+            200,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        )
+    });
+    let mut vproviders = BTreeMap::new();
+    vproviders.insert(ProviderId::Openai, HttpProviderEndpointConfig { api_key: Some("sk-test".into()), ..Default::default() });
+    vproviders.insert(ProviderId::Anthropic, HttpProviderEndpointConfig { api_key: Some("sk-ant".into()), ..Default::default() });
+    vproviders.insert(ProviderId::Gemini, HttpProviderEndpointConfig { api_key: Some("AIza".into()), ..Default::default() });
+    let vadapter = HttpApiAdapter::new(HttpApiAdapterOptions {
+        providers: vproviders,
+        transport: Some(vtransport),
+        clock: system_clock(),
+        ..Default::default()
+    });
+    for provider in [ProviderId::Openai, ProviderId::Anthropic, ProviderId::Gemini] {
+        let mut vreq = InferenceRequest::new(provider, "test-model")
+            .with_prompt("hi")
+            .with_auth_mode(AuthMode::ApiKey);
+        vreq.metadata = req.metadata.clone();
+        let _ = collect_inference_response(&vreq, vadapter.stream(vreq.clone()).unwrap(), &system_clock()).await;
+    }
+    for sent in vrecorded.lock().unwrap().iter() {
+        for key in ["x-gateway-project", "x-gateway-issue", "x-gateway-agent", "x-gateway-session"] {
+            assert!(!sent.headers.contains_key(key), "vendor endpoint leaked {key}");
+        }
+    }
+
+    // Cross-origin per-request override must NOT receive x-gateway-* headers.
+    let (otransport, orecorded) = MockTransport::new(|_| {
+        sse_response(
+            200,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        )
+    });
+    let mut oproviders = BTreeMap::new();
+    oproviders.insert(
+        ProviderId::Local,
+        HttpProviderEndpointConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            is_gateway: Some(true),
+            ..Default::default()
+        },
+    );
+    let oadapter = HttpApiAdapter::new(HttpApiAdapterOptions {
+        providers: oproviders,
+        allow_per_request_base_url: true,
+        transport: Some(otransport),
+        clock: system_clock(),
+        ..Default::default()
+    });
+    let mut oreq = req;
+    let mut opts = BTreeMap::new();
+    opts.insert("baseUrl".into(), serde_json::json!("https://other.example.com/v1"));
+    oreq.adapter_options = Some(opts);
+    let _ = collect_inference_response(&oreq, oadapter.stream(oreq.clone()).unwrap(), &system_clock()).await;
+    for key in ["x-gateway-project", "x-gateway-issue", "x-gateway-agent", "x-gateway-session"] {
+        assert!(!orecorded.lock().unwrap()[0].headers.contains_key(key), "cross-origin override leaked {key}");
+    }
+}

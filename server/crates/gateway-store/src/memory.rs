@@ -105,6 +105,8 @@ impl AppTokenStore for InMemoryStore {
         if let Some(ref models) = req.allowed_models {
             gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
         }
+        let validated_default_project =
+            crate::postgres::PostgresStore::validate_default_project(req.default_project.as_ref())?;
         let mut inner = self.inner.write().await;
 
         match inner.apps.get_mut(&req.app_name) {
@@ -149,6 +151,12 @@ impl AppTokenStore for InMemoryStore {
                 if let Some(cap) = req.daily_usd_micros_cap {
                     existing.daily_usd_micros_cap = cap;
                 }
+                if let Some(default_project) = validated_default_project {
+                    existing.default_project = default_project;
+                }
+                if let Some(require_explicit_project) = req.require_explicit_project {
+                    existing.require_explicit_project = require_explicit_project;
+                }
                 if let Some(enabled) = req.enabled {
                     existing.enabled = enabled;
                 }
@@ -170,6 +178,8 @@ impl AppTokenStore for InMemoryStore {
                     allowed_models: req.allowed_models.unwrap_or_default(),
                     daily_token_cap: req.daily_token_cap.flatten(),
                     daily_usd_micros_cap: req.daily_usd_micros_cap.flatten(),
+                    default_project: validated_default_project.flatten(),
+                    require_explicit_project: req.require_explicit_project.unwrap_or(false),
                     enabled: req.enabled.unwrap_or(true),
                     created_at: req.now,
                     updated_at: req.now,
@@ -192,6 +202,8 @@ impl AppTokenStore for InMemoryStore {
         if let Some(ref models) = req.allowed_models {
             gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
         }
+        let validated_default_project =
+            crate::postgres::PostgresStore::validate_default_project(req.default_project.as_ref())?;
         let mut inner = self.inner.write().await;
         if inner.apps.contains_key(&req.app_name) {
             return Err(StoreError::Conflict(format!(
@@ -208,6 +220,8 @@ impl AppTokenStore for InMemoryStore {
             allowed_models: req.allowed_models.unwrap_or_default(),
             daily_token_cap: req.daily_token_cap.flatten(),
             daily_usd_micros_cap: req.daily_usd_micros_cap.flatten(),
+            default_project: validated_default_project.flatten(),
+            require_explicit_project: req.require_explicit_project.unwrap_or(false),
             enabled: req.enabled.unwrap_or(true),
             created_at: req.now,
             updated_at: req.now,
@@ -226,6 +240,8 @@ impl AppTokenStore for InMemoryStore {
         req: UpsertAppTokenRequest,
     ) -> Result<Option<UpsertAppTokenResult>, StoreError> {
         let computed_expiry = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        let validated_default_project =
+            crate::postgres::PostgresStore::validate_default_project(req.default_project.as_ref())?;
         let mut inner = self.inner.write().await;
         let Some(existing) = inner.apps.get_mut(&req.app_name) else {
             return Ok(None);
@@ -267,6 +283,12 @@ impl AppTokenStore for InMemoryStore {
         }
         if let Some(cap) = req.daily_usd_micros_cap {
             existing.daily_usd_micros_cap = cap;
+        }
+        if let Some(default_project) = validated_default_project {
+            existing.default_project = default_project;
+        }
+        if let Some(require_explicit_project) = req.require_explicit_project {
+            existing.require_explicit_project = require_explicit_project;
         }
         if let Some(enabled) = req.enabled {
             existing.enabled = enabled;

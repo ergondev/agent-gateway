@@ -328,6 +328,10 @@ pub struct App {
     pub daily_token_cap: Option<i64>,
     /// Spend for each ICT day, in millionths of a US dollar. Null means no cap.
     pub daily_usd_micros_cap: Option<i64>,
+    /// Default project used when `x-gateway-project` is absent. Null falls back to `app_name`.
+    pub default_project: Option<String>,
+    /// When true, requests without `x-gateway-project` are rejected with 400 Bad Request.
+    pub require_explicit_project: bool,
     pub enabled: bool,
     pub has_previous_token: bool,
     /// End of the overlap window in which the previous token still works.
@@ -350,6 +354,8 @@ impl From<AppTokenMetadata> for App {
             allowed_models: meta.allowed_models,
             daily_token_cap: meta.daily_token_cap,
             daily_usd_micros_cap: meta.daily_usd_micros_cap,
+            default_project: meta.default_project,
+            require_explicit_project: meta.require_explicit_project,
             enabled: meta.enabled,
             has_previous_token: meta.has_previous_token,
             previous_expires_at: meta.previous_expires_at,

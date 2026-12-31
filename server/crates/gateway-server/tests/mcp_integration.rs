@@ -115,6 +115,8 @@ async fn build_router_mounts_mcp_and_enforces_real_state_acls() {
             allowed_models: Some(vec!["gpt-*".to_string()]),
             daily_token_cap: Some(Some(50_000)),
             daily_usd_micros_cap: Some(Some(1_000_000)),
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })
