@@ -31,6 +31,27 @@ pub enum AttributionError {
         header: &'static str,
         message: String,
     },
+
+    #[error("missing required {HEADER_GATEWAY_PROJECT} header")]
+    MissingProjectAttribution,
+}
+
+/// Source used to resolve the effective `project` attribution for a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProjectAttributionSource {
+    Header,
+    AppDefault,
+    AppId,
+}
+
+impl ProjectAttributionSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::AppDefault => "app_default",
+            Self::AppId => "app_id",
+        }
+    }
 }
 
 /// Sanitized attribution metadata attached to an authenticated request.
@@ -77,6 +98,49 @@ impl RequestAttribution {
             },
         })
     }
+
+    /// Resolves `self.project` using the policy order:
+    /// 1. Explicit `x-gateway-project` header -> `Header`
+    /// 2. If `require_explicit` is true -> `Err(MissingProjectAttribution)`
+    /// 3. App's configured `default_project` (trimmed non-empty) -> `AppDefault`
+    /// 4. Authenticated `app_name` -> `AppId`
+    pub fn resolve_project(
+        &mut self,
+        default_project: Option<&str>,
+        require_explicit: bool,
+    ) -> Result<ProjectAttributionSource, AttributionError> {
+        if let Some(ref project) = self.project {
+            if !project.trim().is_empty() {
+                return Ok(ProjectAttributionSource::Header);
+            }
+        }
+        if require_explicit {
+            return Err(AttributionError::MissingProjectAttribution);
+        }
+        if let Some(raw_default) = default_project {
+            if let Some(sanitized) =
+                sanitize_attribution_value(HEADER_GATEWAY_PROJECT, raw_default)?
+            {
+                self.project = Some(sanitized);
+                return Ok(ProjectAttributionSource::AppDefault);
+            }
+        }
+        self.project = Some(self.app_name.clone());
+        Ok(ProjectAttributionSource::AppId)
+    }
+}
+
+/// Validates an app-level `default_project` value.
+///
+/// Must be trimmed non-empty, <= `MAX_ATTRIBUTION_LEN`, and contain only safe ASCII slug chars
+/// with no control or newline characters.
+pub fn validate_default_project(raw: &str) -> Result<String, AttributionError> {
+    sanitize_attribution_value(HEADER_GATEWAY_PROJECT, raw)?.ok_or_else(|| {
+        AttributionError::InvalidHeaderValue {
+            header: HEADER_GATEWAY_PROJECT,
+            message: "default_project must not be empty".to_string(),
+        }
+    })
 }
 
 /// Validates an application name used as the primary key in `app_tokens`.

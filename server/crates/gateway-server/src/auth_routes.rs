@@ -11,9 +11,9 @@ use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use gateway_core::{
     has_valid_app_token_shape, hash_token, parse_bearer_token, validate_app_name,
-    validate_model_patterns, verify_admin_token, verify_app_token_hashes, AdminAuthResult,
-    AppToken, ModelPolicyMode, RequestAttribution, TokenVerification,
-    DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
+    validate_default_project, validate_model_patterns, verify_admin_token, verify_app_token_hashes,
+    AdminAuthResult, AppToken, AttributionError, ModelPolicyMode, RequestAttribution,
+    TokenVerification, DEFAULT_ROTATION_OVERLAP_SECS, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
     HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
 };
 use gateway_store::{AppTokenMetadata, StoreError, UpsertAppTokenRequest};
@@ -29,6 +29,8 @@ pub struct AuthenticatedApp {
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
+    pub default_project: Option<String>,
+    pub require_explicit_project: bool,
     pub used_previous_token: bool,
 }
 
@@ -57,6 +59,10 @@ pub struct UpsertAppBody {
     pub daily_token_cap: Option<Option<i64>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub daily_usd_micros_cap: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub default_project: Option<Option<String>>,
+    #[serde(default)]
+    pub require_explicit_project: Option<bool>,
     #[serde(default)]
     pub enabled: Option<bool>,
 }
@@ -74,6 +80,8 @@ pub struct UpsertAppResponse {
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
+    pub default_project: Option<String>,
+    pub require_explicit_project: bool,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -92,6 +100,8 @@ impl fmt::Debug for UpsertAppResponse {
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
+            .field("default_project", &self.default_project)
+            .field("require_explicit_project", &self.require_explicit_project)
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -314,12 +324,37 @@ pub async fn app_auth_middleware(
         );
     }
 
-    let attribution = match extract_attribution_headers(&record.app_name, req.headers()) {
+    let mut attribution = match extract_attribution_headers(&record.app_name, req.headers()) {
         Ok(attr) => attr,
         Err(msg) => {
             return json_error(StatusCode::BAD_REQUEST, "invalid_attribution", msg);
         }
     };
+
+    let attribution_source = match attribution.resolve_project(
+        record.default_project.as_deref(),
+        record.require_explicit_project,
+    ) {
+        Ok(source) => source,
+        Err(AttributionError::MissingProjectAttribution) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "missing_project_attribution",
+                format!(
+                    "app \"{}\" requires the \"{HEADER_GATEWAY_PROJECT}\" header",
+                    record.app_name
+                ),
+            );
+        }
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_attribution",
+                err.to_string(),
+            );
+        }
+    };
+    state.metrics.record_project_attribution(attribution_source);
 
     req.extensions_mut().insert(AuthenticatedApp {
         app_name: record.app_name,
@@ -327,6 +362,8 @@ pub async fn app_auth_middleware(
         allowed_models: record.allowed_models,
         daily_token_cap: record.daily_token_cap,
         daily_usd_micros_cap: record.daily_usd_micros_cap,
+        default_project: record.default_project,
+        require_explicit_project: record.require_explicit_project,
         used_previous_token,
     });
     req.extensions_mut().insert(attribution);
@@ -411,6 +448,20 @@ async fn upsert_or_rotate_app(
             );
         }
     }
+    let default_project = match payload.default_project {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => match validate_default_project(&raw) {
+            Ok(v) => Some(Some(v)),
+            Err(err) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_default_project",
+                    err.to_string(),
+                );
+            }
+        },
+    };
 
     let rotate = payload.rotate.unwrap_or(false);
     let force = payload.force.unwrap_or(false);
@@ -442,6 +493,8 @@ async fn upsert_or_rotate_app(
             allowed_models: payload.allowed_models,
             daily_token_cap: payload.daily_token_cap,
             daily_usd_micros_cap: payload.daily_usd_micros_cap,
+            default_project,
+            require_explicit_project: payload.require_explicit_project,
             enabled: payload.enabled,
             now: Utc::now(),
         })
@@ -477,6 +530,8 @@ async fn upsert_or_rotate_app(
             allowed_models: result.metadata.allowed_models,
             daily_token_cap: result.metadata.daily_token_cap,
             daily_usd_micros_cap: result.metadata.daily_usd_micros_cap,
+            default_project: result.metadata.default_project,
+            require_explicit_project: result.metadata.require_explicit_project,
             enabled: result.metadata.enabled,
             created_at: result.metadata.created_at,
             updated_at: result.metadata.updated_at,

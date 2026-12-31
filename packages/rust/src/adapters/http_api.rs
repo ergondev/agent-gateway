@@ -696,6 +696,25 @@ impl HttpApiAdapter {
             map.keys().any(|k| k.eq_ignore_ascii_case(target))
         };
 
+        if let Some(meta) = &request.metadata {
+            for (header_name, raw_value) in [
+                ("x-gateway-project", meta.project.as_deref()),
+                ("x-gateway-issue", meta.issue.as_deref()),
+                ("x-gateway-agent", meta.agent.as_deref()),
+                ("x-gateway-session", meta.session_id.as_deref()),
+            ] {
+                if let Some(raw) = raw_value {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                        && !has_header_ci(&headers, header_name)
+                    {
+                        headers.insert(header_name.to_string(), trimmed.to_string());
+                    }
+                }
+            }
+        }
+
         match endpoint.dialect {
             HttpProtocolDialect::Anthropic => {
                 if let Some(key) = &endpoint.api_key {
@@ -1044,6 +1063,28 @@ impl GatewayAdapter for HttpApiAdapter {
                 )
                 .with_provider(request.provider.as_str())
                 .with_model(&request.model));
+            }
+        }
+
+        if let Some(meta) = &request.metadata {
+            for (header_name, raw_value) in [
+                ("x-gateway-project", meta.project.as_deref()),
+                ("x-gateway-issue", meta.issue.as_deref()),
+                ("x-gateway-agent", meta.agent.as_deref()),
+                ("x-gateway-session", meta.session_id.as_deref()),
+            ] {
+                if let Some(raw) = raw_value {
+                    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                        return Err(GatewayClientError::new(
+                            GatewayErrorCode::InvalidRequest,
+                            format!(
+                                "Invalid attribution header \"{header_name}\": must not contain CR, LF, or NUL characters"
+                            ),
+                        )
+                        .with_provider(request.provider.as_str())
+                        .with_model(&request.model));
+                    }
+                }
             }
         }
 

@@ -177,6 +177,8 @@ async fn add_app(state: &AppState, name: &str, policy: Policy) -> String {
             allowed_models: Some(policy.allowed_models),
             daily_token_cap: Some(policy.tokens),
             daily_usd_micros_cap: Some(policy.micros),
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: chrono::Utc::now(),
         })

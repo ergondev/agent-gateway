@@ -788,13 +788,21 @@ pub async fn start_runner_turn(
     mut turn: Turn,
     now: DateTime<Utc>,
 ) -> Result<(TurnHandle, RunningTurn), RunnerTurnError> {
-    let canonical_app = turn.attribution.app_name.trim();
+    let canonical_app = turn.attribution.app_name.trim().to_string();
     if app_id.trim() != canonical_app {
         return Err(RunnerTurnError::Start(StartError::InvalidTurn(
             "app_id must match turn attribution app_name",
         )));
     }
-    let scope = scope_for_class_b_turn(canonical_app, &turn.attribution);
+    if turn
+        .attribution
+        .project
+        .as_deref()
+        .is_none_or(|p| p.trim().is_empty())
+    {
+        turn.attribution.project = Some(canonical_app.clone());
+    }
+    let scope = scope_for_class_b_turn(&canonical_app, &turn.attribution);
     let running = breaker.start(scope, turn_id, None, now).await?;
     turn.runaway_abort = Some(running.abort_token());
     let handle = runner.start(turn)?;

@@ -830,6 +830,27 @@ export class HttpApiAdapter implements GatewayAdapter {
       ...endpoint.headers,
     };
 
+    const attributionEntries: readonly (readonly [string, string | undefined])[] = [
+      ["x-gateway-project", request.metadata?.project],
+      ["x-gateway-issue", request.metadata?.issue],
+      ["x-gateway-agent", request.metadata?.agent],
+      ["x-gateway-session", request.metadata?.sessionId],
+    ];
+    for (const [headerName, rawValue] of attributionEntries) {
+      if (rawValue === undefined) continue;
+      if (/[\r\n\0]/.test(rawValue)) {
+        throw new GatewayClientError(
+          "invalid_request",
+          `Invalid attribution header "${headerName}": must not contain CR, LF, or NUL characters`,
+          { provider: request.provider, model: request.model },
+        );
+      }
+      const trimmed = rawValue.trim();
+      if (trimmed.length > 0 && !hasHeaderCaseInsensitive(headers, headerName)) {
+        headers[headerName] = trimmed;
+      }
+    }
+
     if (endpoint.dialect === "anthropic") {
       if (endpoint.apiKey && !hasHeaderCaseInsensitive(headers, "x-api-key")) {
         headers["x-api-key"] = endpoint.apiKey;

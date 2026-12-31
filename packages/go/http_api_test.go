@@ -363,3 +363,55 @@ func TestHttpApiSecurityHardening(t *testing.T) {
 		}
 	})
 }
+
+func TestHttpApiAdapterSendsGatewayAttributionHeaders(t *testing.T) {
+	var captured http.Header
+	adapter := NewHttpApiAdapter(HttpApiAdapterOptions{
+		Providers: map[ProviderId]HttpProviderEndpointConfig{
+			ProviderLocal: {BaseURL: "http://127.0.0.1:8080/v1"},
+		},
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			captured = r.Header.Clone()
+			return sseHTTPResponse(200, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"), nil
+		}),
+	})
+	req := InferenceRequest{
+		Provider: ProviderLocal,
+		Model:    "qwen2.5-coder",
+		Prompt:   "hi",
+		AuthMode: AuthModeLocal,
+		Metadata: &RequestMetadata{
+			Project:   "  ergondev/agent-gateway  ",
+			Issue:     "mo-yrood0",
+			Agent:     "worker-1",
+			SessionID: "sess-123",
+		},
+	}
+	resp, err := CollectInferenceResponse(context.Background(), req, adapter.Stream(context.Background(), req), nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Text != "ok" {
+		t.Fatalf("text = %q, want ok", resp.Text)
+	}
+	if got := captured.Get("X-Gateway-Project"); got != "ergondev/agent-gateway" {
+		t.Errorf("X-Gateway-Project = %q, want ergondev/agent-gateway", got)
+	}
+	if got := captured.Get("X-Gateway-Issue"); got != "mo-yrood0" {
+		t.Errorf("X-Gateway-Issue = %q, want mo-yrood0", got)
+	}
+	if got := captured.Get("X-Gateway-Agent"); got != "worker-1" {
+		t.Errorf("X-Gateway-Agent = %q, want worker-1", got)
+	}
+	if got := captured.Get("X-Gateway-Session"); got != "sess-123" {
+		t.Errorf("X-Gateway-Session = %q, want sess-123", got)
+	}
+
+	badReq := req
+	badReq.Metadata = &RequestMetadata{Project: "bad\r\nheader"}
+	ev := collectAllEvents(adapter.Stream(context.Background(), badReq))
+	last := ev[len(ev)-1]
+	if last.Type != EventTypeError || last.Error == nil || last.Error.Code != ErrorCodeInvalidRequest {
+		t.Fatalf("expected invalid_request for CRLF attribution header, got %+v", last)
+	}
+}

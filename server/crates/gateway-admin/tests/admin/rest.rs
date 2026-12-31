@@ -756,10 +756,12 @@ async fn app_answers_keep_their_form() {
         "created_at",
         "daily_token_cap",
         "daily_usd_micros_cap",
+        "default_project",
         "enabled",
         "has_previous_token",
         "model_policy_mode",
         "previous_expires_at",
+        "require_explicit_project",
         "updated_at",
     ];
     assert_eq!(keys(&listed["apps"][0]), app.map(String::from).into());

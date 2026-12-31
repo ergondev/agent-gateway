@@ -13,6 +13,10 @@ pub const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/0001_init
 pub const MODEL_POLICY_MODE_SCHEMA_SQL: &str =
     include_str!("../../../migrations/0005_app_model_policy_mode.sql");
 
+/// Idempotent SQL migration adding `app_tokens.default_project` and `require_explicit_project`.
+pub const DEFAULT_PROJECT_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0007_app_default_project.sql");
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("storage backend error: {0}")]
@@ -39,6 +43,10 @@ pub struct AppTokenMetadata {
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
+    #[serde(default)]
+    pub default_project: Option<String>,
+    #[serde(default)]
+    pub require_explicit_project: bool,
     pub enabled: bool,
     pub has_previous_token: bool,
     pub previous_expires_at: Option<DateTime<Utc>>,
@@ -57,6 +65,8 @@ pub struct AppTokenAuthRecord {
     pub allowed_models: Vec<String>,
     pub daily_token_cap: Option<i64>,
     pub daily_usd_micros_cap: Option<i64>,
+    pub default_project: Option<String>,
+    pub require_explicit_project: bool,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -73,6 +83,8 @@ impl fmt::Debug for AppTokenAuthRecord {
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
+            .field("default_project", &self.default_project)
+            .field("require_explicit_project", &self.require_explicit_project)
             .field("enabled", &self.enabled)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
@@ -88,6 +100,8 @@ impl AppTokenAuthRecord {
             allowed_models: self.allowed_models.clone(),
             daily_token_cap: self.daily_token_cap,
             daily_usd_micros_cap: self.daily_usd_micros_cap,
+            default_project: self.default_project.clone(),
+            require_explicit_project: self.require_explicit_project,
             enabled: self.enabled,
             has_previous_token: self.previous_token_hash.is_some(),
             previous_expires_at: self.previous_expires_at,
@@ -113,6 +127,8 @@ pub struct UpsertAppTokenRequest {
     pub allowed_models: Option<Vec<String>>,
     pub daily_token_cap: Option<Option<i64>>,
     pub daily_usd_micros_cap: Option<Option<i64>>,
+    pub default_project: Option<Option<String>>,
+    pub require_explicit_project: Option<bool>,
     pub enabled: Option<bool>,
     pub now: DateTime<Utc>,
 }
@@ -129,6 +145,8 @@ impl fmt::Debug for UpsertAppTokenRequest {
             .field("allowed_models", &self.allowed_models)
             .field("daily_token_cap", &self.daily_token_cap)
             .field("daily_usd_micros_cap", &self.daily_usd_micros_cap)
+            .field("default_project", &self.default_project)
+            .field("require_explicit_project", &self.require_explicit_project)
             .field("enabled", &self.enabled)
             .field("now", &self.now)
             .finish()

@@ -352,3 +352,70 @@ async fn redacts_secrets_and_bounds_error_body_and_sse_line_size() {
     assert_eq!(err.code, GatewayErrorCode::UpstreamError);
     assert!(err.message.contains("SSE line exceeded maximum allowed size"));
 }
+
+#[tokio::test]
+async fn http_sends_gateway_attribution_headers_and_rejects_crlf() {
+    let (transport, recorded) = MockTransport::new(|_| {
+        sse_response(
+            200,
+            vec![
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            ],
+        )
+    });
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        ProviderId::Local,
+        HttpProviderEndpointConfig {
+            base_url: Some("http://127.0.0.1:8080/v1".into()),
+            ..Default::default()
+        },
+    );
+    let adapter = HttpApiAdapter::new(HttpApiAdapterOptions {
+        providers,
+        transport: Some(transport),
+        clock: system_clock(),
+        ..Default::default()
+    });
+    let mut req = InferenceRequest::new(ProviderId::Local, "qwen2.5-coder")
+        .with_prompt("hi")
+        .with_auth_mode(AuthMode::Local);
+    req.metadata = Some(agent_gateway::RequestMetadata {
+        project: Some("  ergondev/agent-gateway  ".into()),
+        issue: Some("mo-yrood0".into()),
+        agent: Some("worker-1".into()),
+        session_id: Some("sess-123".into()),
+        request_id: None,
+        tags: None,
+    });
+    let resp = collect_inference_response(&req, adapter.stream(req.clone()).unwrap(), &system_clock())
+        .await
+        .unwrap();
+    assert_eq!(resp.text, "ok");
+    let captured = recorded.lock().unwrap();
+    assert_eq!(
+        captured[0].headers.get("x-gateway-project").map(String::as_str),
+        Some("ergondev/agent-gateway")
+    );
+    assert_eq!(
+        captured[0].headers.get("x-gateway-issue").map(String::as_str),
+        Some("mo-yrood0")
+    );
+    assert_eq!(
+        captured[0].headers.get("x-gateway-agent").map(String::as_str),
+        Some("worker-1")
+    );
+    assert_eq!(
+        captured[0].headers.get("x-gateway-session").map(String::as_str),
+        Some("sess-123")
+    );
+
+    let mut bad_req = req;
+    bad_req.metadata.as_mut().unwrap().project = Some("bad\r\nheader".into());
+    let err = adapter
+        .stream(bad_req)
+        .err()
+        .expect("CRLF in attribution header must fail");
+    assert_eq!(err.code, GatewayErrorCode::InvalidRequest);
+}

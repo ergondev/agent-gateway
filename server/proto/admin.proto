@@ -21,6 +21,12 @@ service AdminService {
   // Provider accounts with status, cooldown, and quota use. Never returns credentials.
   rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
 
+  // Registered apps and their policy metadata. Never returns tokens or hashes.
+  rpc ListApps(ListAppsRequest) returns (ListAppsResponse);
+
+  // One registered app and its policy metadata. Never returns tokens or hashes.
+  rpc GetApp(GetAppRequest) returns (App);
+
   // Issues a new token for an existing app. The old token stays valid for the overlap window.
   rpc RotateAppToken(RotateAppTokenRequest) returns (RotateAppTokenResponse);
 
@@ -337,6 +343,33 @@ message ListAccountsRequest {
 
 message ListAccountsResponse {
   repeated Account accounts = 1;
+}
+
+// ---------------------------------------------------------------- ListApps, GetApp
+
+message App {
+  string app_name = 1;
+  string model_policy_mode = 2;
+  repeated string allowed_models = 3;
+  optional int64 daily_token_cap = 4;
+  optional int64 daily_usd_micros_cap = 5;
+  optional string default_project = 6;
+  bool require_explicit_project = 7;
+  bool enabled = 8;
+  bool has_previous_token = 9;
+  google.protobuf.Timestamp previous_expires_at = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message ListAppsRequest {}
+
+message ListAppsResponse {
+  repeated App apps = 1;
+}
+
+message GetAppRequest {
+  string app_name = 1;
 }
 
 // ---------------------------------------------------------------- RotateAppToken

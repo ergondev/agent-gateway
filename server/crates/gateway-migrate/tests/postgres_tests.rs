@@ -447,6 +447,8 @@ async fn an_issued_token_survives_the_next_import(server: &Server) {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: chrono::Utc::now(),
         })

@@ -261,4 +261,64 @@ describe("HttpApiAdapter", () => {
       expect(last.error.retryable).toBe(true);
     }
   });
+
+  it("sends x-gateway-* attribution headers from request metadata", async () => {
+    let capturedHeaders: Record<string, string> = {};
+    const fetchSpy = vi.fn<typeof globalThis.fetch>(async (_input, init) => {
+      capturedHeaders = (init?.headers as Record<string, string>) ?? {};
+      return makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] })}\n\n`,
+        "data: [DONE]\n\n",
+      ]);
+    });
+
+    const adapter = new HttpApiAdapter({
+      fetch: fetchSpy,
+      providers: {
+        local: { baseUrl: "http://127.0.0.1:8080/v1" },
+      },
+    });
+
+    const req = {
+      provider: "local" as const,
+      model: "qwen2.5-coder",
+      prompt: "hi",
+      authMode: "local" as const,
+      metadata: {
+        project: "  ergondev/agent-gateway  ",
+        issue: "mo-yrood0",
+        agent: "worker-1",
+        sessionId: "sess-123",
+      },
+    };
+
+    const response = await collectInferenceResponse(req, adapter.stream(req));
+    expect(response.text).toBe("ok");
+    expect(capturedHeaders["x-gateway-project"]).toBe("ergondev/agent-gateway");
+    expect(capturedHeaders["x-gateway-issue"]).toBe("mo-yrood0");
+    expect(capturedHeaders["x-gateway-agent"]).toBe("worker-1");
+    expect(capturedHeaders["x-gateway-session"]).toBe("sess-123");
+  });
+
+  it("rejects CR/LF in attribution headers", async () => {
+    const adapter = new HttpApiAdapter({
+      fetch: vi.fn<typeof globalThis.fetch>(),
+      providers: { local: { baseUrl: "http://127.0.0.1:8080/v1" } },
+    });
+    const events: StreamEvent[] = [];
+    for await (const ev of adapter.stream({
+      provider: "local",
+      model: "qwen2.5-coder",
+      prompt: "hi",
+      authMode: "local",
+      metadata: { project: "bad\r\nheader" },
+    })) {
+      events.push(ev);
+    }
+    const last = events[events.length - 1];
+    expect(last?.type).toBe("error");
+    if (last?.type === "error") {
+      expect(last.error.code).toBe("invalid_request");
+    }
+  });
 });

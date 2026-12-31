@@ -12,9 +12,9 @@ pub mod net;
 pub mod route_class;
 
 pub use attribution::{
-    sanitize_attribution_value, validate_app_name, AttributionError, RequestAttribution,
-    HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE, HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION,
-    MAX_APP_NAME_LEN, MAX_ATTRIBUTION_LEN,
+    sanitize_attribution_value, validate_app_name, validate_default_project, AttributionError,
+    ProjectAttributionSource, RequestAttribution, HEADER_GATEWAY_AGENT, HEADER_GATEWAY_ISSUE,
+    HEADER_GATEWAY_PROJECT, HEADER_GATEWAY_SESSION, MAX_APP_NAME_LEN, MAX_ATTRIBUTION_LEN,
 };
 pub use auth::{
     has_valid_app_token_shape, hash_token, parse_bearer_token, verify_admin_token,
@@ -42,9 +42,9 @@ pub use guard::{
 };
 pub use metrics::{
     normalize_http_method, MetricsRegistry, METRIC_DRAIN_PHASE, METRIC_GUARD_REJECTIONS_TOTAL,
-    METRIC_INFLIGHT_REQUESTS, METRIC_NAMES, METRIC_READY, METRIC_REQUESTS_TOTAL,
-    METRIC_REQUEST_DURATION_SECONDS, METRIC_STREAM_ERRORS_TOTAL, METRIC_UPSTREAMS_CONFIGURED,
-    PROMETHEUS_CONTENT_TYPE,
+    METRIC_INFLIGHT_REQUESTS, METRIC_NAMES, METRIC_PROJECT_ATTRIBUTION_TOTAL, METRIC_READY,
+    METRIC_REQUESTS_TOTAL, METRIC_REQUEST_DURATION_SECONDS, METRIC_STREAM_ERRORS_TOTAL,
+    METRIC_UPSTREAMS_CONFIGURED, PROMETHEUS_CONTENT_TYPE,
 };
 pub use model_policy::{validate_model_patterns, ModelPolicyMode, ParseModelPolicyModeError};
 pub use net::{

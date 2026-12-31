@@ -20,8 +20,9 @@ use crate::dry_run::{CheckStatus, DryRunRequest, RouteInspection, RouteOutcome};
 use crate::error::AdminError;
 use crate::events::{PoolEvent, PoolEventKind};
 use crate::model::{
-    Account, AccountCounts, AccountStatus, AuthClass, Breaker, GatewayStatus, LedgerRow, Overview,
-    Pool, PoolStatus, ReplicaScope, ReplicaSummary, UsageDimension, UsageFilter, UsageTotals,
+    Account, AccountCounts, AccountStatus, App, AuthClass, Breaker, GatewayStatus, LedgerRow,
+    Overview, Pool, PoolStatus, ReplicaScope, ReplicaSummary, UsageDimension, UsageFilter,
+    UsageTotals,
 };
 use crate::provider::SkipReason;
 use crate::service::AdminService;
@@ -192,6 +193,24 @@ impl AdminRpc for GrpcAdmin {
         Ok(Response::new(proto::ListAccountsResponse {
             accounts: accounts.into_iter().map(Into::into).collect(),
         }))
+    }
+
+    async fn list_apps(
+        &self,
+        _request: Request<proto::ListAppsRequest>,
+    ) -> Result<Response<proto::ListAppsResponse>, Status> {
+        let apps = self.0.list_apps().await?;
+        Ok(Response::new(proto::ListAppsResponse {
+            apps: apps.into_iter().map(Into::into).collect(),
+        }))
+    }
+
+    async fn get_app(
+        &self,
+        request: Request<proto::GetAppRequest>,
+    ) -> Result<Response<proto::App>, Status> {
+        let app = self.0.get_app(&request.into_inner().app_name).await?;
+        Ok(Response::new(app.into()))
     }
 
     async fn rotate_app_token(
@@ -452,6 +471,25 @@ fn stream_notice(kind: proto::PoolEventKind, detail: String) -> proto::PoolEvent
 fn enum_value<T: TryFrom<i32>>(value: i32, field: &str) -> Result<T, Status> {
     T::try_from(value)
         .map_err(|_| Status::invalid_argument(format!("unknown value {value} for {field}")))
+}
+
+impl From<App> for proto::App {
+    fn from(app: App) -> Self {
+        Self {
+            app_name: app.app_name,
+            model_policy_mode: app.model_policy_mode.as_str().to_string(),
+            allowed_models: app.allowed_models,
+            daily_token_cap: app.daily_token_cap,
+            daily_usd_micros_cap: app.daily_usd_micros_cap,
+            default_project: app.default_project,
+            require_explicit_project: app.require_explicit_project,
+            enabled: app.enabled,
+            has_previous_token: app.has_previous_token,
+            previous_expires_at: app.previous_expires_at.map(timestamp),
+            created_at: Some(timestamp(app.created_at)),
+            updated_at: Some(timestamp(app.updated_at)),
+        }
+    }
 }
 
 fn timestamp(at: DateTime<Utc>) -> prost_types::Timestamp {

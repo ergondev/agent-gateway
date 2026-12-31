@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS app_tokens (
     allowed_models TEXT[] NOT NULL DEFAULT '{}'::TEXT[],
     daily_token_cap BIGINT CHECK (daily_token_cap IS NULL OR daily_token_cap >= 0),
     daily_usd_micros_cap BIGINT CHECK (daily_usd_micros_cap IS NULL OR daily_usd_micros_cap >= 0),
+    default_project TEXT,
+    require_explicit_project BOOLEAN NOT NULL DEFAULT FALSE,
     enabled BOOLEAN NOT NULL DEFAULT TRUE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()

@@ -484,6 +484,8 @@ async fn rotation_checks(
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: rotated_at,
         };
@@ -520,6 +522,8 @@ async fn rotation_checks(
         allowed_models: None,
         daily_token_cap: None,
         daily_usd_micros_cap: None,
+        default_project: None,
+        require_explicit_project: None,
         enabled: Some(true),
         now: Utc::now(),
     };
@@ -579,9 +583,14 @@ async fn usage_checks(scenarios: &Scenarios) -> Result<Vec<Check>, MigrateError>
             headers.extend(value.as_deref().map(|value| (name, value)));
         }
         let (_, attribution) = candidate.get(APP_ROUTE, &headers).await?;
+        // Missing x-gateway-project falls back to the authenticated app_name (M5.2 write-time attribution policy).
+        let expected_project = record
+            .project_id
+            .as_deref()
+            .unwrap_or(record.app_name.as_str());
         let expected = json!({
             "app": record.app_name,
-            "project": record.project_id,
+            "project": expected_project,
             "session": record.session_id,
         });
         checks.push(Check::equal(

@@ -593,6 +593,30 @@ func (a *HttpApiAdapter) buildRequest(req InferenceRequest, endpoint *resolvedEn
 	for k, v := range endpoint.Headers {
 		headers[k] = v
 	}
+	if req.Metadata != nil {
+		attrs := [][2]string{
+			{"x-gateway-project", req.Metadata.Project},
+			{"x-gateway-issue", req.Metadata.Issue},
+			{"x-gateway-agent", req.Metadata.Agent},
+			{"x-gateway-session", req.Metadata.SessionID},
+		}
+		for _, pair := range attrs {
+			headerName, rawValue := pair[0], pair[1]
+			if rawValue == "" {
+				continue
+			}
+			if strings.ContainsAny(rawValue, "\r\n\x00") {
+				return "", nil, nil, NewGatewayClientError(
+					ErrorCodeInvalidRequest,
+					fmt.Sprintf("Invalid attribution header %q: must not contain CR, LF, or NUL characters", headerName),
+				)
+			}
+			trimmed := strings.TrimSpace(rawValue)
+			if trimmed != "" && !hasHeaderCaseInsensitive(headers, headerName) {
+				headers[headerName] = trimmed
+			}
+		}
+	}
 
 	switch endpoint.Dialect {
 	case DialectAnthropic:

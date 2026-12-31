@@ -27,6 +27,8 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: Some(Some(100_000)),
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: t0,
         })
@@ -48,6 +50,8 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             allowed_models: Some(vec!["gpt-5".to_string(), "gpt-5-mini".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0 + Duration::seconds(5),
         })
@@ -78,6 +82,8 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0 + Duration::seconds(10),
         })
@@ -104,6 +110,8 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0 + Duration::seconds(20),
         })
@@ -134,6 +142,8 @@ async fn in_memory_app_token_create_policy_update_rotate_conflict_list_revoke() 
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0 + Duration::seconds(25),
         })
@@ -179,6 +189,8 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: t0,
         })
@@ -197,6 +209,8 @@ async fn in_memory_overlap_secs_overflow_rejected_before_mutation() {
                 allowed_models: None,
                 daily_token_cap: None,
                 daily_usd_micros_cap: None,
+                default_project: None,
+                require_explicit_project: None,
                 enabled: None,
                 now: t0,
             })
@@ -508,6 +522,8 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0,
         })
@@ -528,6 +544,8 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: t0,
         })
@@ -548,6 +566,8 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(false),
             now: t0 + Duration::seconds(1),
         })
@@ -577,6 +597,8 @@ async fn in_memory_create_app_conflict_and_update_or_rotate_missing() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now: t0 + Duration::seconds(2),
         })
@@ -903,6 +925,8 @@ async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now,
         })
@@ -926,6 +950,8 @@ async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
             allowed_models: Some(vec!["grok-*".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -950,6 +976,8 @@ async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
             allowed_models: None,
             daily_token_cap: Some(Some(500)),
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -975,6 +1003,8 @@ async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -994,6 +1024,8 @@ async fn in_memory_store_model_policy_mode_defaults_and_preserves() {
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -1164,6 +1196,8 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now,
         })
@@ -1201,6 +1235,8 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
             allowed_models: Some(vec!["grok-*".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -1223,6 +1259,8 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })
@@ -1241,6 +1279,8 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
             allowed_models: Some(vec!["gpt-5".to_string()]),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: None,
             now,
         })

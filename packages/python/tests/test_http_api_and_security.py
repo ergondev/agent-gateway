@@ -313,3 +313,66 @@ async def test_http_pre_cancelled_event() -> None:
     with pytest.raises(GatewayClientError) as exc_cancel:
         await collect_inference_response(req, adapter.stream(req))
     assert exc_cancel.value.code == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_http_sends_gateway_attribution_headers() -> None:
+    from agent_gateway.contract import RequestMetadata
+
+    captured: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.update({k.lower(): v for k, v in request.headers.items()})
+        return _sse_response(
+            [
+                f"data: {json.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        )
+
+    adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            providers={"local": HttpProviderEndpointConfig(base_url="http://127.0.0.1:8080/v1")},
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    req = InferenceRequest(
+        provider="local",
+        model="qwen2.5-coder",
+        prompt="hi",
+        auth_mode="local",
+        metadata=RequestMetadata(
+            project="  ergondev/agent-gateway  ",
+            issue="mo-yrood0",
+            agent="worker-1",
+            session_id="sess-123",
+        ),
+    )
+    resp = await collect_inference_response(req, adapter.stream(req))
+    assert resp.text == "ok"
+    assert captured["x-gateway-project"] == "ergondev/agent-gateway"
+    assert captured["x-gateway-issue"] == "mo-yrood0"
+    assert captured["x-gateway-agent"] == "worker-1"
+    assert captured["x-gateway-session"] == "sess-123"
+
+
+@pytest.mark.asyncio
+async def test_http_rejects_crlf_in_attribution_headers() -> None:
+    from agent_gateway.contract import RequestMetadata
+
+    adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            providers={"local": HttpProviderEndpointConfig(base_url="http://127.0.0.1:8080/v1")},
+            transport=httpx.MockTransport(lambda _: _sse_response([])),
+        )
+    )
+    req = InferenceRequest(
+        provider="local",
+        model="qwen2.5-coder",
+        prompt="hi",
+        auth_mode="local",
+        metadata=RequestMetadata(project="bad\r\nheader"),
+    )
+    with pytest.raises(GatewayClientError) as exc:
+        await collect_inference_response(req, adapter.stream(req))
+    assert exc.value.code == "invalid_request"

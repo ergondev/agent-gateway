@@ -87,6 +87,8 @@ mod tests {
                 ]),
                 daily_token_cap: None,
                 daily_usd_micros_cap: None,
+                default_project: None,
+                require_explicit_project: None,
                 enabled: Some(true),
                 now: Utc::now(),
             })

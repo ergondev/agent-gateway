@@ -747,6 +747,27 @@ class HttpApiAdapter:
         }
         lower_keys = {k.lower() for k in headers}
 
+        if request.metadata is not None:
+            for header_name, raw_value in (
+                ("x-gateway-project", request.metadata.project),
+                ("x-gateway-issue", request.metadata.issue),
+                ("x-gateway-agent", request.metadata.agent),
+                ("x-gateway-session", request.metadata.session_id),
+            ):
+                if raw_value is None:
+                    continue
+                if "\r" in raw_value or "\n" in raw_value or "\x00" in raw_value:
+                    raise GatewayClientError(
+                        "invalid_request",
+                        f'Invalid attribution header "{header_name}": must not contain CR, LF, or NUL characters',
+                        provider=request.provider,
+                        model=request.model,
+                    )
+                trimmed = raw_value.strip()
+                if trimmed and header_name not in lower_keys:
+                    headers[header_name] = trimmed
+                    lower_keys.add(header_name)
+
         if endpoint.dialect == "anthropic":
             if endpoint.api_key and "x-api-key" not in lower_keys:
                 headers["x-api-key"] = endpoint.api_key

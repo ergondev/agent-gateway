@@ -115,6 +115,8 @@ async fn setup_connect_app(store: &InMemoryStore, name: &str, token: &str, model
             allowed_models: Some(models),
             daily_token_cap: Some(None),
             daily_usd_micros_cap: Some(None),
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })
