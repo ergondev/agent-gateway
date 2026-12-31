@@ -24,12 +24,17 @@ pub use auth::{
 };
 
 pub use config::{
-    ClassBConfig, ConnectProxySettings, ConnectTargetSetting, CredentialKind, GatewayConfig,
-    LimitsConfig, McpAclEffect, McpAclRule, McpConfig, McpPrincipal, McpRateLimitConfig,
-    McpTokenRecord, McpTrustZone, ProviderKind, Track, UpstreamConfig, VoiceConfig,
-    VoiceLimitsConfig, VoiceRouteConfig, DEFAULT_ADMIN_UI_ENABLED, DEFAULT_BIND_ADDR,
+    is_secure_auth_url, AuthConfig, BootstrapIdentityConfig, BootstrapUserConfig, ClassBConfig,
+    ConnectProxySettings, ConnectTargetSetting, CredentialKind, GatewayConfig, LimitsConfig,
+    McpAclEffect, McpAclRule, McpConfig, McpPrincipal, McpRateLimitConfig, McpTokenRecord,
+    McpTrustZone, OidcAuthConfig, OidcProviderConfig, ProviderKind, TailscaleAuthConfig,
+    TailscaleSource, Track, UpstreamConfig, VoiceConfig, VoiceLimitsConfig, VoiceRouteConfig,
+    DEFAULT_ADMIN_UI_ENABLED, DEFAULT_AUTH_SESSION_TTL_SECS, DEFAULT_BIND_ADDR,
     DEFAULT_DRAIN_DELAY_SECS, DEFAULT_DRAIN_INFLIGHT_SECS, DEFAULT_RETRY_AFTER_SECS,
-    DEFAULT_SHUTDOWN_GRACE_SECS,
+    DEFAULT_SHUTDOWN_GRACE_SECS, DEFAULT_TAILSCALE_API_BASE_URL, DEFAULT_TAILSCALE_CACHE_TTL_SECS,
+    DEFAULT_TAILSCALE_MAX_STALE_SECS, DEFAULT_TAILSCALE_OAUTH_CLIENT_ID_ENV,
+    DEFAULT_TAILSCALE_OAUTH_CLIENT_SECRET_ENV, DEFAULT_TAILSCALE_SOCKET,
+    MAX_AUTH_SESSION_TTL_SECS, MIN_AUTH_SESSION_TTL_SECS,
 };
 pub use drain::{DrainController, DrainPhase, InflightGuard};
 pub use error::{ConfigError, GuardError};

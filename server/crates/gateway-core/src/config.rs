@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use http::{HeaderName, HeaderValue};
+use ipnet::IpNet;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{ConfigError, GuardError};
@@ -15,6 +16,16 @@ use crate::net::{check_upstream_url, UpstreamUrlError};
 
 pub const DEFAULT_BIND_ADDR: &str = "0.0.0.0:8080";
 pub const DEFAULT_ADMIN_UI_ENABLED: bool = false;
+pub const DEFAULT_AUTH_SESSION_TTL_SECS: u64 = 604_800;
+pub const MIN_AUTH_SESSION_TTL_SECS: u64 = 300;
+pub const MAX_AUTH_SESSION_TTL_SECS: u64 = 2_592_000;
+pub const DEFAULT_TAILSCALE_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
+pub const DEFAULT_TAILSCALE_OAUTH_CLIENT_ID_ENV: &str = "GATEWAY_AUTH_TAILSCALE_OAUTH_CLIENT_ID";
+pub const DEFAULT_TAILSCALE_OAUTH_CLIENT_SECRET_ENV: &str =
+    "GATEWAY_AUTH_TAILSCALE_OAUTH_CLIENT_SECRET";
+pub const DEFAULT_TAILSCALE_API_BASE_URL: &str = "https://api.tailscale.com";
+pub const DEFAULT_TAILSCALE_CACHE_TTL_SECS: u64 = 300;
+pub const DEFAULT_TAILSCALE_MAX_STALE_SECS: u64 = 900;
 pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
 pub const DEFAULT_DRAIN_DELAY_SECS: u64 = 5;
 pub const DEFAULT_DRAIN_INFLIGHT_SECS: u64 = 20;
@@ -1000,6 +1011,9 @@ pub struct GatewayConfig {
     /// Optional allowlisted HTTP `CONNECT` proxy configuration. Off by default.
     #[serde(default)]
     pub connect_proxy: ConnectProxySettings,
+    /// Optional admin console authentication and RBAC configuration.
+    #[serde(default)]
+    pub auth: AuthConfig,
     #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
 }
@@ -1082,6 +1096,7 @@ impl Default for GatewayConfig {
             allow_local_upstreams_for_tests: false,
             class_b: ClassBConfig::default(),
             connect_proxy: ConnectProxySettings::default(),
+            auth: AuthConfig::default(),
             upstreams: Vec::new(),
         }
     }
@@ -1223,6 +1238,72 @@ impl GatewayConfig {
                 self.mcp = Some(McpConfig::from_file(trimmed)?);
             }
         }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_AUTH_EXTERNAL_URLS") {
+            self.auth.external_urls = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(raw) = get("GATEWAY_AUTH_COOKIE_SECURE") {
+            self.auth.cookie_secure = parse_bool_env("GATEWAY_AUTH_COOKIE_SECURE", &raw)?;
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_AUTH_SESSION_TTL_SECS") {
+            self.auth.session_ttl_secs = parse_u64_env("GATEWAY_AUTH_SESSION_TTL_SECS", &raw)?;
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_AUTH_TRUSTED_PROXIES") {
+            self.auth.trusted_proxies = raw
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
+        if let Some(raw) = get("GATEWAY_AUTH_LOCAL_ENABLED") {
+            self.auth.local_enabled = parse_bool_env("GATEWAY_AUTH_LOCAL_ENABLED", &raw)?;
+        }
+        if let Some(raw) = get("GATEWAY_AUTH_ADMIN_TOKEN_UI_ENABLED") {
+            self.auth.admin_token_ui_enabled =
+                parse_bool_env("GATEWAY_AUTH_ADMIN_TOKEN_UI_ENABLED", &raw)?;
+        }
+        if let Some(raw) = get_non_empty(&get, "GATEWAY_AUTH_TAILSCALE_SOURCE") {
+            let source: TailscaleSource =
+                serde_json::from_value(serde_json::Value::String(raw.to_ascii_lowercase()))
+                    .map_err(|_| ConfigError::InvalidValue {
+                        field: "GATEWAY_AUTH_TAILSCALE_SOURCE".to_string(),
+                        message: format!(
+                            "invalid tailscale source \"{raw}\" (expected local_api, api, or header)"
+                        ),
+                    })?;
+            let ts = self.auth.tailscale.get_or_insert_with(|| TailscaleAuthConfig {
+                source,
+                tailnet: String::new(),
+                socket: None,
+                forwarded_hops: None,
+                oauth_client_id_env: None,
+                oauth_client_secret_env: None,
+                automatic_entry: false,
+                api_base_url: None,
+                cache_ttl_secs: None,
+                max_stale_secs: None,
+            });
+            ts.source = source;
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_AUTH_TAILSCALE_TAILNET") {
+            if let Some(ts) = self.auth.tailscale.as_mut() {
+                ts.tailnet = val;
+            }
+        }
+        if let Some(val) = get_non_empty(&get, "GATEWAY_AUTH_TAILSCALE_SOCKET") {
+            if let Some(ts) = self.auth.tailscale.as_mut() {
+                ts.socket = Some(val);
+            }
+        }
+        if let Some(raw) = get("GATEWAY_AUTH_TAILSCALE_AUTOMATIC_ENTRY") {
+            let enabled = parse_bool_env("GATEWAY_AUTH_TAILSCALE_AUTOMATIC_ENTRY", &raw)?;
+            if let Some(ts) = self.auth.tailscale.as_mut() {
+                ts.automatic_entry = enabled;
+            }
+        }
         Ok(())
     }
 
@@ -1262,6 +1343,7 @@ impl GatewayConfig {
         if let Some(mcp) = &self.mcp {
             mcp.validate()?;
         }
+        self.auth.validate()?;
         if self.deny_by_default_models {
             eprintln!(
                 "warning: deny_by_default_models / GATEWAY_DENY_BY_DEFAULT_MODELS is deprecated \
@@ -1291,6 +1373,496 @@ impl GatewayConfig {
 
     pub fn enabled_upstream_count(&self) -> usize {
         self.upstreams.iter().filter(|u| u.enabled).count()
+    }
+}
+
+/// Whether an address that carries credentials or keys may be used: `https`, or plain `http`
+/// to loopback (`localhost`, `127.0.0.1`, `::1`) for development and tests.
+/// Rejects userinfo (`@`) to prevent host-disguising URLs such as `http://127.0.0.1@evil.example`.
+pub fn is_secure_auth_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        return true;
+    }
+    if !scheme.eq_ignore_ascii_case("http") {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn default_session_ttl_secs() -> u64 {
+    DEFAULT_AUTH_SESSION_TTL_SECS
+}
+
+fn default_oidc_scopes() -> Vec<String> {
+    vec![
+        "openid".to_string(),
+        "profile".to_string(),
+        "email".to_string(),
+    ]
+}
+
+fn default_role_viewer() -> String {
+    "viewer".to_string()
+}
+
+/// Admin console authentication and RBAC configuration under `[auth]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AuthConfig {
+    /// Allowed external origins for redirects and `Origin` checks. HTTPS required except loopback.
+    pub external_urls: Vec<String>,
+    /// Set the `Secure` attribute on session and OIDC binder cookies.
+    #[serde(default = "default_true")]
+    pub cookie_secure: bool,
+    /// Lifetime of a session cookie in seconds (bounded to `[300, 2592000]`).
+    #[serde(default = "default_session_ttl_secs")]
+    pub session_ttl_secs: u64,
+    /// Trusted proxy IPs or CIDR ranges for `X-Forwarded-For` and Tailscale `header` mode.
+    pub trusted_proxies: Vec<String>,
+    /// Enable local username/password sign-in (Argon2id).
+    pub local_enabled: bool,
+    /// Keep `GATEWAY_ADMIN_TOKEN` sign-in available in the web console.
+    #[serde(default = "default_true")]
+    pub admin_token_ui_enabled: bool,
+    /// OpenID Connect SSO providers.
+    pub oidc: OidcAuthConfig,
+    /// Optional Tailscale identity configuration.
+    pub tailscale: Option<TailscaleAuthConfig>,
+    /// Idempotently reconciled bootstrap admin/viewer users on startup.
+    pub bootstrap_users: Vec<BootstrapUserConfig>,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            external_urls: Vec::new(),
+            cookie_secure: true,
+            session_ttl_secs: DEFAULT_AUTH_SESSION_TTL_SECS,
+            trusted_proxies: Vec::new(),
+            local_enabled: false,
+            admin_token_ui_enabled: true,
+            oidc: OidcAuthConfig::default(),
+            tailscale: None,
+            bootstrap_users: Vec::new(),
+        }
+    }
+}
+
+/// OIDC configuration wrapper under `[auth.oidc]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OidcAuthConfig {
+    pub providers: Vec<OidcProviderConfig>,
+}
+
+/// Single OpenID Connect provider entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OidcProviderConfig {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub issuer: String,
+    pub client_id: String,
+    /// Environment variable holding the client secret.
+    /// Defaults to `GATEWAY_AUTH_OIDC_<UPPER_ID>_CLIENT_SECRET`.
+    #[serde(default)]
+    pub client_secret_env: Option<String>,
+    /// Callback URL. Defaults to `<external_urls[0]>/v1/admin/auth/oidc/<id>/callback`.
+    #[serde(default)]
+    pub redirect_url: Option<String>,
+    #[serde(default = "default_oidc_scopes")]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub auto_provision: bool,
+}
+
+impl OidcProviderConfig {
+    pub fn effective_client_secret_env(&self) -> String {
+        if let Some(env) = self
+            .client_secret_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return env.to_string();
+        }
+        let upper = self
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>();
+        format!("GATEWAY_AUTH_OIDC_{upper}_CLIENT_SECRET")
+    }
+
+    pub fn effective_display_name(&self) -> &str {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+    }
+
+    pub fn effective_redirect_url(&self, external_urls: &[String]) -> Option<String> {
+        if let Some(url) = self
+            .redirect_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url.to_string());
+        }
+        external_urls.first().map(|base| {
+            format!(
+                "{}/v1/admin/auth/oidc/{}/callback",
+                base.trim_end_matches('/'),
+                self.id
+            )
+        })
+    }
+}
+
+/// Source mode for Tailscale identity resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleSource {
+    LocalApi,
+    Api,
+    Header,
+}
+
+impl TailscaleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LocalApi => "local_api",
+            Self::Api => "api",
+            Self::Header => "header",
+        }
+    }
+}
+
+/// Tailscale identity configuration under `[auth.tailscale]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TailscaleAuthConfig {
+    pub source: TailscaleSource,
+    pub tailnet: String,
+    #[serde(default)]
+    pub socket: Option<String>,
+    #[serde(default)]
+    pub forwarded_hops: Option<u32>,
+    #[serde(default)]
+    pub oauth_client_id_env: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret_env: Option<String>,
+    #[serde(default)]
+    pub automatic_entry: bool,
+    /// Optional API base URL override (defaults to `https://api.tailscale.com`).
+    #[serde(default)]
+    pub api_base_url: Option<String>,
+    #[serde(default)]
+    pub cache_ttl_secs: Option<u64>,
+    #[serde(default)]
+    pub max_stale_secs: Option<u64>,
+}
+
+impl TailscaleAuthConfig {
+    pub fn effective_socket(&self) -> &str {
+        self.socket
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TAILSCALE_SOCKET)
+    }
+
+    pub fn effective_oauth_client_id_env(&self) -> &str {
+        self.oauth_client_id_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TAILSCALE_OAUTH_CLIENT_ID_ENV)
+    }
+
+    pub fn effective_oauth_client_secret_env(&self) -> &str {
+        self.oauth_client_secret_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TAILSCALE_OAUTH_CLIENT_SECRET_ENV)
+    }
+
+    pub fn effective_api_base_url(&self) -> &str {
+        self.api_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_TAILSCALE_API_BASE_URL)
+    }
+
+    pub fn effective_cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl_secs
+            .unwrap_or(DEFAULT_TAILSCALE_CACHE_TTL_SECS)
+            .max(1)
+    }
+
+    pub fn effective_max_stale_secs(&self) -> u64 {
+        self.max_stale_secs
+            .unwrap_or(DEFAULT_TAILSCALE_MAX_STALE_SECS)
+            .max(self.effective_cache_ttl_secs())
+    }
+}
+
+/// Bootstrap identity linked to a bootstrap user on startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapIdentityConfig {
+    pub method: String,
+    #[serde(default)]
+    pub issuer: Option<String>,
+    pub subject: String,
+}
+
+/// Bootstrap user idempotently reconciled on startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BootstrapUserConfig {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_role_viewer")]
+    pub role: String,
+    #[serde(default)]
+    pub password_env: Option<String>,
+    #[serde(default)]
+    pub identities: Vec<BootstrapIdentityConfig>,
+}
+
+impl AuthConfig {
+    pub fn parsed_trusted_proxies(&self) -> Result<Vec<IpNet>, ConfigError> {
+        self.trusted_proxies
+            .iter()
+            .map(|entry| {
+                let trimmed = entry.trim();
+                if let Ok(net) = trimmed.parse::<IpNet>() {
+                    Ok(net)
+                } else if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                    Ok(IpNet::from(ip))
+                } else {
+                    Err(ConfigError::InvalidValue {
+                        field: "auth.trusted_proxies".to_string(),
+                        message: format!("invalid IP or CIDR entry \"{trimmed}\""),
+                    })
+                }
+            })
+            .collect()
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(MIN_AUTH_SESSION_TTL_SECS..=MAX_AUTH_SESSION_TTL_SECS).contains(&self.session_ttl_secs)
+        {
+            return Err(ConfigError::InvalidValue {
+                field: "auth.session_ttl_secs".to_string(),
+                message: format!(
+                    "must be between {MIN_AUTH_SESSION_TTL_SECS} and {MAX_AUTH_SESSION_TTL_SECS} seconds"
+                ),
+            });
+        }
+
+        for url in &self.external_urls {
+            if !is_secure_auth_url(url) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.external_urls".to_string(),
+                    message: format!(
+                        "url \"{url}\" must use https:// (or loopback http://localhost / 127.0.0.1 / [::1]) without userinfo"
+                    ),
+                });
+            }
+        }
+
+        let trusted = self.parsed_trusted_proxies()?;
+
+        let mut provider_ids = BTreeSet::new();
+        for provider in &self.oidc.providers {
+            let id = provider.id.trim();
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.oidc.providers.id".to_string(),
+                    message: format!(
+                        "provider id \"{}\" must be non-empty and use only ASCII letters, digits, '-' or '_'",
+                        provider.id
+                    ),
+                });
+            }
+            if !provider_ids.insert(id.to_ascii_lowercase()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.oidc.providers.id".to_string(),
+                    message: format!("duplicate OIDC provider id \"{id}\""),
+                });
+            }
+            if !is_secure_auth_url(&provider.issuer) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.oidc.providers.issuer".to_string(),
+                    message: format!(
+                        "provider \"{id}\" issuer \"{}\" must use https:// (or loopback http://) without userinfo",
+                        provider.issuer
+                    ),
+                });
+            }
+            if provider.client_id.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.oidc.providers.client_id".to_string(),
+                    message: format!("provider \"{id}\" client_id must not be empty"),
+                });
+            }
+            match provider.effective_redirect_url(&self.external_urls) {
+                Some(url) if is_secure_auth_url(&url) => {}
+                Some(url) => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.oidc.providers.redirect_url".to_string(),
+                        message: format!(
+                            "provider \"{id}\" redirect_url \"{url}\" must use https:// (or loopback http://) without userinfo"
+                        ),
+                    });
+                }
+                None => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.oidc.providers.redirect_url".to_string(),
+                        message: format!(
+                            "provider \"{id}\" needs redirect_url or at least one auth.external_urls entry"
+                        ),
+                    });
+                }
+            }
+        }
+
+        if let Some(ts) = &self.tailscale {
+            if ts.tailnet.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.tailscale.tailnet".to_string(),
+                    message: "tailnet must not be empty".to_string(),
+                });
+            }
+            if ts.source == TailscaleSource::Header && trusted.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.trusted_proxies".to_string(),
+                    message: "tailscale source \"header\" requires non-empty auth.trusted_proxies"
+                        .to_string(),
+                });
+            }
+            if !is_secure_auth_url(ts.effective_api_base_url()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.tailscale.api_base_url".to_string(),
+                    message: "api_base_url must use https:// (or loopback http://) without userinfo"
+                        .to_string(),
+                });
+            }
+        }
+
+        let mut usernames = BTreeSet::new();
+        for user in &self.bootstrap_users {
+            let username = user.username.trim();
+            if username.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.bootstrap_users.username".to_string(),
+                    message: "username must not be empty".to_string(),
+                });
+            }
+            if !usernames.insert(username.to_ascii_lowercase()) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.bootstrap_users.username".to_string(),
+                    message: format!("duplicate bootstrap username \"{username}\""),
+                });
+            }
+            match user.role.trim().to_ascii_lowercase().as_str() {
+                "admin" | "viewer" => {}
+                other => {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.bootstrap_users.role".to_string(),
+                        message: format!(
+                            "bootstrap user \"{username}\" has invalid role \"{other}\" (expected admin or viewer)"
+                        ),
+                    });
+                }
+            }
+            for ident in &user.identities {
+                let method = ident.method.trim().to_ascii_lowercase();
+                if method != "oidc" && method != "tailscale" {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.bootstrap_users.identities.method".to_string(),
+                        message: format!(
+                            "bootstrap user \"{username}\" has invalid identity method \"{}\"",
+                            ident.method
+                        ),
+                    });
+                }
+                if ident.subject.trim().is_empty() {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.bootstrap_users.identities.subject".to_string(),
+                        message: format!(
+                            "bootstrap user \"{username}\" identity subject must not be empty"
+                        ),
+                    });
+                }
+                if method == "oidc"
+                    && ident
+                        .issuer
+                        .as_deref()
+                        .map(str::trim)
+                        .is_none_or(str::is_empty)
+                {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.bootstrap_users.identities.issuer".to_string(),
+                        message: format!(
+                            "bootstrap user \"{username}\" oidc identity requires issuer"
+                        ),
+                    });
+                }
+                if method == "tailscale"
+                    && ident
+                        .issuer
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                    && self
+                        .tailscale
+                        .as_ref()
+                        .map(|t| t.tailnet.trim())
+                        .filter(|s| !s.is_empty())
+                        .is_none()
+                {
+                    return Err(ConfigError::InvalidValue {
+                        field: "auth.bootstrap_users.identities.issuer".to_string(),
+                        message: format!(
+                            "bootstrap user \"{username}\" tailscale identity requires issuer or auth.tailscale.tailnet"
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
