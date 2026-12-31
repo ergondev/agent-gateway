@@ -1,6 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" class="ei ei-a" data-state="idle" data-project="agent-gateway" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img">
   <title>Agent Gateway</title>
+  <style>.ei{display:block;overflow:visible}.ei :is(.core,.glow,.cap,.halo,.term,.badge,.piece,.shp,.gem,.half,.shine){transform-box:fill-box;transform-origin:center}.ei stop{transition:stop-color .35s ease}.ei-a[data-state=idle] .core{animation:ea-breathe 4.8s ease-in-out infinite}.ei-a[data-state=thinking] .core{animation:ea-beat 1.2s ease-in-out infinite}@keyframes ea-breathe{0%,100%{transform:scale(1)}50%{transform:scale(1.06)}}@keyframes ea-beat{0%,100%{transform:scale(1)}22%{transform:scale(1.12)}60%{transform:scale(.96)}}@media (prefers-reduced-motion:reduce){.ei *,.ei stop{animation:none!important;transition:none!important}}</style>
   <defs>
+    <linearGradient id="ib" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232B3B"/><stop offset=".5" stop-color="#141A26"/><stop offset="1" stop-color="#0A0E16"/></linearGradient>
+    <linearGradient id="ir" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".34"/><stop offset=".45" stop-color="#fff" stop-opacity=".08"/><stop offset="1" stop-color="#fff" stop-opacity=".05"/></linearGradient>
     <linearGradient id="ag-spec" x1="26" y1="22" x2="102" y2="106" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#14B8A6"/>
       <stop offset="35%" stop-color="#0EA5E9"/>
@@ -13,20 +16,24 @@
       <stop offset="100%" stop-color="#0D9488"/>
     </linearGradient>
   </defs>
-  <!-- Horizontal parallel directional signal traces -->
-  <line x1="20" y1="48" x2="30" y2="48" stroke="url(#ag-teal)" stroke-width="7"/>
-  <line x1="98" y1="48" x2="108" y2="48" stroke="url(#ag-teal)" stroke-width="7"/>
-  <line x1="20" y1="80" x2="30" y2="80" stroke="url(#ag-teal)" stroke-width="7"/>
-  <line x1="98" y1="80" x2="108" y2="80" stroke="url(#ag-teal)" stroke-width="7"/>
-  <!-- PCB terminal rings -->
-  <circle cx="14" cy="48" r="6" stroke="#2DD4BF" stroke-width="5.5"/>
-  <circle cx="114" cy="48" r="6" stroke="#0D9488" stroke-width="5.5"/>
-  <circle cx="14" cy="80" r="6" stroke="#2DD4BF" stroke-width="5.5"/>
-  <circle cx="114" cy="80" r="6" stroke="#0D9488" stroke-width="5.5"/>
-  <!-- Central octagonal switching core -->
-  <polygon points="48,26 80,26 98,44 98,84 80,102 48,102 30,84 30,44" stroke="url(#ag-spec)" stroke-width="7.5" stroke-linejoin="round"/>
-  <!-- Inner teal-jade diamond switch -->
-  <polygon points="64,39 87,64 64,89 41,64" fill="url(#ag-teal)"/>
-  <!-- Luminous core node -->
-  <polygon points="64,53 74,64 64,75 54,64" fill="#F0FDFA"/>
+  <clipPath id="ik"><rect width="128" height="128" rx="29"/></clipPath>
+  <rect width="128" height="128" rx="29" fill="url(#ib)"/>
+  <g clip-path="url(#ik)">
+    <g transform="translate(64 64) scale(0.84) translate(-64 -64)">
+      <line x1="20" y1="48" x2="30" y2="48" stroke="url(#ag-teal)" stroke-width="7"/>
+      <line x1="98" y1="48" x2="108" y2="48" stroke="url(#ag-teal)" stroke-width="7"/>
+      <line x1="20" y1="80" x2="30" y2="80" stroke="url(#ag-teal)" stroke-width="7"/>
+      <line x1="98" y1="80" x2="108" y2="80" stroke="url(#ag-teal)" stroke-width="7"/>
+      <circle cx="14" cy="48" r="6" stroke="#2DD4BF" stroke-width="5.5"/>
+      <circle cx="114" cy="48" r="6" stroke="#0D9488" stroke-width="5.5"/>
+      <circle cx="14" cy="80" r="6" stroke="#2DD4BF" stroke-width="5.5"/>
+      <circle cx="114" cy="80" r="6" stroke="#0D9488" stroke-width="5.5"/>
+      <polygon points="48,26 80,26 98,44 98,84 80,102 48,102 30,84 30,44" stroke="url(#ag-spec)" stroke-width="7.5" stroke-linejoin="round"/>
+      <g class="core">
+        <polygon points="64,39 87,64 64,89 41,64" fill="url(#ag-teal)"/>
+        <polygon points="64,53 74,64 64,75 54,64" fill="#F0FDFA"/>
+      </g>
+    </g>
+  </g>
+  <rect x=".75" y=".75" width="126.5" height="126.5" rx="28.3" fill="none" stroke="url(#ir)" stroke-width="1.5"/>
 </svg>
