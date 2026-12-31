@@ -1,9 +1,145 @@
 // Web console of agent-gateway. It talks to the REST Admin API of the gateway that serves it.
 
 const TOKEN_KEY = 'agent-gateway-admin-token';
+const LANG_KEY = 'agent-gateway-lang';
+const SIGNED_OUT_KEY = 'agent-gateway-signed-out';
 const LIVE_REFRESH_MS = 10_000;
 
 const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------- i18n
+
+const I18N = {
+  'en-GB': {
+    nav_overview: 'Overview',
+    nav_accounts: 'Accounts and pools',
+    nav_apps: 'Apps',
+    nav_usage: 'Usage and cost',
+    nav_dry_run: 'Route inspector',
+    nav_users: 'Users',
+    sign_out: 'Sign out',
+    sign_in: 'Sign in',
+    username: 'Username',
+    password: 'Password',
+    token_toggle: 'Sign in with admin token',
+    token_label: 'Admin token',
+    token_help: 'The value of GATEWAY_ADMIN_TOKEN.',
+    token_submit: 'Sign in with token',
+    tailscale_sign_in: 'Sign in with Tailscale',
+    sso_continue: 'Continue with',
+    role_admin: 'Admin',
+    role_viewer: 'Viewer',
+    no_auth_methods: 'No sign-in methods are enabled on this gateway.',
+    users_intro: 'Manage console accounts, roles, passwords, and linked identities.',
+    add_user: 'Add user',
+    refresh: 'Refresh',
+    edit: 'Edit',
+    delete: 'Delete',
+    disable: 'Disable',
+    enable: 'Enable',
+    set_password: 'Set password',
+    link_identity: 'Link identity',
+    unlink: 'Unlink',
+    no_users: 'No users yet.',
+    no_identities: 'None linked',
+    admin_required: 'Admin role is required to manage users.',
+    session_expired: 'Your session expired. Sign in again.',
+    token_invalid: 'A token has no spaces and no special characters. Copy it again.',
+  },
+  th: {
+    nav_overview: 'ภาพรวม',
+    nav_accounts: 'บัญชีและพูล',
+    nav_apps: 'แอป',
+    nav_usage: 'การใช้งานและค่าใช้จ่าย',
+    nav_dry_run: 'ตรวจสอบเส้นทาง',
+    nav_users: 'ผู้ใช้',
+    sign_out: 'ออกจากระบบ',
+    sign_in: 'เข้าสู่ระบบ',
+    username: 'ชื่อผู้ใช้',
+    password: 'รหัสผ่าน',
+    token_toggle: 'เข้าสู่ระบบด้วยโทเค็นผู้ดูแล',
+    token_label: 'โทเค็นผู้ดูแล',
+    token_help: 'ค่าของ GATEWAY_ADMIN_TOKEN',
+    token_submit: 'เข้าสู่ระบบด้วยโทเค็น',
+    tailscale_sign_in: 'เข้าสู่ระบบด้วย Tailscale',
+    sso_continue: 'ดำเนินการต่อด้วย',
+    role_admin: 'ผู้ดูแลระบบ',
+    role_viewer: 'ผู้ดู',
+    no_auth_methods: 'ไม่มีวิธีเข้าสู่ระบบที่เปิดใช้งานบนเกตเวย์นี้',
+    users_intro: 'จัดการบัญชีคอนโซล บทบาท รหัสผ่าน และตัวตนที่เชื่อมโยง',
+    add_user: 'เพิ่มผู้ใช้',
+    refresh: 'รีเฟรช',
+    edit: 'แก้ไข',
+    delete: 'ลบ',
+    disable: 'ปิดใช้งาน',
+    enable: 'เปิดใช้งาน',
+    set_password: 'ตั้งรหัสผ่าน',
+    link_identity: 'เชื่อมโยงตัวตน',
+    unlink: 'ยกเลิกเชื่อมโยง',
+    no_users: 'ยังไม่มีผู้ใช้',
+    no_identities: 'ยังไม่เชื่อมโยง',
+    admin_required: 'ต้องใช้สิทธิ์ผู้ดูแลระบบเพื่อจัดการผู้ใช้',
+    session_expired: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่',
+    token_invalid: 'โทเค็นต้องไม่มีช่องว่างหรืออักขระพิเศษ กรุณาคัดลอกใหม่',
+  },
+};
+
+let currentLang = sessionStorage.getItem(LANG_KEY) === 'th' ? 'th' : 'en-GB';
+let sessionUser = null;
+let csrfToken = '';
+let authMethods = null;
+let autoEntryAttempted = false;
+
+const t = (key) => I18N[currentLang]?.[key] ?? I18N['en-GB'][key] ?? key;
+
+function applyLang(lang) {
+  currentLang = lang === 'th' ? 'th' : 'en-GB';
+  sessionStorage.setItem(LANG_KEY, currentLang);
+  document.documentElement.lang = currentLang;
+  const s1 = $('sign-in-lang-select');
+  const s2 = $('lang-select');
+  if (s1) s1.value = currentLang;
+  if (s2) s2.value = currentLang;
+  for (const el of document.querySelectorAll('[data-i18n]')) {
+    el.textContent = t(el.dataset.i18n);
+  }
+  const map = [
+    ['lbl-username', 'username'],
+    ['lbl-password', 'password'],
+    ['btn-local-submit', 'sign_in'],
+    ['lbl-token-toggle', 'token_toggle'],
+    ['lbl-token', 'token_label'],
+    ['token-help', 'token_help'],
+    ['btn-token-submit', 'token_submit'],
+  ];
+  for (const [id, key] of map) {
+    const el = $(id);
+    if (el) el.textContent = t(key);
+  }
+  updateUserBadge();
+  if (authMethods && !$('sign-in').hidden) renderSignInMethods();
+}
+
+function updateUserBadge() {
+  const badge = $('user-badge');
+  const usersNav = document.querySelector('nav a[href="/ui/users"]');
+  if (!sessionUser) {
+    document.body.removeAttribute('data-role');
+    if (badge) badge.hidden = true;
+    if (usersNav) usersNav.hidden = true;
+    return;
+  }
+  const role = sessionUser.role === 'viewer' ? 'viewer' : 'admin';
+  document.body.dataset.role = role;
+  if (badge) {
+    badge.hidden = false;
+    $('user-name').textContent = sessionUser.display_name || sessionUser.username || role;
+    const roleEl = $('user-role');
+    roleEl.textContent = t(role === 'admin' ? 'role_admin' : 'role_viewer');
+    roleEl.className = `role-badge ${role}`;
+  }
+  if (usersNav) usersNav.hidden = role !== 'admin';
+}
 
 // ---------------------------------------------------------------- Elements
 
@@ -143,23 +279,35 @@ class ApiError extends Error {
   }
 }
 
+const UNSAFE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+
 async function api(path, { method = 'GET', body, token = sessionStorage.getItem(TOKEN_KEY) } = {}) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (!token && csrfToken && UNSAFE_METHODS.has(method.toUpperCase())) {
+    headers['x-csrf-token'] = csrfToken;
+  }
   let response;
   try {
     response = await fetch(`/v1/admin/${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body && { 'content-type': 'application/json' }) },
-      body: body && JSON.stringify(body),
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
       cache: 'no-store',
-      credentials: 'omit',
+      credentials: 'same-origin',
     });
   } catch {
     throw new ApiError(0, 'The gateway does not answer. Check that it runs and that you can reach it.');
   }
   const answer = await response.json().catch(() => null);
   if (response.ok) return answer;
-  if (response.status === 401 && token === sessionStorage.getItem(TOKEN_KEY)) {
-    signOut('The gateway does not accept this token any more. Sign in again.');
+  if (response.status === 401 && !path.startsWith('auth/')) {
+    if (token && token === sessionStorage.getItem(TOKEN_KEY)) {
+      clearClientAuth(t('session_expired'));
+    } else if (!token && sessionUser) {
+      clearClientAuth(t('session_expired'));
+    }
   }
   throw new ApiError(response.status, answer?.message ?? `The gateway answered with status ${response.status}.`);
 }
@@ -1015,6 +1163,134 @@ function candidate({ account_id: id, pool_name: pool, provider, track, priority,
     h('div', null, words, until && help('Ends ', time(until))));
 }
 
+// ---------------------------------------------------------------- Users
+
+function openUsers(page) {
+  const box = h('section', { class: 'panel' });
+  page.append(box);
+  return async () => {
+    if (sessionUser?.role !== 'admin') {
+      return () => fill(box, empty(t('admin_required')));
+    }
+    const { users } = await api('users');
+    return () => fill(box,
+      h('div', { class: 'row' },
+        h('p', { class: 'muted grow' }, t('users_intro')),
+        button('add-user', t('add_user'), () => editUser())),
+      users.length === 0 ? empty(t('no_users')) : table('Users', [
+        ['User', 'id', (u) => [h('strong', null, u.username), u.display_name && u.display_name !== u.username && help(u.display_name)]],
+        ['Role', 'fit', (u) => h('span', { class: `role-badge ${u.role}` }, t(u.role === 'admin' ? 'role_admin' : 'role_viewer'))],
+        ['State', 'fit', (u) => state(u.disabled ? 'disabled' : 'enabled')],
+        ['Identities', 'wide', (u) => renderIdentities(u)],
+        ['Password', 'fit', (u) => (u.has_password ? 'Set' : h('span', { class: 'muted' }, 'None'))],
+        ['Actions', 'actions', (u) => [
+          button(`edit:user:${u.id}`, t('edit'), () => editUser(u), 'quiet'),
+          button(`pwd:user:${u.id}`, t('set_password'), () => setUserPassword(u), 'quiet'),
+          button(`id:user:${u.id}`, t('link_identity'), () => linkIdentity(u), 'quiet'),
+          button(`toggle:user:${u.id}`, u.disabled ? t('enable') : t('disable'), () =>
+            send(`${u.disabled ? 'Enabled' : 'Disabled'} ${u.username}`, `users/${seg(u.id)}`, {
+              method: 'PATCH',
+              body: { disabled: !u.disabled },
+            }), 'quiet'),
+          button(`delete:user:${u.id}`, t('delete'), () =>
+            confirmDelete(`user ${u.username}`, 'All active sessions and linked identities for this user will be removed.', `users/${seg(u.id)}`), 'quiet'),
+        ]],
+      ], users));
+  };
+}
+
+function renderIdentities(user) {
+  const list = user.identities ?? [];
+  if (list.length === 0) return h('span', { class: 'muted' }, t('no_identities'));
+  return h('div', { class: 'row tags' }, list.map((id) =>
+    h('span', { class: 'tag identity-tag' },
+      `${id.method}: ${id.subject}`,
+      id.issuer && help(id.issuer),
+      button(`unlink:${id.id}`, '×', () =>
+        send(`Unlinked ${id.subject}`, `users/${seg(user.id)}/identities/${seg(id.id)}`, { method: 'DELETE' }), 'quiet'))));
+}
+
+function editUser(user) {
+  openForm({
+    title: user ? `Edit user ${user.username}` : 'Add user',
+    action: user ? 'Save user' : 'Add user',
+    fields: [
+      !user && field('Username', input('username', { required: true, maxlength: 128 })),
+      field('Display name', input('display_name', { maxlength: 128, value: user?.display_name ?? '' })),
+      field('Role', select('role', [['admin', 'Admin'], ['viewer', 'Viewer']], user?.role ?? 'viewer')),
+      !user && field('Password (optional)', input('password', { type: 'password', autocomplete: 'new-password' }),
+        'At least 12 characters. Leave empty for SSO-only accounts.'),
+    ],
+    async save(form) {
+      if (user) {
+        await api(`users/${seg(user.id)}`, {
+          method: 'PATCH',
+          body: {
+            display_name: form.get('display_name').trim(),
+            role: form.get('role'),
+          },
+        });
+        notify(`Saved user ${user.username}`);
+        return;
+      }
+      const pwd = form.get('password');
+      const body = {
+        username: form.get('username').trim(),
+        display_name: form.get('display_name').trim() || form.get('username').trim(),
+        role: form.get('role'),
+      };
+      if (pwd) body.password = pwd;
+      await api('users', { method: 'POST', body });
+      notify(`Added user ${body.username}`);
+    },
+  });
+}
+
+function setUserPassword(user) {
+  openForm({
+    title: `Set password for ${user.username}`,
+    action: 'Save password',
+    fields: [
+      field('New password', input('password', { type: 'password', autocomplete: 'new-password' }),
+        '12 to 128 characters. Leave empty to remove password sign-in.'),
+    ],
+    async save(form) {
+      const pwd = form.get('password');
+      await api(`users/${seg(user.id)}`, {
+        method: 'PATCH',
+        body: { password: pwd || null },
+      });
+      notify(pwd ? `Updated password for ${user.username}` : `Cleared password for ${user.username}`);
+    },
+  });
+}
+
+function linkIdentity(user) {
+  openForm({
+    title: `Link identity to ${user.username}`,
+    action: 'Link identity',
+    fields: [
+      field('Method', select('method', [['oidc', 'OIDC'], ['tailscale', 'Tailscale']], 'oidc')),
+      field('Issuer', input('issuer', { required: true, maxlength: 256 }),
+        'OIDC issuer URL or Tailscale tailnet name.'),
+      field('Subject', input('subject', { required: true, maxlength: 256 }),
+        'OIDC sub claim or lowercase Tailscale login.'),
+      field('Email (optional)', input('email', { type: 'email', maxlength: 256 })),
+    ],
+    async save(form) {
+      const body = {
+        method: form.get('method'),
+        issuer: form.get('issuer').trim(),
+        subject: form.get('subject').trim(),
+      };
+      const email = form.get('email').trim();
+      if (email) body.email = email;
+      await api(`users/${seg(user.id)}/identities`, { method: 'POST', body });
+      notify(`Linked ${body.method} identity to ${user.username}`);
+    },
+  });
+}
+
 // ---------------------------------------------------------------- Pages
 
 /** `open` builds the frame of a page. It returns a function that loads data and returns a render step. */
@@ -1024,6 +1300,7 @@ const PAGES = {
   apps: { title: 'Apps', open: openApps, live: true },
   usage: { title: 'Usage and cost', open: openUsage },
   'dry-run': { title: 'Route inspector', open: openDryRun },
+  users: { title: 'Users', open: openUsers },
 };
 
 const query = () => new URLSearchParams(location.search);
@@ -1041,8 +1318,12 @@ let current = null;
 let ticket = 0;
 let loading = false;
 
+function isAuthenticated() {
+  return Boolean(sessionUser || sessionStorage.getItem(TOKEN_KEY));
+}
+
 function openPage() {
-  if (!sessionStorage.getItem(TOKEN_KEY)) return;
+  if (!isAuthenticated()) return;
   const wanted = location.pathname.split('/')[2];
   const name = Object.hasOwn(PAGES, wanted) ? wanted : 'overview';
   const { title, open, live } = PAGES[name];
@@ -1054,7 +1335,7 @@ function openPage() {
   const page = $('page');
   page.replaceChildren(
     h('div', { class: 'row' }, h('h1', { class: 'grow' }, title),
-      h('div', { class: 'row' }, h('p', { id: 'updated', class: 'help' }), button('refresh', 'Refresh', () => refresh(), 'quiet'))),
+      h('div', { class: 'row' }, h('p', { id: 'updated', class: 'help' }), button('refresh', t('refresh'), () => refresh(), 'quiet'))),
     h('p', { id: 'problem', class: 'form-error', role: 'alert' }));
   current = { live, load: open(page) };
   refresh();
@@ -1101,8 +1382,10 @@ addEventListener('popstate', openPage);
 
 // ---------------------------------------------------------------- Sign-in
 
-function signOut(message = '') {
+function clearClientAuth(message = '') {
   sessionStorage.removeItem(TOKEN_KEY);
+  sessionUser = null;
+  csrfToken = '';
   ticket += 1;
   loading = false;
   current = null;
@@ -1111,35 +1394,180 @@ function signOut(message = '') {
   $('console').hidden = true;
   $('sign-in').hidden = false;
   $('sign-in-error').textContent = message;
-  $('token').focus();
+  updateUserBadge();
+  renderSignInMethods();
+}
+
+async function signOut(message = '') {
+  const hadSession = Boolean(sessionUser && !sessionStorage.getItem(TOKEN_KEY));
+  if (hadSession) {
+    try {
+      await fetch('/v1/admin/auth/logout', {
+        method: 'POST',
+        headers: csrfToken ? { 'x-csrf-token': csrfToken } : {},
+        cache: 'no-store',
+        credentials: 'same-origin',
+      });
+    } catch {
+      // Clear local state regardless of network errors during sign-out.
+    }
+  }
+  sessionStorage.setItem(SIGNED_OUT_KEY, '1');
+  clearClientAuth(message);
+  await loadAuthMethods();
 }
 
 function start() {
+  sessionStorage.removeItem(SIGNED_OUT_KEY);
+  updateUserBadge();
   $('sign-in').hidden = true;
   $('console').hidden = false;
   openPage();
 }
 
-$('sign-in').addEventListener('submit', async (event) => {
+function renderSignInMethods() {
+  const methods = authMethods ?? {};
+  const ssoBox = $('sso-methods');
+  const localForm = $('local-sign-in');
+  const tokenSection = $('token-section');
+  const next = location.pathname.startsWith('/ui/') ? `${location.pathname}${location.search}` : '/ui/overview';
+
+  const ssoButtons = [];
+  for (const provider of methods.oidc_providers ?? []) {
+    ssoButtons.push(h('a', {
+      class: 'sso-btn',
+      href: `/v1/admin/auth/oidc/${seg(provider.id)}/start?next=${seg(next)}`,
+    }, `${t('sso_continue')} ${provider.display_name || provider.id}`));
+  }
+  if (methods.tailscale?.enabled) {
+    ssoButtons.push(button('btn-tailscale', t('tailscale_sign_in'), () => signInWithTailscale(), 'sso-btn'));
+  }
+  ssoBox.hidden = ssoButtons.length === 0;
+  ssoBox.replaceChildren(...ssoButtons);
+
+  localForm.hidden = !methods.local_enabled;
+  const showToken = methods.admin_token_ui_enabled !== false;
+  tokenSection.hidden = !showToken;
+  if (showToken && !methods.local_enabled && ssoButtons.length === 0) {
+    tokenSection.open = true;
+  }
+}
+
+async function signInWithTailscale(silent = false) {
+  const problem = $('sign-in-error');
+  if (!silent) problem.textContent = '';
+  try {
+    const data = await api('auth/tailscale', { method: 'POST' });
+    sessionUser = data.user ?? { role: data.role, display_name: data.display_name, username: data.username };
+    csrfToken = data.csrf_token ?? '';
+    start();
+  } catch (error) {
+    if (!silent) problem.textContent = error.message;
+  }
+}
+
+async function loadAuthMethods() {
+  try {
+    const response = await fetch('/v1/admin/auth/methods', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
+    if (!response.ok) throw new Error(`Status ${response.status}`);
+    authMethods = await response.json();
+  } catch {
+    authMethods = { admin_token_ui_enabled: true, local_enabled: false, oidc_providers: [] };
+  }
+
+  if (authMethods.session) {
+    sessionUser = authMethods.session.user ?? authMethods.session;
+    csrfToken = authMethods.session.csrf_token ?? '';
+    start();
+    return;
+  }
+
+  if (sessionStorage.getItem(TOKEN_KEY)) {
+    sessionUser = { username: 'admin-token', display_name: 'Admin Token', role: 'admin' };
+    start();
+    return;
+  }
+
+  clearClientAuth(query().get('auth_error') ?? '');
+  if (query().get('auth_error')) setQuery({ auth_error: null });
+
+  if (
+    !autoEntryAttempted &&
+    authMethods.tailscale?.enabled &&
+    authMethods.tailscale?.automatic_entry &&
+    sessionStorage.getItem(SIGNED_OUT_KEY) !== '1'
+  ) {
+    autoEntryAttempted = true;
+    await signInWithTailscale(true);
+  }
+}
+
+$('local-sign-in').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const username = $('username').value.trim();
+  const password = $('password').value;
+  const problem = $('sign-in-error');
+  problem.textContent = '';
+  try {
+    const data = await api('auth/login', {
+      method: 'POST',
+      body: { username, password },
+    });
+    $('password').value = '';
+    sessionUser = data.user ?? { role: data.role, display_name: data.display_name, username: data.username };
+    csrfToken = data.csrf_token ?? '';
+    start();
+  } catch (error) {
+    problem.textContent = error.message;
+    $('password').select();
+  }
+});
+
+$('token-sign-in').addEventListener('submit', async (event) => {
   event.preventDefault();
   const token = $('token').value.trim();
   const problem = $('sign-in-error');
   problem.textContent = '';
   if (!/^[\x21-\x7e]+$/.test(token)) {
-    problem.textContent = 'A token has no spaces and no special characters. Copy it again.';
+    problem.textContent = t('token_invalid');
     return;
   }
   try {
-    await api('overview', { token });
-    sessionStorage.setItem(TOKEN_KEY, token);
+    const data = await api('auth/token', {
+      method: 'POST',
+      body: { token },
+    });
+    sessionStorage.removeItem(TOKEN_KEY);
     $('token').value = '';
+    sessionUser = data.user ?? { username: 'admin-token', display_name: 'Admin Token', role: 'admin' };
+    csrfToken = data.csrf_token ?? '';
     start();
   } catch (error) {
+    if (error.status === 404) {
+      try {
+        await api('overview', { token });
+        sessionStorage.setItem(TOKEN_KEY, token);
+        sessionUser = { username: 'admin-token', display_name: 'Admin Token', role: 'admin' };
+        $('token').value = '';
+        start();
+        return;
+      } catch (fallbackError) {
+        problem.textContent = fallbackError.message;
+        $('token').select();
+        return;
+      }
+    }
     problem.textContent = error.message;
     $('token').select();
   }
 });
+
+$('sign-in-lang-select').addEventListener('change', (event) => applyLang(event.target.value));
+$('lang-select').addEventListener('change', (event) => applyLang(event.target.value));
 $('sign-out').addEventListener('click', () => signOut());
 
-if (sessionStorage.getItem(TOKEN_KEY)) start();
-else signOut();
+applyLang(currentLang);
+loadAuthMethods();
