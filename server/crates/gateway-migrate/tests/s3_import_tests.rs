@@ -219,12 +219,15 @@ async fn usage_s3_import_matches_schema_is_idempotent_and_passes_parity() {
     assert!(first.parts_written > 0);
     assert_eq!(first.totals.requests, 9);
     assert_eq!(first.totals.cost_usd_micros, 1_812_301);
-    // Uncached input (1123) + cache_write (400) + output (577) + cache_read (3030) = 5130.
+    // Uncached input (1123) + cache_write (400) + answer output (547) + reasoning (30) = 2100 charged tokens.
+    // Cache reads (3030) are excluded from `charged_tokens`, matching `Usage::capped_tokens()`.
     assert_eq!(first.totals.input_tokens, 1123);
     assert_eq!(first.totals.cache_write_tokens, 400);
-    assert_eq!(first.totals.output_tokens, 577);
+    assert_eq!(first.totals.output_tokens, 547);
     assert_eq!(first.totals.cache_read_tokens, 3030);
     assert_eq!(first.totals.reasoning_tokens, 30);
+    assert_eq!(first.totals.charged_tokens, 2100);
+    assert_eq!(first.totals.unpriced_count, 1);
 
     // Every uploaded Parquet file matches `usage_parquet_schema()` exactly.
     let expected_schema = usage_parquet_schema();
@@ -343,6 +346,58 @@ async fn usage_s3_import_matches_schema_is_idempotent_and_passes_parity() {
         parity_fail.actual_totals.cost_usd_micros,
         parity_fail.expected_totals.cost_usd_micros + 123
     );
+}
+
+#[tokio::test]
+async fn utc_partition_and_ict_day_grouping_diverge_across_17z_boundary() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let cfg = test_s3_config(endpoint);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("gateway_apps.jsonl"), "").unwrap();
+    let usage_path = dir.path().join("gateway_usage.jsonl");
+    let mut f = std::fs::File::create(&usage_path).unwrap();
+    writeln!(
+        f,
+        r#"{{"ts":"2026-06-01T18:30:00Z","app":"shop","provider":"claude","identity":"alpha","model":"model-a","input_tokens":100,"output_tokens":50,"cache_read_tokens":20,"cache_write_tokens":10,"reasoning_tokens":15,"est_cost_usd":0.25,"status":"ok","http_status":200,"latency_ms":100,"streamed":false,"project":"acme/shop"}}"#
+    )
+    .unwrap();
+
+    let mut src = DirSource::open(dir.path()).unwrap();
+    let report = import_usage_to_s3(&mut src, cfg.clone(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(report.active_rows, 1);
+    assert_eq!(report.totals.input_tokens, 100);
+    assert_eq!(report.totals.cache_write_tokens, 10);
+    assert_eq!(report.totals.output_tokens, 35); // 50 - 15 reasoning
+    assert_eq!(report.totals.reasoning_tokens, 15);
+    assert_eq!(report.totals.cache_read_tokens, 20);
+    assert_eq!(report.totals.charged_tokens, 160); // 100 + 10 + 35 + 15
+
+    // S3 Hive partition key uses UTC day (2026-06-01).
+    {
+        let objects = mock.objects.lock().unwrap();
+        assert!(
+            objects.keys().any(|k| k.contains("/usage/dt=2026-06-01/")),
+            "expected UTC partition dt=2026-06-01, got {:?}",
+            objects.keys().collect::<Vec<_>>()
+        );
+    }
+
+    // Expected parity buckets group by ICT day (2026-06-02).
+    let mut src2 = DirSource::open(dir.path()).unwrap();
+    let (rows, ..) = gateway_migrate::s3_import::load_legacy_usage_as_parquet(&mut src2, false)
+        .await
+        .unwrap();
+    let (buckets, _) = gateway_migrate::s3_import::aggregate_expected_buckets(&rows);
+    assert_eq!(buckets.len(), 1);
+    let bucket_key = buckets.keys().next().unwrap();
+    assert_eq!(bucket_key.dt, "2026-06-02");
+
+    let parity = verify_usage_s3_parity(dir.path(), cfg).await.unwrap();
+    assert!(parity.passed, "expected parity pass: {parity}");
+    assert_eq!(parity.actual_totals.charged_tokens, 160);
+    assert_eq!(parity.actual_totals.output_tokens, 35);
 }
 
 #[tokio::test]

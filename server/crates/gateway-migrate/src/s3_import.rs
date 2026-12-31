@@ -62,17 +62,24 @@ pub fn ict_day(ts: DateTime<Utc>) -> String {
 /// Converts a legacy [`UsageRecord`] into a [`UsageParquetRecord`] matching
 /// `spec/sql/hoarddb_athena_tables.sql` (`usage_ledger`).
 ///
-/// Note on token accounting: in `UsageRecord`, `input_tokens` already equals
-/// `legacy.input_tokens + legacy.cache_write_tokens` for legacy Postgres compatibility.
-/// In Parquet (`usage_ledger`), `input_tokens` and `cache_write_tokens` are separate columns,
-/// so we subtract `cache_write_tokens` here to avoid double-counting.
+/// Note on token accounting:
+/// - In `UsageRecord`, `input_tokens` already equals `legacy.input_tokens + legacy.cache_write_tokens`
+///   for legacy Postgres compatibility. In Parquet (`usage_ledger`), `input_tokens` and
+///   `cache_write_tokens` are separate columns, so we subtract `cache_write_tokens` here.
+/// - Legacy `output_tokens` includes reasoning tokens, whereas live `usage_ledger` stores answer
+///   tokens without reasoning (`gateway-metering/src/usage.rs`). We subtract `reasoning_tokens`
+///   with `saturating_sub` so Postgres import (`gateway-migrate/src/usage.rs`) and S3 import agree
+///   on which rows are accepted without double-counting reasoning tokens.
+/// - `charged_tokens` follows `Usage::capped_tokens()`: all token classes except cache reads
+///   (`input_tokens + cache_write_tokens + output_tokens + reasoning_tokens`).
 pub fn usage_record_to_parquet(row: &UsageRecord, ledger_id: i64) -> UsageParquetRecord {
     let uncached_input = row.input_tokens.saturating_sub(row.cache_write_tokens);
     let reasoning_tokens = row.reasoning_tokens.unwrap_or(0);
-    let charged_tokens = row
-        .input_tokens
-        .saturating_add(row.output_tokens)
-        .saturating_add(row.cached_tokens);
+    let answer_output = row.output_tokens.saturating_sub(reasoning_tokens);
+    let charged_tokens = uncached_input
+        .saturating_add(row.cache_write_tokens)
+        .saturating_add(answer_output)
+        .saturating_add(reasoning_tokens);
     let has_tokens = row.input_tokens > 0 || row.output_tokens > 0 || row.cached_tokens > 0;
     let unpriced = has_tokens && row.cost_usd_micros.is_none();
 
@@ -92,7 +99,7 @@ pub fn usage_record_to_parquet(row: &UsageRecord, ledger_id: i64) -> UsageParque
         track: row.track.clone(),
         status_code: Some(row.status_code),
         input_tokens: uncached_input,
-        output_tokens: row.output_tokens,
+        output_tokens: answer_output,
         cache_read_tokens: row.cached_tokens,
         cache_write_tokens: row.cache_write_tokens,
         reasoning_tokens,
@@ -139,24 +146,26 @@ pub struct ParityTotals {
     pub cache_read_tokens: i64,
     pub cache_write_tokens: i64,
     pub reasoning_tokens: i64,
+    pub charged_tokens: i64,
     pub cost_usd_micros: i64,
+    pub unpriced_count: u64,
 }
 
 impl ParityTotals {
     pub fn add_parquet(&mut self, row: &UsageParquetRecord) {
-        self.requests += 1;
-        self.input_tokens = self.input_tokens.saturating_add(row.input_tokens);
-        self.output_tokens = self.output_tokens.saturating_add(row.output_tokens);
-        self.cache_read_tokens = self.cache_read_tokens.saturating_add(row.cache_read_tokens);
-        self.cache_write_tokens = self
-            .cache_write_tokens
-            .saturating_add(row.cache_write_tokens);
-        self.reasoning_tokens = self.reasoning_tokens.saturating_add(row.reasoning_tokens);
-        self.cost_usd_micros = self
-            .cost_usd_micros
-            .saturating_add(row.cost_usd_micros.unwrap_or(0));
+        self.add_fields(
+            row.input_tokens,
+            row.output_tokens,
+            row.cache_read_tokens,
+            row.cache_write_tokens,
+            row.reasoning_tokens,
+            row.charged_tokens,
+            row.cost_usd_micros,
+            row.unpriced,
+        );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_fields(
         &mut self,
         input_tokens: i64,
@@ -164,7 +173,9 @@ impl ParityTotals {
         cache_read_tokens: i64,
         cache_write_tokens: i64,
         reasoning_tokens: i64,
+        charged_tokens: i64,
         cost_usd_micros: Option<i64>,
+        unpriced: bool,
     ) {
         self.requests += 1;
         self.input_tokens = self.input_tokens.saturating_add(input_tokens);
@@ -172,9 +183,11 @@ impl ParityTotals {
         self.cache_read_tokens = self.cache_read_tokens.saturating_add(cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.saturating_add(cache_write_tokens);
         self.reasoning_tokens = self.reasoning_tokens.saturating_add(reasoning_tokens);
+        self.charged_tokens = self.charged_tokens.saturating_add(charged_tokens);
         self.cost_usd_micros = self
             .cost_usd_micros
             .saturating_add(cost_usd_micros.unwrap_or(0));
+        self.unpriced_count += u64::from(unpriced);
     }
 }
 
@@ -217,14 +230,16 @@ impl fmt::Display for S3UsageImportReport {
         )?;
         writeln!(
             f,
-            "  totals: requests={} input={} output={} cache_read={} cache_write={} reasoning={} cost_usd_micros={}",
+            "  totals: requests={} input={} output={} cache_read={} cache_write={} reasoning={} charged={} cost_usd_micros={} unpriced={}",
             self.totals.requests,
             self.totals.input_tokens,
             self.totals.output_tokens,
             self.totals.cache_read_tokens,
             self.totals.cache_write_tokens,
             self.totals.reasoning_tokens,
+            self.totals.charged_tokens,
             self.totals.cost_usd_micros,
+            self.totals.unpriced_count,
         )?;
         for warning in &self.warnings {
             writeln!(f, "  warning: {warning}")?;
@@ -275,49 +290,57 @@ impl fmt::Display for S3UsageParityReport {
         )?;
         writeln!(
             f,
-            "  expected: requests={} input={} output={} cache_read={} cache_write={} reasoning={} cost_usd_micros={}",
+            "  expected: requests={} input={} output={} cache_read={} cache_write={} reasoning={} charged={} cost_usd_micros={} unpriced={}",
             self.expected_totals.requests,
             self.expected_totals.input_tokens,
             self.expected_totals.output_tokens,
             self.expected_totals.cache_read_tokens,
             self.expected_totals.cache_write_tokens,
             self.expected_totals.reasoning_tokens,
+            self.expected_totals.charged_tokens,
             self.expected_totals.cost_usd_micros,
+            self.expected_totals.unpriced_count,
         )?;
         writeln!(
             f,
-            "  actual:   requests={} input={} output={} cache_read={} cache_write={} reasoning={} cost_usd_micros={}",
+            "  actual:   requests={} input={} output={} cache_read={} cache_write={} reasoning={} charged={} cost_usd_micros={} unpriced={}",
             self.actual_totals.requests,
             self.actual_totals.input_tokens,
             self.actual_totals.output_tokens,
             self.actual_totals.cache_read_tokens,
             self.actual_totals.cache_write_tokens,
             self.actual_totals.reasoning_tokens,
+            self.actual_totals.charged_tokens,
             self.actual_totals.cost_usd_micros,
+            self.actual_totals.unpriced_count,
         )?;
         for m in &self.mismatches {
             writeln!(f, "  mismatch [{}]:", m.key)?;
             writeln!(
                 f,
-                "    expected: req={} in={} out={} cr={} cw={} rs={} cost={}",
+                "    expected: req={} in={} out={} cr={} cw={} rs={} chg={} cost={} unp={}",
                 m.expected.requests,
                 m.expected.input_tokens,
                 m.expected.output_tokens,
                 m.expected.cache_read_tokens,
                 m.expected.cache_write_tokens,
                 m.expected.reasoning_tokens,
+                m.expected.charged_tokens,
                 m.expected.cost_usd_micros,
+                m.expected.unpriced_count,
             )?;
             writeln!(
                 f,
-                "    actual:   req={} in={} out={} cr={} cw={} rs={} cost={}",
+                "    actual:   req={} in={} out={} cr={} cw={} rs={} chg={} cost={} unp={}",
                 m.actual.requests,
                 m.actual.input_tokens,
                 m.actual.output_tokens,
                 m.actual.cache_read_tokens,
                 m.actual.cache_write_tokens,
                 m.actual.reasoning_tokens,
+                m.actual.charged_tokens,
                 m.actual.cost_usd_micros,
+                m.actual.unpriced_count,
             )?;
         }
         Ok(())
@@ -437,10 +460,10 @@ pub async fn import_usage_to_s3(
     for ((dt, app), mut rows) in partitions {
         rows.sort_by_key(|r| (r.recorded_at, r.ledger_id));
         for chunk in rows.chunks(DEFAULT_PART_ROWS) {
-            let part_name = deterministic_part_name(chunk);
             let encoded = encode_usage_parquet(chunk).map_err(|e| {
                 MigrateError::Target(format!("failed to encode usage Parquet: {e}"))
             })?;
+            let part_name = deterministic_part_name(&encoded, chunk);
             if let Some(ref s3) = client {
                 let key = s3
                     .config()
@@ -477,9 +500,13 @@ pub async fn import_usage_to_s3(
     Ok(report)
 }
 
-fn deterministic_part_name(rows: &[UsageParquetRecord]) -> String {
+fn deterministic_part_name(encoded_parquet: &[u8], rows: &[UsageParquetRecord]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"agent-gateway-usage-import-part-v1\0");
+    // Include the mapping version tag and full encoded Parquet bytes so a corrected mapping
+    // never collides with or silently skips old incorrectly-mapped parts via HEAD.
+    hasher.update(b"agent-gateway-usage-import-part-v2\0");
+    hasher.update(encoded_parquet);
+    hasher.update(b"\0");
     for r in rows {
         hasher.update(r.ledger_id.to_le_bytes());
     }
@@ -518,7 +545,9 @@ struct DedupCandidate {
     cache_read_tokens: i64,
     cache_write_tokens: i64,
     reasoning_tokens: i64,
+    charged_tokens: i64,
     cost_usd_micros: Option<i64>,
+    unpriced: bool,
 }
 
 /// Verifies legacy `gateway_usage` source totals against imported S3 Parquet rows, applying the
@@ -623,7 +652,9 @@ pub async fn verify_usage_s3_parity_from_source(
             let cr_col = col_i64("cache_read_tokens")?;
             let cw_col = col_i64("cache_write_tokens")?;
             let rs_col = col_i64("reasoning_tokens")?;
+            let charged_col = col_i64("charged_tokens")?;
             let cost_col = col_i64("cost_usd_micros")?;
+            let unpriced_col = col_bool("unpriced")?;
             let estimated_col = col_bool("estimated")?;
 
             for i in 0..batch.num_rows() {
@@ -656,11 +687,13 @@ pub async fn verify_usage_s3_parity_from_source(
                     cache_read_tokens: cr_col.value(i),
                     cache_write_tokens: cw_col.value(i),
                     reasoning_tokens: rs_col.value(i),
+                    charged_tokens: charged_col.value(i),
                     cost_usd_micros: if cost_col.is_null(i) {
                         None
                     } else {
                         Some(cost_col.value(i))
                     },
+                    unpriced: unpriced_col.value(i),
                 };
 
                 // Match `usage_ledger_deduped`: `ORDER BY estimated ASC, recorded_at DESC`.
@@ -691,7 +724,9 @@ pub async fn verify_usage_s3_parity_from_source(
             row.cache_read_tokens,
             row.cache_write_tokens,
             row.reasoning_tokens,
+            row.charged_tokens,
             row.cost_usd_micros,
+            row.unpriced,
         );
         actual_totals.add_fields(
             row.input_tokens,
@@ -699,7 +734,9 @@ pub async fn verify_usage_s3_parity_from_source(
             row.cache_read_tokens,
             row.cache_write_tokens,
             row.reasoning_tokens,
+            row.charged_tokens,
             row.cost_usd_micros,
+            row.unpriced,
         );
     }
 

@@ -25,11 +25,13 @@ use crate::error::MigrateError;
 /// Summary returned by [`import_transcripts_ndjson`].
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscriptImportReport {
+    pub target: String,
     pub dry_run: bool,
     pub total_lines: usize,
     pub inserted: usize,
     pub deduplicated: usize,
     pub rejected: usize,
+    pub dropped_rows: u64,
     pub errors: Vec<String>,
 }
 
@@ -38,8 +40,13 @@ impl Display for TranscriptImportReport {
         let mode = if self.dry_run { "dry-run" } else { "apply" };
         write!(
             f,
-            "transcripts ({mode}): total={} inserted={} deduplicated={} rejected={}",
-            self.total_lines, self.inserted, self.deduplicated, self.rejected
+            "transcripts ({mode}, target={}): total={} inserted={} deduplicated={} rejected={} dropped={}",
+            self.target,
+            self.total_lines,
+            self.inserted,
+            self.deduplicated,
+            self.rejected,
+            self.dropped_rows
         )
     }
 }
@@ -87,6 +94,15 @@ pub async fn import_transcripts_ndjson_with_s3(
         ))
     })?;
     let reader = BufReader::new(file);
+
+    let target = if s3_config.is_some() {
+        "s3"
+    } else if target_pg_url.is_some() {
+        "postgres"
+    } else {
+        "none"
+    }
+    .to_string();
 
     let (recorder, s3_store_to_flush): (
         Option<TranscriptRecorder>,
@@ -143,22 +159,29 @@ pub async fn import_transcripts_ndjson_with_s3(
     let mut dry_run_keys: HashSet<(String, String)> = HashSet::new();
 
     let mut report = TranscriptImportReport {
+        target,
         dry_run: !apply,
         total_lines: 0,
         inserted: 0,
         deduplicated: 0,
         rejected: 0,
+        dropped_rows: 0,
         errors: Vec::new(),
     };
 
+    let mut read_error: Option<MigrateError> = None;
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
-        let raw = line.map_err(|err| {
-            MigrateError::Source(format!(
-                "failed reading line {line_no} of {}: {err}",
-                input_path.display()
-            ))
-        })?;
+        let raw = match line {
+            Ok(raw) => raw,
+            Err(err) => {
+                read_error = Some(MigrateError::Source(format!(
+                    "failed reading line {line_no} of {}: {err}",
+                    input_path.display()
+                )));
+                break;
+            }
+        };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
@@ -229,9 +252,27 @@ pub async fn import_transcripts_ndjson_with_s3(
     }
 
     if let Some(s3) = s3_store_to_flush {
-        s3.flush()
-            .await
+        let flush_res = s3.flush().await;
+        let dropped = s3.s3_metrics().parquet_dropped_rows_total;
+        report.dropped_rows = dropped;
+        if dropped > 0 {
+            report.errors.push(format!(
+                "S3 Parquet buffer dropped {dropped} row(s) during transcript import"
+            ));
+        }
+        if let Some(err) = read_error {
+            if let Err(flush_err) = flush_res {
+                return Err(MigrateError::Source(format!(
+                    "{err} (and failed to flush {} already-ingested S3 row(s): {flush_err})",
+                    report.inserted
+                )));
+            }
+            return Err(err);
+        }
+        flush_res
             .map_err(|err| MigrateError::Target(format!("failed to flush S3 Parquet: {err}")))?;
+    } else if let Some(err) = read_error {
+        return Err(err);
     }
 
     Ok(report)

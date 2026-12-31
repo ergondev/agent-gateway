@@ -222,9 +222,14 @@ WHERE rn = 1;
 -- ============================================================================
 
 -- Daily rollups by project, app, provider, and model (retires legacy Postgres daily rollup loops).
+-- Groups by ICT day (`UTC+07:00`) derived from `recorded_at` to match Postgres rollups and
+-- `verify-usage-parity`. Retain `dt` (the UTC Hive partition key) in `WHERE` clauses for partition
+-- pruning; an ICT day spans two adjacent UTC `dt` partitions.
+-- Note: `from_iso8601_timestamp` is standard Athena/Trino syntax; in DuckDB substitute
+-- `strftime(CAST(recorded_at AS TIMESTAMPTZ) + INTERVAL '7' HOUR, '%Y-%m-%d')`.
 CREATE OR REPLACE VIEW usage_daily_by_project AS
 SELECT
-    dt,
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
     COALESCE(project, 'unassigned')              AS project,
     app_id,
     provider,
@@ -240,12 +245,17 @@ SELECT
     SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
     SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
 FROM usage_ledger_deduped
-GROUP BY dt, COALESCE(project, 'unassigned'), app_id, provider, model;
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    COALESCE(project, 'unassigned'),
+    app_id,
+    provider,
+    model;
 
--- Daily rollups by app and provider.
+-- Daily rollups by app and provider (grouped by ICT day; filter on `dt` for UTC partition pruning).
 CREATE OR REPLACE VIEW usage_daily_by_app AS
 SELECT
-    dt,
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
     app_id,
     provider,
     COUNT(*)                                     AS request_count,
@@ -259,7 +269,10 @@ SELECT
     SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
     SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
 FROM usage_ledger_deduped
-GROUP BY dt, app_id, provider;
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    app_id,
+    provider;
 
 -- Session-level summary for drill-down views.
 CREATE OR REPLACE VIEW usage_by_session AS
@@ -286,9 +299,10 @@ WHERE session_id IS NOT NULL
 GROUP BY session_id, project, issue_id, agent_id, app_id;
 
 -- Daily unattributed spend breakdown (`project IS NULL`) for attribution hygiene monitoring.
+-- Groups by ICT day (`UTC+07:00`); retain `dt` in `WHERE` clauses for UTC partition pruning.
 CREATE OR REPLACE VIEW usage_unattributed_summary AS
 SELECT
-    dt,
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
     app_id,
     provider,
     model,
@@ -304,7 +318,11 @@ SELECT
     SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
 FROM usage_ledger_deduped
 WHERE project IS NULL
-GROUP BY dt, app_id, provider, model;
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    app_id,
+    provider,
+    model;
 
 -- ============================================================================
 -- Sample analytical queries

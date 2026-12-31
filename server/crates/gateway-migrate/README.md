@@ -163,3 +163,9 @@ For reporting parity in Athena, Trino, DuckDB, or HoardDB, load [`spec/sql/hoard
 - `usage_daily_by_app` (daily rollups by app and provider)
 - `usage_by_session` (session-level drill-down summary)
 - `usage_unattributed_summary` (daily breakdown where `project IS NULL`)
+
+### Operational notes
+
+- **Memory sizing:** `usage-s3` and `verify-usage-parity` hold active legacy rows and deduplicated Parquet candidates in memory. Size host/pod memory for the export batch, or split large historical backfills by date range.
+- **Prefix isolation for parity:** `verify-usage-parity` scans the entire `<prefix>/usage/` subtree. Run it before live gateway traffic shares the same prefix, or backfill into a dedicated prefix.
+- **Re-importing mutated exports:** Part filenames hash the encoded Parquet content and mapping version so corrected mappings never silently collide with stale parts. After changing an export or mapping, remove stale `part-import-*.parquet` objects under the affected partition prefix before running parity.

@@ -46,19 +46,19 @@ enum Command {
 #[derive(Debug, Args, Default)]
 struct S3TargetArgs {
     /// S3-compatible endpoint URL (or env GATEWAY_S3_ENDPOINT).
-    #[arg(long, value_name = "URL", env = "GATEWAY_S3_ENDPOINT")]
+    #[arg(long, value_name = "URL")]
     s3_endpoint: Option<String>,
 
     /// Target S3 bucket name (or env GATEWAY_S3_BUCKET).
-    #[arg(long, value_name = "BUCKET", env = "GATEWAY_S3_BUCKET")]
+    #[arg(long, value_name = "BUCKET")]
     s3_bucket: Option<String>,
 
     /// S3 key prefix (default: agent-gateway, or env GATEWAY_S3_PREFIX).
-    #[arg(long, value_name = "PREFIX", env = "GATEWAY_S3_PREFIX")]
+    #[arg(long, value_name = "PREFIX")]
     s3_prefix: Option<String>,
 
     /// S3 signing region (default: us-east-1, or env GATEWAY_S3_REGION).
-    #[arg(long, value_name = "REGION", env = "GATEWAY_S3_REGION")]
+    #[arg(long, value_name = "REGION")]
     s3_region: Option<String>,
 
     /// Force path-style S3 requests (`/<bucket>/<key>`).
@@ -67,7 +67,7 @@ struct S3TargetArgs {
 }
 
 impl S3TargetArgs {
-    fn is_configured(&self) -> bool {
+    fn has_cli_flags(&self) -> bool {
         self.s3_bucket.is_some()
             || self.s3_endpoint.is_some()
             || self.s3_prefix.is_some()
@@ -75,78 +75,85 @@ impl S3TargetArgs {
             || self.s3_force_path_style.is_some()
     }
 
+    /// Builds an [`S3Config`] by starting from `S3Config::from_env()` (when configured) and
+    /// applying explicit CLI flag overrides, matching server env parsing semantics.
     fn into_config(self) -> Result<S3Config, MigrateError> {
-        let bucket = self
-            .s3_bucket
-            .or_else(|| std::env::var("GATEWAY_S3_BUCKET").ok())
-            .filter(|s| !s.trim().is_empty())
+        let env_cfg = S3Config::from_env()
+            .map_err(|e| MigrateError::Config(format!("invalid S3 env config: {e}")))?;
+
+        let non_empty = |opt: Option<String>| -> Option<String> {
+            opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+
+        let bucket = non_empty(self.s3_bucket)
+            .or_else(|| env_cfg.as_ref().map(|c| c.bucket.clone()))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_BUCKET"))
             .ok_or_else(|| {
                 MigrateError::Config(
                     "--s3-bucket (or GATEWAY_S3_BUCKET) is required for S3 mode".to_string(),
                 )
             })?;
-        let region = self
-            .s3_region
-            .or_else(|| std::env::var("GATEWAY_S3_REGION").ok())
-            .filter(|s| !s.trim().is_empty())
+        let region = non_empty(self.s3_region)
+            .or_else(|| env_cfg.as_ref().map(|c| c.region.clone()))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_REGION"))
             .unwrap_or_else(|| "us-east-1".to_string());
-        let endpoint = self
-            .s3_endpoint
-            .or_else(|| std::env::var("GATEWAY_S3_ENDPOINT").ok())
-            .filter(|s| !s.trim().is_empty())
+        let endpoint = non_empty(self.s3_endpoint)
+            .or_else(|| env_cfg.as_ref().map(|c| c.endpoint.clone()))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_ENDPOINT"))
             .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-        let prefix = self
-            .s3_prefix
-            .or_else(|| std::env::var("GATEWAY_S3_PREFIX").ok())
-            .map(|p| gateway_transcripts::normalize_prefix(&p))
-            .unwrap_or_else(|| "agent-gateway".to_string());
-        let force_path_style = self.s3_force_path_style.unwrap_or_else(|| {
-            std::env::var("GATEWAY_S3_FORCE_PATH_STYLE")
-                .ok()
-                .map(|v| {
-                    matches!(
-                        v.trim().to_ascii_lowercase().as_str(),
-                        "1" | "true" | "yes" | "on"
+        let prefix = match non_empty(self.s3_prefix) {
+            Some(p) => gateway_transcripts::normalize_prefix(&p),
+            None => env_cfg
+                .as_ref()
+                .map(|c| c.prefix.clone())
+                .unwrap_or_else(|| {
+                    gateway_transcripts::normalize_prefix(
+                        &gateway_transcripts::s3::env_non_empty("GATEWAY_S3_PREFIX")
+                            .unwrap_or_else(|| "agent-gateway".to_string()),
                     )
-                })
-                .unwrap_or(true)
-        });
-        let access_key_id = std::env::var("GATEWAY_S3_ACCESS_KEY_ID")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_ACCESS_KEY_ID")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
+                }),
+        };
+        let force_path_style = match self.s3_force_path_style {
+            Some(v) => v,
+            None => match env_cfg {
+                Some(ref c) => c.force_path_style,
+                None => {
+                    gateway_transcripts::s3::parse_env_bool("GATEWAY_S3_FORCE_PATH_STYLE", true)
+                        .map_err(|e| MigrateError::Config(format!("invalid S3 env config: {e}")))?
+                }
+            },
+        };
+        let head_check_enabled = env_cfg.as_ref().is_none_or(|c| c.head_check_enabled);
+        let request_timeout = env_cfg
+            .as_ref()
+            .map_or_else(|| std::time::Duration::from_secs(30), |c| c.request_timeout);
+        let access_key_id = env_cfg
+            .as_ref()
+            .map(|c| c.access_key_id.clone())
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_ACCESS_KEY_ID"))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("AWS_ACCESS_KEY_ID"))
             .ok_or_else(|| {
                 MigrateError::Config(
                     "GATEWAY_S3_ACCESS_KEY_ID or AWS_ACCESS_KEY_ID is required for S3 mode"
                         .to_string(),
                 )
             })?;
-        let secret_access_key = std::env::var("GATEWAY_S3_SECRET_ACCESS_KEY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_SECRET_ACCESS_KEY")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            })
+        let secret_access_key = env_cfg
+            .as_ref()
+            .map(|c| c.secret_access_key.clone())
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_SECRET_ACCESS_KEY"))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("AWS_SECRET_ACCESS_KEY"))
             .ok_or_else(|| {
                 MigrateError::Config(
                     "GATEWAY_S3_SECRET_ACCESS_KEY or AWS_SECRET_ACCESS_KEY is required for S3 mode"
                         .to_string(),
                 )
             })?;
-        let session_token = std::env::var("GATEWAY_S3_SESSION_TOKEN")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("AWS_SESSION_TOKEN")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let session_token = env_cfg
+            .and_then(|c| c.session_token)
+            .or_else(|| gateway_transcripts::s3::env_non_empty("GATEWAY_S3_SESSION_TOKEN"))
+            .or_else(|| gateway_transcripts::s3::env_non_empty("AWS_SESSION_TOKEN"));
+
         let cfg = S3Config {
             endpoint,
             region,
@@ -156,8 +163,8 @@ impl S3TargetArgs {
             access_key_id,
             secret_access_key,
             session_token,
-            head_check_enabled: true,
-            request_timeout: std::time::Duration::from_secs(30),
+            head_check_enabled,
+            request_timeout,
         };
         cfg.validate()
             .map_err(|e| MigrateError::Config(format!("invalid S3 config: {e}")))?;
@@ -170,6 +177,10 @@ struct UsageS3Args {
     /// Export directory containing gateway_usage.jsonl.
     #[arg(long, value_name = "DIR")]
     source_dir: PathBuf,
+
+    /// Explicitly target S3 using `--s3-*` flags and/or `GATEWAY_S3_*` environment variables.
+    #[arg(long)]
+    target_s3: bool,
 
     #[command(flatten)]
     s3: S3TargetArgs,
@@ -192,6 +203,10 @@ struct VerifyUsageParityArgs {
     /// Export directory containing gateway_usage.jsonl.
     #[arg(long, value_name = "DIR")]
     source_dir: PathBuf,
+
+    /// Explicitly target S3 using `--s3-*` flags and/or `GATEWAY_S3_*` environment variables.
+    #[arg(long)]
+    target_s3: bool,
 
     #[command(flatten)]
     s3: S3TargetArgs,
@@ -296,6 +311,10 @@ struct TranscriptArgs {
     #[arg(long)]
     apply: bool,
 
+    /// Explicitly target S3 using `--s3-*` flags and/or `GATEWAY_S3_*` environment variables.
+    #[arg(long)]
+    target_s3: bool,
+
     #[command(flatten)]
     s3: S3TargetArgs,
 
@@ -347,28 +366,40 @@ pub async fn run(cli: Cli) -> Result<Status, MigrateError> {
             })
         }
         Command::Transcripts(args) => {
-            let s3_config = if args.s3.is_configured() {
-                Some(args.s3.into_config()?)
+            let s3_requested = args.target_s3 || args.s3.has_cli_flags();
+            if args.target_pg_url.is_some() && s3_requested {
+                return Err(MigrateError::Config(
+                    "--target-pg-url and S3 target flags (--target-s3 / --s3-*) are mutually exclusive"
+                        .to_string(),
+                ));
+            }
+            let (target_pg_url, s3_config) = if args.target_pg_url.is_some() {
+                // Explicit Postgres target always wins; ignore ambient GATEWAY_S3_* env vars.
+                (args.target_pg_url.as_deref(), None)
+            } else if s3_requested {
+                (None, Some(args.s3.into_config()?))
             } else {
-                None
+                (None, None)
             };
             let report = transcripts::import_transcripts_ndjson_with_s3(
                 &args.input,
                 args.source_gateway.as_deref(),
-                args.target_pg_url.as_deref(),
+                target_pg_url,
                 s3_config,
                 args.apply,
                 args.skip_rejected,
             )
             .await?;
             print(&report)?;
-            Ok(if report.rejected > 0 && !args.skip_rejected {
-                Status::Failure
-            } else if report.dry_run {
-                Status::Incomplete
-            } else {
-                Status::Success
-            })
+            Ok(
+                if (report.rejected > 0 && !args.skip_rejected) || report.dropped_rows > 0 {
+                    Status::Failure
+                } else if report.dry_run {
+                    Status::Incomplete
+                } else {
+                    Status::Success
+                },
+            )
         }
         Command::UsageS3(args) => {
             let s3_config = args.s3.into_config()?;
@@ -500,5 +531,64 @@ mod tests {
         assert!(parse(&["parity", "--fixtures"]).is_ok());
         assert!(parse(&["parity", "--legacy-url", "http://127.0.0.1:1"]).is_err());
         assert!(parse(&["parity", "--candidate-url", "http://127.0.0.1:1"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn transcripts_explicit_pg_url_ignores_ambient_s3_env_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("t.ndjson");
+        std::fs::write(&input, "").unwrap();
+        let cli = Cli::try_parse_from([
+            "agent-gateway-migrate",
+            "transcripts",
+            "--input",
+            input.to_str().unwrap(),
+            "--target-pg-url",
+            "postgres://127.0.0.1:1/nonexistent?sslmode=disable",
+            "--apply",
+        ])
+        .unwrap();
+
+        // Set ambient S3 env vars; explicit --target-pg-url must still target Postgres.
+        std::env::set_var("GATEWAY_S3_BUCKET", "should-be-ignored");
+        std::env::set_var("GATEWAY_S3_ENDPOINT", "http://127.0.0.1:1");
+        std::env::set_var("GATEWAY_S3_ACCESS_KEY_ID", "ignored-ak");
+        std::env::set_var("GATEWAY_S3_SECRET_ACCESS_KEY", "ignored-sk");
+        let res = run(cli).await;
+        std::env::remove_var("GATEWAY_S3_BUCKET");
+        std::env::remove_var("GATEWAY_S3_ENDPOINT");
+        std::env::remove_var("GATEWAY_S3_ACCESS_KEY_ID");
+        std::env::remove_var("GATEWAY_S3_SECRET_ACCESS_KEY");
+
+        let err = res.expect_err("expected Postgres connection error, not silent S3 success");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("postgres"),
+            "expected Postgres target error, got: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn transcripts_rejects_mutually_exclusive_pg_and_s3_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("t.ndjson");
+        std::fs::write(&input, "").unwrap();
+        let cli = Cli::try_parse_from([
+            "agent-gateway-migrate",
+            "transcripts",
+            "--input",
+            input.to_str().unwrap(),
+            "--target-pg-url",
+            "postgres://127.0.0.1:5432/gw",
+            "--s3-bucket",
+            "my-bucket",
+            "--apply",
+        ])
+        .unwrap();
+        let err = run(cli).await.unwrap_err();
+        assert!(
+            err.to_string().contains("mutually exclusive"),
+            "unexpected error: {err}"
+        );
     }
 }
