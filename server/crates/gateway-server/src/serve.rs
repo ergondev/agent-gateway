@@ -2,12 +2,13 @@
 
 use std::future::Future;
 use std::io::{self, IoSlice};
+use std::net::SocketAddr;
 use std::pin::{pin, Pin};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes, HttpBody};
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http;
 use axum::middleware::Next;
 use axum::response::Response;
@@ -27,6 +28,23 @@ use tracing::debug;
 
 use crate::AppState;
 
+/// Converts a listener's peer address into an optional [`SocketAddr`] for [`ConnectInfo`].
+pub trait IntoPeerSocketAddr {
+    fn into_peer_socket_addr(self) -> Option<SocketAddr>;
+}
+
+impl IntoPeerSocketAddr for SocketAddr {
+    fn into_peer_socket_addr(self) -> Option<SocketAddr> {
+        Some(self)
+    }
+}
+
+impl IntoPeerSocketAddr for () {
+    fn into_peer_socket_addr(self) -> Option<SocketAddr> {
+        None
+    }
+}
+
 /// Accepts HTTP/1.1 and HTTP/2 (prior-knowledge h2c) connections until `shutdown` is ready, and
 /// then waits until the open requests end.
 ///
@@ -34,12 +52,15 @@ use crate::AppState;
 /// to share one port. `axum::serve` has no time limits. Protocol upgrades are enabled for
 /// WebSocket voice sessions and the allowlisted `CONNECT` proxy; regular routes never request an
 /// upgrade.
-pub async fn serve<L: Listener>(
+pub async fn serve<L>(
     mut listener: L,
     app: Router,
     limits: &LimitsConfig,
     shutdown: impl Future<Output = ()>,
-) {
+) where
+    L: Listener,
+    L::Addr: IntoPeerSocketAddr,
+{
     let write_timeout = Duration::from_secs(limits.response_write_timeout_secs.into());
     let header_read_timeout = Duration::from_secs(limits.header_read_timeout_secs.into());
     let mut http = auto::Builder::new(TokioExecutor::new());
@@ -56,8 +77,8 @@ pub async fn serve<L: Listener>(
     let connections = GracefulShutdown::new();
     let mut shutdown = pin!(shutdown);
     loop {
-        let stream = tokio::select! {
-            (stream, _) = listener.accept() => stream,
+        let (stream, peer_addr) = tokio::select! {
+            (stream, addr) = listener.accept() => (stream, addr.into_peer_socket_addr()),
             () = &mut shutdown => break,
         };
         let stream = TokioIo::new(ImpatientWriter {
@@ -68,6 +89,7 @@ pub async fn serve<L: Listener>(
         let (abort_tx, mut abort_rx) = watch::channel(false);
         let service = GuardResponseService {
             inner: base_service.clone(),
+            peer_addr,
             timeout: write_timeout,
             abort: abort_tx,
         };
@@ -103,6 +125,7 @@ pub async fn serve<L: Listener>(
 /// even when no TCP `poll_write` ever blocks.
 struct GuardResponseService<S> {
     inner: S,
+    peer_addr: Option<SocketAddr>,
     timeout: Duration,
     abort: watch::Sender<bool>,
 }
@@ -111,6 +134,7 @@ impl<S: Clone> Clone for GuardResponseService<S> {
     fn clone(&self) -> Self {
         Self {
             inner: self.inner.clone(),
+            peer_addr: self.peer_addr,
             timeout: self.timeout,
             abort: self.abort.clone(),
         }
@@ -129,7 +153,10 @@ where
     type Future =
         Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
 
-    fn call(&self, req: http::Request<hyper::body::Incoming>) -> Self::Future {
+    fn call(&self, mut req: http::Request<hyper::body::Incoming>) -> Self::Future {
+        if let Some(addr) = self.peer_addr {
+            req.extensions_mut().insert(ConnectInfo(addr));
+        }
         let future = self.inner.call(req);
         let timeout = self.timeout;
         let abort = self.abort.clone();
@@ -339,5 +366,49 @@ impl HttpBody for DeadlineBody {
 
     fn size_hint(&self) -> SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn serve_injects_connect_info_for_tcp_peers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/peer",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.ip().to_string() }),
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            serve(listener, app, &LimitsConfig::default(), async move {
+                let _ = rx.await;
+            })
+            .await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "unexpected response: {resp}"
+        );
+        assert!(
+            resp.ends_with("127.0.0.1"),
+            "expected peer ip in body: {resp}"
+        );
+
+        let _ = tx.send(());
+        server.await.unwrap();
     }
 }

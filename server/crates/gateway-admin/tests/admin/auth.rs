@@ -814,10 +814,24 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
     ));
     let router = router_with_auth(&auth_config(), store.clone(), vec![], Some(ts), true);
 
+    // Missing Origin on Tailscale POST when external_urls is set -> rejected (B10)
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/tailscale")
+        .header(LOGIN_HEADER, "alice@example.com")
+        .body(Body::empty())
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        1234,
+    )));
+    assert_eq!(send(&router, req).await.status(), StatusCode::FORBIDDEN);
+
     // Untrusted peer IP -> rejected
     let mut req = Request::builder()
         .method(Method::POST)
         .uri("/v1/admin/auth/tailscale")
+        .header(ORIGIN, "http://127.0.0.1:8080")
         .header(LOGIN_HEADER, "alice@example.com")
         .body(Body::empty())
         .unwrap();
@@ -831,6 +845,7 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
     let mut req = Request::builder()
         .method(Method::POST)
         .uri("/v1/admin/auth/tailscale")
+        .header(ORIGIN, "http://127.0.0.1:8080")
         .header(LOGIN_HEADER, "tagged-devices")
         .body(Body::empty())
         .unwrap();
@@ -840,10 +855,11 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
     )));
     assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
 
-    // Trusted proxy + valid login -> succeeds
+    // Trusted proxy + valid login + valid Origin -> succeeds
     let mut req = Request::builder()
         .method(Method::POST)
         .uri("/v1/admin/auth/tailscale")
+        .header(ORIGIN, "http://127.0.0.1:8080")
         .header(LOGIN_HEADER, "Alice@Example.com")
         .body(Body::empty())
         .unwrap();
@@ -937,4 +953,257 @@ async fn bootstrap_users_is_idempotent_and_defaults_tailscale_issuer() {
     assert_eq!(ids.len(), 1);
     assert_eq!(ids[0].issuer, "example.ts.net");
     assert_eq!(ids[0].subject, "ops@example.com");
+
+    // B11: Bootstrap must refuse to adopt/promote an existing non-bootstrap account with the same username.
+    let _squatter = seed_user(&store, "future-admin", AdminRole::Viewer, None, false).await;
+    let conflict_cfg = vec![BootstrapUserConfig {
+        username: "future-admin".to_string(),
+        display_name: None,
+        role: "admin".to_string(),
+        password_env: None,
+        identities: vec![],
+    }];
+    let err = reconcile_bootstrap_users(&store, &conflict_cfg, None, |_| None)
+        .await
+        .unwrap_err();
+    assert!(err.contains("conflicts with existing non-bootstrap account"));
+}
+
+#[tokio::test]
+async fn security_regressions_xff_session_revocation_system_user_rbac_and_origin() {
+    // B2 & B3: XFF spoofing (duplicate headers, unparsable entry) & trusted proxy never falls back to proxy IP.
+    let mut whois_users = HashMap::new();
+    whois_users.insert(
+        "100.64.0.1".parse().unwrap(),
+        Some(TailscaleUser {
+            login: "victim@example.com".to_string(),
+        }),
+    );
+    whois_users.insert(
+        "10.0.0.1".parse().unwrap(),
+        Some(TailscaleUser {
+            login: "proxy-admin@example.com".to_string(),
+        }),
+    );
+    let ts_cfg = TailscaleAuthConfig {
+        source: TailscaleSource::LocalApi,
+        tailnet: "example.ts.net".to_string(),
+        socket: None,
+        forwarded_hops: Some(1),
+        oauth_client_id_env: None,
+        oauth_client_secret_env: None,
+        api_base_url: None,
+        cache_ttl_secs: None,
+        max_stale_secs: None,
+        automatic_entry: false,
+    };
+    let ts = TailscaleAuth::with_whois(
+        &ts_cfg,
+        vec!["10.0.0.0/8".parse().unwrap()],
+        Arc::new(StubWhois { users: whois_users }),
+    );
+    let proxy_ip: IpAddr = "10.0.0.1".parse().unwrap();
+
+    // Missing XFF from trusted proxy must reject (never authenticate as proxy-admin).
+    let empty_headers = axum::http::HeaderMap::new();
+    assert!(ts
+        .authenticate(Some(proxy_ip), &empty_headers)
+        .await
+        .is_err());
+
+    // Duplicate XFF header: proxy's appended line (203.0.113.5) wins over attacker's first line (100.64.0.1).
+    let mut dup_headers = axum::http::HeaderMap::new();
+    dup_headers.append("x-forwarded-for", "100.64.0.1".parse().unwrap());
+    dup_headers.append("x-forwarded-for", "203.0.113.5".parse().unwrap());
+    assert!(ts.authenticate(Some(proxy_ip), &dup_headers).await.is_err());
+
+    // Unparsable trailing entry must reject (never drop and shift to attacker's 100.64.0.1).
+    let mut bad_entry = axum::http::HeaderMap::new();
+    bad_entry.append(
+        "x-forwarded-for",
+        "100.64.0.1, 203.0.113.9:443".parse().unwrap(),
+    );
+    assert!(ts.authenticate(Some(proxy_ip), &bad_entry).await.is_err());
+
+    // B6: Password change & identity unlink revoke active sessions; token rotation invalidates token sessions.
+    let store = Arc::new(InMemoryAdminAuthStore::new());
+    let alice = seed_user(
+        &store,
+        "alice-rev",
+        AdminRole::Admin,
+        Some("old-password-1234"),
+        false,
+    )
+    .await;
+    let viewer = seed_user(
+        &store,
+        "viewer-rev",
+        AdminRole::Viewer,
+        Some("viewer-password-1234"),
+        false,
+    )
+    .await;
+    let router = router_with_auth(&auth_config(), store.clone(), vec![], None, true);
+
+    let (status, body, cookie) = login_local(&router, "alice-rev", "old-password-1234").await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = cookie.unwrap();
+    let csrf = body["csrf_token"].as_str().unwrap().to_string();
+
+    // Update password -> existing session must immediately return 401.
+    let patch_req = Request::builder()
+        .method(Method::PATCH)
+        .uri(format!("/v1/admin/users/{}", alice.id))
+        .header(COOKIE, format!("{SESSION_COOKIE_NAME}={cookie}"))
+        .header(CSRF_HEADER_NAME, &csrf)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "password": "new-password-5678" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(send(&router, patch_req).await.status(), StatusCode::OK);
+
+    let after_pw = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/admin/overview")
+        .header(COOKIE, format!("{SESSION_COOKIE_NAME}={cookie}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&router, after_pw).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Token session is invalidated when GATEWAY_ADMIN_TOKEN rotates.
+    let tok_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/token")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({ "token": TOKEN }).to_string()))
+        .unwrap();
+    let tok_resp = send(&router, tok_req).await;
+    assert_eq!(tok_resp.status(), StatusCode::OK);
+    let tok_cookie = cookie_value(&tok_resp, SESSION_COOKIE_NAME).unwrap();
+
+    let gw_rotated = Gateway::new();
+    let router_rotated = AdminApi::new(gw_rotated.provider, AdminToken::new("rotated-admin-token"))
+        .with_ui(true)
+        .with_auth(&auth_config(), store.clone(), vec![], None)
+        .router();
+    let after_rotate = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/admin/overview")
+        .header(COOKIE, format!("{SESSION_COOKIE_NAME}={tok_cookie}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        send(&router_rotated, after_rotate).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // B7: system:admin-token cannot be queried, patched, deleted, or linked; username "admin-token" is reserved.
+    let sys_get = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/admin/users/system:admin-token")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&router, sys_get).await.status(), StatusCode::NOT_FOUND);
+
+    let sys_patch = Request::builder()
+        .method(Method::PATCH)
+        .uri("/v1/admin/users/system:admin-token")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "password": "backdoor-password-1234" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&router, sys_patch).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let reserved_create = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/users")
+        .header(AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "Admin-Token", "role": "admin" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&router, reserved_create).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // B9: Viewers can read /v1/admin/transcripts/stats, but NOT raw/list/export transcripts.
+    let (v_status, _, v_cookie) =
+        login_local(&router, &viewer.username, "viewer-password-1234").await;
+    assert_eq!(v_status, StatusCode::OK);
+    let v_cookie = v_cookie.unwrap();
+    for forbidden_path in [
+        "/v1/admin/transcripts",
+        "/v1/admin/transcripts/export",
+        "/v1/admin/transcripts/tx-1",
+        "/v1/admin/transcripts/tx-1/raw/request",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(forbidden_path)
+            .header(COOKIE, format!("{SESSION_COOKIE_NAME}={v_cookie}"))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(&router, req).await.status(),
+            StatusCode::FORBIDDEN,
+            "viewer must be forbidden on {forbidden_path}"
+        );
+    }
+
+    // B10: DNS rebinding (Origin matching Host but NOT external_urls) & Sec-Fetch-Site: cross-site rejected.
+    let rebind_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/login")
+        .header("host", "attacker.example")
+        .header(ORIGIN, "http://attacker.example")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "alice-rev", "password": "new-password-5678" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&router, rebind_req).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let cross_site_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/login")
+        .header("sec-fetch-site", "cross-site")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "alice-rev", "password": "new-password-5678" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&router, cross_site_req).await.status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // B5: Oversized username rejected with 400 before touching throttle.
+    let huge_user = "a".repeat(200);
+    let huge_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/login")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": huge_user, "password": "wrong-password-1234" }).to_string(),
+        ))
+        .unwrap();
+    assert_eq!(
+        send(&router, huge_req).await.status(),
+        StatusCode::BAD_REQUEST
+    );
 }

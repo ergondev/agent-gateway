@@ -1766,11 +1766,29 @@ impl AuthConfig {
                     message: "tailnet must not be empty".to_string(),
                 });
             }
+            if self.external_urls.is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.external_urls".to_string(),
+                    message: "tailscale auth requires at least one auth.external_urls entry"
+                        .to_string(),
+                });
+            }
             if ts.source == TailscaleSource::Header && trusted.is_empty() {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.trusted_proxies".to_string(),
                     message: "tailscale source \"header\" requires non-empty auth.trusted_proxies"
                         .to_string(),
+                });
+            }
+            if matches!(ts.source, TailscaleSource::LocalApi | TailscaleSource::Api)
+                && !trusted.is_empty()
+                && ts.forwarded_hops.unwrap_or(0) == 0
+            {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.tailscale.forwarded_hops".to_string(),
+                    message:
+                        "forwarded_hops must be >= 1 when auth.trusted_proxies is set with local_api or api"
+                            .to_string(),
                 });
             }
             if !is_secure_auth_url(ts.effective_api_base_url()) {
@@ -1790,6 +1808,12 @@ impl AuthConfig {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.bootstrap_users.username".to_string(),
                     message: "username must not be empty".to_string(),
+                });
+            }
+            if username.eq_ignore_ascii_case("admin-token") {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.bootstrap_users.username".to_string(),
+                    message: "username \"admin-token\" is reserved".to_string(),
                 });
             }
             if !usernames.insert(username.to_ascii_lowercase()) {

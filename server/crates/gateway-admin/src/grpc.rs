@@ -68,6 +68,7 @@ impl Interceptor for AdminInterceptor {
                 AuthFailure::CsrfInvalid | AuthFailure::OriginMismatch | AuthFailure::Forbidden => {
                     Status::permission_denied(failure.message())
                 }
+                AuthFailure::StoreUnavailable => Status::unavailable(failure.message()),
             }),
         }
     }

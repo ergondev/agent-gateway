@@ -41,7 +41,11 @@ pub fn safe_next(next: Option<&str>) -> String {
             if (n == "/ui" || n.starts_with("/ui/"))
                 && !n.starts_with("//")
                 && !n.starts_with("/\\")
+                && !n.contains('\\')
                 && !n.contains("..")
+                && !n.to_ascii_lowercase().contains("%2e")
+                && !n.to_ascii_lowercase().contains("%2f")
+                && !n.to_ascii_lowercase().contains("%5c")
                 && !n.chars().any(char::is_control) =>
         {
             n.to_string()
@@ -70,7 +74,7 @@ pub struct VerifiedOidcIdentity {
 }
 
 /// Authorization request details produced when starting an OIDC sign-in flow.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct OidcStart {
     pub authorization_url: String,
     pub state: String,
@@ -78,6 +82,19 @@ pub struct OidcStart {
     pub pkce_verifier: String,
     pub nonce: String,
     pub next_path: String,
+}
+
+impl fmt::Debug for OidcStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OidcStart")
+            .field("authorization_url", &"[REDACTED]")
+            .field("state", &"[REDACTED]")
+            .field("binder", &"[REDACTED]")
+            .field("pkce_verifier", &"[REDACTED]")
+            .field("nonce", &"[REDACTED]")
+            .field("next_path", &self.next_path)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,6 +113,8 @@ struct JwkSet {
 #[derive(Debug, Clone, Deserialize)]
 struct Jwk {
     kty: String,
+    #[serde(default, rename = "use")]
+    key_use: Option<String>,
     #[serde(default)]
     kid: Option<String>,
     #[serde(default)]
@@ -421,16 +440,29 @@ impl OidcClient {
             return Err(OidcError::Rejected("issuer mismatch"));
         }
 
-        // Verify audience contains client_id.
-        let aud_ok = match payload.get("aud") {
-            Some(Value::String(s)) => s == &self.client_id,
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .any(|v| v.as_str().is_some_and(|s| s == self.client_id)),
-            _ => false,
+        // Verify audience contains client_id (and azp matches client_id when multiple audiences).
+        let (aud_ok, multi_aud) = match payload.get("aud") {
+            Some(Value::String(s)) => (s == &self.client_id, false),
+            Some(Value::Array(arr)) => (
+                arr.iter()
+                    .any(|v| v.as_str().is_some_and(|s| s == self.client_id)),
+                arr.len() > 1,
+            ),
+            _ => (false, false),
         };
         if !aud_ok {
             return Err(OidcError::Rejected("audience mismatch"));
+        }
+        if multi_aud {
+            let azp = payload
+                .get("azp")
+                .and_then(Value::as_str)
+                .ok_or(OidcError::Rejected(
+                    "missing azp claim for multi-audience token",
+                ))?;
+            if azp != self.client_id {
+                return Err(OidcError::Rejected("azp mismatch"));
+            }
         }
 
         // Verify expiry and not-before.
@@ -470,7 +502,6 @@ impl OidcClient {
         let sub = payload
             .get("sub")
             .and_then(Value::as_str)
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or(OidcError::Rejected("missing sub claim"))?
             .to_string();
@@ -523,6 +554,11 @@ fn verify_signature_with_jwks(
     sig: &[u8],
 ) -> bool {
     jwks.keys.iter().any(|jwk| {
+        if let Some(use_val) = jwk.key_use.as_deref() {
+            if use_val != "sig" {
+                return false;
+            }
+        }
         if let (Some(req_kid), Some(key_kid)) = (header.kid.as_deref(), jwk.kid.as_deref()) {
             if req_kid != key_kid {
                 return false;

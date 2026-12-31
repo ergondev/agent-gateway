@@ -45,6 +45,12 @@ const I18N = {
     admin_required: 'Admin role is required to manage users.',
     session_expired: 'Your session expired. Sign in again.',
     token_invalid: 'A token has no spaces and no special characters. Copy it again.',
+    auth_err_oidc_denied: 'Sign-in was cancelled or denied by the identity provider.',
+    auth_err_oidc_invalid_state: 'Sign-in session expired. Please try again.',
+    auth_err_oidc_verification_failed: 'Single sign-on verification failed. Please try again.',
+    auth_err_oidc_not_provisioned: 'No console account is linked to this identity.',
+    auth_err_user_disabled: 'This user account is disabled.',
+    auth_err_generic: 'Sign-in failed. Please try again.',
   },
   th: {
     nav_overview: 'ภาพรวม',
@@ -81,6 +87,12 @@ const I18N = {
     admin_required: 'ต้องใช้สิทธิ์ผู้ดูแลระบบเพื่อจัดการผู้ใช้',
     session_expired: 'เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่',
     token_invalid: 'โทเค็นต้องไม่มีช่องว่างหรืออักขระพิเศษ กรุณาคัดลอกใหม่',
+    auth_err_oidc_denied: 'การเข้าสู่ระบบถูกยกเลิกหรือปฏิเสธโดยผู้ให้บริการตัวตน',
+    auth_err_oidc_invalid_state: 'เซสชันเข้าสู่ระบบหมดอายุ กรุณาลองใหม่อีกครั้ง',
+    auth_err_oidc_verification_failed: 'การยืนยันตัวตนล้มเหลว กรุณาลองใหม่อีกครั้ง',
+    auth_err_oidc_not_provisioned: 'ไม่มีบัญชีคอนโซลที่เชื่อมโยงกับตัวตนนี้',
+    auth_err_user_disabled: 'บัญชีผู้ใช้นี้ถูกปิดใช้งาน',
+    auth_err_generic: 'การเข้าสู่ระบบล้มเหลว กรุณาลองใหม่อีกครั้ง',
   },
 };
 
@@ -1258,7 +1270,7 @@ function setUserPassword(user) {
       const pwd = form.get('password');
       await api(`users/${seg(user.id)}`, {
         method: 'PATCH',
-        body: { password: pwd || null },
+        body: pwd ? { password: pwd } : { clear_password: true },
       });
       notify(pwd ? `Updated password for ${user.username}` : `Cleared password for ${user.username}`);
     },
@@ -1382,6 +1394,20 @@ addEventListener('popstate', openPage);
 
 // ---------------------------------------------------------------- Sign-in
 
+const AUTH_ERROR_KEYS = {
+  oidc_denied: 'auth_err_oidc_denied',
+  oidc_invalid_state: 'auth_err_oidc_invalid_state',
+  oidc_verification_failed: 'auth_err_oidc_verification_failed',
+  oidc_not_provisioned: 'auth_err_oidc_not_provisioned',
+  user_disabled: 'auth_err_user_disabled',
+};
+
+function authErrorMessage(code) {
+  if (!code) return '';
+  const key = AUTH_ERROR_KEYS[code] ?? 'auth_err_generic';
+  return t(key);
+}
+
 function clearClientAuth(message = '') {
   sessionStorage.removeItem(TOKEN_KEY);
   sessionUser = null;
@@ -1491,7 +1517,7 @@ async function loadAuthMethods() {
     return;
   }
 
-  clearClientAuth(query().get('auth_error') ?? '');
+  clearClientAuth(authErrorMessage(query().get('auth_error') ?? ''));
   if (query().get('auth_error')) setQuery({ auth_error: null });
 
   if (

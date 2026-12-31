@@ -165,6 +165,9 @@ fn refuse(failure: AuthFailure) -> Response {
         AuthFailure::CsrfInvalid => (StatusCode::FORBIDDEN, "csrf_invalid"),
         AuthFailure::OriginMismatch => (StatusCode::FORBIDDEN, "origin_mismatch"),
         AuthFailure::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+        AuthFailure::StoreUnavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "auth_store_unavailable")
+        }
     };
     let mut response = error_response(status, code, failure.message().to_string());
     if status == StatusCode::UNAUTHORIZED {

@@ -345,35 +345,42 @@ impl CachedDirectory {
 #[async_trait]
 impl Whois for CachedDirectory {
     async fn whois(&self, client: IpAddr) -> Result<Option<TailscaleUser>, TailscaleError> {
-        let mut guard = self.state.lock().await;
-        let needs_refresh = match guard.as_ref() {
-            Some(c) => c.fetched_at.elapsed() >= self.cache_ttl,
-            None => true,
-        };
-        if needs_refresh {
-            match self.inner.fetch_devices().await {
-                Ok(entries) => {
-                    *guard = Some(CachedState {
-                        entries,
-                        fetched_at: Instant::now(),
-                    });
+        // Fast path: check cached snapshot without holding the lock across network I/O.
+        {
+            let guard = self.state.lock().await;
+            if let Some(cached) = guard.as_ref() {
+                if cached.fetched_at.elapsed() < self.cache_ttl {
+                    return Ok(cached
+                        .entries
+                        .get(&client.to_canonical())
+                        .cloned()
+                        .flatten());
                 }
-                Err(err) => match guard.as_ref() {
-                    Some(c) if c.fetched_at.elapsed() < self.max_stale => {
-                        tracing::warn!("tailscale directory refresh failed; serving stale cache within max_stale");
-                    }
-                    _ => return Err(err),
-                },
             }
         }
-        let Some(cached) = guard.as_ref() else {
-            return Err(TailscaleError::Unavailable("tailscale directory empty"));
-        };
-        Ok(cached
-            .entries
-            .get(&client.to_canonical())
-            .cloned()
-            .flatten())
+
+        // Refresh outside the state lock so concurrent lookups do not stall on upstream I/O.
+        match self.inner.fetch_devices().await {
+            Ok(entries) => {
+                let result = entries.get(&client.to_canonical()).cloned().flatten();
+                let mut guard = self.state.lock().await;
+                *guard = Some(CachedState {
+                    entries,
+                    fetched_at: Instant::now(),
+                });
+                Ok(result)
+            }
+            Err(err) => {
+                let guard = self.state.lock().await;
+                match guard.as_ref() {
+                    Some(c) if c.fetched_at.elapsed() < self.max_stale => {
+                        tracing::warn!("tailscale directory refresh failed; serving stale cache within max_stale");
+                        Ok(c.entries.get(&client.to_canonical()).cloned().flatten())
+                    }
+                    _ => Err(err),
+                }
+            }
+        }
     }
 }
 
@@ -455,26 +462,39 @@ impl TailscaleAuth {
             .any(|net| net.contains(&canonical))
     }
 
-    fn resolve_client_ip(&self, peer_ip: IpAddr, headers: &HeaderMap) -> IpAddr {
-        if self.forwarded_hops == 0 || !self.is_trusted_proxy(peer_ip) {
-            return peer_ip.to_canonical();
+    fn resolve_client_ip(
+        &self,
+        peer_ip: IpAddr,
+        headers: &HeaderMap,
+    ) -> Result<IpAddr, TailscaleError> {
+        if !self.is_trusted_proxy(peer_ip) {
+            return Ok(peer_ip.to_canonical());
         }
-        let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) else {
-            return peer_ip.to_canonical();
-        };
-        let ips: Vec<IpAddr> = xff
-            .split(',')
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
-        if ips.is_empty() {
-            return peer_ip.to_canonical();
+        if self.forwarded_hops == 0 {
+            return Err(TailscaleError::Rejected(
+                "trusted proxy requires forwarded_hops >= 1",
+            ));
+        }
+        let mut raw_entries: Vec<&str> = Vec::new();
+        for val in headers.get_all("x-forwarded-for") {
+            let line = val
+                .to_str()
+                .map_err(|_| TailscaleError::Rejected("invalid x-forwarded-for header"))?;
+            for entry in line.split(',') {
+                raw_entries.push(entry.trim());
+            }
         }
         let hops = self.forwarded_hops as usize;
-        if ips.len() >= hops {
-            ips[ips.len() - hops].to_canonical()
-        } else {
-            peer_ip.to_canonical()
+        if raw_entries.len() < hops {
+            return Err(TailscaleError::Rejected(
+                "missing or insufficient x-forwarded-for entries from trusted proxy",
+            ));
         }
+        let selected = raw_entries[raw_entries.len() - hops];
+        let parsed = selected.parse::<IpAddr>().map_err(|_| {
+            TailscaleError::Rejected("unparsable client ip in x-forwarded-for header")
+        })?;
+        Ok(parsed.to_canonical())
     }
 
     /// Resolve the authenticated Tailscale login (lowercase) for the incoming request.
@@ -502,7 +522,7 @@ impl TailscaleAuth {
                 Ok(TailscaleUser { login: raw })
             }
             TailscaleSource::LocalApi | TailscaleSource::Api => {
-                let client_ip = self.resolve_client_ip(peer, headers);
+                let client_ip = self.resolve_client_ip(peer, headers)?;
                 self.whois
                     .whois(client_ip)
                     .await?

@@ -29,6 +29,8 @@ pub enum PasswordError {
     Length { min: usize, max: usize },
     #[error("password hashing failed")]
     Hash,
+    #[error("too many concurrent password operations")]
+    Busy,
 }
 
 /// Generate a cryptographically random URL-safe base64 token of `bytes` raw bytes.
@@ -108,30 +110,62 @@ impl PasswordService {
     }
 
     pub async fn hash(&self, password: String) -> Result<String, PasswordError> {
-        let _permit = self
+        let permit = self
             .permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| PasswordError::Hash)?;
-        tokio::task::spawn_blocking(move || hash_password(&password))
-            .await
-            .map_err(|_| PasswordError::Hash)?
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            hash_password(&password)
+        })
+        .await
+        .map_err(|_| PasswordError::Hash)?
     }
 
     pub async fn verify(&self, password: String, phc: Option<String>) -> bool {
-        let Ok(_permit) = self.permits.clone().acquire_owned().await else {
+        let Ok(permit) = self.permits.clone().acquire_owned().await else {
             return false;
         };
-        tokio::task::spawn_blocking(move || match phc {
-            Some(hash) => verify_password(&password, &hash),
-            None => {
-                // Dummy verify so unknown usernames take similar CPU time as known users.
-                let _ = verify_password(&password, DUMMY_PHC);
-                false
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match phc {
+                Some(hash) => verify_password(&password, &hash),
+                None => {
+                    // Dummy verify so unknown usernames take similar CPU time as known users.
+                    let _ = verify_password(&password, DUMMY_PHC);
+                    false
+                }
             }
         })
         .await
         .unwrap_or(false)
+    }
+
+    /// Bounded verification that fails fast with [`PasswordError::Busy`] when all concurrency
+    /// slots are occupied, keeping the permit inside the blocking task even if the request is aborted.
+    pub async fn verify_bounded(
+        &self,
+        password: String,
+        phc: Option<String>,
+    ) -> Result<bool, PasswordError> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PasswordError::Busy)?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            match phc {
+                Some(hash) => verify_password(&password, &hash),
+                None => {
+                    let _ = verify_password(&password, DUMMY_PHC);
+                    false
+                }
+            }
+        })
+        .await
+        .map_err(|_| PasswordError::Hash)
     }
 }

@@ -661,7 +661,17 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     let mut oidc_clients = Vec::with_capacity(state.config.auth.oidc.providers.len());
     for provider in &state.config.auth.oidc.providers {
         let secret_env = provider.effective_client_secret_env();
-        let client_secret = std::env::var(&secret_env).unwrap_or_default();
+        let client_secret = match std::env::var(&secret_env) {
+            Ok(val) if !val.trim().is_empty() => val,
+            _ if provider.client_secret_env.is_some() => {
+                return Err(format!(
+                    "OIDC provider \"{}\" requires environment variable \"{secret_env}\" to be set and non-empty",
+                    provider.id
+                )
+                .into());
+            }
+            _ => String::new(),
+        };
         let client = gateway_admin::OidcClient::from_config(
             provider,
             client_secret,
@@ -749,6 +759,22 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         abandoned_after,
     );
     let pricing_handle = price_syncer.spawn_background_loop(watch_cancel.clone());
+    let session_prune_store = state.admin_auth_store.clone();
+    let session_prune_cancel = watch_cancel.clone();
+    let _session_prune_handle = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = session_prune_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(err) = session_prune_store.prune_expired_sessions(chrono::Utc::now()).await {
+                        warn!(error = %err, "failed to prune expired admin sessions");
+                    }
+                }
+            }
+        }
+    });
     let s3_flush_cancel = CancellationToken::new();
     let s3_flush_handle = s3_store
         .as_ref()

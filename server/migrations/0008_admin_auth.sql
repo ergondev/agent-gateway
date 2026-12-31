@@ -12,6 +12,9 @@ CREATE TABLE IF NOT EXISTS admin_users (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_admin_users_username_lower
+    ON admin_users (LOWER(username));
+
 CREATE TABLE IF NOT EXISTS admin_identities (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES admin_users(id) ON DELETE CASCADE,

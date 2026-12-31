@@ -1,27 +1,47 @@
+use std::fmt;
 use std::sync::Arc;
 
-use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN};
+use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, REFERER};
 use axum::http::{HeaderMap, Method};
 use chrono::Utc;
 use gateway_core::{
     parse_bearer_token, verify_admin_token, AdminAuthResult, AdminToken, AuthConfig,
 };
-use gateway_store::{AdminAuthStore, AdminRole};
+use gateway_store::{
+    AdminAuthStore, AdminRole, AdminSessionRecord, AdminUserRecord, SYSTEM_ADMIN_TOKEN_USER_ID,
+};
 
 use crate::oidc::OidcClient;
 use crate::password::{ct_eq, sha256_hex, PasswordService};
 use crate::tailscale::TailscaleAuth;
 
 pub const SESSION_COOKIE_NAME: &str = "gateway_session";
+pub const HOST_SESSION_COOKIE_NAME: &str = "__Host-gateway_session";
 pub const OIDC_BINDER_COOKIE_NAME: &str = "gateway_oidc_binder";
 pub const CSRF_HEADER_NAME: &str = "x-csrf-token";
 
+/// Compute a keyed fingerprint of the configured `GATEWAY_ADMIN_TOKEN` so token-backed UI
+/// sessions are immediately invalidated if the token is rotated or disabled.
+pub(crate) fn admin_token_session_method(token: &AdminToken) -> String {
+    let fp = sha256_hex(&format!("admin-token-session-v1:{}", token.expose()));
+    format!("token:{fp}")
+}
+
+/// Normalize stored session `auth_method` for API responses so token fingerprints are never exposed.
+pub(crate) fn public_auth_method(auth_method: &str) -> &str {
+    if auth_method.starts_with("token:") {
+        "token"
+    } else {
+        auth_method
+    }
+}
+
 /// Authenticated principal attached to a request by the REST guard middleware.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Caller {
     /// Authenticated with `GATEWAY_ADMIN_TOKEN` bearer header (full admin, no CSRF required).
     BearerAdmin,
-    /// Authenticated with a server-side `gateway_session` cookie.
+    /// Authenticated with a server-side session cookie.
     Session {
         user_id: String,
         username: String,
@@ -31,6 +51,31 @@ pub enum Caller {
         auth_method: String,
         token_hash: String,
     },
+}
+
+impl fmt::Debug for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BearerAdmin => f.write_str("Caller::BearerAdmin"),
+            Self::Session {
+                user_id,
+                username,
+                display_name,
+                role,
+                auth_method,
+                ..
+            } => f
+                .debug_struct("Caller::Session")
+                .field("user_id", user_id)
+                .field("username", username)
+                .field("display_name", display_name)
+                .field("role", role)
+                .field("auth_method", &public_auth_method(auth_method))
+                .field("csrf_token", &"[REDACTED]")
+                .field("token_hash", &"[REDACTED]")
+                .finish(),
+        }
+    }
 }
 
 impl Caller {
@@ -68,12 +113,13 @@ pub struct AdminAuth {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AuthFailure {
     DuplicateHeader,
-    /// No admin token is set (and no session cookie matched), so every call fails closed.
+    /// No admin token or interactive auth method is configured, so every call fails closed.
     NotConfigured,
     Unauthorized,
     CsrfInvalid,
     OriginMismatch,
     Forbidden,
+    StoreUnavailable,
 }
 
 impl AuthFailure {
@@ -87,6 +133,7 @@ impl AuthFailure {
             Self::CsrfInvalid => "missing or invalid X-CSRF-Token header",
             Self::OriginMismatch => "request Origin does not match allowed external URLs or host",
             Self::Forbidden => "insufficient role for this operation",
+            Self::StoreUnavailable => "authentication store is temporarily unavailable",
         }
     }
 }
@@ -142,8 +189,44 @@ impl AdminAuth {
         }
     }
 
+    pub(crate) fn session_cookie_name(&self) -> &'static str {
+        if self.cookie_secure {
+            HOST_SESSION_COOKIE_NAME
+        } else {
+            SESSION_COOKIE_NAME
+        }
+    }
+
+    pub(crate) fn has_any_auth_method(&self) -> bool {
+        self.token.is_some()
+            || self.local_enabled
+            || !self.oidc_providers.is_empty()
+            || self.tailscale.is_some()
+    }
+
+    pub(crate) fn is_token_session_valid(
+        &self,
+        session: &AdminSessionRecord,
+        user: &AdminUserRecord,
+    ) -> bool {
+        let is_token_session = user.id == SYSTEM_ADMIN_TOKEN_USER_ID
+            || session.auth_method == "token"
+            || session.auth_method.starts_with("token:");
+        if !is_token_session {
+            return true;
+        }
+        if !self.admin_token_ui_enabled {
+            return false;
+        }
+        let Some(token) = &self.token else {
+            return false;
+        };
+        let expected = admin_token_session_method(token);
+        ct_eq(&session.auth_method, &expected)
+    }
+
     /// Full REST authentication check: accepts `Authorization: Bearer <token>` OR a valid
-    /// `gateway_session` cookie (with CSRF + Origin checks on unsafe methods and RBAC check).
+    /// session cookie (with CSRF + Origin checks on unsafe methods and RBAC check).
     pub(crate) async fn authenticate_rest(
         &self,
         method: &Method,
@@ -166,22 +249,30 @@ impl AdminAuth {
             };
         }
 
-        // 2. Otherwise try the session cookie if an auth store is configured.
-        if let Some(raw_token) = extract_cookie(headers, SESSION_COOKIE_NAME) {
+        // 2. If no admin auth method is configured at all, fail closed with 503 NotConfigured.
+        if !self.has_any_auth_method() {
+            return Err(AuthFailure::NotConfigured);
+        }
+
+        // 3. Otherwise try the session cookie if an auth store is configured.
+        if let Some(raw_token) = extract_cookie(headers, self.session_cookie_name()) {
             if let Some(store) = &self.store {
                 let token_hash = sha256_hex(&raw_token);
                 let active = store
                     .get_active_session_with_user(&token_hash, Utc::now())
                     .await
-                    .map_err(|_| AuthFailure::Unauthorized)?;
+                    .map_err(|_| AuthFailure::StoreUnavailable)?;
                 if let Some((session, user)) = active {
+                    if !self.is_token_session_valid(&session, &user) {
+                        return Err(AuthFailure::Unauthorized);
+                    }
                     let caller = Caller::Session {
                         user_id: user.id,
                         username: user.username,
                         display_name: user.display_name,
                         role: user.role,
                         csrf_token: session.csrf_token,
-                        auth_method: session.auth_method,
+                        auth_method: public_auth_method(&session.auth_method).to_string(),
                         token_hash: session.token_hash,
                     };
                     if is_unsafe_method(method) {
@@ -196,10 +287,6 @@ impl AdminAuth {
             return Err(AuthFailure::Unauthorized);
         }
 
-        // 3. No credentials provided at all.
-        if self.token.is_none() && self.store.is_none() {
-            return Err(AuthFailure::NotConfigured);
-        }
         Err(AuthFailure::Unauthorized)
     }
 
@@ -219,10 +306,42 @@ impl AdminAuth {
         if provided.is_empty() || !ct_eq(provided, csrf_token) {
             return Err(AuthFailure::CsrfInvalid);
         }
+        self.verify_origin(headers, false)
+    }
+
+    /// Verify `Sec-Fetch-Site` and `Origin` (or `Referer`) on state-changing auth/admin requests.
+    /// When `external_urls` is configured, ONLY those origins are accepted (never falling back to `Host`).
+    pub(crate) fn verify_origin(
+        &self,
+        headers: &HeaderMap,
+        require_origin_when_external: bool,
+    ) -> Result<(), AuthFailure> {
+        let sec_fetch_site = headers
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(sec_fetch_site.as_deref(), Some("cross-site")) {
+            return Err(AuthFailure::OriginMismatch);
+        }
         if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
             if !self.origin_allowed(origin, headers) {
                 return Err(AuthFailure::OriginMismatch);
             }
+            return Ok(());
+        }
+        if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+            let parsed = url::Url::parse(referer).map_err(|_| AuthFailure::OriginMismatch)?;
+            let ref_origin = parsed.origin().ascii_serialization();
+            if !self.origin_allowed(&ref_origin, headers) {
+                return Err(AuthFailure::OriginMismatch);
+            }
+            return Ok(());
+        }
+        if require_origin_when_external
+            && !self.external_urls.is_empty()
+            && !matches!(sec_fetch_site.as_deref(), Some("same-origin"))
+        {
+            return Err(AuthFailure::OriginMismatch);
         }
         Ok(())
     }
@@ -232,13 +351,13 @@ impl AdminAuth {
         if origin_norm.is_empty() || origin_norm == "null" {
             return false;
         }
-        for ext in &self.external_urls {
-            if let Ok(parsed) = url::Url::parse(ext) {
-                let candidate = parsed.origin().ascii_serialization().to_ascii_lowercase();
-                if candidate == origin_norm {
-                    return true;
-                }
-            }
+        if !self.external_urls.is_empty() {
+            return self.external_urls.iter().any(|ext| {
+                url::Url::parse(ext)
+                    .ok()
+                    .map(|p| p.origin().ascii_serialization().to_ascii_lowercase())
+                    .is_some_and(|candidate| candidate == origin_norm)
+            });
         }
         if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
             let host_lower = host.trim().to_ascii_lowercase();
@@ -252,16 +371,18 @@ impl AdminAuth {
     }
 
     pub(crate) fn build_session_cookie(&self, raw_token: &str) -> String {
+        let name = self.session_cookie_name();
         let secure = if self.cookie_secure { "; Secure" } else { "" };
         format!(
-            "{SESSION_COOKIE_NAME}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
+            "{name}={raw_token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={}{secure}",
             self.session_ttl_secs
         )
     }
 
     pub(crate) fn clear_session_cookie(&self) -> String {
+        let name = self.session_cookie_name();
         let secure = if self.cookie_secure { "; Secure" } else { "" };
-        format!("{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
+        format!("{name}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
     }
 
     pub(crate) fn build_binder_cookie(&self, binder: &str) -> String {
@@ -293,19 +414,29 @@ pub fn is_unsafe_method(method: &Method) -> bool {
     )
 }
 
-/// RBAC policy:
+/// RBAC policy (explicit viewer allowlist):
 /// - `admin`: full access.
-/// - `viewer`: safe methods (`GET`, `HEAD`, `OPTIONS`) on non-user-management endpoints,
+/// - `viewer`: safe methods (`GET`, `HEAD`, `OPTIONS`) ONLY on operational read endpoints
+///   (never `/v1/admin/users*` and never raw/individual transcripts — only aggregate `/v1/admin/transcripts/stats`),
 ///   plus `POST /v1/admin/dry-run` and `POST /v1/admin/auth/logout`.
 pub fn rbac_allowed(role: AdminRole, method: &Method, path: &str) -> bool {
     if role == AdminRole::Admin {
         return true;
     }
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        if path.starts_with("/v1/admin/users") {
-            return false;
-        }
-        return true;
+        return path == "/v1/admin/openapi.json"
+            || path == "/v1/admin/overview"
+            || path == "/v1/admin/pools"
+            || path.starts_with("/v1/admin/pools/")
+            || path == "/v1/admin/accounts"
+            || path.starts_with("/v1/admin/accounts/")
+            || path == "/v1/admin/apps"
+            || path.starts_with("/v1/admin/apps/")
+            || path == "/v1/admin/usage/summary"
+            || path == "/v1/admin/usage/ledger"
+            || path == "/v1/admin/pricing"
+            || path == "/v1/admin/breakers"
+            || path == "/v1/admin/transcripts/stats";
     }
     *method == Method::POST
         && (path == "/v1/admin/dry-run"

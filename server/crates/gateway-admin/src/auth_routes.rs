@@ -5,7 +5,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, PRAGMA, SET_COOKIE, X_CONTENT_TYPE_OPTIONS};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -16,12 +16,16 @@ use gateway_core::{verify_admin_token, AdminAuthResult, BootstrapUserConfig};
 use gateway_store::{
     AdminAuthStore, AdminAuthStoreError, AdminIdentityRecord, AdminOidcPendingRecord, AdminRole,
     AdminSessionRecord, AdminUserRecord, IdentityMethod, UpdateAdminUserRequest,
+    SYSTEM_ADMIN_TOKEN_USER_ID,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::auth::{extract_cookie, AdminAuth, Caller, OIDC_BINDER_COOKIE_NAME};
+use crate::auth::{
+    admin_token_session_method, extract_cookie, public_auth_method, AdminAuth, Caller,
+    OIDC_BINDER_COOKIE_NAME,
+};
 use crate::oidc::{safe_next, OIDC_PENDING_TTL_SECS};
 use crate::password::{
     ct_eq, random_token, sha256_hex, PasswordError, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
@@ -30,8 +34,22 @@ use crate::password::{
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILS_PER_IP: usize = 10;
 const MAX_FAILS_PER_IP_USER: usize = 5;
+const MAX_OIDC_STARTS_PER_IP: usize = 30;
+const MAX_USERNAME_LEN: usize = 128;
+const MAX_THROTTLE_IP_ENTRIES: usize = 4096;
+const MAX_THROTTLE_USER_ENTRIES: usize = 8192;
+const AUTH_ROUTE_MAX_BODY_BYTES: usize = 8 * 1024;
+const RESERVED_TOKEN_USERNAME: &str = "admin-token";
 
-/// In-memory sliding-window login failure throttler (per-IP and per-(IP, username)).
+/// Reservation ticket returned by [`LoginThrottle::try_reserve`].
+/// Released on successful login; retained automatically on failed or aborted attempts.
+struct ThrottleTicket {
+    ip: String,
+    username_lower: String,
+    ts: Instant,
+}
+
+/// Bounded in-memory sliding-window login & OIDC-start throttler.
 #[derive(Clone, Default)]
 pub(crate) struct LoginThrottle {
     inner: Arc<Mutex<ThrottleState>>,
@@ -41,38 +59,78 @@ pub(crate) struct LoginThrottle {
 struct ThrottleState {
     by_ip: HashMap<String, VecDeque<Instant>>,
     by_ip_user: HashMap<(String, String), VecDeque<Instant>>,
+    oidc_starts_by_ip: HashMap<String, VecDeque<Instant>>,
 }
 
 impl LoginThrottle {
-    async fn is_blocked(&self, ip: &str, username: &str) -> bool {
+    /// Atomically checks and reserves a login attempt slot BEFORE password hashing.
+    /// Does not insert entries when blocked, evicts empty entries, and caps map sizes.
+    async fn try_reserve(&self, ip: &str, username: &str) -> Result<ThrottleTicket, ()> {
         let now = Instant::now();
+        let username_lower = username.to_ascii_lowercase();
+        let user_key = (ip.to_string(), username_lower.clone());
         let mut state = self.inner.lock().await;
-        prune_deque(state.by_ip.entry(ip.to_string()).or_default(), now);
-        let key = (ip.to_string(), username.to_ascii_lowercase());
-        prune_deque(state.by_ip_user.entry(key.clone()).or_default(), now);
-        let ip_count = state.by_ip.get(ip).map_or(0, VecDeque::len);
-        let user_count = state.by_ip_user.get(&key).map_or(0, VecDeque::len);
-        ip_count >= MAX_FAILS_PER_IP || user_count >= MAX_FAILS_PER_IP_USER
-    }
 
-    async fn record_failure(&self, ip: &str, username: &str) {
-        let now = Instant::now();
-        let mut state = self.inner.lock().await;
-        let ip_q = state.by_ip.entry(ip.to_string()).or_default();
-        prune_deque(ip_q, now);
-        ip_q.push_back(now);
+        let ip_count = prune_and_count(&mut state.by_ip, ip, now);
+        let user_count = prune_and_count(&mut state.by_ip_user, &user_key, now);
+        if ip_count >= MAX_FAILS_PER_IP || user_count >= MAX_FAILS_PER_IP_USER {
+            return Err(());
+        }
 
-        let key = (ip.to_string(), username.to_ascii_lowercase());
-        let user_q = state.by_ip_user.entry(key).or_default();
-        prune_deque(user_q, now);
-        user_q.push_back(now);
-    }
+        enforce_map_cap(&mut state.by_ip, ip, MAX_THROTTLE_IP_ENTRIES, now);
+        enforce_map_cap(
+            &mut state.by_ip_user,
+            &user_key,
+            MAX_THROTTLE_USER_ENTRIES,
+            now,
+        );
 
-    async fn clear_user(&self, ip: &str, username: &str) {
-        let mut state = self.inner.lock().await;
         state
-            .by_ip_user
-            .remove(&(ip.to_string(), username.to_ascii_lowercase()));
+            .by_ip
+            .entry(ip.to_string())
+            .or_default()
+            .push_back(now);
+        state.by_ip_user.entry(user_key).or_default().push_back(now);
+
+        Ok(ThrottleTicket {
+            ip: ip.to_string(),
+            username_lower,
+            ts: now,
+        })
+    }
+
+    async fn release_on_success(&self, ticket: ThrottleTicket) {
+        let mut state = self.inner.lock().await;
+        if let Some(q) = state.by_ip.get_mut(&ticket.ip) {
+            if let Some(pos) = q.iter().position(|&t| t == ticket.ts) {
+                q.remove(pos);
+            }
+            if q.is_empty() {
+                state.by_ip.remove(&ticket.ip);
+            }
+        }
+        state.by_ip_user.remove(&(ticket.ip, ticket.username_lower));
+    }
+
+    async fn try_reserve_oidc_start(&self, ip: &str) -> Result<(), ()> {
+        let now = Instant::now();
+        let mut state = self.inner.lock().await;
+        let count = prune_and_count(&mut state.oidc_starts_by_ip, ip, now);
+        if count >= MAX_OIDC_STARTS_PER_IP {
+            return Err(());
+        }
+        enforce_map_cap(
+            &mut state.oidc_starts_by_ip,
+            ip,
+            MAX_THROTTLE_IP_ENTRIES,
+            now,
+        );
+        state
+            .oidc_starts_by_ip
+            .entry(ip.to_string())
+            .or_default()
+            .push_back(now);
+        Ok(())
     }
 }
 
@@ -82,6 +140,51 @@ fn prune_deque(q: &mut VecDeque<Instant>, now: Instant) {
             q.pop_front();
         } else {
             break;
+        }
+    }
+}
+
+fn prune_and_count<K, Q>(map: &mut HashMap<K, VecDeque<Instant>>, key: &Q, now: Instant) -> usize
+where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    let count = if let Some(q) = map.get_mut(key) {
+        prune_deque(q, now);
+        q.len()
+    } else {
+        return 0;
+    };
+    if count == 0 {
+        map.remove(key);
+    }
+    count
+}
+
+fn enforce_map_cap<K, Q>(
+    map: &mut HashMap<K, VecDeque<Instant>>,
+    incoming_key: &Q,
+    cap: usize,
+    now: Instant,
+) where
+    K: std::borrow::Borrow<Q> + Eq + std::hash::Hash + Clone,
+    Q: Eq + std::hash::Hash + ?Sized,
+{
+    if map.len() < cap || map.contains_key(incoming_key) {
+        return;
+    }
+    map.retain(|_, q| {
+        prune_deque(q, now);
+        !q.is_empty()
+    });
+    if map.len() >= cap {
+        if let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, q)| q.front().copied().unwrap_or(now))
+            .map(|(k, _)| k.clone())
+        {
+            let borrowed: &Q = oldest_key.borrow();
+            map.remove(borrowed);
         }
     }
 }
@@ -109,6 +212,7 @@ pub(crate) fn public_auth_router<S>(auth: AdminAuth) -> Router<S> {
             get(oidc_callback),
         )
         .route("/v1/admin/auth/tailscale", post(post_tailscale_login))
+        .layer(DefaultBodyLimit::max(AUTH_ROUTE_MAX_BODY_BYTES))
         .with_state(state)
 }
 
@@ -229,21 +333,23 @@ async fn get_methods(State(state): State<AuthRouteState>, headers: HeaderMap) ->
     let mut session = None;
     if let (Some(store), Some(raw)) = (
         &auth.store,
-        extract_cookie(&headers, crate::auth::SESSION_COOKIE_NAME),
+        extract_cookie(&headers, auth.session_cookie_name()),
     ) {
         let token_hash = sha256_hex(&raw);
         if let Ok(Some((sess, user))) = store
             .get_active_session_with_user(&token_hash, Utc::now())
             .await
         {
-            session = Some(SessionInfo {
-                user_id: user.id,
-                username: user.username,
-                display_name: user.display_name,
-                role: user.role,
-                auth_method: sess.auth_method,
-                csrf_token: sess.csrf_token,
-            });
+            if auth.is_token_session_valid(&sess, &user) {
+                session = Some(SessionInfo {
+                    user_id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    role: user.role,
+                    auth_method: public_auth_method(&sess.auth_method).to_string(),
+                    csrf_token: sess.csrf_token,
+                });
+            }
         }
     }
 
@@ -268,9 +374,13 @@ struct LoginRequest {
 async fn post_login(
     State(state): State<AuthRouteState>,
     extensions: axum::http::Extensions,
+    headers: HeaderMap,
     Json(body): Json<LoginRequest>,
 ) -> Response {
     let auth = &state.auth;
+    if let Err(failure) = auth.verify_origin(&headers, false) {
+        return json_error(StatusCode::FORBIDDEN, "origin_mismatch", failure.message());
+    }
     if !auth.local_enabled {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -286,40 +396,59 @@ async fn post_login(
         );
     };
 
-    let ip = peer_ip_from_request(&extensions)
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
     let username = body.username.trim();
-    if username.is_empty() || body.password.is_empty() {
+    if username.is_empty()
+        || username.len() > MAX_USERNAME_LEN
+        || body.password.is_empty()
+        || body.password.len() > MAX_PASSWORD_LEN * 4
+    {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_credentials",
-            "username and password are required",
+            "username and password are required and within length limits",
         );
     }
-    if state.throttle.is_blocked(&ip, username).await {
+
+    let ip = peer_ip_from_request(&extensions)
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let Ok(ticket) = state.throttle.try_reserve(&ip, username).await else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limited",
             "too many failed login attempts; please wait and try again",
         );
-    }
+    };
 
     let user = match store.get_user_by_username(username).await {
         Ok(u) => u,
         Err(_) => {
             return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "auth_error",
-                "failed to look up user",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_store_unavailable",
+                "authentication store is temporarily unavailable",
             )
         }
     };
 
     let password_hash = user.as_ref().and_then(|u| u.password_hash.clone());
-    let verified = auth.passwords.verify(body.password, password_hash).await;
-    let Some(user) = user.filter(|u| verified && !u.disabled) else {
-        state.throttle.record_failure(&ip, username).await;
+    let verified = match auth
+        .passwords
+        .verify_bounded(body.password, password_hash)
+        .await
+    {
+        Ok(ok) => ok,
+        Err(PasswordError::Busy) => {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "authentication service is busy; please retry shortly",
+            );
+        }
+        Err(_) => false,
+    };
+    let Some(user) = user.filter(|u| verified && !u.disabled && u.id != SYSTEM_ADMIN_TOKEN_USER_ID)
+    else {
         return json_error(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -327,12 +456,12 @@ async fn post_login(
         );
     };
 
-    state.throttle.clear_user(&ip, username).await;
+    state.throttle.release_on_success(ticket).await;
     let Ok((raw_token, csrf_token, expires_at)) =
         create_session_response(auth, store.as_ref(), &user, "local").await
     else {
         return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             "session_error",
             "failed to create session",
         );
@@ -361,9 +490,13 @@ struct TokenLoginRequest {
 
 async fn post_token_login(
     State(state): State<AuthRouteState>,
+    headers: HeaderMap,
     Json(body): Json<TokenLoginRequest>,
 ) -> Response {
     let auth = &state.auth;
+    if let Err(failure) = auth.verify_origin(&headers, false) {
+        return json_error(StatusCode::FORBIDDEN, "origin_mismatch", failure.message());
+    }
     if !auth.admin_token_ui_enabled {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -388,6 +521,13 @@ async fn post_token_login(
             );
         }
     }
+    let Some(configured_token) = &auth.token else {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "admin_token_not_configured",
+            "GATEWAY_ADMIN_TOKEN is not configured",
+        );
+    };
     let Some(store) = &auth.store else {
         return json_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -397,14 +537,13 @@ async fn post_token_login(
     };
 
     // Ensure a synthetic record exists for token-backed UI sessions so FK constraints pass.
-    let token_user_id = "system:admin-token";
-    let user = match store.get_user_by_id(token_user_id).await {
+    let user = match store.get_user_by_id(SYSTEM_ADMIN_TOKEN_USER_ID).await {
         Ok(Some(u)) => u,
         Ok(None) => {
             let now = Utc::now();
             let rec = AdminUserRecord {
-                id: token_user_id.to_string(),
-                username: "admin-token".to_string(),
+                id: SYSTEM_ADMIN_TOKEN_USER_ID.to_string(),
+                username: RESERVED_TOKEN_USERNAME.to_string(),
                 display_name: "Admin Token".to_string(),
                 role: AdminRole::Admin,
                 disabled: false,
@@ -414,11 +553,11 @@ async fn post_token_login(
             };
             match store.create_user(rec).await {
                 Ok(u) => u,
-                Err(_) => match store.get_user_by_id(token_user_id).await {
+                Err(_) => match store.get_user_by_id(SYSTEM_ADMIN_TOKEN_USER_ID).await {
                     Ok(Some(u)) => u,
                     _ => {
                         return json_error(
-                            StatusCode::INTERNAL_SERVER_ERROR,
+                            StatusCode::SERVICE_UNAVAILABLE,
                             "auth_error",
                             "failed to initialize token session user",
                         )
@@ -428,18 +567,19 @@ async fn post_token_login(
         }
         Err(_) => {
             return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
+                StatusCode::SERVICE_UNAVAILABLE,
                 "auth_error",
                 "failed to query token session user",
             )
         }
     };
 
+    let bound_method = admin_token_session_method(configured_token);
     let Ok((raw_token, csrf_token, expires_at)) =
-        create_session_response(auth, store.as_ref(), &user, "token").await
+        create_session_response(auth, store.as_ref(), &user, &bound_method).await
     else {
         return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::SERVICE_UNAVAILABLE,
             "session_error",
             "failed to create session",
         );
@@ -463,28 +603,49 @@ async fn post_token_login(
 
 async fn post_logout(State(state): State<AuthRouteState>, headers: HeaderMap) -> Response {
     let auth = &state.auth;
+    if let Err(failure) = auth.verify_origin(&headers, false) {
+        return json_error(StatusCode::FORBIDDEN, "origin_mismatch", failure.message());
+    }
     if let (Some(store), Some(raw)) = (
         &auth.store,
-        extract_cookie(&headers, crate::auth::SESSION_COOKIE_NAME),
+        extract_cookie(&headers, auth.session_cookie_name()),
     ) {
         let token_hash = sha256_hex(&raw);
-        if let Ok(Some((sess, user))) = store
+        let active = match store
             .get_active_session_with_user(&token_hash, Utc::now())
             .await
         {
-            let caller = Caller::Session {
-                user_id: user.id,
-                username: user.username,
-                display_name: user.display_name,
-                role: user.role,
-                csrf_token: sess.csrf_token,
-                auth_method: sess.auth_method,
-                token_hash: sess.token_hash.clone(),
-            };
-            if let Err(failure) = auth.verify_csrf_and_origin(&headers, &caller) {
-                return json_error(StatusCode::FORBIDDEN, "csrf_invalid", failure.message());
+            Ok(val) => val,
+            Err(_) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_store_unavailable",
+                    "authentication store is temporarily unavailable",
+                );
             }
-            let _ = store.delete_session(&sess.token_hash).await;
+        };
+        if let Some((sess, user)) = active {
+            if auth.is_token_session_valid(&sess, &user) {
+                let caller = Caller::Session {
+                    user_id: user.id,
+                    username: user.username,
+                    display_name: user.display_name,
+                    role: user.role,
+                    csrf_token: sess.csrf_token,
+                    auth_method: public_auth_method(&sess.auth_method).to_string(),
+                    token_hash: sess.token_hash.clone(),
+                };
+                if let Err(failure) = auth.verify_csrf_and_origin(&headers, &caller) {
+                    return json_error(StatusCode::FORBIDDEN, "csrf_invalid", failure.message());
+                }
+                if store.delete_session(&sess.token_hash).await.is_err() {
+                    return json_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "auth_store_unavailable",
+                        "failed to revoke session",
+                    );
+                }
+            }
         }
     }
     let mut response = Json(serde_json::json!({ "ok": true })).into_response();
@@ -501,10 +662,21 @@ struct OidcStartQuery {
 
 async fn oidc_start(
     State(state): State<AuthRouteState>,
+    extensions: axum::http::Extensions,
     Path(provider_id): Path<String>,
     Query(query): Query<OidcStartQuery>,
 ) -> Response {
     let auth = &state.auth;
+    let ip = peer_ip_from_request(&extensions)
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if state.throttle.try_reserve_oidc_start(&ip).await.is_err() {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many OIDC sign-in requests; please wait and try again",
+        );
+    }
     let Some(provider) = auth.find_oidc_provider(&provider_id) else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -691,21 +863,9 @@ async fn oidc_callback(
             }
             let now = Utc::now();
             let user_id = Uuid::new_v4().to_string();
-            let base_username = identity
-                .email
-                .clone()
-                .unwrap_or_else(|| format!("oidc-{}", &user_id[..8]));
-            let username = if store
-                .get_user_by_username(&base_username)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                format!("{base_username}-{}", &user_id[..6])
-            } else {
-                base_username
-            };
+            // Always generate a non-colliding username so unverified emails can never squat
+            // on future human or bootstrap usernames.
+            let username = format!("oidc-{}", &user_id[..12]);
             let display_name = identity
                 .display_name
                 .clone()
@@ -720,8 +880,21 @@ async fn oidc_callback(
                 created_at: now,
                 updated_at: now,
             };
-            let created = match store.create_user(new_user).await {
-                Ok(u) => u,
+            let ident_rec = AdminIdentityRecord {
+                id: Uuid::new_v4().to_string(),
+                user_id: new_user.id.clone(),
+                method: IdentityMethod::Oidc,
+                issuer: identity.issuer.clone(),
+                subject: identity.subject.clone(),
+                email: if identity.email_verified {
+                    identity.email.clone()
+                } else {
+                    None
+                },
+                created_at: now,
+            };
+            let (created, _) = match store.create_user_with_identity(new_user, ident_rec).await {
+                Ok(pair) => pair,
                 Err(_) => {
                     return clear_binder(json_error(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -730,22 +903,6 @@ async fn oidc_callback(
                     ))
                 }
             };
-            let ident_rec = AdminIdentityRecord {
-                id: Uuid::new_v4().to_string(),
-                user_id: created.id.clone(),
-                method: IdentityMethod::Oidc,
-                issuer: identity.issuer.clone(),
-                subject: identity.subject.clone(),
-                email: identity.email.clone(),
-                created_at: now,
-            };
-            if store.link_identity(ident_rec).await.is_err() {
-                return clear_binder(json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "auth_error",
-                    "failed to link provisioned identity",
-                ));
-            }
             created
         }
         Err(_) => {
@@ -788,6 +945,9 @@ async fn post_tailscale_login(
     headers: HeaderMap,
 ) -> Response {
     let auth = &state.auth;
+    if let Err(failure) = auth.verify_origin(&headers, true) {
+        return json_error(StatusCode::FORBIDDEN, "origin_mismatch", failure.message());
+    }
     let Some(ts) = &auth.tailscale else {
         return json_error(
             StatusCode::NOT_FOUND,
@@ -972,6 +1132,9 @@ async fn get_user(
     axum::Extension(auth): axum::Extension<AdminAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "user not found");
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1008,11 +1171,18 @@ async fn create_user(
         Err(r) => return r,
     };
     let username = body.username.trim();
-    if username.is_empty() {
+    if username.is_empty() || username.len() > MAX_USERNAME_LEN {
         return json_error(
             StatusCode::BAD_REQUEST,
             "invalid_input",
-            "username must not be empty",
+            "username must be between 1 and 128 characters",
+        );
+    }
+    if username.eq_ignore_ascii_case(RESERVED_TOKEN_USERNAME) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+            "username \"admin-token\" is reserved",
         );
     }
     let password_hash = if let Some(pw) = body.password.filter(|p| !p.is_empty()) {
@@ -1032,6 +1202,13 @@ async fn create_user(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hash_error",
                     "failed to hash password",
+                )
+            }
+            Err(PasswordError::Busy) => {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "authentication service is busy; please retry shortly",
                 )
             }
         }
@@ -1085,6 +1262,13 @@ async fn update_user(
     Path(id): Path<String>,
     Json(body): Json<UpdateUserBody>,
 ) -> Response {
+    if id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "reserved_system_account",
+            "system account cannot be modified",
+        );
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1108,6 +1292,13 @@ async fn update_user(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "hash_error",
                     "failed to hash password",
+                )
+            }
+            Err(PasswordError::Busy) => {
+                return json_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limited",
+                    "authentication service is busy; please retry shortly",
                 )
             }
         }
@@ -1140,6 +1331,13 @@ async fn delete_user(
     axum::Extension(auth): axum::Extension<AdminAuth>,
     Path(id): Path<String>,
 ) -> Response {
+    if id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "reserved_system_account",
+            "system account cannot be deleted",
+        );
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1154,6 +1352,9 @@ async fn list_identities(
     axum::Extension(auth): axum::Extension<AdminAuth>,
     Path(user_id): Path<String>,
 ) -> Response {
+    if user_id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(StatusCode::NOT_FOUND, "not_found", "user not found");
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1180,6 +1381,13 @@ async fn link_identity(
     Path(user_id): Path<String>,
     Json(body): Json<LinkIdentityBody>,
 ) -> Response {
+    if user_id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "reserved_system_account",
+            "cannot link identities to system account",
+        );
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1221,6 +1429,13 @@ async fn unlink_identity(
     axum::Extension(auth): axum::Extension<AdminAuth>,
     Path((user_id, identity_id)): Path<(String, String)>,
 ) -> Response {
+    if user_id == SYSTEM_ADMIN_TOKEN_USER_ID {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "reserved_system_account",
+            "cannot modify system account identities",
+        );
+    }
     let store = match require_store(&auth) {
         Ok(s) => s,
         Err(r) => return r,
@@ -1234,6 +1449,10 @@ async fn unlink_identity(
 // ---------------------------------------------------------------- Bootstrap reconciliation
 
 /// Idempotently reconcile `auth.bootstrap_users` into `store` on startup.
+///
+/// Bootstrap users receive deterministic IDs (`bootstrap:<lowercase-username>`) so bootstrap
+/// reconciliation never silently adopts or promotes an existing non-bootstrap account, and so
+/// concurrent replicas starting together converge cleanly.
 pub async fn reconcile_bootstrap_users<F>(
     store: &dyn AdminAuthStore,
     bootstrap_users: &[BootstrapUserConfig],
@@ -1246,9 +1465,20 @@ where
     let passwords = crate::password::PasswordService::default();
     let now = Utc::now();
 
-    for cfg in bootstrap_users {
+    // Process admins before viewers so replacing an admin in config does not hit LastAdmin.
+    let mut ordered: Vec<&BootstrapUserConfig> = bootstrap_users.iter().collect();
+    ordered.sort_by_key(|cfg| {
+        if cfg.role.trim().eq_ignore_ascii_case("admin") {
+            0_u8
+        } else {
+            1_u8
+        }
+    });
+
+    for cfg in ordered {
         let username = cfg.username.trim();
         let role = AdminRole::parse(&cfg.role).map_err(|e| e.to_string())?;
+        let bootstrap_id = format!("bootstrap:{}", username.to_ascii_lowercase());
         let display_name = cfg
             .display_name
             .as_deref()
@@ -1283,6 +1513,12 @@ where
             .map_err(|e| e.to_string())?
         {
             Some(existing) => {
+                if existing.id != bootstrap_id {
+                    return Err(format!(
+                        "bootstrap user \"{username}\" conflicts with existing non-bootstrap account \"{}\"",
+                        existing.id
+                    ));
+                }
                 let mut patch = UpdateAdminUserRequest::default();
                 let mut changed = false;
                 if existing.role != role {
@@ -1298,17 +1534,24 @@ where
                     changed = true;
                 }
                 if changed {
-                    store
-                        .update_user(&existing.id, patch, now)
-                        .await
-                        .map_err(|e| e.to_string())?
+                    match store.update_user(&existing.id, patch, now).await {
+                        Ok(u) => u,
+                        Err(AdminAuthStoreError::LastAdmin) => {
+                            tracing::warn!(
+                                username = %username,
+                                "skipping bootstrap role demotion that would remove the last active admin"
+                            );
+                            existing
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    }
                 } else {
                     existing
                 }
             }
             None => {
                 let rec = AdminUserRecord {
-                    id: Uuid::new_v4().to_string(),
+                    id: bootstrap_id.clone(),
                     username: username.to_string(),
                     display_name,
                     role,
@@ -1317,13 +1560,37 @@ where
                     created_at: now,
                     updated_at: now,
                 };
-                store.create_user(rec).await.map_err(|e| e.to_string())?
+                match store.create_user(rec).await {
+                    Ok(u) => u,
+                    Err(AdminAuthStoreError::Conflict(_)) => {
+                        match store
+                            .get_user_by_id(&bootstrap_id)
+                            .await
+                            .map_err(|e| e.to_string())?
+                        {
+                            Some(u) => u,
+                            None => {
+                                return Err(format!(
+                                    "bootstrap user \"{username}\" conflicted with an existing non-bootstrap account"
+                                ))
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         };
 
         for ident in &cfg.identities {
             let method = IdentityMethod::parse(&ident.method).map_err(|e| e.to_string())?;
-            let issuer = match (method, ident.issuer.as_deref().map(str::trim).filter(|s| !s.is_empty())) {
+            let issuer = match (
+                method,
+                ident
+                    .issuer
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+            ) {
                 (_, Some(iss)) => match method {
                     IdentityMethod::Tailscale => iss.to_ascii_lowercase(),
                     IdentityMethod::Oidc => iss.to_string(),
@@ -1332,7 +1599,9 @@ where
                     .map(|t| t.trim().to_ascii_lowercase())
                     .filter(|t| !t.is_empty())
                     .ok_or_else(|| {
-                        format!("bootstrap user \"{username}\" tailscale identity has no issuer or tailnet")
+                        format!(
+                            "bootstrap user \"{username}\" tailscale identity has no issuer or tailnet"
+                        )
                     })?,
                 (IdentityMethod::Oidc, None) => {
                     return Err(format!(
@@ -1354,12 +1623,29 @@ where
                     id: Uuid::new_v4().to_string(),
                     user_id: user.id.clone(),
                     method,
-                    issuer,
-                    subject,
+                    issuer: issuer.clone(),
+                    subject: subject.clone(),
                     email: None,
                     created_at: now,
                 };
-                store.link_identity(rec).await.map_err(|e| e.to_string())?;
+                match store.link_identity(rec).await {
+                    Ok(_) => {}
+                    Err(AdminAuthStoreError::Conflict(_)) => {
+                        let existing = store
+                            .find_identity(method, &issuer, &subject)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        if existing.as_ref().map(|i| i.user_id.as_str()) != Some(user.id.as_str()) {
+                            return Err(format!(
+                                "bootstrap identity ({}, {}, {}) is already linked to another user",
+                                method.as_str(),
+                                issuer,
+                                subject
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
     }

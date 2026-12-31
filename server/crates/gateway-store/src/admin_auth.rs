@@ -165,13 +165,30 @@ impl fmt::Debug for AdminOidcPendingRecord {
 }
 
 /// Fields updated when modifying an existing admin user.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct UpdateAdminUserRequest {
     pub display_name: Option<String>,
     pub role: Option<AdminRole>,
     pub disabled: Option<bool>,
     /// `Some(Some(hash))` sets a new hash, `Some(None)` clears the password, `None` keeps it.
     pub password_hash: Option<Option<String>>,
+}
+
+impl fmt::Debug for UpdateAdminUserRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateAdminUserRequest")
+            .field("display_name", &self.display_name)
+            .field("role", &self.role)
+            .field("disabled", &self.disabled)
+            .field(
+                "password_hash",
+                &self
+                    .password_hash
+                    .as_ref()
+                    .map(|inner| inner.as_ref().map(|_| "[REDACTED]")),
+            )
+            .finish()
+    }
 }
 
 /// Error returned by [`AdminAuthStore`] operations.
@@ -216,6 +233,12 @@ pub trait AdminAuthStore: Send + Sync {
         &self,
         user: AdminUserRecord,
     ) -> Result<AdminUserRecord, AdminAuthStoreError>;
+    /// Atomically creates a user and links an initial external identity in one transaction.
+    async fn create_user_with_identity(
+        &self,
+        user: AdminUserRecord,
+        identity: AdminIdentityRecord,
+    ) -> Result<(AdminUserRecord, AdminIdentityRecord), AdminAuthStoreError>;
     /// Atomically updates a user while preventing demoting or disabling the last active admin.
     async fn update_user(
         &self,
@@ -355,6 +378,41 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
         Ok(user)
     }
 
+    async fn create_user_with_identity(
+        &self,
+        user: AdminUserRecord,
+        identity: AdminIdentityRecord,
+    ) -> Result<(AdminUserRecord, AdminIdentityRecord), AdminAuthStoreError> {
+        let mut state = self.inner.write().await;
+        let uname_lower = user.username.to_ascii_lowercase();
+        if state.users.contains_key(&user.id)
+            || state
+                .users
+                .values()
+                .any(|u| u.username.to_ascii_lowercase() == uname_lower)
+        {
+            return Err(AdminAuthStoreError::Conflict(format!(
+                "user \"{}\" already exists",
+                user.username
+            )));
+        }
+        let duplicate = state.identities.values().any(|i| {
+            i.method == identity.method
+                && i.issuer == identity.issuer
+                && i.subject == identity.subject
+        });
+        if duplicate {
+            return Err(AdminAuthStoreError::Conflict(
+                "identity is already linked to a user".to_string(),
+            ));
+        }
+        state.users.insert(user.id.clone(), user.clone());
+        state
+            .identities
+            .insert(identity.id.clone(), identity.clone());
+        Ok((user, identity))
+    }
+
     async fn update_user(
         &self,
         id: &str,
@@ -370,7 +428,11 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
 
         let next_role = patch.role.unwrap_or(current.role);
         let next_disabled = patch.disabled.unwrap_or(current.disabled);
-        let was_active_admin = current.role == AdminRole::Admin && !current.disabled;
+        let password_changed = patch.password_hash.is_some();
+        let role_changed = next_role != current.role;
+        let was_active_admin = current.id != SYSTEM_ADMIN_TOKEN_USER_ID
+            && current.role == AdminRole::Admin
+            && !current.disabled;
         let stays_active_admin = next_role == AdminRole::Admin && !next_disabled;
         if was_active_admin && !stays_active_admin && active_admin_count(&state.users) <= 1 {
             return Err(AdminAuthStoreError::LastAdmin);
@@ -387,7 +449,7 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
         }
         user.updated_at = now;
         let updated = user.clone();
-        if next_disabled {
+        if next_disabled || password_changed || role_changed {
             state.sessions.retain(|_, s| s.user_id != id);
         }
         Ok(updated)
@@ -399,7 +461,8 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
             .users
             .get(id)
             .ok_or_else(|| AdminAuthStoreError::NotFound(format!("user \"{id}\" not found")))?;
-        if current.role == AdminRole::Admin
+        if current.id != SYSTEM_ADMIN_TOKEN_USER_ID
+            && current.role == AdminRole::Admin
             && !current.disabled
             && active_admin_count(&state.users) <= 1
         {
@@ -476,6 +539,7 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
         match state.identities.get(identity_id) {
             Some(ident) if ident.user_id == user_id => {
                 state.identities.remove(identity_id);
+                state.sessions.retain(|_, s| s.user_id != user_id);
                 Ok(())
             }
             _ => Err(AdminAuthStoreError::NotFound(format!(
@@ -723,6 +787,59 @@ impl AdminAuthStore for PostgresAdminAuthStore {
         Self::user_from_row(&row)
     }
 
+    async fn create_user_with_identity(
+        &self,
+        user: AdminUserRecord,
+        identity: AdminIdentityRecord,
+    ) -> Result<(AdminUserRecord, AdminIdentityRecord), AdminAuthStoreError> {
+        let mut client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| AdminAuthStoreError::Backend(e.to_string()))?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+        let user_row = tx
+            .query_one(
+                "INSERT INTO admin_users (id, username, display_name, role, disabled, password_hash, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                 RETURNING id, username, display_name, role, disabled, password_hash, created_at, updated_at",
+                &[
+                    &user.id,
+                    &user.username,
+                    &user.display_name,
+                    &user.role.as_str(),
+                    &user.disabled,
+                    &user.password_hash,
+                    &user.created_at,
+                    &user.updated_at,
+                ],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        let ident_row = tx
+            .query_one(
+                "INSERT INTO admin_identities (id, user_id, method, issuer, subject, email, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 RETURNING id, user_id, method, issuer, subject, email, created_at",
+                &[
+                    &identity.id,
+                    &identity.user_id,
+                    &identity.method.as_str(),
+                    &identity.issuer,
+                    &identity.subject,
+                    &identity.email,
+                    &identity.created_at,
+                ],
+            )
+            .await
+            .map_err(Self::map_pg_err)?;
+        tx.commit().await.map_err(Self::map_pg_err)?;
+        Ok((
+            Self::user_from_row(&user_row)?,
+            Self::identity_from_row(&ident_row)?,
+        ))
+    }
+
     async fn update_user(
         &self,
         id: &str,
@@ -757,9 +874,13 @@ impl AdminAuthStore for PostgresAdminAuthStore {
         let next_role = patch.role.unwrap_or(current.role);
         let next_disabled = patch.disabled.unwrap_or(current.disabled);
         let next_display_name = patch.display_name.unwrap_or(current.display_name);
+        let password_changed = patch.password_hash.is_some();
+        let role_changed = next_role != current.role;
         let next_password_hash = patch.password_hash.unwrap_or(current.password_hash);
 
-        let was_active_admin = current.role == AdminRole::Admin && !current.disabled;
+        let was_active_admin = current.id != SYSTEM_ADMIN_TOKEN_USER_ID
+            && current.role == AdminRole::Admin
+            && !current.disabled;
         let stays_active_admin = next_role == AdminRole::Admin && !next_disabled;
         if was_active_admin && !stays_active_admin {
             let count: i64 = tx
@@ -793,7 +914,7 @@ impl AdminAuthStore for PostgresAdminAuthStore {
             .await
             .map_err(Self::map_pg_err)?;
 
-        if next_disabled {
+        if next_disabled || password_changed || role_changed {
             tx.execute("DELETE FROM admin_sessions WHERE user_id = $1", &[&id])
                 .await
                 .map_err(Self::map_pg_err)?;
@@ -827,7 +948,10 @@ impl AdminAuthStore for PostgresAdminAuthStore {
             .ok_or_else(|| AdminAuthStoreError::NotFound(format!("user \"{id}\" not found")))?;
         let role_raw: String = row.get("role");
         let disabled: bool = row.get("disabled");
-        if AdminRole::parse(&role_raw)? == AdminRole::Admin && !disabled {
+        if id != SYSTEM_ADMIN_TOKEN_USER_ID
+            && AdminRole::parse(&role_raw)? == AdminRole::Admin
+            && !disabled
+        {
             let count: i64 = tx
                 .query_one(
                     "SELECT COUNT(*) FROM admin_users WHERE role = 'admin' AND NOT disabled AND id <> 'system:admin-token'",
@@ -927,12 +1051,13 @@ impl AdminAuthStore for PostgresAdminAuthStore {
         user_id: &str,
         identity_id: &str,
     ) -> Result<(), AdminAuthStoreError> {
-        let client = self
+        let mut client = self
             .pool
             .get()
             .await
             .map_err(|e| AdminAuthStoreError::Backend(e.to_string()))?;
-        let affected = client
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+        let affected = tx
             .execute(
                 "DELETE FROM admin_identities WHERE id = $1 AND user_id = $2",
                 &[&identity_id, &user_id],
@@ -944,6 +1069,10 @@ impl AdminAuthStore for PostgresAdminAuthStore {
                 "identity \"{identity_id}\" not found for user \"{user_id}\""
             )));
         }
+        tx.execute("DELETE FROM admin_sessions WHERE user_id = $1", &[&user_id])
+            .await
+            .map_err(Self::map_pg_err)?;
+        tx.commit().await.map_err(Self::map_pg_err)?;
         Ok(())
     }
 
