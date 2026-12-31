@@ -516,7 +516,7 @@ impl OidcClient {
             .and_then(Value::as_str)
             .map(|e| e.trim().to_ascii_lowercase())
             .filter(|e| !e.is_empty());
-        let display_name = ["name", "preferred_username", "email"]
+        let display_name = ["name", "preferred_username"]
             .into_iter()
             .find_map(|k| {
                 payload
@@ -525,7 +525,8 @@ impl OidcClient {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-            });
+            })
+            .or_else(|| if email_verified { email.clone() } else { None });
 
         Ok(VerifiedOidcIdentity {
             issuer: self.issuer.clone(),

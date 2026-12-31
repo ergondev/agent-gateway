@@ -8,7 +8,7 @@ pub mod traits;
 pub use admin_auth::{
     AdminAuthStore, AdminAuthStoreError, AdminIdentityRecord, AdminOidcPendingRecord, AdminRole,
     AdminSessionRecord, AdminUserRecord, IdentityMethod, InMemoryAdminAuthStore,
-    PostgresAdminAuthStore, UpdateAdminUserRequest, ADMIN_AUTH_SCHEMA_SQL,
+    PostgresAdminAuthStore, SessionPrecondition, UpdateAdminUserRequest, ADMIN_AUTH_SCHEMA_SQL,
     SYSTEM_ADMIN_TOKEN_USER_ID,
 };
 pub use gateway_core::{ModelPolicyMode, ParseModelPolicyModeError};

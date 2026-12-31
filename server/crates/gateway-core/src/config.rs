@@ -1379,6 +1379,22 @@ impl GatewayConfig {
     }
 }
 
+/// Whether an address that carries credentials or keys uses loopback (`localhost`, `127.0.0.1`, `::1`).
+fn is_loopback_auth_url(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 /// Whether an address that carries credentials or keys may be used: `https`, or plain `http`
 /// to loopback (`localhost`, `127.0.0.1`, `::1`) for development and tests.
 /// Rejects userinfo (`@`) to prevent host-disguising URLs such as `http://127.0.0.1@evil.example`.
@@ -1396,11 +1412,7 @@ pub fn is_secure_auth_url(url: &str) -> bool {
     if !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
-    let host = match authority.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    is_loopback_auth_url(url)
 }
 
 fn default_session_ttl_secs() -> u64 {
@@ -1433,6 +1445,10 @@ pub struct AuthConfig {
     pub session_ttl_secs: u64,
     /// Trusted proxy IPs or CIDR ranges for `X-Forwarded-For` and Tailscale `header` mode.
     pub trusted_proxies: Vec<String>,
+    /// Number of trusted reverse-proxy hops appending to `X-Forwarded-For` (defaults to `1`
+    /// when `trusted_proxies` is non-empty, or falls back to `tailscale.forwarded_hops`).
+    #[serde(default)]
+    pub forwarded_hops: Option<u32>,
     /// Enable local username/password sign-in (Argon2id).
     pub local_enabled: bool,
     /// Keep `GATEWAY_ADMIN_TOKEN` sign-in available in the web console.
@@ -1453,6 +1469,7 @@ impl Default for AuthConfig {
             cookie_secure: true,
             session_ttl_secs: DEFAULT_AUTH_SESSION_TTL_SECS,
             trusted_proxies: Vec::new(),
+            forwarded_hops: None,
             local_enabled: false,
             admin_token_ui_enabled: true,
             oidc: OidcAuthConfig::default(),
@@ -1658,6 +1675,16 @@ pub struct BootstrapUserConfig {
 }
 
 impl AuthConfig {
+    /// Effective `X-Forwarded-For` hop count for resolving client IPs behind `trusted_proxies`.
+    pub fn effective_forwarded_hops(&self) -> u32 {
+        if self.trusted_proxies.is_empty() {
+            return 0;
+        }
+        self.forwarded_hops
+            .or_else(|| self.tailscale.as_ref().and_then(|ts| ts.forwarded_hops))
+            .unwrap_or(1)
+    }
+
     pub fn parsed_trusted_proxies(&self) -> Result<Vec<IpNet>, ConfigError> {
         self.trusted_proxies
             .iter()
@@ -1697,9 +1724,23 @@ impl AuthConfig {
                     ),
                 });
             }
+            if !self.cookie_secure && !is_loopback_auth_url(url) {
+                return Err(ConfigError::InvalidValue {
+                    field: "auth.cookie_secure".to_string(),
+                    message: format!(
+                        "cookie_secure = false is only permitted when all auth.external_urls are loopback (found \"{url}\")"
+                    ),
+                });
+            }
         }
 
         let trusted = self.parsed_trusted_proxies()?;
+        if !trusted.is_empty() && self.forwarded_hops == Some(0) {
+            return Err(ConfigError::InvalidValue {
+                field: "auth.forwarded_hops".to_string(),
+                message: "forwarded_hops must be >= 1 when auth.trusted_proxies is set".to_string(),
+            });
+        }
 
         let mut provider_ids = BTreeSet::new();
         for provider in &self.oidc.providers {

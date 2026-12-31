@@ -15,8 +15,8 @@ use chrono::{DateTime, Utc};
 use gateway_core::{verify_admin_token, AdminAuthResult, BootstrapUserConfig};
 use gateway_store::{
     AdminAuthStore, AdminAuthStoreError, AdminIdentityRecord, AdminOidcPendingRecord, AdminRole,
-    AdminSessionRecord, AdminUserRecord, IdentityMethod, UpdateAdminUserRequest,
-    SYSTEM_ADMIN_TOKEN_USER_ID,
+    AdminSessionRecord, AdminUserRecord, IdentityMethod, SessionPrecondition,
+    UpdateAdminUserRequest, SYSTEM_ADMIN_TOKEN_USER_ID,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -35,6 +35,7 @@ const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILS_PER_IP: usize = 10;
 const MAX_FAILS_PER_IP_USER: usize = 5;
 const MAX_OIDC_STARTS_PER_IP: usize = 30;
+const MAX_TAILSCALE_ATTEMPTS_PER_IP: usize = 30;
 const MAX_USERNAME_LEN: usize = 128;
 const MAX_THROTTLE_IP_ENTRIES: usize = 4096;
 const MAX_THROTTLE_USER_ENTRIES: usize = 8192;
@@ -60,6 +61,7 @@ struct ThrottleState {
     by_ip: HashMap<String, VecDeque<Instant>>,
     by_ip_user: HashMap<(String, String), VecDeque<Instant>>,
     oidc_starts_by_ip: HashMap<String, VecDeque<Instant>>,
+    tailscale_by_ip: HashMap<String, VecDeque<Instant>>,
 }
 
 impl LoginThrottle {
@@ -127,6 +129,22 @@ impl LoginThrottle {
         );
         state
             .oidc_starts_by_ip
+            .entry(ip.to_string())
+            .or_default()
+            .push_back(now);
+        Ok(())
+    }
+
+    async fn try_reserve_tailscale(&self, ip: &str) -> Result<(), ()> {
+        let now = Instant::now();
+        let mut state = self.inner.lock().await;
+        let count = prune_and_count(&mut state.tailscale_by_ip, ip, now);
+        if count >= MAX_TAILSCALE_ATTEMPTS_PER_IP {
+            return Err(());
+        }
+        enforce_map_cap(&mut state.tailscale_by_ip, ip, MAX_THROTTLE_IP_ENTRIES, now);
+        state
+            .tailscale_by_ip
             .entry(ip.to_string())
             .or_default()
             .push_back(now);
@@ -265,21 +283,41 @@ async fn create_session_response(
     user: &AdminUserRecord,
     auth_method: &str,
 ) -> Result<(String, String, DateTime<Utc>), AdminAuthStoreError> {
+    create_session_response_with_precondition(
+        auth,
+        store,
+        user,
+        auth_method,
+        SessionPrecondition::None,
+    )
+    .await
+}
+
+async fn create_session_response_with_precondition(
+    auth: &AdminAuth,
+    store: &dyn AdminAuthStore,
+    user: &AdminUserRecord,
+    auth_method: &str,
+    precondition: SessionPrecondition,
+) -> Result<(String, String, DateTime<Utc>), AdminAuthStoreError> {
     let raw_token = random_token(32);
     let token_hash = sha256_hex(&raw_token);
     let csrf_token = random_token(24);
     let now = Utc::now();
     let expires_at = now + chrono::Duration::seconds(auth.session_ttl_secs as i64);
     store
-        .create_session(AdminSessionRecord {
-            token_hash,
-            user_id: user.id.clone(),
-            csrf_token: csrf_token.clone(),
-            auth_method: auth_method.to_string(),
-            created_at: now,
-            expires_at,
-            last_seen_at: now,
-        })
+        .create_session_if(
+            AdminSessionRecord {
+                token_hash,
+                user_id: user.id.clone(),
+                csrf_token: csrf_token.clone(),
+                auth_method: auth_method.to_string(),
+                created_at: now,
+                expires_at,
+                last_seen_at: now,
+            },
+            precondition,
+        )
         .await?;
     Ok((raw_token, csrf_token, expires_at))
 }
@@ -409,9 +447,7 @@ async fn post_login(
         );
     }
 
-    let ip = peer_ip_from_request(&extensions)
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let ip = auth.resolve_throttle_ip(peer_ip_from_request(&extensions), &headers);
     let Ok(ticket) = state.throttle.try_reserve(&ip, username).await else {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -423,22 +459,24 @@ async fn post_login(
     let user = match store.get_user_by_username(username).await {
         Ok(u) => u,
         Err(_) => {
+            state.throttle.release_on_success(ticket).await;
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_store_unavailable",
                 "authentication store is temporarily unavailable",
-            )
+            );
         }
     };
 
     let password_hash = user.as_ref().and_then(|u| u.password_hash.clone());
     let verified = match auth
         .passwords
-        .verify_bounded(body.password, password_hash)
+        .verify_bounded(body.password, password_hash.clone())
         .await
     {
         Ok(ok) => ok,
         Err(PasswordError::Busy) => {
+            state.throttle.release_on_success(ticket).await;
             return json_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limited",
@@ -455,17 +493,41 @@ async fn post_login(
             "invalid username or password",
         );
     };
-
-    state.throttle.release_on_success(ticket).await;
-    let Ok((raw_token, csrf_token, expires_at)) =
-        create_session_response(auth, store.as_ref(), &user, "local").await
-    else {
+    let Some(verified_hash) = password_hash else {
         return json_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "session_error",
-            "failed to create session",
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "invalid username or password",
         );
     };
+
+    let (raw_token, csrf_token, expires_at) = match create_session_response_with_precondition(
+        auth,
+        store.as_ref(),
+        &user,
+        "local",
+        SessionPrecondition::LocalPasswordHash(verified_hash),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(AdminAuthStoreError::Conflict(_)) => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_credentials",
+                "invalid username or password",
+            );
+        }
+        Err(_) => {
+            state.throttle.release_on_success(ticket).await;
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "session_error",
+                "failed to create session",
+            );
+        }
+    };
+    state.throttle.release_on_success(ticket).await;
 
     let mut response = Json(serde_json::json!({
         "user_id": user.id,
@@ -663,13 +725,12 @@ struct OidcStartQuery {
 async fn oidc_start(
     State(state): State<AuthRouteState>,
     extensions: axum::http::Extensions,
+    headers: HeaderMap,
     Path(provider_id): Path<String>,
     Query(query): Query<OidcStartQuery>,
 ) -> Response {
     let auth = &state.auth;
-    let ip = peer_ip_from_request(&extensions)
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let ip = auth.resolve_throttle_ip(peer_ip_from_request(&extensions), &headers);
     if state.throttle.try_reserve_oidc_start(&ip).await.is_err() {
         return json_error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -922,13 +983,34 @@ async fn oidc_callback(
         ));
     }
 
-    let Ok((raw_token, _, _)) = create_session_response(auth, store.as_ref(), &user, "oidc").await
-    else {
-        return clear_binder(json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session_error",
-            "failed to create session",
-        ));
+    let (raw_token, _, _) = match create_session_response_with_precondition(
+        auth,
+        store.as_ref(),
+        &user,
+        "oidc",
+        SessionPrecondition::LinkedIdentity {
+            method: IdentityMethod::Oidc,
+            issuer: identity.issuer.clone(),
+            subject: identity.subject.clone(),
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(AdminAuthStoreError::Conflict(_)) => {
+            return clear_binder(json_error(
+                StatusCode::FORBIDDEN,
+                "user_disabled",
+                "user account is disabled or identity is no longer linked",
+            ));
+        }
+        Err(_) => {
+            return clear_binder(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session_error",
+                "failed to create session",
+            ));
+        }
     };
 
     let target = safe_next(Some(&pending.next_path));
@@ -964,6 +1046,19 @@ async fn post_tailscale_login(
     };
 
     let peer_ip = peer_ip_from_request(&extensions);
+    let throttle_ip = auth.resolve_throttle_ip(peer_ip, &headers);
+    if state
+        .throttle
+        .try_reserve_tailscale(&throttle_ip)
+        .await
+        .is_err()
+    {
+        return json_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many Tailscale sign-in attempts; please wait and try again",
+        );
+    }
     let ts_user = match ts.authenticate(peer_ip, &headers).await {
         Ok(u) => u,
         Err(err) => {
@@ -1015,14 +1110,34 @@ async fn post_tailscale_login(
         );
     }
 
-    let Ok((raw_token, csrf_token, expires_at)) =
-        create_session_response(auth, store.as_ref(), &user, "tailscale").await
-    else {
-        return json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "session_error",
-            "failed to create session",
-        );
+    let (raw_token, csrf_token, expires_at) = match create_session_response_with_precondition(
+        auth,
+        store.as_ref(),
+        &user,
+        "tailscale",
+        SessionPrecondition::LinkedIdentity {
+            method: IdentityMethod::Tailscale,
+            issuer: ts.tailnet.clone(),
+            subject: ts_user.login.clone(),
+        },
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(AdminAuthStoreError::Conflict(_)) => {
+            return json_error(
+                StatusCode::FORBIDDEN,
+                "tailscale_not_linked",
+                "user account is disabled or Tailscale identity is no longer linked",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "session_error",
+                "failed to create session",
+            );
+        }
     };
 
     let mut response = Json(serde_json::json!({

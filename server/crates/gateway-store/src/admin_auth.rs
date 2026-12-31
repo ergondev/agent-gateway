@@ -164,6 +164,22 @@ impl fmt::Debug for AdminOidcPendingRecord {
     }
 }
 
+/// Precondition checked atomically inside [`AdminAuthStore::create_session_if`] so an in-flight
+/// login cannot mint a session after a concurrent password reset, disablement, or identity unlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionPrecondition {
+    /// No extra precondition (used for system admin-token sessions).
+    None,
+    /// User must still exist, be enabled, and have this exact `password_hash`.
+    LocalPasswordHash(String),
+    /// User must still exist, be enabled, and still have this external identity linked.
+    LinkedIdentity {
+        method: IdentityMethod,
+        issuer: String,
+        subject: String,
+    },
+}
+
 /// Fields updated when modifying an existing admin user.
 #[derive(Clone, Default)]
 pub struct UpdateAdminUserRequest {
@@ -271,7 +287,17 @@ pub trait AdminAuthStore: Send + Sync {
     ) -> Result<(), AdminAuthStoreError>;
 
     // Sessions
-    async fn create_session(&self, session: AdminSessionRecord) -> Result<(), AdminAuthStoreError>;
+    async fn create_session(&self, session: AdminSessionRecord) -> Result<(), AdminAuthStoreError> {
+        self.create_session_if(session, SessionPrecondition::None)
+            .await
+    }
+    /// Atomically verifies `precondition` under the store lock / SQL transaction and inserts the
+    /// session. Returns [`AdminAuthStoreError::Conflict`] if the precondition no longer holds.
+    async fn create_session_if(
+        &self,
+        session: AdminSessionRecord,
+        precondition: SessionPrecondition,
+    ) -> Result<(), AdminAuthStoreError>;
     async fn get_active_session_with_user(
         &self,
         token_hash: &str,
@@ -548,12 +574,50 @@ impl AdminAuthStore for InMemoryAdminAuthStore {
         }
     }
 
-    async fn create_session(&self, session: AdminSessionRecord) -> Result<(), AdminAuthStoreError> {
-        self.inner
-            .write()
-            .await
-            .sessions
-            .insert(session.token_hash.clone(), session);
+    async fn create_session_if(
+        &self,
+        session: AdminSessionRecord,
+        precondition: SessionPrecondition,
+    ) -> Result<(), AdminAuthStoreError> {
+        let mut state = self.inner.write().await;
+        match precondition {
+            SessionPrecondition::None => {}
+            SessionPrecondition::LocalPasswordHash(expected_hash) => {
+                let Some(user) = state.users.get(&session.user_id) else {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user account no longer exists".to_string(),
+                    ));
+                };
+                if user.disabled || user.password_hash.as_deref() != Some(expected_hash.as_str()) {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user credentials changed or account disabled".to_string(),
+                    ));
+                }
+            }
+            SessionPrecondition::LinkedIdentity {
+                method,
+                issuer,
+                subject,
+            } => {
+                let Some(user) = state.users.get(&session.user_id) else {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user account no longer exists".to_string(),
+                    ));
+                };
+                let linked = state.identities.values().any(|i| {
+                    i.user_id == session.user_id
+                        && i.method == method
+                        && i.issuer == issuer
+                        && i.subject == subject
+                });
+                if user.disabled || !linked {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user identity unlinked or account disabled".to_string(),
+                    ));
+                }
+            }
+        }
+        state.sessions.insert(session.token_hash.clone(), session);
         Ok(())
     }
 
@@ -1076,28 +1140,96 @@ impl AdminAuthStore for PostgresAdminAuthStore {
         Ok(())
     }
 
-    async fn create_session(&self, session: AdminSessionRecord) -> Result<(), AdminAuthStoreError> {
-        let client = self
+    async fn create_session_if(
+        &self,
+        session: AdminSessionRecord,
+        precondition: SessionPrecondition,
+    ) -> Result<(), AdminAuthStoreError> {
+        let mut client = self
             .pool
             .get()
             .await
             .map_err(|e| AdminAuthStoreError::Backend(e.to_string()))?;
-        client
-            .execute(
-                "INSERT INTO admin_sessions (token_hash, user_id, csrf_token, auth_method, created_at, expires_at, last_seen_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                &[
-                    &session.token_hash,
-                    &session.user_id,
-                    &session.csrf_token,
-                    &session.auth_method,
-                    &session.created_at,
-                    &session.expires_at,
-                    &session.last_seen_at,
-                ],
-            )
-            .await
-            .map_err(Self::map_pg_err)?;
+        let tx = client.transaction().await.map_err(Self::map_pg_err)?;
+        match precondition {
+            SessionPrecondition::None => {}
+            SessionPrecondition::LocalPasswordHash(expected_hash) => {
+                let row = tx
+                    .query_opt(
+                        "SELECT disabled, password_hash FROM admin_users WHERE id = $1 FOR SHARE",
+                        &[&session.user_id],
+                    )
+                    .await
+                    .map_err(Self::map_pg_err)?;
+                let Some(row) = row else {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user account no longer exists".to_string(),
+                    ));
+                };
+                let disabled: bool = row.get("disabled");
+                let password_hash: Option<String> = row.get("password_hash");
+                if disabled || password_hash.as_deref() != Some(expected_hash.as_str()) {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user credentials changed or account disabled".to_string(),
+                    ));
+                }
+            }
+            SessionPrecondition::LinkedIdentity {
+                method,
+                issuer,
+                subject,
+            } => {
+                let row = tx
+                    .query_opt(
+                        "SELECT disabled FROM admin_users WHERE id = $1 FOR SHARE",
+                        &[&session.user_id],
+                    )
+                    .await
+                    .map_err(Self::map_pg_err)?;
+                let Some(row) = row else {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user account no longer exists".to_string(),
+                    ));
+                };
+                let disabled: bool = row.get("disabled");
+                if disabled {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user account disabled".to_string(),
+                    ));
+                }
+                let method_str = method.as_str();
+                let linked = tx
+                    .query_opt(
+                        "SELECT 1 FROM admin_identities
+                         WHERE user_id = $1 AND method = $2 AND issuer = $3 AND subject = $4
+                         FOR SHARE",
+                        &[&session.user_id, &method_str, &issuer, &subject],
+                    )
+                    .await
+                    .map_err(Self::map_pg_err)?;
+                if linked.is_none() {
+                    return Err(AdminAuthStoreError::Conflict(
+                        "user identity unlinked".to_string(),
+                    ));
+                }
+            }
+        }
+        tx.execute(
+            "INSERT INTO admin_sessions (token_hash, user_id, csrf_token, auth_method, created_at, expires_at, last_seen_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &session.token_hash,
+                &session.user_id,
+                &session.csrf_token,
+                &session.auth_method,
+                &session.created_at,
+                &session.expires_at,
+                &session.last_seen_at,
+            ],
+        )
+        .await
+        .map_err(Self::map_pg_err)?;
+        tx.commit().await.map_err(Self::map_pg_err)?;
         Ok(())
     }
 

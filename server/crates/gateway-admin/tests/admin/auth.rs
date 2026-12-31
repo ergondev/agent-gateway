@@ -145,8 +145,10 @@ fn auth_config_validation_enforces_security_invariants() {
     cfg.external_urls = vec!["https://user:pass@gateway.example.com".to_string()];
     assert!(cfg.validate().is_err());
 
-    // Accept HTTPS
+    // Reject cookie_secure = false with non-loopback HTTPS URL, accept with cookie_secure = true
     cfg.external_urls = vec!["https://gateway.example.com".to_string()];
+    assert!(cfg.validate().is_err());
+    cfg.cookie_secure = true;
     assert!(cfg.validate().is_ok());
 
     // Reject TTL outside [300, 2592000]
@@ -1206,4 +1208,349 @@ async fn security_regressions_xff_session_revocation_system_user_rbac_and_origin
         send(&router, huge_req).await.status(),
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn security_r2_session_preconditions_proxied_throttles_singleflight_and_viewer_runaway() {
+    use axum::extract::ConnectInfo;
+    use gateway_store::SessionPrecondition;
+    use std::net::SocketAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // R2-1: Atomic create_session_if rejects stale password_hash or unlinked identity.
+    let store = Arc::new(InMemoryAdminAuthStore::default());
+    let now = Utc::now();
+    let user = store
+        .create_user(AdminUserRecord {
+            id: "u-r2-1".to_string(),
+            username: "r2-alice".to_string(),
+            display_name: "R2 Alice".to_string(),
+            role: AdminRole::Admin,
+            password_hash: Some("hash-v1".to_string()),
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let ident = store
+        .link_identity(AdminIdentityRecord {
+            id: "id-r2-1".to_string(),
+            user_id: user.id.clone(),
+            method: IdentityMethod::Oidc,
+            issuer: "https://idp.example.com".to_string(),
+            subject: "sub-r2-1".to_string(),
+            email: Some("alice@example.com".to_string()),
+            created_at: now,
+        })
+        .await
+        .unwrap();
+    // Simulate password reset after Argon2 verification started with hash-v1.
+    store
+        .update_user(
+            &user.id,
+            UpdateAdminUserRequest {
+                password_hash: Some(Some("hash-v2".to_string())),
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let stale_session = gateway_store::AdminSessionRecord {
+        token_hash: "tok-stale".to_string(),
+        user_id: user.id.clone(),
+        csrf_token: "csrf-stale".to_string(),
+        auth_method: "local".to_string(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+        last_seen_at: now,
+    };
+    assert!(matches!(
+        store
+            .create_session_if(
+                stale_session.clone(),
+                SessionPrecondition::LocalPasswordHash("hash-v1".to_string()),
+            )
+            .await,
+        Err(gateway_store::AdminAuthStoreError::Conflict(_))
+    ));
+    // Matching hash succeeds.
+    store
+        .create_session_if(
+            stale_session,
+            SessionPrecondition::LocalPasswordHash("hash-v2".to_string()),
+        )
+        .await
+        .unwrap();
+    // Unlinking identity prevents in-flight OIDC session minting.
+    store.unlink_identity(&user.id, &ident.id).await.unwrap();
+    let oidc_session = gateway_store::AdminSessionRecord {
+        token_hash: "tok-oidc-stale".to_string(),
+        user_id: user.id.clone(),
+        csrf_token: "csrf-oidc".to_string(),
+        auth_method: "oidc".to_string(),
+        created_at: now,
+        expires_at: now + chrono::Duration::hours(1),
+        last_seen_at: now,
+    };
+    assert!(matches!(
+        store
+            .create_session_if(
+                oidc_session,
+                SessionPrecondition::LinkedIdentity {
+                    method: IdentityMethod::Oidc,
+                    issuer: "https://idp.example.com".to_string(),
+                    subject: "sub-r2-1".to_string(),
+                },
+            )
+            .await,
+        Err(gateway_store::AdminAuthStoreError::Conflict(_))
+    ));
+
+    // R2-2: Proxied clients behind trusted_proxies get separate throttle buckets.
+    let auth_cfg = AuthConfig {
+        external_urls: vec!["http://localhost:8080".to_string()],
+        cookie_secure: false,
+        trusted_proxies: vec!["10.0.0.0/8".to_string()],
+        forwarded_hops: Some(1),
+        local_enabled: true,
+        admin_token_ui_enabled: false,
+        ..AuthConfig::default()
+    };
+    auth_cfg.validate().unwrap();
+    let proxy_store = Arc::new(InMemoryAdminAuthStore::default());
+    let passwords = gateway_admin::password::PasswordService::default();
+    let viewer_pw = passwords
+        .hash("viewer-good-password".to_string())
+        .await
+        .unwrap();
+    proxy_store
+        .create_user(AdminUserRecord {
+            id: "u-r2-viewer".to_string(),
+            username: "viewer-r2".to_string(),
+            display_name: "Viewer R2".to_string(),
+            role: AdminRole::Viewer,
+            password_hash: Some(viewer_pw),
+            disabled: false,
+            created_at: now,
+            updated_at: now,
+        })
+        .await
+        .unwrap();
+    let router = router_with_auth(&auth_cfg, proxy_store, vec![], None, false);
+    let proxy_peer: SocketAddr = "10.0.0.5:44321".parse().unwrap();
+    // Attacker (203.0.113.10) exhausts 10 failed logins behind proxy 10.0.0.5.
+    for i in 0..10 {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/admin/auth/login")
+            .header("x-forwarded-for", "203.0.113.10")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "username": format!("missing-{i}"), "password": "wrong-password" })
+                    .to_string(),
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(proxy_peer));
+        assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    // 11th attempt from attacker is rate-limited (429).
+    let mut blocked = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/login")
+        .header("x-forwarded-for", "203.0.113.10")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "viewer-r2", "password": "viewer-good-password" }).to_string(),
+        ))
+        .unwrap();
+    blocked.extensions_mut().insert(ConnectInfo(proxy_peer));
+    assert_eq!(
+        send(&router, blocked).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Legitimate client (203.0.113.20) behind the SAME proxy still logs in (200).
+    let mut good = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/admin/auth/login")
+        .header("x-forwarded-for", "203.0.113.20")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "username": "viewer-r2", "password": "viewer-good-password" }).to_string(),
+        ))
+        .unwrap();
+    good.extensions_mut().insert(ConnectInfo(proxy_peer));
+    let good_resp = send(&router, good).await;
+    assert_eq!(good_resp.status(), StatusCode::OK);
+    let viewer_cookie = cookie_value(&good_resp, SESSION_COOKIE_NAME).unwrap();
+
+    // NB1: Viewer can read /v1/admin/runaway (breaker overview panel).
+    let runaway_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/admin/runaway")
+        .header(COOKIE, format!("{SESSION_COOKIE_NAME}={viewer_cookie}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&router, runaway_req).await.status(), StatusCode::OK);
+
+    // R2-3: CachedDirectory serializes concurrent cold refreshes (single-flight) and backs off on error.
+    struct SlowCountingDir {
+        calls: Arc<AtomicUsize>,
+        fail: bool,
+    }
+    #[async_trait::async_trait]
+    impl gateway_admin::tailscale::DeviceDirectory for SlowCountingDir {
+        async fn fetch_devices(
+            &self,
+        ) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, gateway_admin::tailscale::TailscaleError>
+        {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if self.fail {
+                return Err(gateway_admin::tailscale::TailscaleError::Unavailable(
+                    "upstream down",
+                ));
+            }
+            let mut m = HashMap::new();
+            m.insert(
+                "100.64.0.9".parse().unwrap(),
+                Some(TailscaleUser {
+                    login: "singleflight@example.com".to_string(),
+                }),
+            );
+            Ok(m)
+        }
+    }
+    let ok_calls = Arc::new(AtomicUsize::new(0));
+    let cached_ok = Arc::new(CachedDirectory::new(
+        Arc::new(SlowCountingDir {
+            calls: ok_calls.clone(),
+            fail: false,
+        }),
+        Duration::from_secs(60),
+        Duration::from_secs(300),
+    ));
+    let mut handles = Vec::new();
+    for _ in 0..40 {
+        let c = cached_ok.clone();
+        handles.push(tokio::spawn(async move {
+            c.whois("100.64.0.9".parse().unwrap()).await
+        }));
+    }
+    for h in handles {
+        let res = h.await.unwrap().unwrap().unwrap();
+        assert_eq!(res.login, "singleflight@example.com");
+    }
+    assert_eq!(
+        ok_calls.load(Ordering::SeqCst),
+        1,
+        "cold cache stampede must execute exactly 1 upstream refresh"
+    );
+
+    let fail_calls = Arc::new(AtomicUsize::new(0));
+    let cached_fail = Arc::new(
+        CachedDirectory::new(
+            Arc::new(SlowCountingDir {
+                calls: fail_calls.clone(),
+                fail: true,
+            }),
+            Duration::from_secs(60),
+            Duration::from_secs(300),
+        )
+        .with_failure_backoff(Duration::from_secs(30)),
+    );
+    let mut fail_handles = Vec::new();
+    for _ in 0..20 {
+        let c = cached_fail.clone();
+        fail_handles.push(tokio::spawn(async move {
+            c.whois("100.64.0.9".parse().unwrap()).await
+        }));
+    }
+    for h in fail_handles {
+        assert!(h.await.unwrap().is_err());
+    }
+    assert_eq!(
+        fail_calls.load(Ordering::SeqCst),
+        1,
+        "failed refresh must back off instead of stampeding"
+    );
+
+    // NB4 & NB5: Duplicate Tailscale-User-Login rejected; XFF from untrusted peer rejected.
+    let header_ts = TailscaleAuth::with_whois(
+        &TailscaleAuthConfig {
+            source: TailscaleSource::Header,
+            tailnet: "example.ts.net".to_string(),
+            socket: None,
+            forwarded_hops: None,
+            oauth_client_id_env: None,
+            oauth_client_secret_env: None,
+            api_base_url: None,
+            cache_ttl_secs: None,
+            max_stale_secs: None,
+            automatic_entry: false,
+        },
+        vec!["10.0.0.0/8".parse().unwrap()],
+        Arc::new(StubWhois {
+            users: HashMap::new(),
+        }),
+    );
+    let mut dup_login = axum::http::HeaderMap::new();
+    dup_login.append(
+        "tailscale-user-login",
+        "victim@example.com".parse().unwrap(),
+    );
+    dup_login.append(
+        "tailscale-user-login",
+        "attacker@example.com".parse().unwrap(),
+    );
+    assert!(header_ts
+        .authenticate(Some("10.0.0.1".parse().unwrap()), &dup_login)
+        .await
+        .is_err());
+
+    let untrusted_ts = TailscaleAuth::with_whois(
+        &TailscaleAuthConfig {
+            source: TailscaleSource::LocalApi,
+            tailnet: "example.ts.net".to_string(),
+            socket: None,
+            forwarded_hops: None,
+            oauth_client_id_env: None,
+            oauth_client_secret_env: None,
+            api_base_url: None,
+            cache_ttl_secs: None,
+            max_stale_secs: None,
+            automatic_entry: false,
+        },
+        vec![],
+        Arc::new(StubWhois {
+            users: HashMap::from([(
+                "100.64.0.1".parse().unwrap(),
+                Some(TailscaleUser {
+                    login: "proxy-owner@example.com".to_string(),
+                }),
+            )]),
+        }),
+    );
+    let mut untrusted_xff = axum::http::HeaderMap::new();
+    untrusted_xff.insert("x-forwarded-for", "203.0.113.5".parse().unwrap());
+    assert!(untrusted_ts
+        .authenticate(Some("100.64.0.1".parse().unwrap()), &untrusted_xff)
+        .await
+        .is_err());
+
+    // NB8 & R2-2 config validation: cookie_secure=false with non-loopback URL rejected; forwarded_hops=0 with trusted_proxies rejected.
+    let insecure_cookie = AuthConfig {
+        external_urls: vec!["https://gw.example.com".to_string()],
+        cookie_secure: false,
+        ..AuthConfig::default()
+    };
+    assert!(insecure_cookie.validate().is_err());
+
+    let zero_hops = AuthConfig {
+        trusted_proxies: vec!["10.0.0.0/8".to_string()],
+        forwarded_hops: Some(0),
+        ..AuthConfig::default()
+    };
+    assert!(zero_hops.validate().is_err());
 }

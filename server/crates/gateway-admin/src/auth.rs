@@ -1,4 +1,5 @@
 use std::fmt;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use axum::http::header::{AUTHORIZATION, COOKIE, HOST, ORIGIN, REFERER};
@@ -10,10 +11,11 @@ use gateway_core::{
 use gateway_store::{
     AdminAuthStore, AdminRole, AdminSessionRecord, AdminUserRecord, SYSTEM_ADMIN_TOKEN_USER_ID,
 };
+use ipnet::IpNet;
 
 use crate::oidc::OidcClient;
 use crate::password::{ct_eq, sha256_hex, PasswordService};
-use crate::tailscale::TailscaleAuth;
+use crate::tailscale::{resolve_client_ip_from_headers, TailscaleAuth};
 
 pub const SESSION_COOKIE_NAME: &str = "gateway_session";
 pub const HOST_SESSION_COOKIE_NAME: &str = "__Host-gateway_session";
@@ -107,6 +109,8 @@ pub struct AdminAuth {
     pub(crate) admin_token_ui_enabled: bool,
     pub(crate) oidc_providers: Vec<Arc<OidcClient>>,
     pub(crate) tailscale: Option<Arc<TailscaleAuth>>,
+    pub(crate) trusted_proxies: Vec<IpNet>,
+    pub(crate) forwarded_hops: u32,
     pub(crate) passwords: PasswordService,
 }
 
@@ -150,6 +154,8 @@ impl AdminAuth {
             admin_token_ui_enabled: true,
             oidc_providers: Vec::new(),
             tailscale: None,
+            trusted_proxies: Vec::new(),
+            forwarded_hops: 0,
             passwords: PasswordService::default(),
         }
     }
@@ -169,7 +175,33 @@ impl AdminAuth {
         self.admin_token_ui_enabled = config.admin_token_ui_enabled;
         self.oidc_providers = oidc_providers;
         self.tailscale = tailscale;
+        self.trusted_proxies = config.parsed_trusted_proxies().unwrap_or_default();
+        self.forwarded_hops = config.effective_forwarded_hops();
         self
+    }
+
+    /// Resolve a client IP bucket key for auth rate limiting, respecting `trusted_proxies` and
+    /// `forwarded_hops` via the same strict right-to-left `X-Forwarded-For` parser used by
+    /// Tailscale auth. If a trusted proxy omits or sends an invalid `X-Forwarded-For`, falls
+    /// back to a dedicated proxy-malformed bucket so legitimate proxied clients are unaffected.
+    pub(crate) fn resolve_throttle_ip(
+        &self,
+        peer_ip: Option<IpAddr>,
+        headers: &HeaderMap,
+    ) -> String {
+        let Some(peer) = peer_ip else {
+            return "unknown".to_string();
+        };
+        match resolve_client_ip_from_headers(
+            peer,
+            headers,
+            &self.trusted_proxies,
+            self.forwarded_hops,
+            false,
+        ) {
+            Ok(client_ip) => client_ip.to_string(),
+            Err(_) => format!("proxy-invalid-xff:{}", peer.to_canonical()),
+        }
     }
 
     /// Bearer-only check used by the gRPC interceptor.
@@ -435,7 +467,7 @@ pub fn rbac_allowed(role: AdminRole, method: &Method, path: &str) -> bool {
             || path == "/v1/admin/usage/summary"
             || path == "/v1/admin/usage/ledger"
             || path == "/v1/admin/pricing"
-            || path == "/v1/admin/breakers"
+            || path == "/v1/admin/runaway"
             || path == "/v1/admin/transcripts/stats";
     }
     *method == Method::POST
