@@ -1271,21 +1271,24 @@ impl GatewayConfig {
                     .map_err(|_| ConfigError::InvalidValue {
                         field: "GATEWAY_AUTH_TAILSCALE_SOURCE".to_string(),
                         message: format!(
-                            "invalid tailscale source \"{raw}\" (expected local_api, api, or header)"
-                        ),
+                    "invalid tailscale source \"{raw}\" (expected local_api, api, or header)"
+                ),
                     })?;
-            let ts = self.auth.tailscale.get_or_insert_with(|| TailscaleAuthConfig {
-                source,
-                tailnet: String::new(),
-                socket: None,
-                forwarded_hops: None,
-                oauth_client_id_env: None,
-                oauth_client_secret_env: None,
-                automatic_entry: false,
-                api_base_url: None,
-                cache_ttl_secs: None,
-                max_stale_secs: None,
-            });
+            let ts = self
+                .auth
+                .tailscale
+                .get_or_insert_with(|| TailscaleAuthConfig {
+                    source,
+                    tailnet: String::new(),
+                    socket: None,
+                    forwarded_hops: None,
+                    oauth_client_id_env: None,
+                    oauth_client_secret_env: None,
+                    automatic_entry: false,
+                    api_base_url: None,
+                    cache_ttl_secs: None,
+                    max_stale_secs: None,
+                });
             ts.source = source;
         }
         if let Some(val) = get_non_empty(&get, "GATEWAY_AUTH_TAILSCALE_TAILNET") {
@@ -1773,8 +1776,9 @@ impl AuthConfig {
             if !is_secure_auth_url(ts.effective_api_base_url()) {
                 return Err(ConfigError::InvalidValue {
                     field: "auth.tailscale.api_base_url".to_string(),
-                    message: "api_base_url must use https:// (or loopback http://) without userinfo"
-                        .to_string(),
+                    message:
+                        "api_base_url must use https:// (or loopback http://) without userinfo"
+                            .to_string(),
                 });
             }
         }

@@ -201,7 +201,9 @@ impl OidcClient {
             }
         }
         if !is_secure_auth_url(&self.issuer) {
-            return Err(OidcError::Provider("issuer must be https or loopback".into()));
+            return Err(OidcError::Provider(
+                "issuer must be https or loopback".into(),
+            ));
         }
         let well_known = format!(
             "{}/.well-known/openid-configuration",
@@ -254,7 +256,9 @@ impl OidcClient {
             }
         }
         if !is_secure_auth_url(jwks_uri) {
-            return Err(OidcError::Provider("jwks_uri must be https or loopback".into()));
+            return Err(OidcError::Provider(
+                "jwks_uri must be https or loopback".into(),
+            ));
         }
         let resp = self
             .http
@@ -396,7 +400,8 @@ impl OidcClient {
         let signed_data = format!("{header_b64}.{payload_b64}");
 
         let jwks = self.jwks(jwks_uri, false).await?;
-        let mut verified = verify_signature_with_jwks(&jwks, &header, signed_data.as_bytes(), &sig_bytes);
+        let mut verified =
+            verify_signature_with_jwks(&jwks, &header, signed_data.as_bytes(), &sig_bytes);
         if !verified {
             // Refetch JWKS once in case the provider rotated keys.
             let refreshed = self.jwks(jwks_uri, true).await?;

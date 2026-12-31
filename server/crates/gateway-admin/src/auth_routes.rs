@@ -23,7 +23,9 @@ use uuid::Uuid;
 
 use crate::auth::{extract_cookie, AdminAuth, Caller, OIDC_BINDER_COOKIE_NAME};
 use crate::oidc::{safe_next, OIDC_PENDING_TTL_SECS};
-use crate::password::{ct_eq, random_token, sha256_hex, PasswordError, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN};
+use crate::password::{
+    ct_eq, random_token, sha256_hex, PasswordError, MAX_PASSWORD_LEN, MIN_PASSWORD_LEN,
+};
 
 const LOGIN_WINDOW: Duration = Duration::from_secs(60);
 const MAX_FAILS_PER_IP: usize = 10;
@@ -225,9 +227,15 @@ async fn get_methods(State(state): State<AuthRouteState>, headers: HeaderMap) ->
     });
 
     let mut session = None;
-    if let (Some(store), Some(raw)) = (&auth.store, extract_cookie(&headers, crate::auth::SESSION_COOKIE_NAME)) {
+    if let (Some(store), Some(raw)) = (
+        &auth.store,
+        extract_cookie(&headers, crate::auth::SESSION_COOKIE_NAME),
+    ) {
         let token_hash = sha256_hex(&raw);
-        if let Ok(Some((sess, user))) = store.get_active_session_with_user(&token_hash, Utc::now()).await {
+        if let Ok(Some((sess, user))) = store
+            .get_active_session_with_user(&token_hash, Utc::now())
+            .await
+        {
             session = Some(SessionInfo {
                 user_id: user.id,
                 username: user.username,
@@ -951,7 +959,10 @@ async fn list_users(axum::Extension(auth): axum::Extension<AdminAuth>) -> Respon
         if u.id == "system:admin-token" {
             continue;
         }
-        let idents = store.list_identities_for_user(&u.id).await.unwrap_or_default();
+        let idents = store
+            .list_identities_for_user(&u.id)
+            .await
+            .unwrap_or_default();
         out.push(UserResponse::from_record(u, idents));
     }
     no_store(Json(serde_json::json!({ "users": out })).into_response())
@@ -967,7 +978,10 @@ async fn get_user(
     };
     match store.get_user_by_id(&id).await {
         Ok(Some(u)) => {
-            let idents = store.list_identities_for_user(&u.id).await.unwrap_or_default();
+            let idents = store
+                .list_identities_for_user(&u.id)
+                .await
+                .unwrap_or_default();
             no_store(Json(UserResponse::from_record(u, idents)).into_response())
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "user not found"),
@@ -1008,7 +1022,9 @@ async fn create_user(
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_password",
-                    format!("password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters"),
+                    format!(
+                    "password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters"
+                ),
                 )
             }
             Err(PasswordError::Hash) => {
@@ -1039,7 +1055,13 @@ async fn create_user(
         updated_at: now,
     };
     match store.create_user(rec).await {
-        Ok(u) => no_store((StatusCode::CREATED, Json(UserResponse::from_record(u, vec![]))).into_response()),
+        Ok(u) => no_store(
+            (
+                StatusCode::CREATED,
+                Json(UserResponse::from_record(u, vec![])),
+            )
+                .into_response(),
+        ),
         Err(e) => map_store_error(e),
     }
 }
@@ -1076,7 +1098,9 @@ async fn update_user(
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_password",
-                    format!("password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters"),
+                    format!(
+                    "password must be between {MIN_PASSWORD_LEN} and {MAX_PASSWORD_LEN} characters"
+                ),
                 )
             }
             Err(PasswordError::Hash) => {
@@ -1102,7 +1126,10 @@ async fn update_user(
     };
     match store.update_user(&id, patch, Utc::now()).await {
         Ok(u) => {
-            let idents = store.list_identities_for_user(&u.id).await.unwrap_or_default();
+            let idents = store
+                .list_identities_for_user(&u.id)
+                .await
+                .unwrap_or_default();
             no_store(Json(UserResponse::from_record(u, idents)).into_response())
         }
         Err(e) => map_store_error(e),
@@ -1132,7 +1159,9 @@ async fn list_identities(
         Err(r) => return r,
     };
     match store.list_identities_for_user(&user_id).await {
-        Ok(identities) => no_store(Json(serde_json::json!({ "identities": identities })).into_response()),
+        Ok(identities) => {
+            no_store(Json(serde_json::json!({ "identities": identities })).into_response())
+        }
         Err(e) => map_store_error(e),
     }
 }
@@ -1176,7 +1205,10 @@ async fn link_identity(
         method: body.method,
         issuer,
         subject,
-        email: body.email.map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()),
+        email: body
+            .email
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty()),
         created_at: Utc::now(),
     };
     match store.link_identity(ident).await {
@@ -1327,10 +1359,7 @@ where
                     email: None,
                     created_at: now,
                 };
-                store
-                    .link_identity(rec)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                store.link_identity(rec).await.map_err(|e| e.to_string())?;
             }
         }
     }

@@ -1051,10 +1051,7 @@ impl AdminAuthStore for PostgresAdminAuthStore {
             .await
             .map_err(|e| AdminAuthStoreError::Backend(e.to_string()))?;
         client
-            .execute(
-                "DELETE FROM admin_sessions WHERE user_id = $1",
-                &[&user_id],
-            )
+            .execute("DELETE FROM admin_sessions WHERE user_id = $1", &[&user_id])
             .await
             .map_err(Self::map_pg_err)?;
         Ok(())

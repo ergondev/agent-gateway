@@ -667,7 +667,12 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             client_secret,
             &state.config.auth.external_urls,
         )
-        .map_err(|e| format!("failed to initialize OIDC provider \"{}\": {e}", provider.id))?;
+        .map_err(|e| {
+            format!(
+                "failed to initialize OIDC provider \"{}\": {e}",
+                provider.id
+            )
+        })?;
         oidc_clients.push(Arc::new(client));
     }
     let tailscale_auth = if let Some(ts_cfg) = &state.config.auth.tailscale {

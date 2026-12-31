@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use gateway_core::{is_secure_auth_url, TailscaleAuthConfig, TailscaleSource};
 use axum::http::HeaderMap;
+use gateway_core::{is_secure_auth_url, TailscaleAuthConfig, TailscaleSource};
 use ipnet::IpNet;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
@@ -187,7 +187,8 @@ impl Whois for LocalApiWhois {
 /// Device directory fetched via Tailscale OAuth (`devices:read`) API.
 #[async_trait]
 pub trait DeviceDirectory: Send + Sync + 'static {
-    async fn fetch_devices(&self) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError>;
+    async fn fetch_devices(&self)
+        -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError>;
 }
 
 #[derive(Deserialize)]
@@ -258,7 +259,9 @@ impl ApiDirectory {
 
 #[async_trait]
 impl DeviceDirectory for ApiDirectory {
-    async fn fetch_devices(&self) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError> {
+    async fn fetch_devices(
+        &self,
+    ) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError> {
         let token_url = format!("{}/api/v2/oauth/token", self.base_url);
         let token_resp = self
             .http

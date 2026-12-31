@@ -95,7 +95,11 @@ fn router_with_auth(
         .router()
 }
 
-async fn login_local(router: &Router, username: &str, password: &str) -> (StatusCode, Value, Option<String>) {
+async fn login_local(
+    router: &Router,
+    username: &str,
+    password: &str,
+) -> (StatusCode, Value, Option<String>) {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/v1/admin/auth/login")
@@ -215,12 +219,27 @@ fn safe_next_blocks_open_redirects() {
 #[tokio::test]
 async fn local_login_enforces_password_disabled_and_throttling() {
     let store = Arc::new(InMemoryAdminAuthStore::new());
-    seed_user(&store, "alice", AdminRole::Admin, Some("correct-horse-battery-staple"), false).await;
-    seed_user(&store, "locked", AdminRole::Viewer, Some("another-strong-password-1"), true).await;
+    seed_user(
+        &store,
+        "alice",
+        AdminRole::Admin,
+        Some("correct-horse-battery-staple"),
+        false,
+    )
+    .await;
+    seed_user(
+        &store,
+        "locked",
+        AdminRole::Viewer,
+        Some("another-strong-password-1"),
+        true,
+    )
+    .await;
     let router = router_with_auth(&auth_config(), store, vec![], None, true);
 
     // Valid login succeeds and sets HttpOnly session cookie + CSRF token
-    let (status, body, cookie) = login_local(&router, "alice", "correct-horse-battery-staple").await;
+    let (status, body, cookie) =
+        login_local(&router, "alice", "correct-horse-battery-staple").await;
     assert_eq!(status, StatusCode::OK);
     assert!(cookie.is_some());
     assert!(body["csrf_token"].as_str().is_some_and(|s| !s.is_empty()));
@@ -242,8 +261,22 @@ async fn local_login_enforces_password_disabled_and_throttling() {
 #[tokio::test]
 async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
     let store = Arc::new(InMemoryAdminAuthStore::new());
-    let admin = seed_user(&store, "admin", AdminRole::Admin, Some("admin-password-1234"), false).await;
-    let viewer = seed_user(&store, "viewer", AdminRole::Viewer, Some("viewer-password-1234"), false).await;
+    let admin = seed_user(
+        &store,
+        "admin",
+        AdminRole::Admin,
+        Some("admin-password-1234"),
+        false,
+    )
+    .await;
+    let viewer = seed_user(
+        &store,
+        "viewer",
+        AdminRole::Viewer,
+        Some("viewer-password-1234"),
+        false,
+    )
+    .await;
     let router = router_with_auth(&auth_config(), store.clone(), vec![], None, true);
 
     // Viewer logs in
@@ -268,7 +301,9 @@ async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
         .header(COOKIE, &viewer_cookie)
         .header(CSRF_HEADER_NAME, &viewer_csrf)
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"model": "gpt-4o", "provider": "openai"}).to_string()))
+        .body(Body::from(
+            json!({"model": "gpt-4o", "provider": "openai"}).to_string(),
+        ))
         .unwrap();
     assert_eq!(send(&router, req).await.status(), StatusCode::OK);
 
@@ -279,7 +314,9 @@ async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
         .header(COOKIE, &viewer_cookie)
         .header(CSRF_HEADER_NAME, &viewer_csrf)
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"name": "p1", "provider": "openai"}).to_string()))
+        .body(Body::from(
+            json!({"name": "p1", "provider": "openai"}).to_string(),
+        ))
         .unwrap();
     assert_eq!(send(&router, req).await.status(), StatusCode::FORBIDDEN);
 
@@ -304,7 +341,9 @@ async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
         .uri("/v1/admin/pools")
         .header(COOKIE, &admin_cookie)
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"name": "p1", "provider": "openai"}).to_string()))
+        .body(Body::from(
+            json!({"name": "p1", "provider": "openai"}).to_string(),
+        ))
         .unwrap();
     assert_eq!(send(&router, req).await.status(), StatusCode::FORBIDDEN);
 
@@ -316,7 +355,9 @@ async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
         .header(CSRF_HEADER_NAME, &admin_csrf)
         .header(ORIGIN, "https://attacker.example")
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"name": "p1", "provider": "openai"}).to_string()))
+        .body(Body::from(
+            json!({"name": "p1", "provider": "openai"}).to_string(),
+        ))
         .unwrap();
     assert_eq!(send(&router, req).await.status(), StatusCode::FORBIDDEN);
 
@@ -328,7 +369,9 @@ async fn viewer_rbac_csrf_origin_and_last_admin_protection() {
         .header(CSRF_HEADER_NAME, &admin_csrf)
         .header(ORIGIN, "http://127.0.0.1:8080")
         .header(CONTENT_TYPE, "application/json")
-        .body(Body::from(json!({"name": "p1", "provider": "openai"}).to_string()))
+        .body(Body::from(
+            json!({"name": "p1", "provider": "openai"}).to_string(),
+        ))
         .unwrap();
     assert_eq!(send(&router, req).await.status(), StatusCode::CREATED);
 
@@ -422,7 +465,9 @@ fn sign_es256_jwt(keypair: &EcdsaKeyPair, kid: &str, claims: &Value) -> String {
     format!("{signing_input}.{s}")
 }
 
-async fn start_mock_oidc_idp(claims_override: Arc<Mutex<Option<Value>>>) -> (String, Arc<Mutex<Option<String>>>) {
+async fn start_mock_oidc_idp(
+    claims_override: Arc<Mutex<Option<Value>>>,
+) -> (String, Arc<Mutex<Option<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let issuer = format!("http://{addr}");
@@ -522,9 +567,8 @@ async fn oidc_full_flow_and_security_rejections() {
         scopes: vec!["openid".into(), "profile".into(), "email".into()],
         auto_provision: false,
     };
-    let client = Arc::new(
-        OidcClient::from_config(&provider_cfg, "mock-secret".to_string(), &[]).unwrap(),
-    );
+    let client =
+        Arc::new(OidcClient::from_config(&provider_cfg, "mock-secret".to_string(), &[]).unwrap());
 
     let store = Arc::new(InMemoryAdminAuthStore::new());
     let alice = seed_user(&store, "alice@example.com", AdminRole::Admin, None, false).await;
@@ -598,35 +642,50 @@ async fn oidc_full_flow_and_security_rejections() {
     assert_eq!(computed, challenge);
 
     // 2. State replay rejected
-    assert_eq!(callback(&st, &binder).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        callback(&st, &binder).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 3. Binder mismatch rejected
     let (st, nonce, _, _binder) = start_flow("/ui/apps").await;
     *claims_override.lock().unwrap() = Some(json!({
         "iss": issuer, "aud": "gw-client", "sub": "sub-alice", "nonce": nonce, "iat": now, "exp": now + 300,
     }));
-    assert_eq!(callback(&st, "wrong-binder").await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        callback(&st, "wrong-binder").await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 4. Nonce mismatch rejected
     let (st, _nonce, _, binder) = start_flow("/ui/apps").await;
     *claims_override.lock().unwrap() = Some(json!({
         "iss": issuer, "aud": "gw-client", "sub": "sub-alice", "nonce": "wrong-nonce", "iat": now, "exp": now + 300,
     }));
-    assert_eq!(callback(&st, &binder).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        callback(&st, &binder).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 5. Wrong issuer rejected
     let (st, nonce, _, binder) = start_flow("/ui/apps").await;
     *claims_override.lock().unwrap() = Some(json!({
         "iss": "https://other-idp.example", "aud": "gw-client", "sub": "sub-alice", "nonce": nonce, "iat": now, "exp": now + 300,
     }));
-    assert_eq!(callback(&st, &binder).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        callback(&st, &binder).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 6. Wrong audience rejected
     let (st, nonce, _, binder) = start_flow("/ui/apps").await;
     *claims_override.lock().unwrap() = Some(json!({
         "iss": issuer, "aud": "other-client", "sub": "sub-alice", "nonce": nonce, "iat": now, "exp": now + 300,
     }));
-    assert_eq!(callback(&st, &binder).await.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        callback(&st, &binder).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
 
     // 7. Strict (oidc, issuer, sub): same email as alice, different sub -> NOT linked (403 when auto_provision=false)
     let (st, nonce, _, binder) = start_flow("/ui/apps").await;
@@ -646,9 +705,14 @@ async fn oidc_full_flow_and_security_rejections() {
         auto_provision: true,
         ..provider_cfg
     };
-    let auto_client = Arc::new(OidcClient::from_config(&auto_cfg, "mock-secret".into(), &[]).unwrap());
+    let auto_client =
+        Arc::new(OidcClient::from_config(&auto_cfg, "mock-secret".into(), &[]).unwrap());
     let auto_router = router_with_auth(&cfg, store.clone(), vec![auto_client], None, true);
-    let resp = send(&auto_router, request(Method::GET, "/v1/admin/auth/oidc/mock/start?next=/ui/apps")).await;
+    let resp = send(
+        &auto_router,
+        request(Method::GET, "/v1/admin/auth/oidc/mock/start?next=/ui/apps"),
+    )
+    .await;
     let loc = resp.headers()[LOCATION].to_str().unwrap().to_string();
     let binder = cookie_value(&resp, OIDC_BINDER_COOKIE_NAME).unwrap();
     let st = query_param(&loc, "state").unwrap();
@@ -665,7 +729,9 @@ async fn oidc_full_flow_and_security_rejections() {
     }));
     let req = Request::builder()
         .method(Method::GET)
-        .uri(format!("/v1/admin/auth/oidc/mock/callback?code=c2&state={st}"))
+        .uri(format!(
+            "/v1/admin/auth/oidc/mock/callback?code=c2&state={st}"
+        ))
         .header(COOKIE, format!("{OIDC_BINDER_COOKIE_NAME}={binder}"))
         .body(Body::empty())
         .unwrap();
@@ -699,7 +765,9 @@ struct FailingDirectory {
 
 #[async_trait]
 impl DeviceDirectory for FailingDirectory {
-    async fn fetch_devices(&self) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError> {
+    async fn fetch_devices(
+        &self,
+    ) -> Result<HashMap<IpAddr, Option<TailscaleUser>>, TailscaleError> {
         if self.fail.load(Ordering::SeqCst) {
             return Err(TailscaleError::Unavailable("upstream down"));
         }
@@ -753,8 +821,10 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
         .header(LOGIN_HEADER, "alice@example.com")
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut()
-        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 1234)));
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        1234,
+    )));
     assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
 
     // Trusted proxy + tagged-devices -> rejected
@@ -764,8 +834,10 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
         .header(LOGIN_HEADER, "tagged-devices")
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut()
-        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 1234)));
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        1234,
+    )));
     assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
 
     // Trusted proxy + valid login -> succeeds
@@ -775,8 +847,10 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
         .header(LOGIN_HEADER, "Alice@Example.com")
         .body(Body::empty())
         .unwrap();
-    req.extensions_mut()
-        .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 1234)));
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+        1234,
+    )));
     let resp = send(&router, req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(cookie_value(&resp, SESSION_COOKIE_NAME).is_some());
@@ -794,7 +868,11 @@ async fn tailscale_header_trust_tagged_rejection_and_api_staleness() {
         fail: AtomicBool::new(false),
         entries,
     });
-    let cached = CachedDirectory::new(dir.clone(), Duration::from_millis(10), Duration::from_millis(50));
+    let cached = CachedDirectory::new(
+        dir.clone(),
+        Duration::from_millis(10),
+        Duration::from_millis(50),
+    );
     assert!(cached.whois(ip).await.unwrap().is_some());
     dir.fail.store(true, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(20)).await;

@@ -34,7 +34,9 @@ use gateway_metering::{
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
 use gateway_runner::{class_b_router, ClassBState, ConnectProxy, Runner};
-use gateway_store::{AdminAuthStore, AppTokenStore, InMemoryAdminAuthStore, InMemoryStore, UsageLedgerStore};
+use gateway_store::{
+    AdminAuthStore, AppTokenStore, InMemoryAdminAuthStore, InMemoryStore, UsageLedgerStore,
+};
 use gateway_transcripts::{
     InMemoryTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig, TranscriptStore,
 };
