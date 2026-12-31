@@ -10,6 +10,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -19,12 +21,21 @@ flate2.workspace = true
 gateway-core = { path = "../gateway-core" }
 getrandom.workspace = true
 hex.workspace = true
+hmac.workspace = true
 http.workspace = true
+parquet.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-postgres.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
+url.workspace = true
 utoipa.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tempfile = "3"

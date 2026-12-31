@@ -213,6 +213,11 @@ impl TranscriptRecorder {
         }
     }
 
+    /// Returns S3 Parquet writer and chunk deduplication metrics from the backing store.
+    pub fn s3_metrics(&self) -> crate::store::S3MetricsSnapshot {
+        self.store.s3_metrics()
+    }
+
     /// Reserves `bytes` against the dedicated live-buffer byte budget (`max_live_bytes`),
     /// completely isolated from `max_queued_bytes` so live streams/voice sessions cannot starve
     /// background transcript persistence (R3-1).
@@ -735,6 +740,22 @@ impl TranscriptRecorder {
                     self.counters
                         .dropped_total
                         .fetch_add(lost_spool as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        // Flush any buffered Parquet batches in the backing store within the remaining budget.
+        let flush_budget = budget.saturating_sub(start.elapsed());
+        if !flush_budget.is_zero() {
+            match tokio::time::timeout(flush_budget, self.store.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(%err, "transcript store flush failed during shutdown drain");
+                }
+                Err(_) => {
+                    warn!(
+                        budget_ms = flush_budget.as_millis() as u64,
+                        "transcript store flush timed out during shutdown drain"
+                    );
                 }
             }
         }

@@ -6,6 +6,7 @@ pub mod pools;
 pub mod proxy_routes;
 pub mod runner;
 pub mod serve;
+pub mod usage_sink;
 pub mod voice;
 
 use std::pin::Pin;
@@ -714,6 +715,13 @@ async fn metrics(State(state): State<AppState>) -> Response {
         tm.dropped_total,
         tm.queued_bytes as u64,
         tm.spool_queued_bytes as u64,
+    );
+    let sm = state.transcripts.s3_metrics();
+    state.metrics.set_s3_stats(
+        sm.parquet_flushes_total,
+        sm.parquet_flush_errors_total,
+        sm.chunks_uploaded_total,
+        sm.chunks_deduped_total,
     );
     let body = state.metrics.render_prometheus(&state.drain);
     let mut resp = (StatusCode::OK, body).into_response();

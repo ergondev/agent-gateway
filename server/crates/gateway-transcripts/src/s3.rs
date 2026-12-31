@@ -1,0 +1,797 @@
+//! Standard S3-compatible HTTP client with AWS Signature Version 4 (`AWS4-HMAC-SHA256`).
+//!
+//! Designed for S3-compatible object stores (MinIO, Garage, AWS S3, and similar engines) without
+//! pulling in the full AWS SDK dependency tree. Credentials and presigned query parameters are
+//! never logged; every `reqwest::Error` is stripped via `.without_url()`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
+use reqwest::{Client, Method, StatusCode};
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::model::TranscriptError;
+
+type HmacSha256 = Hmac<Sha256>;
+
+const DEFAULT_REGION: &str = "us-east-1";
+const DEFAULT_PREFIX: &str = "agent-gateway";
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
+const EMPTY_PAYLOAD_SHA256: &str =
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+/// Configuration for an S3-compatible object store backend.
+#[derive(Clone)]
+pub struct S3Config {
+    /// Base endpoint URL (e.g. `https://s3.us-east-1.amazonaws.com` or `http://127.0.0.1:9000`).
+    pub endpoint: String,
+    /// Signing region (default: `us-east-1`).
+    pub region: String,
+    /// Target bucket name.
+    pub bucket: String,
+    /// Key prefix normalized without leading or trailing slashes (default: `agent-gateway`).
+    pub prefix: String,
+    /// When `true`, sends path-style requests (`/<bucket>/<key>`). Required for MinIO/Garage/local S3.
+    pub force_path_style: bool,
+    /// Access key ID (redacted in `Debug`).
+    pub access_key_id: String,
+    /// Secret access key (redacted in `Debug`).
+    pub secret_access_key: String,
+    /// Optional temporary session token (redacted in `Debug`).
+    pub session_token: Option<String>,
+    /// When `true`, checks S3 with `HEAD` before uploading a chunk not found in the local cache.
+    pub head_check_enabled: bool,
+    /// Per-request HTTP timeout.
+    pub request_timeout: Duration,
+}
+
+impl fmt::Debug for S3Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Config")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .field("force_path_style", &self.force_path_style)
+            .field("access_key_id", &"[REDACTED]")
+            .field("secret_access_key", &"[REDACTED]")
+            .field(
+                "session_token",
+                &self.session_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("head_check_enabled", &self.head_check_enabled)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
+}
+
+impl S3Config {
+    /// Loads S3 configuration from environment variables.
+    ///
+    /// Returns `Ok(None)` when `GATEWAY_S3_BUCKET` is unset or empty.
+    pub fn from_env() -> Result<Option<Self>, TranscriptError> {
+        let Some(bucket) = env_non_empty("GATEWAY_S3_BUCKET") else {
+            return Ok(None);
+        };
+        let region = env_non_empty("GATEWAY_S3_REGION").unwrap_or_else(|| DEFAULT_REGION.into());
+        let endpoint = env_non_empty("GATEWAY_S3_ENDPOINT")
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let prefix = normalize_prefix(
+            &env_non_empty("GATEWAY_S3_PREFIX").unwrap_or_else(|| DEFAULT_PREFIX.into()),
+        );
+        let force_path_style = parse_env_bool("GATEWAY_S3_FORCE_PATH_STYLE", true)?;
+        let head_check_enabled = parse_env_bool("GATEWAY_S3_HEAD_CHECK", true)?;
+        let timeout_secs = match env_non_empty("GATEWAY_S3_TIMEOUT_SECS") {
+            Some(raw) => raw.parse::<u64>().map_err(|_| {
+                TranscriptError::InvalidInput(
+                    "invalid GATEWAY_S3_TIMEOUT_SECS (expected positive integer)".to_string(),
+                )
+            })?,
+            None => DEFAULT_TIMEOUT_SECS,
+        };
+        let access_key_id = env_non_empty("GATEWAY_S3_ACCESS_KEY_ID")
+            .or_else(|| env_non_empty("AWS_ACCESS_KEY_ID"))
+            .ok_or_else(|| {
+                TranscriptError::InvalidInput(
+                    "GATEWAY_S3_BUCKET is set but GATEWAY_S3_ACCESS_KEY_ID / AWS_ACCESS_KEY_ID is missing"
+                        .to_string(),
+                )
+            })?;
+        let secret_access_key = env_non_empty("GATEWAY_S3_SECRET_ACCESS_KEY")
+            .or_else(|| env_non_empty("AWS_SECRET_ACCESS_KEY"))
+            .ok_or_else(|| {
+                TranscriptError::InvalidInput(
+                    "GATEWAY_S3_BUCKET is set but GATEWAY_S3_SECRET_ACCESS_KEY / AWS_SECRET_ACCESS_KEY is missing"
+                        .to_string(),
+                )
+            })?;
+        let session_token = env_non_empty("GATEWAY_S3_SESSION_TOKEN")
+            .or_else(|| env_non_empty("AWS_SESSION_TOKEN"));
+
+        let config = Self {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            force_path_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            head_check_enabled,
+            request_timeout: Duration::from_secs(timeout_secs.max(1)),
+        };
+        config.validate()?;
+        Ok(Some(config))
+    }
+
+    pub fn validate(&self) -> Result<(), TranscriptError> {
+        let parsed = Url::parse(&self.endpoint)
+            .map_err(|_| TranscriptError::InvalidInput("invalid S3 endpoint URL".to_string()))?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            other => {
+                return Err(TranscriptError::InvalidInput(format!(
+                    "unsupported S3 endpoint scheme '{other}' (expected http or https)"
+                )));
+            }
+        }
+        if parsed.host_str().is_none() {
+            return Err(TranscriptError::InvalidInput(
+                "S3 endpoint URL must include a host".to_string(),
+            ));
+        }
+        if self.bucket.trim().is_empty() || self.bucket.contains('/') || self.bucket.contains("..")
+        {
+            return Err(TranscriptError::InvalidInput(
+                "invalid S3 bucket name".to_string(),
+            ));
+        }
+        if self.region.trim().is_empty() {
+            return Err(TranscriptError::InvalidInput(
+                "S3 region must not be empty".to_string(),
+            ));
+        }
+        if self.access_key_id.trim().is_empty() || self.secret_access_key.trim().is_empty() {
+            return Err(TranscriptError::InvalidInput(
+                "S3 credentials must not be empty".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the object key for a content-addressed FastCDC chunk.
+    pub fn chunk_key(&self, sha256: &str) -> String {
+        let shard = if sha256.len() >= 2 {
+            &sha256[..2]
+        } else {
+            "00"
+        };
+        join_key(&self.prefix, &format!("chunks/{shard}/{sha256}.gz"))
+    }
+
+    /// Returns the object key for a payload reconstruction manifest.
+    pub fn manifest_key(&self, sha256: &str) -> String {
+        let shard = if sha256.len() >= 2 {
+            &sha256[..2]
+        } else {
+            "00"
+        };
+        join_key(&self.prefix, &format!("manifests/{shard}/{sha256}.json"))
+    }
+
+    /// Returns the Hive-partitioned Parquet object key for a transcript batch.
+    pub fn transcript_parquet_key(&self, dt: &str, app_id: &str, part_name: &str) -> String {
+        let safe_app = sanitize_partition_value(app_id);
+        let safe_dt = sanitize_partition_value(dt);
+        join_key(
+            &self.prefix,
+            &format!("transcripts/dt={safe_dt}/app={safe_app}/{part_name}"),
+        )
+    }
+
+    /// Returns the Hive-partitioned Parquet object key for a usage ledger batch.
+    pub fn usage_parquet_key(&self, dt: &str, app_id: &str, part_name: &str) -> String {
+        let safe_app = sanitize_partition_value(app_id);
+        let safe_dt = sanitize_partition_value(dt);
+        join_key(
+            &self.prefix,
+            &format!("usage/dt={safe_dt}/app={safe_app}/{part_name}"),
+        )
+    }
+}
+
+/// Normalizes an S3 key prefix by trimming whitespace and leading/trailing `/`.
+pub fn normalize_prefix(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn join_key(prefix: &str, suffix: &str) -> String {
+    let clean_suffix = suffix.trim_start_matches('/');
+    if prefix.is_empty() {
+        clean_suffix.to_string()
+    } else {
+        format!("{prefix}/{clean_suffix}")
+    }
+}
+
+/// Sanitizes a Hive partition segment value (such as `app_id` or `dt`) to prevent path traversal,
+/// slash injection, `=` injection, or empty segments.
+pub fn sanitize_partition_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(128));
+    let mut prev_underscore = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+            // Neutralize consecutive dots (`..`) so traversal segments cannot appear.
+            if ch == '.' && out.ends_with('.') {
+                continue;
+            }
+            out.push(ch);
+            prev_underscore = ch == '_';
+        } else if !prev_underscore && !out.is_empty() {
+            out.push('_');
+            prev_underscore = true;
+        }
+        if out.len() >= 128 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(|c: char| c == '.' || c == '_' || c == '-');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn env_non_empty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_env_bool(name: &str, default: bool) -> Result<bool, TranscriptError> {
+    match env_non_empty(name) {
+        None => Ok(default),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(TranscriptError::InvalidInput(format!(
+                "invalid boolean value for {name} (expected true, false, 1, 0, yes, or no)"
+            ))),
+        },
+    }
+}
+
+/// Minimal async S3 client with AWS SigV4 signing.
+#[derive(Clone)]
+pub struct S3Client {
+    config: S3Config,
+    http: Client,
+    endpoint: Url,
+}
+
+impl fmt::Debug for S3Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Client")
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl S3Client {
+    pub fn new(config: S3Config) -> Result<Self, TranscriptError> {
+        config.validate()?;
+        let endpoint = Url::parse(&config.endpoint)
+            .map_err(|_| TranscriptError::InvalidInput("invalid S3 endpoint URL".to_string()))?;
+        let http = Client::builder()
+            .timeout(config.request_timeout)
+            .build()
+            .map_err(|e| {
+                TranscriptError::Store(format!(
+                    "failed to build S3 HTTP client: {}",
+                    e.without_url()
+                ))
+            })?;
+        Ok(Self {
+            config,
+            http,
+            endpoint,
+        })
+    }
+
+    pub fn config(&self) -> &S3Config {
+        &self.config
+    }
+
+    /// Builds the full object URL, HTTP `Host` header value, and canonical URI path for `key`.
+    pub fn build_object_url(&self, key: &str) -> Result<(Url, String, String), TranscriptError> {
+        let base_host = self.endpoint.host_str().ok_or_else(|| {
+            TranscriptError::InvalidInput("S3 endpoint URL missing host".to_string())
+        })?;
+        let scheme = self.endpoint.scheme();
+        let port_suffix = match self.endpoint.port() {
+            Some(port) => format!(":{port}"),
+            None => String::new(),
+        };
+        let clean_key = key.trim_start_matches('/');
+        let encoded_key = uri_encode_path(clean_key);
+        let base_path = self.endpoint.path().trim_matches('/');
+
+        let (host_header, canonical_uri) = if self.config.force_path_style {
+            let path = if base_path.is_empty() {
+                format!("/{}/{encoded_key}", uri_encode_segment(&self.config.bucket))
+            } else {
+                format!(
+                    "/{}/{}/{encoded_key}",
+                    uri_encode_path(base_path),
+                    uri_encode_segment(&self.config.bucket)
+                )
+            };
+            (format!("{base_host}{port_suffix}"), path)
+        } else {
+            let path = if base_path.is_empty() {
+                format!("/{encoded_key}")
+            } else {
+                format!("/{}/{encoded_key}", uri_encode_path(base_path))
+            };
+            (
+                format!("{}.{base_host}{port_suffix}", self.config.bucket),
+                path,
+            )
+        };
+
+        let full_url = format!("{scheme}://{host_header}{canonical_uri}");
+        let url = Url::parse(&full_url).map_err(|_| {
+            TranscriptError::InvalidInput("failed to build S3 object URL".to_string())
+        })?;
+        Ok((url, host_header, canonical_uri))
+    }
+
+    /// Computes AWS SigV4 headers for the given HTTP request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_headers(
+        &self,
+        method: &Method,
+        host_header: &str,
+        canonical_uri: &str,
+        canonical_query: &str,
+        payload_sha256: &str,
+        content_type: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        now: DateTime<Utc>,
+    ) -> Result<HeaderMap, TranscriptError> {
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+
+        let mut canonical_map: BTreeMap<String, String> = BTreeMap::new();
+        canonical_map.insert("host".to_string(), host_header.trim().to_string());
+        canonical_map.insert(
+            "x-amz-content-sha256".to_string(),
+            payload_sha256.to_string(),
+        );
+        canonical_map.insert("x-amz-date".to_string(), amz_date.clone());
+        if let Some(ct) = content_type {
+            canonical_map.insert("content-type".to_string(), ct.trim().to_string());
+        }
+        if let Some(ref token) = self.config.session_token {
+            canonical_map.insert("x-amz-security-token".to_string(), token.trim().to_string());
+        }
+        for (name, value) in extra_headers {
+            let lower = name.trim().to_ascii_lowercase();
+            let trimmed = value.trim().to_string();
+            canonical_map.insert(lower, trimmed);
+        }
+
+        let canonical_headers: String = canonical_map
+            .iter()
+            .map(|(k, v)| format!("{k}:{v}\n"))
+            .collect();
+        let signed_headers = canonical_map
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(";");
+
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_sha256}"
+        );
+        let scope = format!("{date_stamp}/{}/s3/aws4_request", self.config.region);
+        let hashed_request = sha256_hex_bytes(canonical_request.as_bytes());
+        let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashed_request}");
+
+        let signing_key = derive_signing_key(
+            &self.config.secret_access_key,
+            &date_stamp,
+            &self.config.region,
+            "s3",
+        )?;
+        let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes())?);
+        let authorization = format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            self.config.access_key_id
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HOST,
+            HeaderValue::from_str(host_header)
+                .map_err(|_| TranscriptError::InvalidInput("invalid S3 Host header".to_string()))?,
+        );
+        headers.insert(
+            HeaderName::from_static("x-amz-date"),
+            HeaderValue::from_str(&amz_date).map_err(|_| {
+                TranscriptError::InvalidInput("invalid x-amz-date header".to_string())
+            })?,
+        );
+        headers.insert(
+            HeaderName::from_static("x-amz-content-sha256"),
+            HeaderValue::from_str(payload_sha256).map_err(|_| {
+                TranscriptError::InvalidInput("invalid x-amz-content-sha256 header".to_string())
+            })?,
+        );
+        if let Some(ct) = content_type {
+            headers.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_str(ct).map_err(|_| {
+                    TranscriptError::InvalidInput("invalid content-type header".to_string())
+                })?,
+            );
+        }
+        if let Some(ref token) = self.config.session_token {
+            headers.insert(
+                HeaderName::from_static("x-amz-security-token"),
+                HeaderValue::from_str(token).map_err(|_| {
+                    TranscriptError::InvalidInput("invalid x-amz-security-token header".to_string())
+                })?,
+            );
+        }
+        for (name, value) in extra_headers {
+            let header_name = HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes())
+                .map_err(|_| {
+                TranscriptError::InvalidInput("invalid S3 metadata header name".to_string())
+            })?;
+            let header_val = HeaderValue::from_str(value.trim()).map_err(|_| {
+                TranscriptError::InvalidInput("invalid S3 metadata header value".to_string())
+            })?;
+            headers.insert(header_name, header_val);
+        }
+        headers.insert(
+            reqwest::header::AUTHORIZATION,
+            HeaderValue::from_str(&authorization).map_err(|_| {
+                TranscriptError::InvalidInput("invalid Authorization header".to_string())
+            })?,
+        );
+        Ok(headers)
+    }
+
+    /// Uploads `body` to `key`.
+    pub async fn put_object(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<(), TranscriptError> {
+        let (url, host, canonical_uri) = self.build_object_url(key)?;
+        let payload_hash = sha256_hex_bytes(&body);
+        let headers = self.sign_headers(
+            &Method::PUT,
+            &host,
+            &canonical_uri,
+            "",
+            &payload_hash,
+            Some(content_type),
+            extra_headers,
+            Utc::now(),
+        )?;
+        let resp = self
+            .http
+            .put(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| TranscriptError::Store(format!("S3 PUT failed: {}", e.without_url())))?;
+        if resp.status().is_success() {
+            Ok(())
+        } else {
+            Err(TranscriptError::Store(format!(
+                "S3 PUT returned HTTP {}",
+                resp.status().as_u16()
+            )))
+        }
+    }
+
+    /// Checks whether `key` exists in S3 (`Ok(false)` on 404).
+    pub async fn head_object(&self, key: &str) -> Result<bool, TranscriptError> {
+        let (url, host, canonical_uri) = self.build_object_url(key)?;
+        let headers = self.sign_headers(
+            &Method::HEAD,
+            &host,
+            &canonical_uri,
+            "",
+            EMPTY_PAYLOAD_SHA256,
+            None,
+            &[],
+            Utc::now(),
+        )?;
+        let resp = self
+            .http
+            .head(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| TranscriptError::Store(format!("S3 HEAD failed: {}", e.without_url())))?;
+        match resp.status() {
+            s if s.is_success() => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            other => Err(TranscriptError::Store(format!(
+                "S3 HEAD returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
+
+    /// Fetches object bytes from `key` (`Ok(None)` on 404).
+    pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, TranscriptError> {
+        let (url, host, canonical_uri) = self.build_object_url(key)?;
+        let headers = self.sign_headers(
+            &Method::GET,
+            &host,
+            &canonical_uri,
+            "",
+            EMPTY_PAYLOAD_SHA256,
+            None,
+            &[],
+            Utc::now(),
+        )?;
+        let resp = self
+            .http
+            .get(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| TranscriptError::Store(format!("S3 GET failed: {}", e.without_url())))?;
+        match resp.status() {
+            s if s.is_success() => {
+                let bytes = resp.bytes().await.map_err(|e| {
+                    TranscriptError::Store(format!("S3 GET body read failed: {}", e.without_url()))
+                })?;
+                Ok(Some(bytes.to_vec()))
+            }
+            StatusCode::NOT_FOUND => Ok(None),
+            other => Err(TranscriptError::Store(format!(
+                "S3 GET returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
+
+    /// Deletes `key` from S3 (treats 200/204/404 as success).
+    pub async fn delete_object(&self, key: &str) -> Result<(), TranscriptError> {
+        let (url, host, canonical_uri) = self.build_object_url(key)?;
+        let headers = self.sign_headers(
+            &Method::DELETE,
+            &host,
+            &canonical_uri,
+            "",
+            EMPTY_PAYLOAD_SHA256,
+            None,
+            &[],
+            Utc::now(),
+        )?;
+        let resp = self
+            .http
+            .delete(url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| {
+                TranscriptError::Store(format!("S3 DELETE failed: {}", e.without_url()))
+            })?;
+        match resp.status() {
+            s if s.is_success() || s == StatusCode::NOT_FOUND => Ok(()),
+            other => Err(TranscriptError::Store(format!(
+                "S3 DELETE returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
+}
+
+fn sha256_hex_bytes(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    hex::encode(hasher.finalize())
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>, TranscriptError> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|_| TranscriptError::Store("HMAC-SHA256 key initialization failed".to_string()))?;
+    mac.update(data);
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+fn derive_signing_key(
+    secret: &str,
+    date_stamp: &str,
+    region: &str,
+    service: &str,
+) -> Result<Vec<u8>, TranscriptError> {
+    let k_secret = format!("AWS4{secret}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes())?;
+    let k_region = hmac_sha256(&k_date, region.as_bytes())?;
+    let k_service = hmac_sha256(&k_region, service.as_bytes())?;
+    hmac_sha256(&k_service, b"aws4_request")
+}
+
+/// RFC 3986 percent-encoding for a single URI path segment (keeps unreserved characters).
+fn uri_encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for &b in segment.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Encodes each path segment separated by `/`, preserving `/` for AWS SigV4 canonical URIs.
+fn uri_encode_path(path: &str) -> String {
+    path.split('/')
+        .map(uri_encode_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_partition_value_blocks_traversal_and_injections() {
+        assert_eq!(sanitize_partition_value("my-app_01"), "my-app_01");
+        assert_eq!(sanitize_partition_value("../etc/passwd"), "etc_passwd");
+        assert_eq!(sanitize_partition_value("a/b=c;d"), "a_b_c_d");
+        assert_eq!(sanitize_partition_value(".."), "unknown");
+        assert_eq!(sanitize_partition_value(""), "unknown");
+        assert_eq!(sanitize_partition_value("///"), "unknown");
+        let long = "a".repeat(200);
+        assert_eq!(sanitize_partition_value(&long).len(), 128);
+    }
+
+    #[test]
+    fn debug_redacts_credentials() {
+        let cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "test-bucket".into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: true,
+            access_key_id: "AKIA_SECRET_KEY_ID".into(),
+            secret_access_key: "SUPER_SECRET_VALUE".into(),
+            session_token: Some("SUPER_SECRET_TOKEN".into()),
+            head_check_enabled: true,
+            request_timeout: Duration::from_secs(10),
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("AKIA_SECRET_KEY_ID"));
+        assert!(!rendered.contains("SUPER_SECRET_VALUE"));
+        assert!(!rendered.contains("SUPER_SECRET_TOKEN"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn path_style_and_virtual_host_urls() {
+        let mut cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "gw-transcripts".into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: true,
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+            head_check_enabled: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        let client = S3Client::new(cfg.clone()).unwrap();
+        let (url, host, uri) = client
+            .build_object_url("agent-gateway/transcripts/dt=2026-12-31/app=demo/part-1.parquet")
+            .unwrap();
+        assert_eq!(host, "127.0.0.1:9000");
+        assert_eq!(
+            uri,
+            "/gw-transcripts/agent-gateway/transcripts/dt%3D2026-12-31/app%3Ddemo/part-1.parquet"
+        );
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:9000/gw-transcripts/agent-gateway/transcripts/dt%3D2026-12-31/app%3Ddemo/part-1.parquet"
+        );
+
+        cfg.endpoint = "https://s3.us-east-1.amazonaws.com".into();
+        cfg.force_path_style = false;
+        let vhost_client = S3Client::new(cfg).unwrap();
+        let (vurl, vhost, vuri) = vhost_client
+            .build_object_url("agent-gateway/chunks/ab/abcd.gz")
+            .unwrap();
+        assert_eq!(vhost, "gw-transcripts.s3.us-east-1.amazonaws.com");
+        assert_eq!(vuri, "/agent-gateway/chunks/ab/abcd.gz");
+        assert_eq!(
+            vurl.as_str(),
+            "https://gw-transcripts.s3.us-east-1.amazonaws.com/agent-gateway/chunks/ab/abcd.gz"
+        );
+    }
+
+    #[test]
+    fn sigv4_authorization_header_format_is_deterministic() {
+        let cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "gw-transcripts".into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: true,
+            access_key_id: "AKIAEXAMPLE".into(),
+            secret_access_key: "SECRETEXAMPLE".into(),
+            session_token: Some("TOKENEXAMPLE".into()),
+            head_check_enabled: true,
+            request_timeout: Duration::from_secs(5),
+        };
+        let client = S3Client::new(cfg).unwrap();
+        let fixed_time = DateTime::parse_from_rfc3339("2026-12-31T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let h1 = client
+            .sign_headers(
+                &Method::PUT,
+                "127.0.0.1:9000",
+                "/gw-transcripts/agent-gateway/chunks/ab/ab12.gz",
+                "",
+                EMPTY_PAYLOAD_SHA256,
+                Some("application/gzip"),
+                &[],
+                fixed_time,
+            )
+            .unwrap();
+        let h2 = client
+            .sign_headers(
+                &Method::PUT,
+                "127.0.0.1:9000",
+                "/gw-transcripts/agent-gateway/chunks/ab/ab12.gz",
+                "",
+                EMPTY_PAYLOAD_SHA256,
+                Some("application/gzip"),
+                &[],
+                fixed_time,
+            )
+            .unwrap();
+
+        let auth = h1.get("authorization").unwrap().to_str().unwrap();
+        assert_eq!(auth, h2.get("authorization").unwrap().to_str().unwrap());
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261231/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ));
+        assert_eq!(
+            h1.get("x-amz-date").unwrap().to_str().unwrap(),
+            "20261231T120000Z"
+        );
+        assert_eq!(
+            h1.get("x-amz-security-token").unwrap().to_str().unwrap(),
+            "TOKENEXAMPLE"
+        );
+    }
+}

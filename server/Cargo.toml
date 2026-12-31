@@ -27,6 +27,8 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 agent-identities-core = { git = "https://github.com/ergondev/agent-identities", rev = "b2f99a16d726b1a73dd4ae37473277d39e75887d" }
+arrow-array = { version = "55", default-features = false }
+arrow-schema = { version = "55", default-features = false }
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
@@ -44,6 +46,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
 nix = { version = "0.29", default-features = false, features = ["signal"] }
+parquet = { version = "55", default-features = false, features = ["arrow", "snap"] }
 prost = "0.14"
 prost-types = "0.14"
 protox = "0.10"
