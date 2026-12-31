@@ -355,6 +355,28 @@ describe("HttpApiAdapter", () => {
     expect(capturedHeaders["x-gateway-issue"]).toBeUndefined();
     expect(capturedHeaders["x-gateway-agent"]).toBeUndefined();
     expect(capturedHeaders["x-gateway-session"]).toBeUndefined();
+
+    // defaultIsGateway without defaultBaseUrl must NOT mark an explicit vendor provider as a gateway.
+    const noDefaultBaseUrlAdapter = new HttpApiAdapter({
+      fetch: fetchSpy,
+      defaultIsGateway: true,
+      providers: {
+        openai: { baseUrl: "https://api.openai.com/v1", apiKey: "sk-test" },
+      },
+    });
+    capturedHeaders = {};
+    const directVendorReq = {
+      provider: "openai" as const,
+      model: "gpt-4.1-mini",
+      prompt: "hi",
+      authMode: "api_key" as const,
+      metadata: { project: "ergondev/secret-proj", issue: "mo-1", agent: "a", sessionId: "s" },
+    };
+    await collectInferenceResponse(directVendorReq, noDefaultBaseUrlAdapter.stream(directVendorReq));
+    expect(capturedHeaders["x-gateway-project"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-issue"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-agent"]).toBeUndefined();
+    expect(capturedHeaders["x-gateway-session"]).toBeUndefined();
   });
 
   it("rejects invalid attribution header values on gateway endpoints", async () => {

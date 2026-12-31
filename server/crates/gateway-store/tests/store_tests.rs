@@ -1171,6 +1171,10 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
         .batch_execute(gateway_store::MODEL_POLICY_MODE_SCHEMA_SQL)
         .await
         .unwrap();
+    client
+        .batch_execute(gateway_store::DEFAULT_PROJECT_SCHEMA_SQL)
+        .await
+        .unwrap();
     let open = store.get_app_auth("legacy-open").await.unwrap().unwrap();
     let scoped = store.get_app_auth("legacy-scoped").await.unwrap().unwrap();
     assert_eq!(
@@ -1211,6 +1215,10 @@ async fn postgres_model_policy_mode_round_trip_check_and_upgrade_migration() {
     // Re-running 0005 must NOT flip the newly created empty allowlist app to denylist.
     client
         .batch_execute(gateway_store::MODEL_POLICY_MODE_SCHEMA_SQL)
+        .await
+        .unwrap();
+    client
+        .batch_execute(gateway_store::DEFAULT_PROJECT_SCHEMA_SQL)
         .await
         .unwrap();
     let after_rerun = store

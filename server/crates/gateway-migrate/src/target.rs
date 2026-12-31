@@ -110,13 +110,18 @@ impl Entity {
                 default_project,
                 enabled,
                 created_at: _,
-            } => hasher
-                .text(name)
-                .text(model_policy_mode.as_str())
-                .list(allowed_models)
-                .opt_int(*daily_token_cap)
-                .opt_text(default_project.as_deref())
-                .flag(*enabled),
+            } => {
+                let mut h = hasher
+                    .text(name)
+                    .text(model_policy_mode.as_str())
+                    .list(allowed_models)
+                    .opt_int(*daily_token_cap)
+                    .flag(*enabled);
+                if let Some(project) = default_project.as_deref() {
+                    h = h.text(project);
+                }
+                h
+            }
         }
         .finish()
     }

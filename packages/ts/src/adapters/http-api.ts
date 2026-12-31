@@ -720,23 +720,23 @@ export class HttpApiAdapter implements GatewayAdapter {
       }
     }
 
-    // Never send defaultApiKey or defaultHeaders to an arbitrary unconfigured vendor
-    // or to a provider whose origin differs from defaultBaseUrl.
-    let defaultOriginMatchesTarget = false;
-    if (!isCrossOriginOverride) {
-      if (this.options.defaultBaseUrl !== undefined) {
-        try {
-          const parsedDefault = new URL(this.options.defaultBaseUrl);
-          if (parsedDefault.origin === parsedTarget.origin) {
-            defaultOriginMatchesTarget = true;
-          }
-        } catch {
-          defaultOriginMatchesTarget = false;
+    // Never send defaultApiKey, defaultHeaders, or defaultIsGateway to an arbitrary unconfigured
+    // vendor or to a provider whose origin differs from defaultBaseUrl.
+    let defaultBaseUrlOriginMatchesTarget = false;
+    if (!isCrossOriginOverride && this.options.defaultBaseUrl !== undefined) {
+      try {
+        const parsedDefault = new URL(this.options.defaultBaseUrl);
+        if (parsedDefault.origin === parsedTarget.origin) {
+          defaultBaseUrlOriginMatchesTarget = true;
         }
-      } else if (providerCfg !== undefined) {
-        defaultOriginMatchesTarget = true;
+      } catch {
+        defaultBaseUrlOriginMatchesTarget = false;
       }
     }
+    const defaultOriginMatchesTarget =
+      !isCrossOriginOverride &&
+      (defaultBaseUrlOriginMatchesTarget ||
+        (this.options.defaultBaseUrl === undefined && providerCfg !== undefined));
 
     let configuredApiKey: string | undefined;
     if (!isCrossOriginOverride) {
@@ -862,7 +862,7 @@ export class HttpApiAdapter implements GatewayAdapter {
       isGateway:
         !isCrossOriginOverride &&
         (providerCfg?.isGateway ??
-          (defaultOriginMatchesTarget ? (this.options.defaultIsGateway ?? false) : false)),
+          (defaultBaseUrlOriginMatchesTarget ? (this.options.defaultIsGateway ?? false) : false)),
     };
   }
 
