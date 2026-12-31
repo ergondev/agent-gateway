@@ -4,7 +4,7 @@
 //! pulling in the full AWS SDK dependency tree. Credentials and presigned query parameters are
 //! never logged; every `reqwest::Error` is stripped via `.without_url()`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
@@ -25,6 +25,10 @@ const DEFAULT_PREFIX: &str = "agent-gateway";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Hard upper bound for a single `get_object` response body (64 MiB).
 pub const MAX_GET_OBJECT_BYTES: usize = 64 * 1024 * 1024;
+/// Hard upper bound for a single `ListObjectsV2` XML response body (16 MiB).
+pub const MAX_LIST_OBJECTS_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound on `ListObjectsV2` pagination pages.
+pub const MAX_LIST_OBJECTS_PAGES: usize = 10_000;
 const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -391,14 +395,14 @@ pub fn sanitize_partition_value(raw: &str) -> String {
     }
 }
 
-fn env_non_empty(name: &str) -> Option<String> {
+pub fn env_non_empty(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
-fn parse_env_bool(name: &str, default: bool) -> Result<bool, TranscriptError> {
+pub fn parse_env_bool(name: &str, default: bool) -> Result<bool, TranscriptError> {
     match env_non_empty(name) {
         None => Ok(default),
         Some(raw) => match raw.to_ascii_lowercase().as_str() {
@@ -866,6 +870,188 @@ impl S3Client {
             ))),
         }
     }
+
+    /// Lists all object keys under `prefix` using S3 ListObjectsV2 pagination.
+    pub async fn list_objects(&self, prefix: &str) -> Result<Vec<String>, TranscriptError> {
+        let clean_prefix = prefix.trim_start_matches('/');
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        let mut seen_tokens: HashSet<String> = HashSet::new();
+        let mut pages = 0usize;
+
+        loop {
+            pages += 1;
+            if pages > MAX_LIST_OBJECTS_PAGES {
+                return Err(TranscriptError::Store(format!(
+                    "S3 ListObjectsV2 exceeded max page limit ({MAX_LIST_OBJECTS_PAGES})"
+                )));
+            }
+
+            let mut query_params: Vec<(&str, &str)> =
+                vec![("list-type", "2"), ("prefix", clean_prefix)];
+            if let Some(ref token) = continuation {
+                query_params.push(("continuation-token", token.as_str()));
+            }
+            query_params.sort_by(|a, b| a.0.cmp(b.0));
+
+            let canonical_query = query_params
+                .iter()
+                .map(|(k, v)| format!("{}={}", uri_encode_segment(k), uri_encode_segment(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let (bucket_url, host, canonical_uri) = self.build_bucket_url()?;
+            let mut url = bucket_url;
+            url.set_query(Some(&canonical_query));
+
+            let headers = self.sign_headers(
+                &Method::GET,
+                &host,
+                &canonical_uri,
+                &canonical_query,
+                EMPTY_PAYLOAD_SHA256,
+                None,
+                &[],
+                Utc::now(),
+            )?;
+
+            let mut resp = self
+                .http
+                .get(url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| {
+                    TranscriptError::Store(format!("S3 ListObjectsV2 failed: {}", e.without_url()))
+                })?;
+
+            if !resp.status().is_success() {
+                return Err(TranscriptError::Store(format!(
+                    "S3 ListObjectsV2 returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+
+            if let Some(len) = resp.content_length() {
+                if len > MAX_LIST_OBJECTS_BYTES as u64 {
+                    return Err(TranscriptError::Integrity(format!(
+                        "S3 ListObjectsV2 XML exceeds max allowed size ({len} > {MAX_LIST_OBJECTS_BYTES} bytes)"
+                    )));
+                }
+            }
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                TranscriptError::Store(format!(
+                    "S3 ListObjectsV2 body read failed: {}",
+                    e.without_url()
+                ))
+            })? {
+                if buf.len().saturating_add(chunk.len()) > MAX_LIST_OBJECTS_BYTES {
+                    return Err(TranscriptError::Integrity(format!(
+                        "S3 ListObjectsV2 XML body exceeded max allowed size ({MAX_LIST_OBJECTS_BYTES} bytes)"
+                    )));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+            let body = String::from_utf8(buf).map_err(|_| {
+                TranscriptError::Integrity("S3 ListObjectsV2 XML body is not valid UTF-8".into())
+            })?;
+
+            keys.extend(extract_xml_tags(&body, "Key"));
+            let truncated = extract_xml_tags(&body, "IsTruncated")
+                .into_iter()
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if truncated {
+                let next_token = extract_xml_tags(&body, "NextContinuationToken")
+                    .into_iter()
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TranscriptError::Store(
+                            "S3 ListObjectsV2 returned IsTruncated=true without NextContinuationToken"
+                                .to_string(),
+                        )
+                    })?;
+                if !seen_tokens.insert(next_token.clone()) {
+                    return Err(TranscriptError::Store(
+                        "S3 ListObjectsV2 returned a repeated NextContinuationToken".to_string(),
+                    ));
+                }
+                continuation = Some(next_token);
+            } else {
+                break;
+            }
+        }
+
+        Ok(keys)
+    }
+
+    fn build_bucket_url(&self) -> Result<(Url, String, String), TranscriptError> {
+        let base_host = self.endpoint.host_str().ok_or_else(|| {
+            TranscriptError::InvalidInput("S3 endpoint URL missing host".to_string())
+        })?;
+        let scheme = self.endpoint.scheme();
+        let port_suffix = match self.endpoint.port() {
+            Some(port) => format!(":{port}"),
+            None => String::new(),
+        };
+        let base_path = self.endpoint.path().trim_matches('/');
+
+        let (host_header, canonical_uri) = if self.config.force_path_style {
+            let path = if base_path.is_empty() {
+                format!("/{}/", uri_encode_segment(&self.config.bucket))
+            } else {
+                format!(
+                    "/{}/{}/",
+                    uri_encode_path(base_path),
+                    uri_encode_segment(&self.config.bucket)
+                )
+            };
+            (format!("{base_host}{port_suffix}"), path)
+        } else {
+            let path = if base_path.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}/", uri_encode_path(base_path))
+            };
+            (
+                format!("{}.{base_host}{port_suffix}", self.config.bucket),
+                path,
+            )
+        };
+
+        let full_url = format!("{scheme}://{host_header}{canonical_uri}");
+        let url = Url::parse(&full_url).map_err(|_| {
+            TranscriptError::InvalidInput("failed to build S3 bucket URL".to_string())
+        })?;
+        Ok((url, host_header, canonical_uri))
+    }
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let raw = &after_open[..end];
+        out.push(unescape_xml(raw));
+        rest = &after_open[end + close.len()..];
+    }
+    out
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn sha256_hex_bytes(data: &[u8]) -> String {
@@ -1152,6 +1338,82 @@ mod tests {
         assert_eq!(
             h1.get("x-amz-security-token").unwrap().to_str().unwrap(),
             "TOKENEXAMPLE"
+        );
+    }
+
+    async fn spawn_list_mock(xml_body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    xml_body.len(),
+                    xml_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn list_objects_errors_on_truncated_without_token() {
+        let endpoint = spawn_list_mock(
+            r#"<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>a.parquet</Key></Contents></ListBucketResult>"#,
+        )
+        .await;
+        let client = S3Client::new(S3Config {
+            endpoint,
+            region: "us-east-1".into(),
+            bucket: "b".into(),
+            prefix: "p".into(),
+            force_path_style: true,
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+            head_check_enabled: false,
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let err = client.list_objects("p/").await.unwrap_err();
+        assert!(
+            err.to_string().contains("without NextContinuationToken"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_objects_errors_on_repeated_continuation_token() {
+        let endpoint = spawn_list_mock(
+            r#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok-1</NextContinuationToken><Contents><Key>a.parquet</Key></Contents></ListBucketResult>"#,
+        )
+        .await;
+        let client = S3Client::new(S3Config {
+            endpoint,
+            region: "us-east-1".into(),
+            bucket: "b".into(),
+            prefix: "p".into(),
+            force_path_style: true,
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+            head_check_enabled: false,
+            request_timeout: Duration::from_secs(5),
+        })
+        .unwrap();
+        let err = client.list_objects("p/").await.unwrap_err();
+        assert!(
+            err.to_string().contains("repeated NextContinuationToken"),
+            "unexpected error: {err}"
         );
     }
 }

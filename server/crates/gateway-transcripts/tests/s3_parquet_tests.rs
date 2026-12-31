@@ -1295,3 +1295,87 @@ async fn r4_crash_replay_on_second_replica_repairs_parquet_row() {
         "replica 2 replay must buffer the Parquet row under the original transcript id"
     );
 }
+
+#[tokio::test]
+async fn r5_replay_repair_row_preserves_original_metadata() {
+    use arrow_array::Array;
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let s1 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint.clone())).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let r1 = TranscriptRecorder::new(s1.clone(), TranscriptRecorderConfig::default());
+    let s2 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let r2 = TranscriptRecorder::new(s2.clone(), TranscriptRecorderConfig::default());
+
+    let orig_ts = DateTime::parse_from_rfc3339("2026-12-30T08:15:30Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let mut cap1 = make_capture("a", "s", b"{\"q\":1}".to_vec(), b"{\"r\":1}".to_vec());
+    cap1.project = Some("orig-project".to_string());
+    cap1.recorded_at = orig_ts;
+    let first = r1.record_now(cap1.clone()).await.unwrap();
+    assert!(first.inserted);
+    // Simulate replica 1 crashing before flushing Parquet.
+    drop((s1, r1));
+
+    // Replay with the same source key and raw payload digest, but altered project and recorded_at.
+    let mut cap2 = cap1;
+    cap2.project = Some("tampered-project".to_string());
+    cap2.recorded_at = DateTime::parse_from_rfc3339("2026-12-31T23:59:59Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    let second = r2.record_now(cap2).await.unwrap();
+    assert!(!second.inserted);
+    assert_eq!(second.id, first.id);
+    s2.flush().await.unwrap();
+
+    let mut found_rows = 0usize;
+    for (k, v) in mock.objects.lock().unwrap().iter() {
+        if !k.ends_with(".parquet") {
+            continue;
+        }
+        assert!(
+            k.contains("dt=2026-12-30/"),
+            "repair row must partition under original recorded_at dt, got key {k}"
+        );
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(v.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let projects = batch
+                .column_by_name("project")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let recorded_ats = batch
+                .column_by_name("recorded_at")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..batch.num_rows() {
+                assert_eq!(ids.value(i), first.id);
+                assert_eq!(projects.value(i), "orig-project");
+                assert_eq!(
+                    recorded_ats.value(i),
+                    orig_ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+                );
+                found_rows += 1;
+            }
+        }
+    }
+    assert_eq!(found_rows, 1);
+}

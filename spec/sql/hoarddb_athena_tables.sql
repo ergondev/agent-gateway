@@ -218,6 +218,118 @@ FROM (
 WHERE rn = 1;
 
 -- ============================================================================
+-- Usage console reporting parity views (all read from `usage_ledger_deduped`)
+-- ============================================================================
+
+-- Daily rollups by project, app, provider, and model (retires legacy Postgres daily rollup loops).
+-- Groups by ICT day (`UTC+07:00`) derived from `recorded_at` to match Postgres rollups and
+-- `verify-usage-parity`. Because an ICT day spans two adjacent UTC `dt` partitions, these daily
+-- views intentionally omit `dt` (adding `dt` to `GROUP BY` would split each ICT day into two
+-- rows). For partition-pruned queries on large datasets, filter raw `usage_ledger` on both
+-- adjacent UTC `dt` partitions before deduplicating and grouping (e.g.
+-- `WHERE dt IN ('2026-06-01', '2026-06-02')` inside the deduplication CTE).
+-- Note: `from_iso8601_timestamp` is standard Athena/Trino syntax; in DuckDB substitute
+-- `strftime(CAST(recorded_at AS TIMESTAMPTZ) AT TIME ZONE 'Asia/Bangkok', '%Y-%m-%d')`.
+CREATE OR REPLACE VIEW usage_daily_by_project AS
+SELECT
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
+    COALESCE(project, 'unassigned')              AS project,
+    app_id,
+    provider,
+    model,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    COALESCE(project, 'unassigned'),
+    app_id,
+    provider,
+    model;
+
+-- Daily rollups by app and provider (grouped by ICT day; filter raw `usage_ledger` on adjacent
+-- UTC `dt` partitions before deduplicating if partition pruning is required).
+CREATE OR REPLACE VIEW usage_daily_by_app AS
+SELECT
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
+    app_id,
+    provider,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    app_id,
+    provider;
+
+-- Session-level summary for drill-down views.
+CREATE OR REPLACE VIEW usage_by_session AS
+SELECT
+    session_id,
+    project,
+    issue_id,
+    agent_id,
+    app_id,
+    COUNT(*)                                     AS turn_count,
+    MIN(recorded_at)                             AS first_recorded_at,
+    MAX(recorded_at)                             AS last_recorded_at,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+WHERE session_id IS NOT NULL
+GROUP BY session_id, project, issue_id, agent_id, app_id;
+
+-- Daily unattributed spend breakdown (`project IS NULL`) for attribution hygiene monitoring.
+-- Groups by ICT day (`UTC+07:00`); filter raw `usage_ledger` on adjacent UTC `dt` partitions
+-- before deduplicating if partition pruning is required.
+CREATE OR REPLACE VIEW usage_unattributed_summary AS
+SELECT
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10) AS ict_day,
+    app_id,
+    provider,
+    model,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+WHERE project IS NULL
+GROUP BY
+    SUBSTR(CAST(from_iso8601_timestamp(recorded_at) + INTERVAL '7' HOUR AS VARCHAR), 1, 10),
+    app_id,
+    provider,
+    model;
+
+-- ============================================================================
 -- Sample analytical queries
 -- ============================================================================
 
@@ -254,7 +366,7 @@ SELECT
     raw_request_sha256,
     raw_response_sha256,
     normalised_json
-FROM transcript_records
+FROM transcript_records_deduped
 WHERE dt = '2026-12-31'
   AND app = 'demo-app'
   AND session_id = 'session-123'

@@ -920,15 +920,18 @@ dependencies = [
 name = "gateway-migrate"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "clap",
  "gateway-core",
  "gateway-server",
  "gateway-store",
  "gateway-transcripts",
+ "parquet",
  "reqwest",
  "rustls",
  "serde",

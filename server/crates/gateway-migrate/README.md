@@ -127,3 +127,45 @@ The live gates send no credentials and no model request that a gateway may accep
 The URLs must not have credentials, a query or a fragment. The hosts of model providers and of their logins are refused, because one probe sends a made-up token in the shape of an OAuth token. An answer of `/v1/meta` may have 64 KiB, and one of `/metrics` 1 MiB. A longer one fails its gate.
 
 The report ends with what it does not cover. Read that list before a cutover.
+
+## Direct-to-S3 / HoardDB Parquet Backfill and Parity
+
+To backfill historical usage and transcripts directly into Hive-partitioned S3 Parquet without writing historical usage rows or `BYTEA` blobs to Postgres, use the S3 target flags (for `usage-s3` and `verify-usage-parity`, `GATEWAY_S3_*` environment variables are also read; for `transcripts`, pass `--target-s3` or an explicit `--s3-*` flag so ambient `GATEWAY_S3_*` variables never override `--target-pg-url`):
+
+```sh
+# 1. Dry-run historical usage backfill from an export directory
+agent-gateway-migrate usage-s3 \
+  --source-dir ./export \
+  --s3-endpoint https://s3.us-east-1.amazonaws.com \
+  --s3-bucket my-gateway-archive \
+  --s3-prefix agent-gateway
+
+# 2. Apply backfill (idempotent: deterministic ledger_id + deterministic part filenames)
+agent-gateway-migrate usage-s3 --source-dir ./export --s3-bucket my-gateway-archive --apply
+
+# 3. Verify legacy totals match deduplicated S3 Parquet (`usage_ledger_deduped` semantics, grouped by ICT day)
+agent-gateway-migrate verify-usage-parity --source-dir ./export --s3-bucket my-gateway-archive
+
+# 4. Backfill NDJSON transcripts directly to S3 Parquet + content-addressed FastCDC chunks
+agent-gateway-migrate transcripts \
+  --input ./legacy_transcripts.ndjson \
+  --source-gateway legacy-gw \
+  --s3-bucket my-gateway-archive \
+  --apply
+```
+
+Credentials are read only from environment variables (`GATEWAY_S3_ACCESS_KEY_ID` / `AWS_ACCESS_KEY_ID`, `GATEWAY_S3_SECRET_ACCESS_KEY` / `AWS_SECRET_ACCESS_KEY`, optional `GATEWAY_S3_SESSION_TOKEN`).
+
+For reporting parity in Athena, Trino, DuckDB, or HoardDB, load [`spec/sql/hoarddb_athena_tables.sql`](../../../spec/sql/hoarddb_athena_tables.sql), which defines:
+
+- `usage_ledger_deduped` and `transcript_records_deduped` (deduplication views)
+- `usage_daily_by_project` (daily rollups by project, app, provider, model)
+- `usage_daily_by_app` (daily rollups by app and provider)
+- `usage_by_session` (session-level drill-down summary)
+- `usage_unattributed_summary` (daily breakdown where `project IS NULL`)
+
+### Operational notes
+
+- **Memory sizing:** `usage-s3` and `verify-usage-parity` hold active legacy rows and deduplicated Parquet candidates in memory. Size host/pod memory for the export batch, or split large historical backfills by date range (when splitting, use a dedicated `--s3-prefix` per split for per-split parity checks, or run `verify-usage-parity` against the full combined export when sharing a prefix).
+- **Prefix isolation for parity:** `verify-usage-parity` scans the entire `<prefix>/usage/` subtree. Run it before live gateway traffic shares the same prefix, or backfill into a dedicated prefix.
+- **Re-importing mutated exports:** Part filenames hash the encoded Parquet content and mapping version so corrected mappings never silently collide with stale parts. After changing an export or mapping, remove stale `part-import-*.parquet` objects under the affected partition prefix before running parity.

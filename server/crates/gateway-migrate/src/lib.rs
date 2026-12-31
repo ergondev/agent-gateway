@@ -18,6 +18,7 @@ pub mod parity;
 pub mod pg;
 pub mod registry;
 pub mod report;
+pub mod s3_import;
 pub mod source;
 pub mod target;
 pub mod target_postgres;
