@@ -2230,7 +2230,7 @@ impl S3TranscriptStore {
 
         // Cross-replica and post-restart idempotency / 409 Conflict enforcement via conditional
         // S3 PUT (`If-None-Match: *`) on `<prefix>/keys/<sha256(app_id + "\0" + source_key)>.json`.
-        // The marker acts as a reservation, not proof the record and Parquet row are stored:
+        // The marker acts as a reservation, not proof the record and Parquet row are stored.
         // Persist lightweight record metadata JSON to S3 (unless an identical duplicate already
         // wrote it) so `get` and `get_raw_payload` survive restarts and cache evictions with zero
         // Postgres `BYTEA`.
@@ -2307,22 +2307,33 @@ impl S3TranscriptStore {
                             .client
                             .config()
                             .record_key(&existing.transcript_id);
-                        let record_exists = self
+                        let existing_record_bytes = self
                             .inner
                             .client
                             .get_object(&existing_record_key)
                             .await
-                            .map_err(|e| (e, false))?
-                            .is_some();
+                            .map_err(|e| (e, false))?;
                         id = existing.transcript_id;
                         record.id = id.clone();
-                        if record_exists {
+                        if let Some(bytes) = existing_record_bytes {
                             // `records/<id>.json` is written before the Parquet row is buffered, so
                             // its existence does not prove the row reached Parquet (e.g. ambiguous
                             // 503 after record commit or replica crash before flush). Repair by
-                            // buffering the Parquet row under `existing.transcript_id` if this
-                            // replica does not already hold it locally, then return
-                            // `inserted: false`. Paired with `transcript_records_deduped`.
+                            // buffering the Parquet row from the stored record metadata under
+                            // `existing.transcript_id` if this replica does not already hold it
+                            // locally, then return `inserted: false`. Paired with
+                            // `transcript_records_deduped`.
+                            record = serde_json::from_slice::<TranscriptRecord>(&bytes).map_err(
+                                |e| {
+                                    (
+                                        TranscriptError::Integrity(format!(
+                                            "corrupt stored transcript record metadata: {e}"
+                                        )),
+                                        false,
+                                    )
+                                },
+                            )?;
+                            record.id = id.clone();
                             skip_record_put = true;
                             inserted = false;
                         }
@@ -2852,6 +2863,7 @@ impl DualTranscriptStore {
         if let Some(mut h) = handle {
             if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
                 h.abort();
+                let _ = h.await;
                 let remaining = self.queued_count.swap(0, Ordering::AcqRel);
                 let remaining_bytes = self.queued_bytes.swap(0, Ordering::AcqRel);
                 if remaining > 0 {
