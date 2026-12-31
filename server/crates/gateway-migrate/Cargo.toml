@@ -18,14 +18,17 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+arrow-array.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 clap = { version = "4", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
 gateway-core = { path = "../gateway-core" }
 gateway-server = { path = "../gateway-server" }
 gateway-store = { path = "../gateway-store" }
 gateway-transcripts = { path = "../gateway-transcripts" }
+parquet.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls.workspace = true
 serde.workspace = true

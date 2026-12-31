@@ -15,7 +15,8 @@ use std::sync::Arc;
 use gateway_core::redact_secrets;
 use gateway_store::{create_pool, PostgresOptions};
 use gateway_transcripts::{
-    ExternalTranscriptIngest, PostgresTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
+    ExternalTranscriptIngest, ParquetBufferConfig, PostgresTranscriptStore, S3Client, S3Config,
+    S3TranscriptStore, TranscriptRecorder, TranscriptRecorderConfig, TranscriptStore,
 };
 use serde::Serialize;
 
@@ -43,7 +44,7 @@ impl Display for TranscriptImportReport {
     }
 }
 
-/// Imports an NDJSON file of [`ExternalTranscriptIngest`] records.
+/// Imports an NDJSON file of [`ExternalTranscriptIngest`] records into Postgres (or dry-run).
 ///
 /// When `apply` is `true`, writes directly into Postgres after ensuring migration
 /// `0006_transcript_storage.sql` is applied. When `apply` is `false` (dry-run), validates every
@@ -57,6 +58,28 @@ pub async fn import_transcripts_ndjson(
     apply: bool,
     skip_rejected: bool,
 ) -> Result<TranscriptImportReport, MigrateError> {
+    import_transcripts_ndjson_with_s3(
+        input_path,
+        default_source_gateway,
+        target_pg_url,
+        None,
+        apply,
+        skip_rejected,
+    )
+    .await
+}
+
+/// Imports an NDJSON file of [`ExternalTranscriptIngest`] records into either direct-to-S3
+/// Parquet + content-addressed chunks (`s3_config = Some(...)`) or Postgres
+/// (`s3_config = None`).
+pub async fn import_transcripts_ndjson_with_s3(
+    input_path: &Path,
+    default_source_gateway: Option<&str>,
+    target_pg_url: Option<&str>,
+    s3_config: Option<S3Config>,
+    apply: bool,
+    skip_rejected: bool,
+) -> Result<TranscriptImportReport, MigrateError> {
     let file = File::open(input_path).map_err(|err| {
         MigrateError::Source(format!(
             "cannot open transcript NDJSON {}: {err}",
@@ -65,22 +88,45 @@ pub async fn import_transcripts_ndjson(
     })?;
     let reader = BufReader::new(file);
 
-    let recorder = if apply {
-        let url = target_pg_url.ok_or_else(|| {
-            MigrateError::Config("--target-pg-url is required with --apply".to_string())
-        })?;
-        let pool = create_pool(url, &PostgresOptions::default())
-            .map_err(|err| MigrateError::Target(format!("cannot create Postgres pool: {err}")))?;
-        let pg = Arc::new(PostgresTranscriptStore::from_pool(pool));
-        pg.run_migrations().await.map_err(|err| {
-            MigrateError::Target(format!("failed to apply transcript migration 0006: {err}"))
-        })?;
-        Some(TranscriptRecorder::new(
-            pg,
-            TranscriptRecorderConfig::default(),
-        ))
+    let (recorder, s3_store_to_flush): (
+        Option<TranscriptRecorder>,
+        Option<Arc<S3TranscriptStore>>,
+    ) = if apply {
+        if let Some(cfg) = s3_config {
+            let client = S3Client::new(cfg)
+                .map_err(|err| MigrateError::Target(format!("cannot create S3 client: {err}")))?;
+            let s3 = Arc::new(S3TranscriptStore::new(
+                client,
+                ParquetBufferConfig::default(),
+            ));
+            let rec = TranscriptRecorder::new(s3.clone(), TranscriptRecorderConfig::default());
+            (Some(rec), Some(s3))
+        } else {
+            let url = target_pg_url.ok_or_else(|| {
+                MigrateError::Config(
+                    "--target-pg-url or S3 target config is required with --apply".to_string(),
+                )
+            })?;
+            let pool = create_pool(url, &PostgresOptions::default()).map_err(|err| {
+                MigrateError::Target(format!("cannot create Postgres pool: {err}"))
+            })?;
+            let pg = Arc::new(PostgresTranscriptStore::from_pool(pool));
+            pg.run_migrations().await.map_err(|err| {
+                MigrateError::Target(format!("failed to apply transcript migration 0006: {err}"))
+            })?;
+            (
+                Some(TranscriptRecorder::new(
+                    pg,
+                    TranscriptRecorderConfig::default(),
+                )),
+                None,
+            )
+        }
     } else {
-        if let Some(url) = target_pg_url {
+        if let Some(cfg) = s3_config {
+            cfg.validate()
+                .map_err(|err| MigrateError::Config(format!("invalid S3 config: {err}")))?;
+        } else if let Some(url) = target_pg_url {
             let pool = create_pool(url, &PostgresOptions::default()).map_err(|err| {
                 MigrateError::Target(format!("cannot create Postgres pool: {err}"))
             })?;
@@ -91,7 +137,7 @@ pub async fn import_transcripts_ndjson(
                 MigrateError::Target(format!("target Postgres readiness check failed: {err}"))
             })?;
         }
-        None
+        (None, None)
     };
 
     let mut dry_run_keys: HashSet<(String, String)> = HashSet::new();
@@ -180,6 +226,12 @@ pub async fn import_transcripts_ndjson(
                 }
             }
         }
+    }
+
+    if let Some(s3) = s3_store_to_flush {
+        s3.flush()
+            .await
+            .map_err(|err| MigrateError::Target(format!("failed to flush S3 Parquet: {err}")))?;
     }
 
     Ok(report)

@@ -218,6 +218,95 @@ FROM (
 WHERE rn = 1;
 
 -- ============================================================================
+-- Usage console reporting parity views (all read from `usage_ledger_deduped`)
+-- ============================================================================
+
+-- Daily rollups by project, app, provider, and model (retires legacy Postgres daily rollup loops).
+CREATE OR REPLACE VIEW usage_daily_by_project AS
+SELECT
+    dt,
+    COALESCE(project, 'unassigned')              AS project,
+    app_id,
+    provider,
+    model,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+GROUP BY dt, COALESCE(project, 'unassigned'), app_id, provider, model;
+
+-- Daily rollups by app and provider.
+CREATE OR REPLACE VIEW usage_daily_by_app AS
+SELECT
+    dt,
+    app_id,
+    provider,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+GROUP BY dt, app_id, provider;
+
+-- Session-level summary for drill-down views.
+CREATE OR REPLACE VIEW usage_by_session AS
+SELECT
+    session_id,
+    project,
+    issue_id,
+    agent_id,
+    app_id,
+    COUNT(*)                                     AS turn_count,
+    MIN(recorded_at)                             AS first_recorded_at,
+    MAX(recorded_at)                             AS last_recorded_at,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+WHERE session_id IS NOT NULL
+GROUP BY session_id, project, issue_id, agent_id, app_id;
+
+-- Daily unattributed spend breakdown (`project IS NULL`) for attribution hygiene monitoring.
+CREATE OR REPLACE VIEW usage_unattributed_summary AS
+SELECT
+    dt,
+    app_id,
+    provider,
+    model,
+    COUNT(*)                                     AS request_count,
+    SUM(input_tokens)                            AS input_tokens,
+    SUM(output_tokens)                           AS output_tokens,
+    SUM(cache_read_tokens)                       AS cache_read_tokens,
+    SUM(cache_write_tokens)                      AS cache_write_tokens,
+    SUM(reasoning_tokens)                        AS reasoning_tokens,
+    SUM(charged_tokens)                          AS charged_tokens,
+    SUM(COALESCE(cost_usd_micros, 0))            AS cost_usd_micros,
+    SUM(CASE WHEN unpriced THEN 1 ELSE 0 END)    AS unpriced_count,
+    SUM(CASE WHEN estimated THEN 1 ELSE 0 END)   AS estimated_count
+FROM usage_ledger_deduped
+WHERE project IS NULL
+GROUP BY dt, app_id, provider, model;
+
+-- ============================================================================
 -- Sample analytical queries
 -- ============================================================================
 
@@ -254,7 +343,7 @@ SELECT
     raw_request_sha256,
     raw_response_sha256,
     normalised_json
-FROM transcript_records
+FROM transcript_records_deduped
 WHERE dt = '2026-12-31'
   AND app = 'demo-app'
   AND session_id = 'session-123'

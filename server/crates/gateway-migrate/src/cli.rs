@@ -12,10 +12,12 @@ use crate::parity::{self, LiveUrls, Outcome, Scenarios};
 use crate::pg::{connect, ConnectOptions};
 use crate::registry::{read_registries, Registries};
 use crate::report::{ImportReport, Mode};
+use crate::s3_import;
 use crate::source::{DirSource, PostgresSource, Source};
 use crate::target::MemoryTarget;
 use crate::target_postgres::PostgresTarget;
 use crate::transcripts;
+use gateway_transcripts::S3Config;
 
 /// Moves the data of a legacy gateway to agent-gateway, and checks that both behave the same.
 ///
@@ -35,6 +37,164 @@ enum Command {
     Parity(ParityArgs),
     /// Idempotently import NDJSON transcripts from a side-by-side legacy gateway during cutover.
     Transcripts(TranscriptArgs),
+    /// Import historical legacy gateway_usage rows directly into Hive-partitioned S3 Parquet.
+    UsageS3(UsageS3Args),
+    /// Verify legacy gateway_usage totals against deduplicated S3 Parquet (`usage_ledger_deduped`).
+    VerifyUsageParity(VerifyUsageParityArgs),
+}
+
+#[derive(Debug, Args, Default)]
+struct S3TargetArgs {
+    /// S3-compatible endpoint URL (or env GATEWAY_S3_ENDPOINT).
+    #[arg(long, value_name = "URL", env = "GATEWAY_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+
+    /// Target S3 bucket name (or env GATEWAY_S3_BUCKET).
+    #[arg(long, value_name = "BUCKET", env = "GATEWAY_S3_BUCKET")]
+    s3_bucket: Option<String>,
+
+    /// S3 key prefix (default: agent-gateway, or env GATEWAY_S3_PREFIX).
+    #[arg(long, value_name = "PREFIX", env = "GATEWAY_S3_PREFIX")]
+    s3_prefix: Option<String>,
+
+    /// S3 signing region (default: us-east-1, or env GATEWAY_S3_REGION).
+    #[arg(long, value_name = "REGION", env = "GATEWAY_S3_REGION")]
+    s3_region: Option<String>,
+
+    /// Force path-style S3 requests (`/<bucket>/<key>`).
+    #[arg(long)]
+    s3_force_path_style: Option<bool>,
+}
+
+impl S3TargetArgs {
+    fn is_configured(&self) -> bool {
+        self.s3_bucket.is_some()
+            || self.s3_endpoint.is_some()
+            || self.s3_prefix.is_some()
+            || self.s3_region.is_some()
+            || self.s3_force_path_style.is_some()
+    }
+
+    fn into_config(self) -> Result<S3Config, MigrateError> {
+        let bucket = self
+            .s3_bucket
+            .or_else(|| std::env::var("GATEWAY_S3_BUCKET").ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                MigrateError::Config(
+                    "--s3-bucket (or GATEWAY_S3_BUCKET) is required for S3 mode".to_string(),
+                )
+            })?;
+        let region = self
+            .s3_region
+            .or_else(|| std::env::var("GATEWAY_S3_REGION").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "us-east-1".to_string());
+        let endpoint = self
+            .s3_endpoint
+            .or_else(|| std::env::var("GATEWAY_S3_ENDPOINT").ok())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
+        let prefix = self
+            .s3_prefix
+            .or_else(|| std::env::var("GATEWAY_S3_PREFIX").ok())
+            .map(|p| gateway_transcripts::normalize_prefix(&p))
+            .unwrap_or_else(|| "agent-gateway".to_string());
+        let force_path_style = self.s3_force_path_style.unwrap_or_else(|| {
+            std::env::var("GATEWAY_S3_FORCE_PATH_STYLE")
+                .ok()
+                .map(|v| {
+                    matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "1" | "true" | "yes" | "on"
+                    )
+                })
+                .unwrap_or(true)
+        });
+        let access_key_id = std::env::var("GATEWAY_S3_ACCESS_KEY_ID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("AWS_ACCESS_KEY_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .ok_or_else(|| {
+                MigrateError::Config(
+                    "GATEWAY_S3_ACCESS_KEY_ID or AWS_ACCESS_KEY_ID is required for S3 mode"
+                        .to_string(),
+                )
+            })?;
+        let secret_access_key = std::env::var("GATEWAY_S3_SECRET_ACCESS_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("AWS_SECRET_ACCESS_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .ok_or_else(|| {
+                MigrateError::Config(
+                    "GATEWAY_S3_SECRET_ACCESS_KEY or AWS_SECRET_ACCESS_KEY is required for S3 mode"
+                        .to_string(),
+                )
+            })?;
+        let session_token = std::env::var("GATEWAY_S3_SESSION_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("AWS_SESSION_TOKEN")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let cfg = S3Config {
+            endpoint,
+            region,
+            bucket,
+            prefix,
+            force_path_style,
+            access_key_id,
+            secret_access_key,
+            session_token,
+            head_check_enabled: true,
+            request_timeout: std::time::Duration::from_secs(30),
+        };
+        cfg.validate()
+            .map_err(|e| MigrateError::Config(format!("invalid S3 config: {e}")))?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug, Args)]
+struct UsageS3Args {
+    /// Export directory containing gateway_usage.jsonl.
+    #[arg(long, value_name = "DIR")]
+    source_dir: PathBuf,
+
+    #[command(flatten)]
+    s3: S3TargetArgs,
+
+    /// Validate and summarize without uploading Parquet objects. This is the default.
+    #[arg(long, conflicts_with = "apply")]
+    dry_run: bool,
+
+    /// Upload partitioned usage_ledger Parquet objects to S3.
+    #[arg(long)]
+    apply: bool,
+
+    /// Continue importing remaining rows if a row fails validation.
+    #[arg(long)]
+    skip_rejected: bool,
+}
+
+#[derive(Debug, Args)]
+struct VerifyUsageParityArgs {
+    /// Export directory containing gateway_usage.jsonl.
+    #[arg(long, value_name = "DIR")]
+    source_dir: PathBuf,
+
+    #[command(flatten)]
+    s3: S3TargetArgs,
 }
 
 #[derive(Debug, Args)]
@@ -132,9 +292,12 @@ struct TranscriptArgs {
     #[arg(long, conflicts_with = "apply")]
     dry_run: bool,
 
-    /// Write deduplicated transcripts to --target-pg-url.
-    #[arg(long, requires = "target_pg_url")]
+    /// Write deduplicated transcripts to --target-pg-url or S3.
+    #[arg(long)]
     apply: bool,
+
+    #[command(flatten)]
+    s3: S3TargetArgs,
 
     /// Continue importing remaining lines if a line fails validation.
     #[arg(long)]
@@ -184,10 +347,16 @@ pub async fn run(cli: Cli) -> Result<Status, MigrateError> {
             })
         }
         Command::Transcripts(args) => {
-            let report = transcripts::import_transcripts_ndjson(
+            let s3_config = if args.s3.is_configured() {
+                Some(args.s3.into_config()?)
+            } else {
+                None
+            };
+            let report = transcripts::import_transcripts_ndjson_with_s3(
                 &args.input,
                 args.source_gateway.as_deref(),
                 args.target_pg_url.as_deref(),
+                s3_config,
                 args.apply,
                 args.skip_rejected,
             )
@@ -199,6 +368,35 @@ pub async fn run(cli: Cli) -> Result<Status, MigrateError> {
                 Status::Incomplete
             } else {
                 Status::Success
+            })
+        }
+        Command::UsageS3(args) => {
+            let s3_config = args.s3.into_config()?;
+            let mut source = DirSource::open(&args.source_dir)?;
+            let report = s3_import::import_usage_to_s3(
+                &mut source,
+                s3_config,
+                args.apply,
+                args.skip_rejected,
+            )
+            .await?;
+            print(&report)?;
+            Ok(if report.rejected_rows > 0 && !args.skip_rejected {
+                Status::Failure
+            } else if report.dry_run {
+                Status::Incomplete
+            } else {
+                Status::Success
+            })
+        }
+        Command::VerifyUsageParity(args) => {
+            let s3_config = args.s3.into_config()?;
+            let report = s3_import::verify_usage_s3_parity(&args.source_dir, s3_config).await?;
+            print(&report)?;
+            Ok(if report.passed {
+                Status::Success
+            } else {
+                Status::Failure
             })
         }
     }

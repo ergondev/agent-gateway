@@ -866,6 +866,152 @@ impl S3Client {
             ))),
         }
     }
+
+    /// Lists all object keys under `prefix` using S3 ListObjectsV2 pagination.
+    pub async fn list_objects(&self, prefix: &str) -> Result<Vec<String>, TranscriptError> {
+        let clean_prefix = prefix.trim_start_matches('/');
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+
+        loop {
+            let mut query_params: Vec<(&str, &str)> =
+                vec![("list-type", "2"), ("prefix", clean_prefix)];
+            if let Some(ref token) = continuation {
+                query_params.push(("continuation-token", token.as_str()));
+            }
+            query_params.sort_by(|a, b| a.0.cmp(b.0));
+
+            let canonical_query = query_params
+                .iter()
+                .map(|(k, v)| format!("{}={}", uri_encode_segment(k), uri_encode_segment(v)))
+                .collect::<Vec<_>>()
+                .join("&");
+
+            let (bucket_url, host, canonical_uri) = self.build_bucket_url()?;
+            let mut url = bucket_url;
+            url.set_query(Some(&canonical_query));
+
+            let headers = self.sign_headers(
+                &Method::GET,
+                &host,
+                &canonical_uri,
+                &canonical_query,
+                EMPTY_PAYLOAD_SHA256,
+                None,
+                &[],
+                Utc::now(),
+            )?;
+
+            let resp = self
+                .http
+                .get(url)
+                .headers(headers)
+                .send()
+                .await
+                .map_err(|e| {
+                    TranscriptError::Store(format!("S3 ListObjectsV2 failed: {}", e.without_url()))
+                })?;
+
+            if !resp.status().is_success() {
+                return Err(TranscriptError::Store(format!(
+                    "S3 ListObjectsV2 returned HTTP {}",
+                    resp.status().as_u16()
+                )));
+            }
+
+            let body = resp.text().await.map_err(|e| {
+                TranscriptError::Store(format!(
+                    "S3 ListObjectsV2 body read failed: {}",
+                    e.without_url()
+                ))
+            })?;
+
+            keys.extend(extract_xml_tags(&body, "Key"));
+            let truncated = extract_xml_tags(&body, "IsTruncated")
+                .into_iter()
+                .next()
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            if truncated {
+                continuation = extract_xml_tags(&body, "NextContinuationToken")
+                    .into_iter()
+                    .next()
+                    .filter(|s| !s.is_empty());
+                if continuation.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        Ok(keys)
+    }
+
+    fn build_bucket_url(&self) -> Result<(Url, String, String), TranscriptError> {
+        let base_host = self.endpoint.host_str().ok_or_else(|| {
+            TranscriptError::InvalidInput("S3 endpoint URL missing host".to_string())
+        })?;
+        let scheme = self.endpoint.scheme();
+        let port_suffix = match self.endpoint.port() {
+            Some(port) => format!(":{port}"),
+            None => String::new(),
+        };
+        let base_path = self.endpoint.path().trim_matches('/');
+
+        let (host_header, canonical_uri) = if self.config.force_path_style {
+            let path = if base_path.is_empty() {
+                format!("/{}/", uri_encode_segment(&self.config.bucket))
+            } else {
+                format!(
+                    "/{}/{}/",
+                    uri_encode_path(base_path),
+                    uri_encode_segment(&self.config.bucket)
+                )
+            };
+            (format!("{base_host}{port_suffix}"), path)
+        } else {
+            let path = if base_path.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}/", uri_encode_path(base_path))
+            };
+            (
+                format!("{}.{base_host}{port_suffix}", self.config.bucket),
+                path,
+            )
+        };
+
+        let full_url = format!("{scheme}://{host_header}{canonical_uri}");
+        let url = Url::parse(&full_url).map_err(|_| {
+            TranscriptError::InvalidInput("failed to build S3 bucket URL".to_string())
+        })?;
+        Ok((url, host_header, canonical_uri))
+    }
+}
+
+fn extract_xml_tags(xml: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else {
+            break;
+        };
+        let raw = &after_open[..end];
+        out.push(unescape_xml(raw));
+        rest = &after_open[end + close.len()..];
+    }
+    out
+}
+
+fn unescape_xml(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
 fn sha256_hex_bytes(data: &[u8]) -> String {
