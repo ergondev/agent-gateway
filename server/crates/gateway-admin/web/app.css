@@ -67,18 +67,41 @@ input[type="checkbox"] { width: 18px; height: 18px; margin: 0; accent-color: var
 /* The API starts its messages in lower case. */
 .form-error::first-letter, .empty::first-letter, .reasons li::first-letter, .trace p::first-letter, #toast::first-letter { text-transform: uppercase; }
 .form-error:empty { display: none; }
-.form-error { padding: 8px 12px; border-left: 3px solid var(--critical); background: var(--raised); }
+.form-error { padding: 8px 12px; border: 1px solid var(--critical); border-radius: 6px; background: var(--raised); }
 
 /* ---- Frame ---- */
 
 #sign-in {
   display: grid;
-  gap: 8px;
-  width: min(380px, 100% - 32px);
-  margin: 16vh auto 0;
+  gap: 14px;
+  width: min(400px, 100% - 32px);
+  margin: 12vh auto 0;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
 }
-#sign-in h1 { margin-bottom: 16px; }
-#sign-in button { margin-top: 8px; }
+.sign-in-brand { display: flex; align-items: center; gap: 12px; }
+.sign-in-brand h1 { margin: 0; }
+.sign-in-lang { display: flex; justify-content: flex-end; }
+.auth-stack { display: grid; gap: 10px; }
+.sso-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; width: 100%; padding: 8px 12px; font-weight: 500; text-decoration: none; border: 1px solid var(--control); border-radius: 6px; background: var(--raised); color: var(--ink); }
+.sso-btn:hover { border-color: var(--live); }
+.token-details { border-top: 1px solid var(--line); padding-top: 10px; }
+.token-details summary { margin-bottom: 8px; }
+.lang-select { width: auto; min-width: 82px; padding: 4px 8px; font-size: 13px; background: var(--raised); }
+.bar-footer { margin-top: auto; width: 100%; display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.user-badge { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.user-name { font-size: 13px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.role-badge { display: inline-block; padding: 1px 6px; border: 1px solid var(--control); border-radius: 4px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ink-2); }
+.role-badge.admin { border-color: var(--live); color: var(--live); }
+.bar-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+body[data-role="viewer"] .actions button,
+body[data-role="viewer"] .admin-only,
+body[data-role="viewer"] #new-pool,
+body[data-role="viewer"] #new-account,
+body[data-role="viewer"] #new-app { display: none !important; }
+html[lang="th"] body { line-height: 1.6; overflow-wrap: break-word; word-break: normal; }
 
 #console { display: grid; grid-template-columns: 200px minmax(0, 1fr); min-height: 100vh; }
 #bar {
@@ -97,7 +120,7 @@ nav { display: grid; gap: 2px; width: 100%; }
 nav a { padding: 6px 10px; border-radius: 6px; color: var(--ink-2); text-decoration: none; }
 nav a:hover { color: var(--ink); }
 nav a[aria-current] { background: var(--raised); color: var(--ink); box-shadow: inset 2px 0 var(--live); }
-#sign-out { margin-top: auto; }
+#sign-out { margin: 0; }
 main {
   display: grid;
   align-content: start;
@@ -259,7 +282,8 @@ dialog footer > .first { margin-right: auto; }
   #bar { position: static; flex-flow: row wrap; align-items: center; gap: 8px 12px; height: auto; padding: 12px 16px; border-right: 0; border-bottom: 1px solid var(--line); }
   nav { order: 1; display: flex; flex-wrap: wrap; }
   nav a[aria-current] { box-shadow: inset 0 -2px var(--live); }
-  #sign-out { margin: 0 0 0 auto; }
+  .bar-footer { width: auto; margin: 0 0 0 auto; padding-top: 0; border-top: 0; display: flex; align-items: center; gap: 10px; }
+  #sign-out { margin: 0; }
   main { padding: 20px 16px 48px; }
 }
 @media (prefers-reduced-motion: reduce) {

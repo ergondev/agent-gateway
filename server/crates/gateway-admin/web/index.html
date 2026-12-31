@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en-GB">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -12,27 +12,74 @@
 <body>
   <noscript><p class="empty">The console needs JavaScript.</p></noscript>
 
-  <form id="sign-in" hidden>
-    <img src="/ui/icon.svg" alt="" width="56" height="56">
-    <h1>agent-gateway</h1>
-    <label for="token">Admin token</label>
-    <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-help sign-in-error">
-    <p id="token-help" class="help">The value of GATEWAY_ADMIN_TOKEN. This tab forgets it when you close it.</p>
+  <section id="sign-in" hidden aria-labelledby="sign-in-title">
+    <div class="sign-in-brand">
+      <img src="/ui/icon.svg" alt="" width="48" height="48">
+      <h1 id="sign-in-title">agent-gateway</h1>
+    </div>
+
+    <div class="sign-in-lang">
+      <label class="sr" for="sign-in-lang-select">Language</label>
+      <select id="sign-in-lang-select" class="lang-select" aria-label="Language">
+        <option value="en-GB">🇬🇧 English (UK)</option>
+        <option value="th">🇹🇭 ไทย</option>
+      </select>
+    </div>
+
     <p id="sign-in-error" class="form-error" role="alert"></p>
-    <button class="primary">Sign in</button>
-  </form>
+
+    <div id="sso-methods" class="auth-stack" hidden></div>
+
+    <form id="local-sign-in" class="auth-stack" hidden>
+      <div class="field">
+        <label for="username" id="lbl-username">Username</label>
+        <input id="username" name="username" type="text" autocomplete="username" spellcheck="false" required>
+      </div>
+      <div class="field">
+        <label for="password" id="lbl-password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <button id="btn-local-submit" class="primary" type="submit">Sign in</button>
+    </form>
+
+    <details id="token-section" class="token-details" hidden>
+      <summary id="lbl-token-toggle">Sign in with admin token</summary>
+      <form id="token-sign-in" class="auth-stack">
+        <div class="field">
+          <label for="token" id="lbl-token">Admin token</label>
+          <input id="token" type="password" autocomplete="off" spellcheck="false" required aria-describedby="token-help sign-in-error">
+          <p id="token-help" class="help">The value of GATEWAY_ADMIN_TOKEN.</p>
+        </div>
+        <button id="btn-token-submit" class="primary" type="submit">Sign in with token</button>
+      </form>
+    </details>
+  </section>
 
   <div id="console" hidden>
     <header id="bar">
       <a class="brand" href="/ui/overview"><img src="/ui/icon.svg" alt="" width="28" height="28">agent-gateway</a>
       <nav aria-label="Console">
-        <a href="/ui/overview">Overview</a>
-        <a href="/ui/accounts">Accounts and pools</a>
-        <a href="/ui/apps">Apps</a>
-        <a href="/ui/usage">Usage and cost</a>
-        <a href="/ui/dry-run">Route inspector</a>
+        <a href="/ui/overview" data-i18n="nav_overview">Overview</a>
+        <a href="/ui/accounts" data-i18n="nav_accounts">Accounts and pools</a>
+        <a href="/ui/apps" data-i18n="nav_apps">Apps</a>
+        <a href="/ui/usage" data-i18n="nav_usage">Usage and cost</a>
+        <a href="/ui/dry-run" data-i18n="nav_dry_run">Route inspector</a>
+        <a href="/ui/users" data-i18n="nav_users" class="admin-only" hidden>Users</a>
       </nav>
-      <button id="sign-out" class="quiet" type="button">Sign out</button>
+      <div class="bar-footer">
+        <div id="user-badge" class="user-badge" hidden>
+          <span id="user-name" class="user-name"></span>
+          <span id="user-role" class="role-badge"></span>
+        </div>
+        <div class="bar-actions">
+          <label class="sr" for="lang-select">Language</label>
+          <select id="lang-select" class="lang-select" aria-label="Language">
+            <option value="en-GB">🇬🇧 EN</option>
+            <option value="th">🇹🇭 TH</option>
+          </select>
+          <button id="sign-out" class="quiet" type="button" data-i18n="sign_out">Sign out</button>
+        </div>
+      </div>
     </header>
     <main id="page" tabindex="-1"></main>
   </div>

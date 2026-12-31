@@ -14,6 +14,7 @@ use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::{NoTls, Row};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
+use crate::admin_auth::ADMIN_AUTH_SCHEMA_SQL;
 use crate::memory::{compute_overlap_expiry, validate_usage_event};
 use crate::traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,
@@ -645,6 +646,9 @@ impl PostgresStore {
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
         tx.batch_execute(DEFAULT_PROJECT_SCHEMA_SQL)
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.batch_execute(ADMIN_AUTH_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
         tx.commit()

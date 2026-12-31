@@ -1,5 +1,6 @@
 //! Tests of the Admin API through its public entry points: REST, gRPC, and the web console.
 
+mod auth;
 mod faults;
 mod grpc;
 mod postgres;
