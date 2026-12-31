@@ -65,6 +65,9 @@ impl Interceptor for AdminInterceptor {
                 AuthFailure::DuplicateHeader => Status::invalid_argument(failure.message()),
                 AuthFailure::NotConfigured => Status::failed_precondition(failure.message()),
                 AuthFailure::Unauthorized => Status::unauthenticated(failure.message()),
+                AuthFailure::CsrfInvalid | AuthFailure::OriginMismatch | AuthFailure::Forbidden => {
+                    Status::permission_denied(failure.message())
+                }
             }),
         }
     }

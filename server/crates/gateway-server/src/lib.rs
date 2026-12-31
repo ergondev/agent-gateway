@@ -34,7 +34,7 @@ use gateway_metering::{
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
 use gateway_runner::{class_b_router, ClassBState, ConnectProxy, Runner};
-use gateway_store::{AppTokenStore, InMemoryStore, UsageLedgerStore};
+use gateway_store::{AdminAuthStore, AppTokenStore, InMemoryAdminAuthStore, InMemoryStore, UsageLedgerStore};
 use gateway_transcripts::{
     InMemoryTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig, TranscriptStore,
 };
@@ -90,6 +90,12 @@ pub struct AppState {
     pub transcripts: TranscriptRecorder,
     /// Read-only transcript store used by Admin API queries/exports (backed by `report_pool` in Postgres mode).
     pub report_transcripts: Arc<dyn TranscriptStore>,
+    /// Admin console authentication store (users, identities, sessions, OIDC pending state).
+    pub admin_auth_store: Arc<dyn AdminAuthStore>,
+    /// Initialized OIDC provider clients for admin SSO.
+    pub oidc_providers: Vec<Arc<gateway_admin::OidcClient>>,
+    /// Optional Tailscale identity authenticator for admin SSO.
+    pub tailscale_auth: Option<Arc<gateway_admin::TailscaleAuth>>,
 }
 
 impl AppState {
@@ -147,6 +153,9 @@ impl AppState {
             connect_proxy: None,
             transcripts,
             report_transcripts: transcript_store,
+            admin_auth_store: Arc::new(InMemoryAdminAuthStore::new()),
+            oidc_providers: Vec::new(),
+            tailscale_auth: None,
         }
     }
 
@@ -201,6 +210,9 @@ impl AppState {
             connect_proxy: None,
             transcripts,
             report_transcripts: transcript_store,
+            admin_auth_store: Arc::new(InMemoryAdminAuthStore::new()),
+            oidc_providers: Vec::new(),
+            tailscale_auth: None,
         }
     }
 
@@ -294,6 +306,18 @@ impl AppState {
     ) -> Self {
         self.transcripts = transcripts;
         self.report_transcripts = report_transcripts;
+        self
+    }
+
+    pub fn with_admin_auth(
+        mut self,
+        admin_auth_store: Arc<dyn AdminAuthStore>,
+        oidc_providers: Vec<Arc<gateway_admin::OidcClient>>,
+        tailscale_auth: Option<Arc<gateway_admin::TailscaleAuth>>,
+    ) -> Self {
+        self.admin_auth_store = admin_auth_store;
+        self.oidc_providers = oidc_providers;
+        self.tailscale_auth = tailscale_auth;
         self
     }
 }
@@ -551,6 +575,12 @@ pub fn build_router(state: AppState) -> Router {
     }));
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)
+        .with_auth(
+            &state.config.auth,
+            state.admin_auth_store.clone(),
+            state.oidc_providers.clone(),
+            state.tailscale_auth.clone(),
+        )
         .router();
     let proxy = proxy_routes::proxy_router().route_layer(middleware::from_fn_with_state(
         state.clone(),

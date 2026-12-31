@@ -22,7 +22,10 @@ use gateway_server::{
     spawn_pool_maintenance, validate_class_b_shutdown_budget, AppState, DelegatedTokenRefresher,
     PoolRuntime, DEFAULT_MAINTENANCE_INTERVAL, ENV_UNSTORED_REFRESH_PATH, LEASE_RECONCILE_INTERVAL,
 };
-use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
+use gateway_store::{
+    create_pool, AdminAuthStore, InMemoryAdminAuthStore, InMemoryStore, PostgresAdminAuthStore,
+    PostgresOptions, PostgresStore,
+};
 use gateway_transcripts::{
     DualTranscriptStore, InMemoryTranscriptStore, ParquetBufferConfig, PostgresTranscriptStore,
     S3Client, S3Config, S3TranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
@@ -148,6 +151,11 @@ const REQUIRED_SCHEMA_TABLES: &[&str] = &[
     "transcript_blobs",
     "transcript_payloads",
     "transcript_records",
+    // 0008_admin_auth.sql
+    "admin_users",
+    "admin_identities",
+    "admin_sessions",
+    "admin_oidc_pending",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -334,7 +342,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         transcript_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0006) in migrate-only mode"
+            "applied all gateway migrations (0001-0008) in migrate-only mode"
         );
         return Ok(());
     }
@@ -577,11 +585,14 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 .with_runner(class_b_runner);
             info!("Class B custody routes and official CLI runner enabled");
         }
+        let admin_auth_store: Arc<dyn AdminAuthStore> =
+            Arc::new(PostgresAdminAuthStore::from_pool(pg.pool().clone()));
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
             .with_metering(meter, breaker, report_store)
-            .with_transcript_stores(transcripts, report_transcripts);
+            .with_transcript_stores(transcripts, report_transcripts)
+            .with_admin_auth(admin_auth_store, Vec::new(), None);
     } else {
         eprintln!(
             "WARNING: DATABASE_URL is not set; using ephemeral in-memory store (app tokens, pools, and usage ledger will be lost on restart)"
@@ -637,12 +648,64 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
                 ..TranscriptRecorderConfig::default()
             },
         );
+        let admin_auth_store: Arc<dyn AdminAuthStore> = Arc::new(InMemoryAdminAuthStore::new());
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime)
             .with_metering(mem_meter, mem_breaker, mem_metering)
-            .with_transcripts(mem_transcripts);
+            .with_transcripts(mem_transcripts)
+            .with_admin_auth(admin_auth_store, Vec::new(), None);
     }
+
+    // Initialize OIDC providers, Tailscale auth, and reconcile bootstrap admin users.
+    let mut oidc_clients = Vec::with_capacity(state.config.auth.oidc.providers.len());
+    for provider in &state.config.auth.oidc.providers {
+        let secret_env = provider.effective_client_secret_env();
+        let client_secret = std::env::var(&secret_env).unwrap_or_default();
+        let client = gateway_admin::OidcClient::from_config(
+            provider,
+            client_secret,
+            &state.config.auth.external_urls,
+        )
+        .map_err(|e| format!("failed to initialize OIDC provider \"{}\": {e}", provider.id))?;
+        oidc_clients.push(Arc::new(client));
+    }
+    let tailscale_auth = if let Some(ts_cfg) = &state.config.auth.tailscale {
+        let trusted = state.config.auth.parsed_trusted_proxies()?;
+        let oauth_id = std::env::var(ts_cfg.effective_oauth_client_id_env())
+            .ok()
+            .filter(|s| !s.is_empty());
+        let oauth_secret = std::env::var(ts_cfg.effective_oauth_client_secret_env())
+            .ok()
+            .filter(|s| !s.is_empty());
+        let ts = gateway_admin::TailscaleAuth::from_config(ts_cfg, trusted, oauth_id, oauth_secret)
+            .map_err(|e| format!("failed to initialize Tailscale auth: {e}"))?;
+        Some(Arc::new(ts))
+    } else {
+        None
+    };
+    if !state.config.auth.bootstrap_users.is_empty() {
+        let default_tailnet = state
+            .config
+            .auth
+            .tailscale
+            .as_ref()
+            .map(|t| t.tailnet.as_str());
+        gateway_admin::reconcile_bootstrap_users(
+            state.admin_auth_store.as_ref(),
+            &state.config.auth.bootstrap_users,
+            default_tailnet,
+            |k| std::env::var(k).ok(),
+        )
+        .await
+        .map_err(|e| format!("failed to reconcile bootstrap admin users: {e}"))?;
+        info!(
+            count = state.config.auth.bootstrap_users.len(),
+            "reconciled bootstrap admin users"
+        );
+    }
+    state.oidc_providers = oidc_clients;
+    state.tailscale_auth = tailscale_auth;
 
     if let Some(connect_proxy) = build_connect_proxy(
         &connect_proxy_settings,

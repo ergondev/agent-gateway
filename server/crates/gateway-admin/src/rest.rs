@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::body::{Body as AxumBody, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, PRAGMA, WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, PRAGMA, WWW_AUTHENTICATE,
     X_CONTENT_TYPE_OPTIONS,
 };
 use axum::http::request::Parts;
@@ -127,22 +127,24 @@ pub(crate) fn router<S>(service: Arc<AdminService>, auth: AdminAuth) -> Router<S
     let (router, openapi) = documented_routes();
     let openapi = serde_json::to_vec(&openapi).expect("the OpenAPI document is plain data");
     router
+        .merge(crate::auth_routes::users_router(auth.clone()))
         .layer(Extension(OpenApiJson(openapi.into())))
         .route_layer(middleware::from_fn_with_state(auth, guard))
         .with_state(service)
 }
 
-/// Checks the admin token before anything else, and keeps every answer out of caches.
-async fn guard(State(auth): State<AdminAuth>, request: Request, next: Next) -> Response {
-    let checked = auth.check(
-        request
-            .headers()
-            .get_all(AUTHORIZATION)
-            .iter()
-            .map(|value| value.to_str().ok()),
-    );
+/// Checks bearer token or session cookie (with CSRF/Origin/RBAC checks), and keeps every answer out of caches.
+async fn guard(State(auth): State<AdminAuth>, mut request: Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let checked = auth
+        .authenticate_rest(&method, &path, request.headers())
+        .await;
     let mut response = match checked {
-        Ok(()) => next.run(request).await,
+        Ok(caller) => {
+            request.extensions_mut().insert(caller);
+            next.run(request).await
+        }
         Err(failure) => refuse(failure),
     };
     let headers = response.headers_mut();
@@ -160,6 +162,9 @@ fn refuse(failure: AuthFailure) -> Response {
             "admin_token_not_configured",
         ),
         AuthFailure::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+        AuthFailure::CsrfInvalid => (StatusCode::FORBIDDEN, "csrf_invalid"),
+        AuthFailure::OriginMismatch => (StatusCode::FORBIDDEN, "origin_mismatch"),
+        AuthFailure::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
     };
     let mut response = error_response(status, code, failure.message().to_string());
     if status == StatusCode::UNAUTHORIZED {

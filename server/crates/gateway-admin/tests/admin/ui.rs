@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{request, send, text_body, Gateway, TOKEN};
 
-const PATHS: [&str; 10] = [
+const PATHS: [&str; 11] = [
     "/ui",
     "/ui/",
     "/ui/overview",
@@ -16,6 +16,7 @@ const PATHS: [&str; 10] = [
     "/ui/apps",
     "/ui/usage",
     "/ui/dry-run",
+    "/ui/users",
     "/ui/app.js",
     "/ui/app.css",
     "/ui/icon.svg",
