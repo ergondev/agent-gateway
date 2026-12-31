@@ -27,6 +27,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 agent-identities-core = { git = "https://github.com/ergondev/agent-identities", rev = "b2f99a16d726b1a73dd4ae37473277d39e75887d" }
+argon2 = "0.5"
 arrow-array = { version = "55", default-features = false }
 arrow-schema = { version = "55", default-features = false }
 async-trait = "0.1"
@@ -45,6 +46,7 @@ http-body = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["http1", "http2", "server-auto", "server-graceful", "service", "tokio"] }
+ipnet = "2"
 nix = { version = "0.29", default-features = false, features = ["signal"] }
 parquet = { version = "55", default-features = false, features = ["arrow", "snap"] }
 prost = "0.14"
@@ -75,5 +77,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 utoipa = { version = "6", features = ["axum_extras", "chrono"] }
 utoipa-axum = "0.3"
+uuid = { version = "1", features = ["v4"] }
 webpki-roots = "0.26"
 zeroize = "1"
