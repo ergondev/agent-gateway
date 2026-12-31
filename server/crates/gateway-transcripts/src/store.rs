@@ -25,6 +25,7 @@ pub struct StorableTranscript {
 pub struct S3MetricsSnapshot {
     pub parquet_flushes_total: u64,
     pub parquet_flush_errors_total: u64,
+    pub parquet_dropped_rows_total: u64,
     pub chunks_uploaded_total: u64,
     pub chunks_deduped_total: u64,
 }

@@ -27,6 +27,9 @@ struct MockS3State {
     head_count: AtomicU64,
     get_count: AtomicU64,
     fail_puts: std::sync::atomic::AtomicBool,
+    head_forbidden: std::sync::atomic::AtomicBool,
+    redirect_to: Mutex<Option<String>>,
+    delay_put_ms: AtomicU64,
 }
 
 async fn mock_s3_handler(
@@ -49,6 +52,15 @@ async fn mock_s3_handler(
 
     match method.as_str() {
         "PUT" => {
+            if let Some(target) = state.redirect_to.lock().unwrap().clone() {
+                let mut headers = HeaderMap::new();
+                headers.insert("location", target.parse().unwrap());
+                return (StatusCode::TEMPORARY_REDIRECT, headers, Bytes::new());
+            }
+            let delay = state.delay_put_ms.load(Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             if state.fail_puts.load(Ordering::Relaxed) {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -65,6 +77,9 @@ async fn mock_s3_handler(
         }
         "HEAD" => {
             state.head_count.fetch_add(1, Ordering::Relaxed);
+            if state.head_forbidden.load(Ordering::Relaxed) {
+                return (StatusCode::FORBIDDEN, HeaderMap::new(), Bytes::new());
+            }
             let exists = state.objects.lock().unwrap().contains_key(&key);
             let status = if exists {
                 StatusCode::OK
@@ -186,6 +201,7 @@ async fn s3_store_deduplicates_chunks_reconstructs_payloads_and_writes_valid_par
             chunk_cache_capacity: 1024,
             recent_records_capacity: 100,
             spool_dir: None,
+            ..ParquetBufferConfig::default()
         },
     ));
     let recorder = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
@@ -315,14 +331,17 @@ async fn s3_store_deduplicates_chunks_reconstructs_payloads_and_writes_valid_par
     let transcript_key = objects
         .keys()
         .find(|k| {
-            k.contains("/transcripts/dt=2026-12-31/app=evil_app_name/part-")
+            k.contains("/transcripts/dt=2026-12-31/app=evil_app_name-")
+                && k.contains("/part-")
                 && k.ends_with(".parquet")
         })
         .expect("missing Hive-partitioned transcript parquet object");
     let usage_key = objects
         .keys()
         .find(|k| {
-            k.contains("/usage/dt=2026-12-31/app=evil_app_name/part-") && k.ends_with(".parquet")
+            k.contains("/usage/dt=2026-12-31/app=evil_app_name-")
+                && k.contains("/part-")
+                && k.ends_with(".parquet")
         })
         .expect("missing Hive-partitioned usage parquet object");
 
@@ -412,6 +431,7 @@ async fn s3_store_spills_parquet_to_local_dir_when_s3_fails() {
             chunk_cache_capacity: 1024,
             recent_records_capacity: 100,
             spool_dir: Some(spool.path().to_path_buf()),
+            ..ParquetBufferConfig::default()
         },
     ));
 
@@ -470,6 +490,233 @@ async fn s3_store_spills_parquet_to_local_dir_when_s3_fails() {
         .file_name()
         .to_string_lossy()
         .ends_with(".parquet"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file_mode = entries[0].metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600, "expected 0600 spill file permissions");
+        let dir_mode = std::fs::metadata(&spill_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "expected 0700 spill dir permissions");
+    }
+}
+
+fn sample_usage_record(ledger_id: i64) -> UsageParquetRecord {
+    let recorded_at = DateTime::parse_from_rfc3339("2026-12-31T08:15:30Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    UsageParquetRecord {
+        recorded_at,
+        admitted_at: None,
+        ledger_id,
+        app_id: "retry-app".to_string(),
+        project: None,
+        issue_id: None,
+        agent_id: None,
+        session_id: None,
+        provider: "openai".to_string(),
+        account_id: None,
+        model: "gpt-4o".to_string(),
+        modality: "text".to_string(),
+        track: "direct_http".to_string(),
+        status_code: Some(200),
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_tokens: 0,
+        cache_write_tokens: 0,
+        reasoning_tokens: 0,
+        tts_characters: 0,
+        audio_input_ms: 0,
+        audio_output_ms: 0,
+        cost_usd_micros: Some(100),
+        charged_tokens: 15,
+        unpriced: false,
+        estimated: false,
+    }
+}
+
+#[tokio::test]
+async fn s3_500_without_spool_retains_rows_and_succeeds_on_retry_flush() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+    let store = S3TranscriptStore::new(
+        client,
+        ParquetBufferConfig {
+            spool_dir: None,
+            ..ParquetBufferConfig::default()
+        },
+    );
+
+    mock.fail_puts.store(true, Ordering::Relaxed);
+    store.record_usage(sample_usage_record(101)).await.unwrap();
+    assert!(store.flush_usage().await.is_err());
+    assert_eq!(store.s3_metrics().parquet_flush_errors_total, 1);
+    assert_eq!(store.s3_metrics().parquet_dropped_rows_total, 0);
+
+    // Next flush after S3 recovers must write the retained row.
+    mock.fail_puts.store(false, Ordering::Relaxed);
+    store.flush_usage().await.unwrap();
+    assert_eq!(store.s3_metrics().parquet_flushes_total, 1);
+    assert!(mock
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.contains("/usage/dt=2026-12-31/app=retry-app/part-")));
+}
+
+#[tokio::test]
+async fn cancelled_caller_does_not_lose_in_flight_parquet_flush() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+    let store = Arc::new(S3TranscriptStore::new(
+        client,
+        ParquetBufferConfig::default(),
+    ));
+
+    mock.delay_put_ms.store(150, Ordering::Relaxed);
+    store.record_usage(sample_usage_record(202)).await.unwrap();
+
+    // Cancel caller well before S3 PUT finishes.
+    let res = tokio::time::timeout(Duration::from_millis(30), store.flush_usage()).await;
+    assert!(res.is_err(), "expected caller timeout");
+
+    // Wait for detached flush task to complete.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(store.s3_metrics().parquet_flushes_total, 1);
+    assert!(mock
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|k| k.contains("/usage/dt=2026-12-31/app=retry-app/part-")));
+}
+
+#[tokio::test]
+async fn s3_client_rejects_307_redirect_without_following() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let (target_endpoint, target_mock) = spawn_mock_s3().await;
+    *mock.redirect_to.lock().unwrap() = Some(format!("{target_endpoint}/stolen-key"));
+
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+    let err = client
+        .put_object(
+            "agent-gateway/chunks/ab/ab.gz",
+            b"secret-body".to_vec(),
+            "application/octet-stream",
+            &[],
+        )
+        .await;
+    assert!(err.is_err(), "expected 307 redirect to fail");
+    assert_eq!(target_mock.put_count.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn s3_client_treats_head_403_as_unknown_and_proceeds_to_put() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    mock.head_forbidden.store(true, Ordering::Relaxed);
+
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+    let store = Arc::new(S3TranscriptStore::new(
+        client,
+        ParquetBufferConfig::default(),
+    ));
+    let recorder = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+
+    let out = recorder
+        .record_now(make_capture(
+            "least-priv",
+            "sess-403",
+            br#"{"hello":"world"}"#.to_vec(),
+            br#"{"reply":"ok"}"#.to_vec(),
+        ))
+        .await
+        .unwrap();
+    assert!(out.inserted);
+    assert!(mock.head_count.load(Ordering::Relaxed) >= 1);
+    assert!(mock.put_count.load(Ordering::Relaxed) >= 1);
+}
+
+#[tokio::test]
+async fn s3_store_detects_conflict_and_reads_survive_restart() {
+    let (endpoint, _mock) = spawn_mock_s3().await;
+    let client = S3Client::new(test_s3_config(endpoint.clone())).unwrap();
+    let store = Arc::new(S3TranscriptStore::new(
+        client,
+        ParquetBufferConfig::default(),
+    ));
+    let recorder = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+
+    let req =
+        br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"ping"}]}"#.to_vec();
+    let resp = br#"{"id":"msg_1","content":[{"type":"text","text":"pong"}]}"#.to_vec();
+    let out = recorder
+        .record_now(make_capture(
+            "restart-app",
+            "sess-r1",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(out.inserted);
+    store.flush().await.unwrap();
+
+    // Same (source_gateway, source_record_id) with identical content -> idempotent hit.
+    let dup = recorder
+        .record_now(make_capture(
+            "restart-app",
+            "sess-r1",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(!dup.inserted);
+    assert_eq!(dup.id, out.id);
+
+    // Same (source_gateway, source_record_id) with different content -> Conflict.
+    let conflict_err = recorder
+        .record_now(make_capture(
+            "restart-app",
+            "sess-r1",
+            br#"{"model":"claude-sonnet-4","messages":[{"role":"user","content":"tampered"}]}"#
+                .to_vec(),
+            resp.clone(),
+        ))
+        .await;
+    assert!(
+        matches!(
+            conflict_err,
+            Err(gateway_transcripts::TranscriptError::Conflict(_))
+        ),
+        "expected Conflict error, got {conflict_err:?}"
+    );
+
+    // Fresh S3TranscriptStore instance (simulating process restart) can read record and raw payloads.
+    let restarted = S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    );
+    let rec = restarted
+        .get(&out.id)
+        .await
+        .unwrap()
+        .expect("record missing after restart");
+    assert_eq!(rec.id, out.id);
+    assert_eq!(rec.app_id, "restart-app");
+
+    let (got_req, _) = restarted
+        .get_raw_payload(&out.id, RawPayloadDirection::Request)
+        .await
+        .unwrap()
+        .expect("request payload missing after restart");
+    assert_eq!(got_req, req);
+    let (got_resp, _) = restarted
+        .get_raw_payload(&out.id, RawPayloadDirection::Response)
+        .await
+        .unwrap()
+        .expect("response payload missing after restart");
+    assert_eq!(got_resp, resp);
 }
 
 #[test]

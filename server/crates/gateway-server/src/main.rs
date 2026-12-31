@@ -70,6 +70,9 @@ const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 /// Upper bound reserved for `TranscriptRecorder::drain` during shutdown so open streams cannot
 /// consume the entire pre-breaker budget and skip transcript flushing (PR #31 H5).
 const MAX_TRANSCRIPT_DRAIN_BUDGET: Duration = Duration::from_secs(3);
+/// Bounded reserve for the final S3 Parquet flush executed AFTER `CircuitBreaker::drain()` so
+/// late-settled usage rows are flushed without eating into the breaker's reserve.
+const MAX_S3_FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(2);
 
 struct StartupEnv {
     config: GatewayConfig,
@@ -630,9 +633,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         abandoned_after,
     );
     let pricing_handle = price_syncer.spawn_background_loop(watch_cancel.clone());
+    let s3_flush_cancel = CancellationToken::new();
     let s3_flush_handle = s3_store
         .as_ref()
-        .map(|s3| s3.spawn_flush_loop(watch_cancel.clone()));
+        .map(|s3| s3.spawn_flush_loop(s3_flush_cancel.clone()));
     let maintenance = spawn_pool_maintenance(
         state.pool_runtime.affinity_store(),
         refresh_manager.clone(),
@@ -815,16 +819,6 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     // Drain all in-flight transcript writes within the dedicated reserved budget (PR #31 H5).
     let transcript_budget = remaining_before_breaker().min(MAX_TRANSCRIPT_DRAIN_BUDGET);
     let unfinished_transcripts = transcripts.drain(transcript_budget).await;
-    if let Some(flush_handle) = s3_flush_handle {
-        let flush_abort = flush_handle.abort_handle();
-        if tokio::time::timeout(Duration::from_secs(2), flush_handle)
-            .await
-            .is_err()
-        {
-            flush_abort.abort();
-            warn!("S3 Parquet background flush loop timed out on shutdown; aborted");
-        }
-    }
     if unfinished_transcripts > 0 {
         warn!(
             unfinished_transcripts,
@@ -835,7 +829,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         info!("transcript recorder drained cleanly");
     }
 
-    // Drain any in-flight breaker settlements within the dedicated reserved budget.
+    // Drain any in-flight breaker settlements within the dedicated reserved budget BEFORE
+    // stopping the S3 flush loop so late-settled usage rows are captured and flushed.
     let breaker_budget = remaining_total().min(MAX_BREAKER_DRAIN_BUDGET);
     if breaker_budget.is_zero() {
         warn!("circuit breaker drain skipped: zero remaining shutdown budget");
@@ -844,6 +839,24 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             breaker_budget_secs = breaker_budget.as_secs(),
             "circuit breaker drain timed out before exit"
         );
+    }
+
+    // Stop the S3 Parquet background flush loop after breaker drain and wait boundedly for its
+    // final flush (detached inside S3TranscriptStore so timeout cannot drop mid-flight batches).
+    s3_flush_cancel.cancel();
+    if let Some(flush_handle) = s3_flush_handle {
+        let s3_budget = remaining_total().min(MAX_S3_FINAL_FLUSH_BUDGET);
+        let flush_abort = flush_handle.abort_handle();
+        if s3_budget.is_zero() {
+            flush_abort.abort();
+            warn!("S3 Parquet final flush skipped: zero remaining shutdown budget");
+        } else if tokio::time::timeout(s3_budget, flush_handle).await.is_err() {
+            flush_abort.abort();
+            warn!(
+                s3_budget_ms = s3_budget.as_millis(),
+                "S3 Parquet background flush loop timed out on shutdown; detached uploads continue"
+            );
+        }
     }
 
     info!("agent-gateway server stopped");

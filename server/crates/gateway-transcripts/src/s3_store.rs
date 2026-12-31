@@ -6,7 +6,7 @@
 //! - Transcript Parquet parts: `<prefix>/transcripts/dt=YYYY-MM-DD/app=<app>/part-<epoch_ms>-<hex>.parquet`
 //! - Usage ledger Parquet parts: `<prefix>/usage/dt=YYYY-MM-DD/app=<app>/part-<epoch_ms>-<hex>.parquet`
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,16 +22,17 @@ use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::file::properties::WriterProperties;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex as AsyncMutex;
+use sha2::{Digest, Sha256};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use tracing::{error, warn};
 
 use crate::codec::{reconstruct_payload, CompressionCodec, EncodedPayload};
 use crate::model::{
-    encode_cursor, IngestOutcome, RawPayloadDirection, SourceGatewayStats, StorageTier,
-    TranscriptError, TranscriptFilter, TranscriptPage, TranscriptRecord, TranscriptStorageStats,
-    TranscriptSummary,
+    encode_cursor, IngestOutcome, PayloadDescriptor, RawPayloadDirection, SourceGatewayStats,
+    StorageTier, TranscriptError, TranscriptFilter, TranscriptPage, TranscriptRecord,
+    TranscriptStorageStats, TranscriptSummary,
 };
-use crate::s3::{sanitize_partition_value, S3Client};
+use crate::s3::{is_valid_sha256_hex, sanitize_partition_value, S3Client};
 use crate::store::{S3MetricsSnapshot, StorableTranscript, TranscriptStore};
 
 /// Selects which transcript persistence backend is active.
@@ -88,6 +89,13 @@ impl TranscriptStoreMode {
     }
 }
 
+/// Default hard cap for the bounded in-memory recent index (32 MiB).
+pub const DEFAULT_MAX_RECENT_BYTES: usize = 32 * 1024 * 1024;
+/// Default hard cap for total local Parquet spill disk usage (256 MiB).
+pub const DEFAULT_MAX_SPILL_BYTES: u64 = 256 * 1024 * 1024;
+/// Bounded queue capacity for non-blocking `DualTranscriptStore` mirroring.
+const DUAL_MIRROR_QUEUE_CAPACITY: usize = 1024;
+
 /// Buffering, deduplication cache, and spill configuration for [`S3TranscriptStore`].
 #[derive(Debug, Clone)]
 pub struct ParquetBufferConfig {
@@ -96,6 +104,8 @@ pub struct ParquetBufferConfig {
     pub flush_interval: Duration,
     pub chunk_cache_capacity: usize,
     pub recent_records_capacity: usize,
+    pub max_recent_bytes: usize,
+    pub max_spill_bytes: u64,
     pub spool_dir: Option<PathBuf>,
 }
 
@@ -107,6 +117,8 @@ impl Default for ParquetBufferConfig {
             flush_interval: Duration::from_secs(30),
             chunk_cache_capacity: 65_536,
             recent_records_capacity: 10_000,
+            max_recent_bytes: DEFAULT_MAX_RECENT_BYTES,
+            max_spill_bytes: DEFAULT_MAX_SPILL_BYTES,
             spool_dir: None,
         }
     }
@@ -130,7 +142,24 @@ impl ParquetBufferConfig {
         if let Some(v) = parse_env_usize("GATEWAY_S3_CHUNK_CACHE_CAPACITY")? {
             cfg.chunk_cache_capacity = v.max(64);
         }
+        if let Some(v) = parse_env_usize("GATEWAY_S3_MAX_RECENT_BYTES")? {
+            cfg.max_recent_bytes = v.max(64 * 1024);
+        }
+        if let Some(v) = parse_env_u64("GATEWAY_S3_MAX_SPILL_BYTES")? {
+            cfg.max_spill_bytes = v.max(1024);
+        }
         Ok(cfg)
+    }
+}
+
+fn parse_env_u64(name: &str) -> Result<Option<u64>, TranscriptError> {
+    match std::env::var(name) {
+        Ok(raw) if !raw.trim().is_empty() => raw.trim().parse::<u64>().map(Some).map_err(|_| {
+            TranscriptError::InvalidInput(format!(
+                "invalid {name} value (expected positive integer)"
+            ))
+        }),
+        _ => Ok(None),
     }
 }
 
@@ -672,7 +701,7 @@ fn write_parquet_batch(
 
 struct ChunkHashCache {
     capacity: usize,
-    set: HashSet<String>,
+    map: HashMap<String, CompressionCodec>,
     order: VecDeque<String>,
 }
 
@@ -680,61 +709,200 @@ impl ChunkHashCache {
     fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity.max(1),
-            set: HashSet::new(),
+            map: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
-    fn contains(&self, hash: &str) -> bool {
-        self.set.contains(hash)
+    fn get(&self, hash: &str) -> Option<CompressionCodec> {
+        self.map.get(hash).copied()
     }
 
-    fn insert(&mut self, hash: String) {
-        if self.set.contains(&hash) {
+    fn insert(&mut self, hash: String, codec: CompressionCodec) {
+        if let Some(existing) = self.map.get_mut(&hash) {
+            *existing = codec;
             return;
         }
         if self.order.len() >= self.capacity {
             if let Some(evicted) = self.order.pop_front() {
-                self.set.remove(&evicted);
+                self.map.remove(&evicted);
             }
         }
-        self.set.insert(hash.clone());
+        self.map.insert(hash.clone(), codec);
         self.order.push_back(hash);
+    }
+}
+
+/// Computes a deterministic content digest matching the Postgres / in-memory conflict contract:
+/// `(app_id, raw_request.sha256, raw_response.sha256)`.
+fn record_content_digest(record: &TranscriptRecord) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(record.app_id.len().to_le_bytes());
+    hasher.update(record.app_id.as_bytes());
+    if let Some(ref req) = record.raw_request {
+        hasher.update([1u8]);
+        hasher.update(req.sha256.len().to_le_bytes());
+        hasher.update(req.sha256.as_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    if let Some(ref resp) = record.raw_response {
+        hasher.update([1u8]);
+        hasher.update(resp.sha256.len().to_le_bytes());
+        hasher.update(resp.sha256.as_bytes());
+    } else {
+        hasher.update([0u8]);
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn estimate_manifest_bytes(m: &PayloadManifest) -> usize {
+    128 + m.sha256.len()
+        + m.content_type.as_ref().map_or(0, String::len)
+        + m.chunks
+            .iter()
+            .map(|c| c.sha256.len() + c.codec.len() + 32)
+            .sum::<usize>()
+}
+
+/// Lightweight in-memory metadata entry for [`RecentIndex`].
+///
+/// Intentionally omits full normalised transcript bodies and HTTP headers so the index remains
+/// strictly bounded by both entry count and bytes; full records are fetched from S3 on `get(id)`.
+struct RecentEntry {
+    summary: TranscriptSummary,
+    raw_request: Option<PayloadDescriptor>,
+    raw_response: Option<PayloadDescriptor>,
+    approx_bytes: usize,
+}
+
+impl RecentEntry {
+    fn from_record(record: &TranscriptRecord, content_digest_len: usize) -> Self {
+        let summary = TranscriptSummary::from(record);
+        let approx_bytes = 256
+            + summary.id.len()
+            + summary.source_gateway.len()
+            + summary.source_record_id.len()
+            + summary.app_id.len()
+            + summary.project.as_ref().map_or(0, String::len)
+            + summary.issue_id.as_ref().map_or(0, String::len)
+            + summary.agent_id.as_ref().map_or(0, String::len)
+            + summary.session_id.as_ref().map_or(0, String::len)
+            + summary.provider.len()
+            + summary.model.len()
+            + summary.api_dialect.len()
+            + content_digest_len
+            + record
+                .raw_request
+                .as_ref()
+                .map_or(0, |p| 64 + p.sha256.len())
+            + record
+                .raw_response
+                .as_ref()
+                .map_or(0, |p| 64 + p.sha256.len());
+        Self {
+            summary,
+            raw_request: record.raw_request.clone(),
+            raw_response: record.raw_response.clone(),
+            approx_bytes,
+        }
     }
 }
 
 struct RecentIndex {
     capacity: usize,
+    max_bytes: usize,
+    current_bytes: usize,
     order: VecDeque<String>,
-    records: HashMap<String, TranscriptRecord>,
-    by_source_key: HashMap<(String, String), String>,
-    manifests: HashMap<String, PayloadManifest>,
+    entries: HashMap<String, RecentEntry>,
+    by_source_key: HashMap<(String, String), (String, String)>,
+    manifests: HashMap<String, (PayloadManifest, usize)>,
+    manifest_order: VecDeque<String>,
+    manifest_refcount: HashMap<String, usize>,
+    manifest_capacity: usize,
+    manifest_max_bytes: usize,
+    manifest_bytes: usize,
     logical_raw_bytes: u64,
     total_inserted: u64,
     stored_chunk_bytes: u64,
 }
 
 impl RecentIndex {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_bytes: usize) -> Self {
+        let cap = capacity.max(1);
+        let max_b = max_bytes.max(1024);
         Self {
-            capacity: capacity.max(1),
+            capacity: cap,
+            max_bytes: max_b,
+            current_bytes: 0,
             order: VecDeque::new(),
-            records: HashMap::new(),
+            entries: HashMap::new(),
             by_source_key: HashMap::new(),
             manifests: HashMap::new(),
+            manifest_order: VecDeque::new(),
+            manifest_refcount: HashMap::new(),
+            manifest_capacity: cap.saturating_mul(2),
+            manifest_max_bytes: (max_b / 4).max(1024),
+            manifest_bytes: 0,
             logical_raw_bytes: 0,
             total_inserted: 0,
             stored_chunk_bytes: 0,
         }
     }
 
-    fn insert(
+    fn insert_manifest(&mut self, manifest: PayloadManifest) {
+        let sha = manifest.sha256.clone();
+        *self.manifest_refcount.entry(sha.clone()).or_insert(0) += 1;
+        if self.manifests.contains_key(&sha) {
+            return;
+        }
+        let approx = estimate_manifest_bytes(&manifest);
+        self.manifest_bytes = self.manifest_bytes.saturating_add(approx);
+        self.manifests.insert(sha.clone(), (manifest, approx));
+        self.manifest_order.push_back(sha);
+        self.evict_manifests_over_budget();
+    }
+
+    fn release_manifest_ref(&mut self, sha: &str) {
+        let remove = if let Some(count) = self.manifest_refcount.get_mut(sha) {
+            *count = count.saturating_sub(1);
+            *count == 0
+        } else {
+            false
+        };
+        if remove {
+            self.manifest_refcount.remove(sha);
+            if let Some((_, approx)) = self.manifests.remove(sha) {
+                self.manifest_bytes = self.manifest_bytes.saturating_sub(approx);
+            }
+        }
+    }
+
+    fn evict_manifests_over_budget(&mut self) {
+        while self.manifests.len() > self.manifest_capacity
+            || self.manifest_bytes > self.manifest_max_bytes
+        {
+            let Some(old_sha) = self.manifest_order.pop_front() else {
+                break;
+            };
+            if let Some((_, approx)) = self.manifests.remove(&old_sha) {
+                self.manifest_bytes = self.manifest_bytes.saturating_sub(approx);
+            }
+        }
+    }
+
+    /// Inserts a durable record summary and its manifests into the bounded recent index.
+    fn insert_durable(
         &mut self,
-        record: TranscriptRecord,
+        record: &TranscriptRecord,
+        content_digest: String,
         req_manifest: Option<PayloadManifest>,
         resp_manifest: Option<PayloadManifest>,
     ) {
         let id = record.id.clone();
+        if self.entries.contains_key(&id) {
+            return;
+        }
         let req_b = record
             .raw_request
             .as_ref()
@@ -750,27 +918,39 @@ impl RecentIndex {
         self.total_inserted = self.total_inserted.saturating_add(1);
 
         if let Some(m) = req_manifest {
-            self.manifests.entry(m.sha256.clone()).or_insert(m);
+            self.insert_manifest(m);
         }
         if let Some(m) = resp_manifest {
-            self.manifests.entry(m.sha256.clone()).or_insert(m);
+            self.insert_manifest(m);
         }
+        let entry = RecentEntry::from_record(record, content_digest.len());
+        self.current_bytes = self.current_bytes.saturating_add(entry.approx_bytes);
         let source_key = (
-            record.source_gateway.clone(),
-            record.source_record_id.clone(),
+            entry.summary.source_gateway.clone(),
+            entry.summary.source_record_id.clone(),
         );
-        self.by_source_key.insert(source_key, id.clone());
-        self.records.insert(id.clone(), record);
+        self.by_source_key
+            .insert(source_key, (id.clone(), content_digest));
+        self.entries.insert(id.clone(), entry);
         self.order.push_back(id);
 
-        while self.order.len() > self.capacity {
-            if let Some(old_id) = self.order.pop_front() {
-                if let Some(old) = self.records.remove(&old_id) {
-                    let old_key = (old.source_gateway, old.source_record_id);
-                    if self.by_source_key.get(&old_key).map(String::as_str) == Some(old_id.as_str())
-                    {
-                        self.by_source_key.remove(&old_key);
-                    }
+        while self.order.len() > self.capacity || self.current_bytes > self.max_bytes {
+            let Some(old_id) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.entries.remove(&old_id) {
+                self.current_bytes = self.current_bytes.saturating_sub(old.approx_bytes);
+                let old_key = (old.summary.source_gateway, old.summary.source_record_id);
+                if self.by_source_key.get(&old_key).map(|(k, _)| k.as_str())
+                    == Some(old_id.as_str())
+                {
+                    self.by_source_key.remove(&old_key);
+                }
+                if let Some(ref req) = old.raw_request {
+                    self.release_manifest_ref(&req.sha256);
+                }
+                if let Some(ref resp) = old.raw_response {
+                    self.release_manifest_ref(&resp.sha256);
                 }
             }
         }
@@ -789,12 +969,12 @@ struct Buffers {
 struct S3Counters {
     parquet_flushes_total: AtomicU64,
     parquet_flush_errors_total: AtomicU64,
+    parquet_dropped_rows_total: AtomicU64,
     chunks_uploaded_total: AtomicU64,
     chunks_deduped_total: AtomicU64,
 }
 
-/// Direct-to-S3 buffered Parquet + content-addressed FastCDC chunk transcript store.
-pub struct S3TranscriptStore {
+struct S3StoreInner {
     client: S3Client,
     config: ParquetBufferConfig,
     chunk_cache: Mutex<ChunkHashCache>,
@@ -804,124 +984,174 @@ pub struct S3TranscriptStore {
     counters: S3Counters,
 }
 
-impl S3TranscriptStore {
-    pub fn new(client: S3Client, config: ParquetBufferConfig) -> Self {
-        let chunk_cache = ChunkHashCache::new(config.chunk_cache_capacity);
-        let recent = RecentIndex::new(config.recent_records_capacity);
-        Self {
-            client,
-            config,
-            chunk_cache: Mutex::new(chunk_cache),
-            buffers: Mutex::new(Buffers::default()),
-            flush_lock: AsyncMutex::new(()),
-            recent: RwLock::new(recent),
-            counters: S3Counters::default(),
+impl S3StoreInner {
+    fn max_retry_rows(&self) -> usize {
+        self.config.max_buffer_rows.max(1).saturating_mul(4)
+    }
+
+    fn max_retry_bytes(&self) -> usize {
+        self.config.max_buffer_bytes.max(1024).saturating_mul(4)
+    }
+
+    /// Re-queues failed transcript rows up to hard caps; increments drop counter only for evicted rows.
+    fn requeue_transcript_rows(&self, mut failed: Vec<TranscriptParquetRow>) {
+        if failed.is_empty() {
+            return;
         }
-    }
+        let max_rows = self.max_retry_rows();
+        let max_bytes = self.max_retry_bytes();
+        let mut buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failed_bytes: usize = failed
+            .iter()
+            .map(TranscriptParquetRow::estimate_bytes)
+            .sum();
+        // Keep failed rows ahead of newer rows so ordering stays roughly chronological.
+        failed.append(&mut buf.transcripts);
+        buf.transcripts = failed;
+        buf.transcript_bytes = buf.transcript_bytes.saturating_add(failed_bytes);
 
-    pub fn client(&self) -> &S3Client {
-        &self.client
-    }
-
-    pub fn config(&self) -> &ParquetBufferConfig {
-        &self.config
-    }
-
-    /// Uploads deduplicated FastCDC chunks and the JSON reconstruction manifest for `payload`.
-    async fn upload_payload(
-        &self,
-        payload: &EncodedPayload,
-    ) -> Result<PayloadManifest, TranscriptError> {
-        let mut uploaded_bytes = 0u64;
-        for chunk in &payload.chunks {
-            let cached = {
-                let cache = self
-                    .chunk_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.contains(&chunk.sha256)
-            };
-            if cached {
-                self.counters
-                    .chunks_deduped_total
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
+        let mut dropped = 0u64;
+        while buf.transcripts.len() > max_rows || buf.transcript_bytes > max_bytes {
+            if buf.transcripts.is_empty() {
+                break;
             }
-
-            let key = self.client.config().chunk_key(&chunk.sha256);
-            if self.client.config().head_check_enabled && self.client.head_object(&key).await? {
-                let mut cache = self
-                    .chunk_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                cache.insert(chunk.sha256.clone());
-                self.counters
-                    .chunks_deduped_total
-                    .fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
-            let ct = match chunk.codec {
-                CompressionCodec::Gzip => "application/gzip",
-                CompressionCodec::None => "application/octet-stream",
-            };
-            self.client
-                .put_object(
-                    &key,
-                    chunk.payload.clone(),
-                    ct,
-                    &[("x-amz-meta-codec", chunk.codec.as_str())],
-                )
-                .await?;
-            uploaded_bytes = uploaded_bytes.saturating_add(chunk.compressed_bytes as u64);
-            let mut cache = self
-                .chunk_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.insert(chunk.sha256.clone());
+            let evicted = buf.transcripts.remove(0);
+            buf.transcript_bytes = buf
+                .transcript_bytes
+                .saturating_sub(evicted.estimate_bytes());
+            dropped = dropped.saturating_add(1);
+        }
+        drop(buf);
+        if dropped > 0 {
             self.counters
-                .chunks_uploaded_total
-                .fetch_add(1, Ordering::Relaxed);
+                .parquet_dropped_rows_total
+                .fetch_add(dropped, Ordering::Relaxed);
+            error!(
+                dropped,
+                "evicted transcript Parquet rows beyond hard retry buffer cap"
+            );
         }
-
-        if uploaded_bytes > 0 {
-            let mut recent = self
-                .recent
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            recent.stored_chunk_bytes = recent.stored_chunk_bytes.saturating_add(uploaded_bytes);
-        }
-
-        let manifest = PayloadManifest::from_encoded(payload);
-        let manifest_key = self.client.config().manifest_key(&payload.sha256);
-        let manifest_bytes = serde_json::to_vec(&manifest)
-            .map_err(|e| TranscriptError::Store(format!("serialize payload manifest: {e}")))?;
-        self.client
-            .put_object(&manifest_key, manifest_bytes, "application/json", &[])
-            .await?;
-        Ok(manifest)
     }
 
-    /// Buffers a settled usage ledger row and flushes if row/byte thresholds are reached.
-    pub async fn record_usage(&self, row: UsageParquetRecord) -> Result<(), TranscriptError> {
-        let should_flush = {
-            let mut buf = self
-                .buffers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            buf.usage_bytes = buf.usage_bytes.saturating_add(row.estimate_bytes());
-            buf.usage.push(row);
-            buf.usage.len() >= self.config.max_buffer_rows
-                || buf.usage_bytes >= self.config.max_buffer_bytes
+    /// Re-queues failed usage rows up to hard caps; increments drop counter only for evicted rows.
+    fn requeue_usage_rows(&self, mut failed: Vec<UsageParquetRecord>) {
+        if failed.is_empty() {
+            return;
+        }
+        let max_rows = self.max_retry_rows();
+        let max_bytes = self.max_retry_bytes();
+        let mut buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let failed_bytes: usize = failed.iter().map(UsageParquetRecord::estimate_bytes).sum();
+        failed.append(&mut buf.usage);
+        buf.usage = failed;
+        buf.usage_bytes = buf.usage_bytes.saturating_add(failed_bytes);
+
+        let mut dropped = 0u64;
+        while buf.usage.len() > max_rows || buf.usage_bytes > max_bytes {
+            if buf.usage.is_empty() {
+                break;
+            }
+            let evicted = buf.usage.remove(0);
+            buf.usage_bytes = buf.usage_bytes.saturating_sub(evicted.estimate_bytes());
+            dropped = dropped.saturating_add(1);
+        }
+        drop(buf);
+        if dropped > 0 {
+            self.counters
+                .parquet_dropped_rows_total
+                .fetch_add(dropped, Ordering::Relaxed);
+            error!(
+                dropped,
+                "evicted usage Parquet rows beyond hard retry buffer cap"
+            );
+        }
+    }
+
+    fn mark_transcript_rows_durable(&self, rows: &[TranscriptParquetRow]) {
+        let mut recent = self
+            .recent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for row in rows {
+            let digest = record_content_digest(&row.record);
+            let req_manifest = row
+                .raw_request_manifest_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<PayloadManifest>(j).ok());
+            let resp_manifest = row
+                .raw_response_manifest_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<PayloadManifest>(j).ok());
+            recent.insert_durable(&row.record, digest, req_manifest, resp_manifest);
+        }
+    }
+
+    async fn spill_parquet_async(
+        &self,
+        kind: &str,
+        dt: &str,
+        app: &str,
+        part_name: &str,
+        bytes: Vec<u8>,
+    ) -> bool {
+        let Some(ref dir) = self.config.spool_dir else {
+            return false;
         };
-        if should_flush {
-            self.flush_usage().await?;
+        let spool_root = dir.join("parquet");
+        let target_dir = spool_root
+            .join(kind)
+            .join(format!("dt={dt}"))
+            .join(format!("app={app}"));
+        let max_spill_bytes = self.config.max_spill_bytes;
+        let name = part_name.to_string();
+        let kind_owned = kind.to_string();
+        let dt_owned = dt.to_string();
+        let app_owned = app.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            write_spill_file_bounded(&spool_root, &target_dir, &name, &bytes, max_spill_bytes)
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                warn!(
+                    kind = %kind_owned,
+                    dt = %dt_owned,
+                    app = %app_owned,
+                    part_name,
+                    "spilled Parquet batch to local spool directory after S3 failure"
+                );
+                true
+            }
+            Ok(Err(err)) => {
+                error!(
+                    %err,
+                    kind = %kind_owned,
+                    dt = %dt_owned,
+                    app = %app_owned,
+                    "failed to spill Parquet batch to local spool directory"
+                );
+                false
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    kind = %kind_owned,
+                    dt = %dt_owned,
+                    app = %app_owned,
+                    "spill blocking task panicked"
+                );
+                false
+            }
         }
-        Ok(())
     }
 
-    /// Flushes all buffered transcript rows into Hive-partitioned Parquet objects in S3.
-    pub async fn flush_transcripts(&self) -> Result<(), TranscriptError> {
+    async fn flush_transcripts_inner(&self) -> Result<(), TranscriptError> {
         let _guard = self.flush_lock.lock().await;
         let rows = {
             let mut buf = self
@@ -944,14 +1174,20 @@ impl S3TranscriptStore {
 
         let mut first_err: Option<TranscriptError> = None;
         for ((dt, app), group) in partitions {
-            let bytes = match tokio::task::spawn_blocking(move || encode_transcript_parquet(&group))
-                .await
+            let group_for_encode = group.clone();
+            let bytes = match tokio::task::spawn_blocking(move || {
+                encode_transcript_parquet(&group_for_encode)
+            })
+            .await
             {
                 Ok(Ok(b)) => b,
                 Ok(Err(e)) => {
                     self.counters
                         .parquet_flush_errors_total
                         .fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .parquet_dropped_rows_total
+                        .fetch_add(group.len() as u64, Ordering::Relaxed);
                     first_err.get_or_insert(e);
                     continue;
                 }
@@ -959,6 +1195,9 @@ impl S3TranscriptStore {
                     self.counters
                         .parquet_flush_errors_total
                         .fetch_add(1, Ordering::Relaxed);
+                    self.counters
+                        .parquet_dropped_rows_total
+                        .fetch_add(group.len() as u64, Ordering::Relaxed);
                     first_err.get_or_insert(TranscriptError::Store(format!(
                         "transcript parquet encode task failed: {e}"
                     )));
@@ -970,7 +1209,7 @@ impl S3TranscriptStore {
             let key = self
                 .client
                 .config()
-                .transcript_parquet_key(&dt, &app, &part_name);
+                .transcript_parquet_key_sanitized(&dt, &app, &part_name);
             if let Err(err) = self
                 .client
                 .put_object(&key, bytes.clone(), "application/vnd.apache.parquet", &[])
@@ -979,12 +1218,20 @@ impl S3TranscriptStore {
                 self.counters
                     .parquet_flush_errors_total
                     .fetch_add(1, Ordering::Relaxed);
-                self.spill_parquet("transcripts", &dt, &app, &part_name, &bytes);
+                let spilled = self
+                    .spill_parquet_async("transcripts", &dt, &app, &part_name, bytes)
+                    .await;
+                if spilled {
+                    self.mark_transcript_rows_durable(&group);
+                } else {
+                    self.requeue_transcript_rows(group);
+                }
                 first_err.get_or_insert(err);
             } else {
                 self.counters
                     .parquet_flushes_total
                     .fetch_add(1, Ordering::Relaxed);
+                self.mark_transcript_rows_durable(&group);
             }
         }
 
@@ -995,8 +1242,7 @@ impl S3TranscriptStore {
         }
     }
 
-    /// Flushes all buffered usage ledger rows into Hive-partitioned Parquet objects in S3.
-    pub async fn flush_usage(&self) -> Result<(), TranscriptError> {
+    async fn flush_usage_inner(&self) -> Result<(), TranscriptError> {
         let _guard = self.flush_lock.lock().await;
         let rows = {
             let mut buf = self
@@ -1019,13 +1265,19 @@ impl S3TranscriptStore {
 
         let mut first_err: Option<TranscriptError> = None;
         for ((dt, app), group) in partitions {
+            let group_for_encode = group.clone();
             let bytes =
-                match tokio::task::spawn_blocking(move || encode_usage_parquet(&group)).await {
+                match tokio::task::spawn_blocking(move || encode_usage_parquet(&group_for_encode))
+                    .await
+                {
                     Ok(Ok(b)) => b,
                     Ok(Err(e)) => {
                         self.counters
                             .parquet_flush_errors_total
                             .fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .parquet_dropped_rows_total
+                            .fetch_add(group.len() as u64, Ordering::Relaxed);
                         first_err.get_or_insert(e);
                         continue;
                     }
@@ -1033,6 +1285,9 @@ impl S3TranscriptStore {
                         self.counters
                             .parquet_flush_errors_total
                             .fetch_add(1, Ordering::Relaxed);
+                        self.counters
+                            .parquet_dropped_rows_total
+                            .fetch_add(group.len() as u64, Ordering::Relaxed);
                         first_err.get_or_insert(TranscriptError::Store(format!(
                             "usage parquet encode task failed: {e}"
                         )));
@@ -1044,7 +1299,7 @@ impl S3TranscriptStore {
             let key = self
                 .client
                 .config()
-                .usage_parquet_key(&dt, &app, &part_name);
+                .usage_parquet_key_sanitized(&dt, &app, &part_name);
             if let Err(err) = self
                 .client
                 .put_object(&key, bytes.clone(), "application/vnd.apache.parquet", &[])
@@ -1053,7 +1308,12 @@ impl S3TranscriptStore {
                 self.counters
                     .parquet_flush_errors_total
                     .fetch_add(1, Ordering::Relaxed);
-                self.spill_parquet("usage", &dt, &app, &part_name, &bytes);
+                let spilled = self
+                    .spill_parquet_async("usage", &dt, &app, &part_name, bytes)
+                    .await;
+                if !spilled {
+                    self.requeue_usage_rows(group);
+                }
                 first_err.get_or_insert(err);
             } else {
                 self.counters
@@ -1068,27 +1328,201 @@ impl S3TranscriptStore {
             Ok(())
         }
     }
+}
 
-    fn spill_parquet(&self, kind: &str, dt: &str, app: &str, part_name: &str, bytes: &[u8]) {
-        let Some(ref dir) = self.config.spool_dir else {
-            return;
-        };
-        let target_dir = dir
-            .join("parquet")
-            .join(kind)
-            .join(format!("dt={dt}"))
-            .join(format!("app={app}"));
-        if let Err(err) = write_spill_file(&target_dir, part_name, bytes) {
-            error!(%err, kind, dt, app, "failed to spill Parquet batch to local spool directory");
-        } else {
-            warn!(
-                kind,
-                dt,
-                app,
-                part_name,
-                "spilled Parquet batch to local spool directory after S3 failure"
-            );
+/// Direct-to-S3 buffered Parquet + content-addressed FastCDC chunk transcript store.
+pub struct S3TranscriptStore {
+    inner: Arc<S3StoreInner>,
+}
+
+impl S3TranscriptStore {
+    pub fn new(client: S3Client, config: ParquetBufferConfig) -> Self {
+        let chunk_cache = ChunkHashCache::new(config.chunk_cache_capacity);
+        let recent = RecentIndex::new(config.recent_records_capacity, config.max_recent_bytes);
+        Self {
+            inner: Arc::new(S3StoreInner {
+                client,
+                config,
+                chunk_cache: Mutex::new(chunk_cache),
+                buffers: Mutex::new(Buffers::default()),
+                flush_lock: AsyncMutex::new(()),
+                recent: RwLock::new(recent),
+                counters: S3Counters::default(),
+            }),
         }
+    }
+
+    pub fn client(&self) -> &S3Client {
+        &self.inner.client
+    }
+
+    pub fn config(&self) -> &ParquetBufferConfig {
+        &self.inner.config
+    }
+
+    /// Increments the dropped-rows counter (used by non-blocking mirror queues when full).
+    pub fn record_dropped_rows(&self, count: u64) {
+        self.inner
+            .counters
+            .parquet_dropped_rows_total
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Uploads deduplicated FastCDC chunks and the JSON reconstruction manifest for `payload`.
+    async fn upload_payload(
+        &self,
+        payload: &EncodedPayload,
+    ) -> Result<PayloadManifest, TranscriptError> {
+        let mut uploaded_bytes = 0u64;
+        let mut manifest_chunks = Vec::with_capacity(payload.chunks.len());
+        for chunk in &payload.chunks {
+            let key = self
+                .inner
+                .client
+                .config()
+                .chunk_key_checked(&chunk.sha256)?;
+            let cached_codec = {
+                let cache = self
+                    .inner
+                    .chunk_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.get(&chunk.sha256)
+            };
+            if let Some(existing_codec) = cached_codec {
+                self.inner
+                    .counters
+                    .chunks_deduped_total
+                    .fetch_add(1, Ordering::Relaxed);
+                manifest_chunks.push(ChunkRef {
+                    sha256: chunk.sha256.clone(),
+                    codec: existing_codec.as_str().to_string(),
+                });
+                continue;
+            }
+
+            if self.inner.client.config().head_check_enabled {
+                let (exists, remote_codec) = self.inner.client.head_object_codec(&key).await?;
+                if exists {
+                    let resolved_codec = match remote_codec.as_deref() {
+                        Some(raw) => CompressionCodec::parse(raw).unwrap_or(chunk.codec),
+                        None => chunk.codec,
+                    };
+                    let mut cache = self
+                        .inner
+                        .chunk_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.insert(chunk.sha256.clone(), resolved_codec);
+                    self.inner
+                        .counters
+                        .chunks_deduped_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    manifest_chunks.push(ChunkRef {
+                        sha256: chunk.sha256.clone(),
+                        codec: resolved_codec.as_str().to_string(),
+                    });
+                    continue;
+                }
+            }
+
+            let ct = match chunk.codec {
+                CompressionCodec::Gzip => "application/gzip",
+                CompressionCodec::None => "application/octet-stream",
+            };
+            self.inner
+                .client
+                .put_object(
+                    &key,
+                    chunk.payload.clone(),
+                    ct,
+                    &[("x-amz-meta-codec", chunk.codec.as_str())],
+                )
+                .await?;
+            uploaded_bytes = uploaded_bytes.saturating_add(chunk.compressed_bytes as u64);
+            let mut cache = self
+                .inner
+                .chunk_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.insert(chunk.sha256.clone(), chunk.codec);
+            self.inner
+                .counters
+                .chunks_uploaded_total
+                .fetch_add(1, Ordering::Relaxed);
+            manifest_chunks.push(ChunkRef {
+                sha256: chunk.sha256.clone(),
+                codec: chunk.codec.as_str().to_string(),
+            });
+        }
+
+        if uploaded_bytes > 0 {
+            let mut recent = self
+                .inner
+                .recent
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            recent.stored_chunk_bytes = recent.stored_chunk_bytes.saturating_add(uploaded_bytes);
+        }
+
+        let manifest = PayloadManifest {
+            sha256: payload.sha256.clone(),
+            raw_bytes: payload.raw_bytes,
+            stored_bytes: payload.stored_bytes,
+            content_type: payload.content_type.clone(),
+            chunks: manifest_chunks,
+        };
+        let manifest_key = self
+            .inner
+            .client
+            .config()
+            .manifest_key_checked(&payload.sha256)?;
+        let manifest_bytes = serde_json::to_vec(&manifest)
+            .map_err(|e| TranscriptError::Store(format!("serialize payload manifest: {e}")))?;
+        self.inner
+            .client
+            .put_object(&manifest_key, manifest_bytes, "application/json", &[])
+            .await?;
+        Ok(manifest)
+    }
+
+    /// Buffers a settled usage ledger row and flushes if row/byte thresholds are reached.
+    pub async fn record_usage(&self, row: UsageParquetRecord) -> Result<(), TranscriptError> {
+        let should_flush = {
+            let mut buf = self
+                .inner
+                .buffers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            buf.usage_bytes = buf.usage_bytes.saturating_add(row.estimate_bytes());
+            buf.usage.push(row);
+            buf.usage.len() >= self.inner.config.max_buffer_rows
+                || buf.usage_bytes >= self.inner.config.max_buffer_bytes
+        };
+        if should_flush {
+            self.flush_usage().await?;
+        }
+        Ok(())
+    }
+
+    /// Flushes all buffered transcript rows inside a detached task so caller cancellation cannot
+    /// drop a batch mid-flight.
+    pub async fn flush_transcripts(&self) -> Result<(), TranscriptError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move { inner.flush_transcripts_inner().await })
+            .await
+            .map_err(|e| {
+                TranscriptError::Store(format!("detached transcript flush panicked: {e}"))
+            })?
+    }
+
+    /// Flushes all buffered usage ledger rows inside a detached task so caller cancellation cannot
+    /// drop a batch mid-flight.
+    pub async fn flush_usage(&self) -> Result<(), TranscriptError> {
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move { inner.flush_usage_inner().await })
+            .await
+            .map_err(|e| TranscriptError::Store(format!("detached usage flush panicked: {e}")))?
     }
 
     /// Spawns a periodic background task that flushes buffered Parquet rows every `flush_interval`
@@ -1098,7 +1532,7 @@ impl S3TranscriptStore {
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         let store = Arc::clone(self);
-        let interval_dur = store.config.flush_interval;
+        let interval_dur = store.inner.config.flush_interval;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1118,14 +1552,140 @@ impl S3TranscriptStore {
             }
         })
     }
+
+    async fn fetch_record_from_s3(
+        &self,
+        id: &str,
+    ) -> Result<Option<TranscriptRecord>, TranscriptError> {
+        let key = self.inner.client.config().record_key(id);
+        let Some(bytes) = self.inner.client.get_object(&key).await? else {
+            return Ok(None);
+        };
+        let record = serde_json::from_slice::<TranscriptRecord>(&bytes)
+            .map_err(|e| TranscriptError::Integrity(format!("corrupt S3 record metadata: {e}")))?;
+        Ok(Some(record))
+    }
+
+    fn find_buffered_record(
+        &self,
+        id: &str,
+    ) -> Option<(
+        TranscriptRecord,
+        Option<PayloadManifest>,
+        Option<PayloadManifest>,
+    )> {
+        let buf = self
+            .inner
+            .buffers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buf.transcripts
+            .iter()
+            .rev()
+            .find(|row| row.record.id == id)
+            .map(|row| {
+                let req_m = row
+                    .raw_request_manifest_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<PayloadManifest>(j).ok());
+                let resp_m = row
+                    .raw_response_manifest_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<PayloadManifest>(j).ok());
+                (row.record.clone(), req_m, resp_m)
+            })
+    }
 }
 
-fn write_spill_file(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    let path = dir.join(name);
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_data()
+fn dir_size_bytes(root: &Path) -> std::io::Result<u64> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn create_dir_all_private(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn write_spill_file_bounded(
+    spool_root: &Path,
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    max_spill_bytes: u64,
+) -> std::io::Result<()> {
+    let current = dir_size_bytes(spool_root)?;
+    if current.saturating_add(bytes.len() as u64) > max_spill_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!(
+                "local Parquet spill cap exceeded ({} + {} > {max_spill_bytes} bytes)",
+                current,
+                bytes.len()
+            ),
+        ));
+    }
+    create_dir_all_private(dir)?;
+    let mut rand = [0u8; 8];
+    let _ = getrandom::getrandom(&mut rand);
+    let tmp_name = format!(".{name}.tmp.{}", hex::encode(rand));
+    let tmp_path = dir.join(tmp_name);
+    let final_path = dir.join(name);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = open_private_new_file(&tmp_path)?;
+        file.write_all(bytes)?;
+        file.sync_data()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &final_path)
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 fn new_part_filename() -> String {
@@ -1138,17 +1698,26 @@ fn new_part_filename() -> String {
 #[async_trait]
 impl TranscriptStore for S3TranscriptStore {
     async fn insert(&self, item: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
-        // Idempotency check against bounded recent index.
         let source_key = (
             item.record.source_gateway.clone(),
             item.record.source_record_id.clone(),
         );
+        let new_digest = record_content_digest(&item.record);
+
+        // Idempotency and conflict check against durable recent index.
         {
             let recent = self
+                .inner
                 .recent
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing_id) = recent.by_source_key.get(&source_key) {
+            if let Some((existing_id, existing_digest)) = recent.by_source_key.get(&source_key) {
+                if existing_digest != &new_digest {
+                    return Err(TranscriptError::Conflict(format!(
+                        "transcript key ({}, {}) already exists with different content",
+                        source_key.0, source_key.1
+                    )));
+                }
                 return Ok(IngestOutcome {
                     id: existing_id.clone(),
                     inserted: false,
@@ -1177,34 +1746,34 @@ impl TranscriptStore for S3TranscriptStore {
         record.storage_tier = StorageTier::ColdArchive;
         record.archive_ref = Some(format!(
             "s3://{}/{}",
-            self.client.config().bucket,
-            self.client.config().prefix
+            self.inner.client.config().bucket,
+            self.inner.client.config().prefix
         ));
         let id = record.id.clone();
 
-        let row = TranscriptParquetRow::from_item(
-            record.clone(),
-            req_manifest.as_ref(),
-            resp_manifest.as_ref(),
-        )?;
+        // Persist lightweight record metadata JSON to S3 so `get` and `get_raw_payload` survive
+        // restarts and cache evictions with zero Postgres `BYTEA`.
+        let record_key = self.inner.client.config().record_key(&id);
+        let record_bytes = serde_json::to_vec(&record)
+            .map_err(|e| TranscriptError::Store(format!("serialize transcript record: {e}")))?;
+        self.inner
+            .client
+            .put_object(&record_key, record_bytes, "application/json", &[])
+            .await?;
+
+        let row =
+            TranscriptParquetRow::from_item(record, req_manifest.as_ref(), resp_manifest.as_ref())?;
         let should_flush = {
             let mut buf = self
+                .inner
                 .buffers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             buf.transcript_bytes = buf.transcript_bytes.saturating_add(row.estimate_bytes());
             buf.transcripts.push(row);
-            buf.transcripts.len() >= self.config.max_buffer_rows
-                || buf.transcript_bytes >= self.config.max_buffer_bytes
+            buf.transcripts.len() >= self.inner.config.max_buffer_rows
+                || buf.transcript_bytes >= self.inner.config.max_buffer_bytes
         };
-
-        {
-            let mut recent = self
-                .recent
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            recent.insert(record, req_manifest, resp_manifest);
-        }
 
         if should_flush {
             self.flush_transcripts().await?;
@@ -1215,12 +1784,14 @@ impl TranscriptStore for S3TranscriptStore {
 
     async fn list(&self, filter: &TranscriptFilter) -> Result<TranscriptPage, TranscriptError> {
         let recent = self
+            .inner
             .recent
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut matched: Vec<&TranscriptRecord> = recent
-            .records
+        let mut matched: Vec<&TranscriptSummary> = recent
+            .entries
             .values()
+            .map(|e| &e.summary)
             .filter(|r| {
                 filter.app_id.as_deref().is_none_or(|v| r.app_id == v)
                     && filter
@@ -1273,7 +1844,7 @@ impl TranscriptStore for S3TranscriptStore {
             .into_iter()
             .skip(skip)
             .take(limit + 1)
-            .map(TranscriptSummary::from)
+            .cloned()
             .collect();
         let has_more = items.len() > limit;
         if has_more {
@@ -1292,11 +1863,10 @@ impl TranscriptStore for S3TranscriptStore {
     }
 
     async fn get(&self, id: &str) -> Result<Option<TranscriptRecord>, TranscriptError> {
-        let recent = self
-            .recent
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(recent.records.get(id).cloned())
+        if let Some((record, _, _)) = self.find_buffered_record(id) {
+            return Ok(Some(record));
+        }
+        self.fetch_record_from_s3(id).await
     }
 
     async fn get_raw_payload(
@@ -1304,30 +1874,64 @@ impl TranscriptStore for S3TranscriptStore {
         id: &str,
         direction: RawPayloadDirection,
     ) -> Result<Option<(Vec<u8>, Option<String>)>, TranscriptError> {
-        let (desc, cached_manifest) = {
+        let lookup = {
             let recent = self
+                .inner
                 .recent
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(rec) = recent.records.get(id) else {
-                return Err(TranscriptError::NotFound(id.to_string()));
-            };
-            let desc = match direction {
-                RawPayloadDirection::Request => rec.raw_request.clone(),
-                RawPayloadDirection::Response => rec.raw_response.clone(),
-            };
-            let Some(desc) = desc else {
-                return Ok(None);
-            };
-            let manifest = recent.manifests.get(&desc.sha256).cloned();
-            (desc, manifest)
+            recent.entries.get(id).map(|entry| {
+                let desc = match direction {
+                    RawPayloadDirection::Request => entry.raw_request.clone(),
+                    RawPayloadDirection::Response => entry.raw_response.clone(),
+                };
+                let manifest = desc
+                    .as_ref()
+                    .and_then(|d| recent.manifests.get(&d.sha256))
+                    .map(|(m, _)| m.clone());
+                (desc, manifest)
+            })
+        };
+
+        let (desc, cached_manifest) = match lookup {
+            Some((Some(desc), manifest)) => (desc, manifest),
+            Some((None, _)) => return Ok(None),
+            None => {
+                // Check un-flushed buffer, then fall back to S3 record metadata for restart-safe reads.
+                if let Some((rec, req_m, resp_m)) = self.find_buffered_record(id) {
+                    let (desc, m) = match direction {
+                        RawPayloadDirection::Request => (rec.raw_request, req_m),
+                        RawPayloadDirection::Response => (rec.raw_response, resp_m),
+                    };
+                    match desc {
+                        Some(d) => (d, m),
+                        None => return Ok(None),
+                    }
+                } else {
+                    let Some(rec) = self.fetch_record_from_s3(id).await? else {
+                        return Err(TranscriptError::NotFound(id.to_string()));
+                    };
+                    let desc = match direction {
+                        RawPayloadDirection::Request => rec.raw_request,
+                        RawPayloadDirection::Response => rec.raw_response,
+                    };
+                    match desc {
+                        Some(d) => (d, None),
+                        None => return Ok(None),
+                    }
+                }
+            }
         };
 
         let manifest = match cached_manifest {
             Some(m) => m,
             None => {
-                let key = self.client.config().manifest_key(&desc.sha256);
-                let bytes = self.client.get_object(&key).await?.ok_or_else(|| {
+                let key = self
+                    .inner
+                    .client
+                    .config()
+                    .manifest_key_checked(&desc.sha256)?;
+                let bytes = self.inner.client.get_object(&key).await?.ok_or_else(|| {
                     TranscriptError::Integrity(format!(
                         "missing S3 payload manifest {}",
                         desc.sha256
@@ -1341,9 +1945,15 @@ impl TranscriptStore for S3TranscriptStore {
 
         let mut chunk_bytes = Vec::with_capacity(manifest.chunks.len());
         for cref in &manifest.chunks {
+            if !is_valid_sha256_hex(&cref.sha256) {
+                return Err(TranscriptError::Integrity(format!(
+                    "invalid chunk sha256 in manifest: len={}",
+                    cref.sha256.len()
+                )));
+            }
             let codec = CompressionCodec::parse(&cref.codec)?;
-            let key = self.client.config().chunk_key(&cref.sha256);
-            let data = self.client.get_object(&key).await?.ok_or_else(|| {
+            let key = self.inner.client.config().chunk_key_checked(&cref.sha256)?;
+            let data = self.inner.client.get_object(&key).await?.ok_or_else(|| {
                 TranscriptError::Integrity(format!("missing S3 chunk {}", cref.sha256))
             })?;
             chunk_bytes.push((cref.sha256.clone(), codec, data));
@@ -1361,28 +1971,24 @@ impl TranscriptStore for S3TranscriptStore {
 
     async fn stats(&self) -> Result<TranscriptStorageStats, TranscriptError> {
         let recent = self
+            .inner
             .recent
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut by_source: BTreeMap<String, SourceGatewayStats> = BTreeMap::new();
-        for rec in recent.records.values() {
-            let req_b = rec
-                .raw_request
-                .as_ref()
-                .map_or(0, |p| p.raw_bytes.max(0) as u64);
-            let resp_b = rec
-                .raw_response
-                .as_ref()
-                .map_or(0, |p| p.raw_bytes.max(0) as u64);
-            let entry = by_source
+        for entry in recent.entries.values() {
+            let rec = &entry.summary;
+            let req_b = rec.raw_request_bytes.max(0) as u64;
+            let resp_b = rec.raw_response_bytes.max(0) as u64;
+            let stats_entry = by_source
                 .entry(rec.source_gateway.clone())
                 .or_insert_with(|| SourceGatewayStats {
                     source_gateway: rec.source_gateway.clone(),
                     ..SourceGatewayStats::default()
                 });
-            entry.record_count += 1;
-            entry.raw_request_bytes = entry.raw_request_bytes.saturating_add(req_b);
-            entry.raw_response_bytes = entry.raw_response_bytes.saturating_add(resp_b);
+            stats_entry.record_count += 1;
+            stats_entry.raw_request_bytes = stats_entry.raw_request_bytes.saturating_add(req_b);
+            stats_entry.raw_response_bytes = stats_entry.raw_response_bytes.saturating_add(resp_b);
         }
         let stored = recent.stored_chunk_bytes;
         let logical = recent.logical_raw_bytes;
@@ -1394,13 +2000,21 @@ impl TranscriptStore for S3TranscriptStore {
         Ok(TranscriptStorageStats {
             total_records: recent.total_inserted,
             unique_payloads: recent.manifests.len() as u64,
-            unique_blobs: self.counters.chunks_uploaded_total.load(Ordering::Relaxed),
+            unique_blobs: self
+                .inner
+                .counters
+                .chunks_uploaded_total
+                .load(Ordering::Relaxed),
             logical_raw_bytes: logical,
             unique_uncompressed_bytes: logical,
             stored_compressed_bytes: stored,
             deduplication_ratio: ratio,
             hot_blob_count: 0,
-            cold_blob_count: self.counters.chunks_uploaded_total.load(Ordering::Relaxed),
+            cold_blob_count: self
+                .inner
+                .counters
+                .chunks_uploaded_total
+                .load(Ordering::Relaxed),
             by_source_gateway: by_source.into_values().collect(),
         })
     }
@@ -1413,27 +2027,60 @@ impl TranscriptStore for S3TranscriptStore {
 
     fn s3_metrics(&self) -> S3MetricsSnapshot {
         S3MetricsSnapshot {
-            parquet_flushes_total: self.counters.parquet_flushes_total.load(Ordering::Relaxed),
+            parquet_flushes_total: self
+                .inner
+                .counters
+                .parquet_flushes_total
+                .load(Ordering::Relaxed),
             parquet_flush_errors_total: self
+                .inner
                 .counters
                 .parquet_flush_errors_total
                 .load(Ordering::Relaxed),
-            chunks_uploaded_total: self.counters.chunks_uploaded_total.load(Ordering::Relaxed),
-            chunks_deduped_total: self.counters.chunks_deduped_total.load(Ordering::Relaxed),
+            parquet_dropped_rows_total: self
+                .inner
+                .counters
+                .parquet_dropped_rows_total
+                .load(Ordering::Relaxed),
+            chunks_uploaded_total: self
+                .inner
+                .counters
+                .chunks_uploaded_total
+                .load(Ordering::Relaxed),
+            chunks_deduped_total: self
+                .inner
+                .counters
+                .chunks_deduped_total
+                .load(Ordering::Relaxed),
         }
     }
 }
 
-/// Dual-write store for zero-downtime cutover: persists to both Postgres and S3 while reading from
-/// Postgres.
+/// Dual-write store for zero-downtime cutover: persists to Postgres synchronously and mirrors to
+/// S3 via a bounded non-blocking background queue so slow/hung S3 never stalls primary writes.
 pub struct DualTranscriptStore {
     primary: Arc<dyn TranscriptStore>,
     s3: Arc<S3TranscriptStore>,
+    mirror_tx: mpsc::Sender<StorableTranscript>,
 }
 
 impl DualTranscriptStore {
     pub fn new(primary: Arc<dyn TranscriptStore>, s3: Arc<S3TranscriptStore>) -> Self {
-        Self { primary, s3 }
+        let (mirror_tx, mut mirror_rx) =
+            mpsc::channel::<StorableTranscript>(DUAL_MIRROR_QUEUE_CAPACITY);
+        let worker_s3 = Arc::clone(&s3);
+        tokio::spawn(async move {
+            while let Some(item) = mirror_rx.recv().await {
+                if let Err(err) = worker_s3.insert(item).await {
+                    warn!(%err, "dual-write mirror to S3 Parquet store failed (primary Postgres write succeeded)");
+                }
+            }
+        });
+        Self {
+            primary,
+            s3,
+            mirror_tx,
+        }
     }
 }
 
@@ -1441,8 +2088,12 @@ impl DualTranscriptStore {
 impl TranscriptStore for DualTranscriptStore {
     async fn insert(&self, item: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
         let out = self.primary.insert(item.clone()).await?;
-        if let Err(err) = self.s3.insert(item).await {
-            warn!(%err, "dual-write to S3 Parquet store failed (primary Postgres write succeeded)");
+        if let Err(err) = self.mirror_tx.try_send(item) {
+            self.s3.record_dropped_rows(1);
+            warn!(
+                reason = ?err,
+                "dual-write S3 mirror queue full or closed; dropped mirrored transcript (primary Postgres write succeeded)"
+            );
         }
         Ok(out)
     }

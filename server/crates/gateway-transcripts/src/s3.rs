@@ -13,6 +13,7 @@ use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE, HOST};
 use reqwest::{Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
+use tracing::warn;
 use url::Url;
 
 use crate::model::TranscriptError;
@@ -22,6 +23,8 @@ type HmacSha256 = Hmac<Sha256>;
 const DEFAULT_REGION: &str = "us-east-1";
 const DEFAULT_PREFIX: &str = "agent-gateway";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
+/// Hard upper bound for a single `get_object` response body (64 MiB).
+pub const MAX_GET_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 const EMPTY_PAYLOAD_SHA256: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -50,10 +53,33 @@ pub struct S3Config {
     pub request_timeout: Duration,
 }
 
+fn redact_endpoint_for_debug(endpoint: &str) -> String {
+    match Url::parse(endpoint) {
+        Ok(mut url) => {
+            if !url.username().is_empty() || url.password().is_some() {
+                let _ = url.set_username("REDACTED");
+                let _ = url.set_password(None);
+            }
+            url.to_string()
+        }
+        Err(_) => "[INVALID_URL]".to_string(),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "::1"
+}
+
+/// Validates that `sha256` is exactly 64 ASCII hexadecimal characters.
+pub fn is_valid_sha256_hex(sha256: &str) -> bool {
+    sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 impl fmt::Debug for S3Config {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
+            .field("endpoint", &redact_endpoint_for_debug(&self.endpoint))
             .field("region", &self.region)
             .field("bucket", &self.bucket)
             .field("prefix", &self.prefix)
@@ -140,12 +166,24 @@ impl S3Config {
                 )));
             }
         }
-        if parsed.host_str().is_none() {
-            return Err(TranscriptError::InvalidInput(
-                "S3 endpoint URL must include a host".to_string(),
-            ));
+        let host = parsed.host_str().ok_or_else(|| {
+            TranscriptError::InvalidInput("S3 endpoint URL must include a host".to_string())
+        })?;
+        if parsed.scheme() == "http" && !is_loopback_host(host) {
+            warn!(
+                host,
+                "S3 endpoint uses plaintext HTTP for a non-loopback host; credentials and transcripts will be unencrypted in transit"
+            );
         }
-        if self.bucket.trim().is_empty() || self.bucket.contains('/') || self.bucket.contains("..")
+        if self.bucket.trim().is_empty()
+            || self.bucket.contains('/')
+            || self.bucket.contains('\\')
+            || self.bucket.contains("..")
+            || self.bucket.contains('#')
+            || self.bucket.contains('?')
+            || self.bucket.contains('@')
+            || self.bucket.contains(':')
+            || self.bucket.chars().any(char::is_whitespace)
         {
             return Err(TranscriptError::InvalidInput(
                 "invalid S3 bucket name".to_string(),
@@ -165,8 +203,25 @@ impl S3Config {
     }
 
     /// Returns the object key for a content-addressed FastCDC chunk.
+    ///
+    /// Returns `Err` if `sha256` is not a valid 64-character ASCII hex digest.
+    pub fn chunk_key_checked(&self, sha256: &str) -> Result<String, TranscriptError> {
+        if !is_valid_sha256_hex(sha256) {
+            return Err(TranscriptError::Integrity(format!(
+                "invalid chunk sha256 digest length/encoding: len={}",
+                sha256.len()
+            )));
+        }
+        let shard = &sha256[..2];
+        Ok(join_key(
+            &self.prefix,
+            &format!("chunks/{shard}/{sha256}.gz"),
+        ))
+    }
+
+    /// Returns the object key for a content-addressed FastCDC chunk.
     pub fn chunk_key(&self, sha256: &str) -> String {
-        let shard = if sha256.len() >= 2 {
+        let shard = if is_valid_sha256_hex(sha256) {
             &sha256[..2]
         } else {
             "00"
@@ -175,13 +230,36 @@ impl S3Config {
     }
 
     /// Returns the object key for a payload reconstruction manifest.
+    ///
+    /// Returns `Err` if `sha256` is not a valid 64-character ASCII hex digest.
+    pub fn manifest_key_checked(&self, sha256: &str) -> Result<String, TranscriptError> {
+        if !is_valid_sha256_hex(sha256) {
+            return Err(TranscriptError::Integrity(format!(
+                "invalid manifest sha256 digest length/encoding: len={}",
+                sha256.len()
+            )));
+        }
+        let shard = &sha256[..2];
+        Ok(join_key(
+            &self.prefix,
+            &format!("manifests/{shard}/{sha256}.json"),
+        ))
+    }
+
+    /// Returns the object key for a payload reconstruction manifest.
     pub fn manifest_key(&self, sha256: &str) -> String {
-        let shard = if sha256.len() >= 2 {
+        let shard = if is_valid_sha256_hex(sha256) {
             &sha256[..2]
         } else {
             "00"
         };
         join_key(&self.prefix, &format!("manifests/{shard}/{sha256}.json"))
+    }
+
+    /// Returns the object key for a persisted transcript record metadata JSON document.
+    pub fn record_key(&self, id: &str) -> String {
+        let safe_id = sanitize_partition_value(id);
+        join_key(&self.prefix, &format!("records/{safe_id}.json"))
     }
 
     /// Returns the Hive-partitioned Parquet object key for a transcript batch.
@@ -194,9 +272,34 @@ impl S3Config {
         )
     }
 
+    /// Returns the Hive-partitioned Parquet object key for a transcript batch using an already
+    /// sanitized `safe_app` partition segment (avoids double-hashing).
+    pub fn transcript_parquet_key_sanitized(
+        &self,
+        dt: &str,
+        safe_app: &str,
+        part_name: &str,
+    ) -> String {
+        let safe_dt = sanitize_partition_value(dt);
+        join_key(
+            &self.prefix,
+            &format!("transcripts/dt={safe_dt}/app={safe_app}/{part_name}"),
+        )
+    }
+
     /// Returns the Hive-partitioned Parquet object key for a usage ledger batch.
     pub fn usage_parquet_key(&self, dt: &str, app_id: &str, part_name: &str) -> String {
         let safe_app = sanitize_partition_value(app_id);
+        let safe_dt = sanitize_partition_value(dt);
+        join_key(
+            &self.prefix,
+            &format!("usage/dt={safe_dt}/app={safe_app}/{part_name}"),
+        )
+    }
+
+    /// Returns the Hive-partitioned Parquet object key for a usage ledger batch using an already
+    /// sanitized `safe_app` partition segment (avoids double-hashing).
+    pub fn usage_parquet_key_sanitized(&self, dt: &str, safe_app: &str, part_name: &str) -> String {
         let safe_dt = sanitize_partition_value(dt);
         join_key(
             &self.prefix,
@@ -226,28 +329,53 @@ fn join_key(prefix: &str, suffix: &str) -> String {
 
 /// Sanitizes a Hive partition segment value (such as `app_id` or `dt`) to prevent path traversal,
 /// slash injection, `=` injection, or empty segments.
+///
+/// When `raw` is altered or truncated during sanitization, appends a deterministic 8-hex-char
+/// SHA-256 suffix of the trimmed raw value so distinct colliding inputs (`a/b` vs `a_b`) never
+/// share the same partition.
 pub fn sanitize_partition_value(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(128));
+    let raw_trimmed = raw.trim();
+    let mut out = String::with_capacity(raw_trimmed.len().min(128));
     let mut prev_underscore = false;
-    for ch in raw.trim().chars() {
+    let mut altered = false;
+    for ch in raw_trimmed.chars() {
+        if out.len() >= 128 {
+            altered = true;
+            break;
+        }
         if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
             // Neutralize consecutive dots (`..`) so traversal segments cannot appear.
             if ch == '.' && out.ends_with('.') {
+                altered = true;
                 continue;
             }
             out.push(ch);
             prev_underscore = ch == '_';
-        } else if !prev_underscore && !out.is_empty() {
-            out.push('_');
-            prev_underscore = true;
-        }
-        if out.len() >= 128 {
-            break;
+        } else {
+            altered = true;
+            if !prev_underscore && !out.is_empty() {
+                out.push('_');
+                prev_underscore = true;
+            }
         }
     }
     let trimmed = out.trim_matches(|c: char| c == '.' || c == '_' || c == '-');
+    if trimmed.len() != out.len() {
+        altered = true;
+    }
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "unknown".to_string()
+        if raw_trimmed.is_empty() {
+            "unknown".to_string()
+        } else {
+            let hash8 = &sha256_hex_bytes(raw_trimmed.as_bytes())[..8];
+            format!("unknown-{hash8}")
+        }
+    } else if altered {
+        let hash8 = &sha256_hex_bytes(raw_trimmed.as_bytes())[..8];
+        // Keep total length bounded to 128 characters including `-<hash8>` suffix.
+        let max_prefix = 128 - 9;
+        let prefix = &trimmed[..trimmed.len().min(max_prefix)];
+        format!("{prefix}-{hash8}")
     } else {
         trimmed.to_string()
     }
@@ -296,6 +424,7 @@ impl S3Client {
             .map_err(|_| TranscriptError::InvalidInput("invalid S3 endpoint URL".to_string()))?;
         let http = Client::builder()
             .timeout(config.request_timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| {
                 TranscriptError::Store(format!(
@@ -513,8 +642,19 @@ impl S3Client {
         }
     }
 
-    /// Checks whether `key` exists in S3 (`Ok(false)` on 404).
+    /// Checks whether `key` exists in S3 (`Ok(false)` on 404 or 403 under least-privilege creds).
     pub async fn head_object(&self, key: &str) -> Result<bool, TranscriptError> {
+        Ok(self.head_object_codec(key).await?.0)
+    }
+
+    /// Checks whether `key` exists in S3 and returns `(exists, x-amz-meta-codec)`.
+    ///
+    /// Treats HTTP 404 and 403 as `(false, None)` so least-privilege credentials without
+    /// `s3:ListBucket` / `s3:HeadObject` proceed to `PUT` instead of failing the insert.
+    pub async fn head_object_codec(
+        &self,
+        key: &str,
+    ) -> Result<(bool, Option<String>), TranscriptError> {
         let (url, host, canonical_uri) = self.build_object_url(key)?;
         let headers = self.sign_headers(
             &Method::HEAD,
@@ -534,8 +674,19 @@ impl S3Client {
             .await
             .map_err(|e| TranscriptError::Store(format!("S3 HEAD failed: {}", e.without_url())))?;
         match resp.status() {
-            s if s.is_success() => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
+            s if s.is_success() => {
+                let codec = resp
+                    .headers()
+                    .get("x-amz-meta-codec")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                Ok((true, codec))
+            }
+            StatusCode::NOT_FOUND => Ok((false, None)),
+            StatusCode::FORBIDDEN => {
+                warn!("S3 HEAD returned HTTP 403; treating existence as unknown and proceeding to PUT");
+                Ok((false, None))
+            }
             other => Err(TranscriptError::Store(format!(
                 "S3 HEAD returned HTTP {}",
                 other.as_u16()
@@ -543,7 +694,7 @@ impl S3Client {
         }
     }
 
-    /// Fetches object bytes from `key` (`Ok(None)` on 404).
+    /// Fetches object bytes from `key` (`Ok(None)` on 404), enforcing [`MAX_GET_OBJECT_BYTES`].
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, TranscriptError> {
         let (url, host, canonical_uri) = self.build_object_url(key)?;
         let headers = self.sign_headers(
@@ -556,7 +707,7 @@ impl S3Client {
             &[],
             Utc::now(),
         )?;
-        let resp = self
+        let mut resp = self
             .http
             .get(url)
             .headers(headers)
@@ -565,10 +716,25 @@ impl S3Client {
             .map_err(|e| TranscriptError::Store(format!("S3 GET failed: {}", e.without_url())))?;
         match resp.status() {
             s if s.is_success() => {
-                let bytes = resp.bytes().await.map_err(|e| {
+                if let Some(len) = resp.content_length() {
+                    if len > MAX_GET_OBJECT_BYTES as u64 {
+                        return Err(TranscriptError::Integrity(format!(
+                            "S3 object exceeds max allowed size ({len} > {MAX_GET_OBJECT_BYTES} bytes)"
+                        )));
+                    }
+                }
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
                     TranscriptError::Store(format!("S3 GET body read failed: {}", e.without_url()))
-                })?;
-                Ok(Some(bytes.to_vec()))
+                })? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_GET_OBJECT_BYTES {
+                        return Err(TranscriptError::Integrity(format!(
+                            "S3 object body exceeded max allowed size ({MAX_GET_OBJECT_BYTES} bytes)"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(Some(buf))
             }
             StatusCode::NOT_FOUND => Ok(None),
             other => Err(TranscriptError::Store(format!(
@@ -665,19 +831,35 @@ mod tests {
     #[test]
     fn sanitize_partition_value_blocks_traversal_and_injections() {
         assert_eq!(sanitize_partition_value("my-app_01"), "my-app_01");
-        assert_eq!(sanitize_partition_value("../etc/passwd"), "etc_passwd");
-        assert_eq!(sanitize_partition_value("a/b=c;d"), "a_b_c_d");
-        assert_eq!(sanitize_partition_value(".."), "unknown");
         assert_eq!(sanitize_partition_value(""), "unknown");
-        assert_eq!(sanitize_partition_value("///"), "unknown");
+
+        let etc = sanitize_partition_value("../etc/passwd");
+        assert!(etc.starts_with("etc_passwd-"), "got {etc}");
+        assert!(!etc.contains(".."));
+
+        let ab_slash = sanitize_partition_value("a/b");
+        let ab_underscore = sanitize_partition_value("a_b");
+        assert_eq!(ab_underscore, "a_b");
+        assert!(ab_slash.starts_with("a_b-"), "got {ab_slash}");
+        assert_ne!(ab_slash, ab_underscore);
+
+        let eq = sanitize_partition_value("a/b=c;d");
+        assert!(eq.starts_with("a_b_c_d-"), "got {eq}");
+
+        let dotdot = sanitize_partition_value("..");
+        assert!(dotdot.starts_with("unknown-"), "got {dotdot}");
+
+        let slashes = sanitize_partition_value("///");
+        assert!(slashes.starts_with("unknown-"), "got {slashes}");
+
         let long = "a".repeat(200);
         assert_eq!(sanitize_partition_value(&long).len(), 128);
     }
 
     #[test]
-    fn debug_redacts_credentials() {
+    fn debug_redacts_credentials_and_endpoint_userinfo() {
         let cfg = S3Config {
-            endpoint: "http://127.0.0.1:9000".into(),
+            endpoint: "http://user:endpoint-pass@127.0.0.1:9000".into(),
             region: "us-east-1".into(),
             bucket: "test-bucket".into(),
             prefix: "agent-gateway".into(),
@@ -692,7 +874,93 @@ mod tests {
         assert!(!rendered.contains("AKIA_SECRET_KEY_ID"));
         assert!(!rendered.contains("SUPER_SECRET_VALUE"));
         assert!(!rendered.contains("SUPER_SECRET_TOKEN"));
+        assert!(!rendered.contains("endpoint-pass"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn validate_rejects_bad_bucket_names() {
+        let base = |bucket: &str| S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: bucket.into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: true,
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+            head_check_enabled: true,
+            request_timeout: Duration::from_secs(5),
+        };
+        for bad in [
+            "", "a/b", "a\\b", "a..b", "a#b", "a?b", "a@b", "a:b", "a b", "a\tb",
+        ] {
+            assert!(
+                base(bad).validate().is_err(),
+                "expected bucket {bad:?} to be rejected"
+            );
+        }
+        assert!(base("valid-bucket.01").validate().is_ok());
+    }
+
+    #[test]
+    fn chunk_and_manifest_key_checked_reject_invalid_sha256() {
+        let cfg = S3Config {
+            endpoint: "http://127.0.0.1:9000".into(),
+            region: "us-east-1".into(),
+            bucket: "test-bucket".into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: true,
+            access_key_id: "ak".into(),
+            secret_access_key: "sk".into(),
+            session_token: None,
+            head_check_enabled: true,
+            request_timeout: Duration::from_secs(5),
+        };
+        assert!(cfg.chunk_key_checked("short").is_err());
+        assert!(cfg.manifest_key_checked("éé").is_err());
+        let valid = "a".repeat(64);
+        assert!(cfg.chunk_key_checked(&valid).is_ok());
+        assert!(cfg.manifest_key_checked(&valid).is_ok());
+        let not_hex = "z".repeat(64);
+        assert!(cfg.chunk_key_checked(&not_hex).is_err());
+    }
+
+    #[test]
+    fn sigv4_matches_aws_published_get_object_test_vector() {
+        let cfg = S3Config {
+            endpoint: "https://s3.amazonaws.com".into(),
+            region: "us-east-1".into(),
+            bucket: "examplebucket".into(),
+            prefix: "agent-gateway".into(),
+            force_path_style: false,
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: None,
+            head_check_enabled: false,
+            request_timeout: Duration::from_secs(5),
+        };
+        let client = S3Client::new(cfg).unwrap();
+        let fixed_time = DateTime::parse_from_rfc3339("2013-05-24T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let headers = client
+            .sign_headers(
+                &Method::GET,
+                "examplebucket.s3.amazonaws.com",
+                "/test.txt",
+                "",
+                EMPTY_PAYLOAD_SHA256,
+                None,
+                &[("Range", "bytes=0-9")],
+                fixed_time,
+            )
+            .unwrap();
+        let auth = headers.get("authorization").unwrap().to_str().unwrap();
+        assert_eq!(
+            auth,
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        );
     }
 
     #[test]

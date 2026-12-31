@@ -720,6 +720,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
     state.metrics.set_s3_stats(
         sm.parquet_flushes_total,
         sm.parquet_flush_errors_total,
+        sm.parquet_dropped_rows_total,
         sm.chunks_uploaded_total,
         sm.chunks_deduped_total,
     );
