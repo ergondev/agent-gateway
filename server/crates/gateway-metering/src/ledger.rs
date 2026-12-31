@@ -168,4 +168,16 @@ pub trait LedgerStore: Send + Sync {
         older_than: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<u64, StoreError>;
+
+    /// Like [`Self::reap_abandoned`], but returns the exact updated [`LedgerRow`]s (including
+    /// charged tokens/cost and rows originally created by crashed replicas) so downstream sinks
+    /// mirror Postgres truth instead of fabricating zeros.
+    async fn reap_abandoned_rows(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<LedgerRow>, StoreError> {
+        let _ = self.reap_abandoned(older_than, now).await?;
+        Ok(Vec::new())
+    }
 }

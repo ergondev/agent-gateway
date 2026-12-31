@@ -44,7 +44,9 @@ pub use recorder::{
     TranscriptRecorderMetrics,
 };
 pub use redact::{redact_header_map, redact_headers_btree, redact_path_query};
-pub use s3::{normalize_prefix, sanitize_partition_value, S3Client, S3Config};
+pub use s3::{
+    normalize_prefix, sanitize_partition_value, PutIfNoneMatchOutcome, S3Client, S3Config,
+};
 pub use s3_store::{
     encode_transcript_parquet, encode_usage_parquet, transcript_parquet_schema,
     usage_parquet_schema, ChunkRef, DualTranscriptStore, ParquetBufferConfig, PayloadManifest,

@@ -687,6 +687,14 @@ impl LedgerStore for PostgresMeteringStore {
         older_than: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<u64, StoreError> {
+        Ok(self.reap_abandoned_rows(older_than, now).await?.len() as u64)
+    }
+
+    async fn reap_abandoned_rows(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<LedgerRow>, StoreError> {
         const REAP_ABANDONED: &str = "WITH reaped AS ( \
                 UPDATE usage_ledger_v2 \
                 SET settled_at = $2, \
@@ -695,7 +703,7 @@ impl LedgerStore for PostgresMeteringStore {
                     charged_tokens = reserved_tokens \
                 WHERE settled_at IS NULL \
                   AND admitted_at < $1 \
-                RETURNING app_id, ict_day, reserved_usd_micros, reserved_tokens \
+                RETURNING * \
             ), \
             totals AS ( \
                 SELECT app_id, \
@@ -715,13 +723,12 @@ impl LedgerStore for PostgresMeteringStore {
                 WHERE d.app_id = t.app_id \
                   AND d.ict_day = t.ict_day \
             ) \
-            SELECT COUNT(*)::BIGINT AS count FROM reaped";
+            SELECT * FROM reaped";
         let mut connection = self.connect().await?;
         let rows = connection
             .query(REAP_ABANDONED, &[&older_than, &now])
             .await?;
-        let count: i64 = rows.first().map_or(0, |row| row.get("count"));
-        Ok(u64::try_from(count).unwrap_or(0))
+        Ok(rows.iter().map(read_ledger_row).collect())
     }
 }
 

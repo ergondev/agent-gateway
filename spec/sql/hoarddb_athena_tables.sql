@@ -113,6 +113,46 @@ TBLPROPERTIES (
     'parquet.compression' = 'SNAPPY'
 );
 
+-- Deduplicated view over `usage_ledger` so late settles that race with `reap_abandoned` across
+-- replicas only count once (keeps the latest `recorded_at`, which stores `settled_at`).
+CREATE OR REPLACE VIEW usage_ledger_deduped AS
+SELECT
+    recorded_at,
+    admitted_at,
+    ledger_id,
+    app_id,
+    project,
+    issue_id,
+    agent_id,
+    session_id,
+    provider,
+    account_id,
+    model,
+    modality,
+    track,
+    status_code,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_write_tokens,
+    reasoning_tokens,
+    tts_characters,
+    audio_input_ms,
+    audio_output_ms,
+    cost_usd_micros,
+    charged_tokens,
+    unpriced,
+    estimated,
+    dt,
+    app
+FROM (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (PARTITION BY ledger_id ORDER BY recorded_at DESC) AS rn
+    FROM usage_ledger
+)
+WHERE rn = 1;
+
 -- ============================================================================
 -- Sample analytical queries
 -- ============================================================================

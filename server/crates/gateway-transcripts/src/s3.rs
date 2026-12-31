@@ -262,6 +262,16 @@ impl S3Config {
         join_key(&self.prefix, &format!("records/{safe_id}.json"))
     }
 
+    /// Returns the conditional-PUT idempotency marker key for `(app_id, source_key)`.
+    pub fn source_key_marker_key(&self, app_id: &str, source_key: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(app_id.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(source_key.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        join_key(&self.prefix, &format!("keys/{digest}.json"))
+    }
+
     /// Returns the Hive-partitioned Parquet object key for a transcript batch.
     pub fn transcript_parquet_key(&self, dt: &str, app_id: &str, part_name: &str) -> String {
         let safe_app = sanitize_partition_value(app_id);
@@ -399,6 +409,15 @@ fn parse_env_bool(name: &str, default: bool) -> Result<bool, TranscriptError> {
             ))),
         },
     }
+}
+
+/// Outcome of a conditional S3 `PUT` with `If-None-Match: *`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutIfNoneMatchOutcome {
+    /// Object did not previously exist and was created atomically.
+    Created,
+    /// Object already existed (HTTP 412 Precondition Failed or 409 Conflict).
+    AlreadyExists,
 }
 
 /// Minimal async S3 client with AWS SigV4 signing.
@@ -642,6 +661,55 @@ impl S3Client {
         }
     }
 
+    /// Uploads `body` to `key` only if no object currently exists at `key` (`If-None-Match: *`).
+    ///
+    /// Includes `if-none-match: *` in both the SigV4 canonical signed headers and request headers.
+    /// Treats HTTP `412 Precondition Failed` and `409 Conflict` as
+    /// [`PutIfNoneMatchOutcome::AlreadyExists`].
+    pub async fn put_object_if_none_match(
+        &self,
+        key: &str,
+        body: Vec<u8>,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<PutIfNoneMatchOutcome, TranscriptError> {
+        let (url, host, canonical_uri) = self.build_object_url(key)?;
+        let payload_hash = sha256_hex_bytes(&body);
+        let mut all_headers: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + 1);
+        all_headers.extend_from_slice(extra_headers);
+        all_headers.push(("if-none-match", "*"));
+        let headers = self.sign_headers(
+            &Method::PUT,
+            &host,
+            &canonical_uri,
+            "",
+            &payload_hash,
+            Some(content_type),
+            &all_headers,
+            Utc::now(),
+        )?;
+        let resp = self
+            .http
+            .put(url)
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                TranscriptError::Store(format!("S3 conditional PUT failed: {}", e.without_url()))
+            })?;
+        match resp.status() {
+            s if s.is_success() => Ok(PutIfNoneMatchOutcome::Created),
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
+                Ok(PutIfNoneMatchOutcome::AlreadyExists)
+            }
+            other => Err(TranscriptError::Store(format!(
+                "S3 conditional PUT returned HTTP {}",
+                other.as_u16()
+            ))),
+        }
+    }
+
     /// Checks whether `key` exists in S3 (`Ok(false)` on 404 or 403 under least-privilege creds).
     pub async fn head_object(&self, key: &str) -> Result<bool, TranscriptError> {
         Ok(self.head_object_codec(key).await?.0)
@@ -694,7 +762,11 @@ impl S3Client {
         }
     }
 
-    /// Fetches object bytes from `key` (`Ok(None)` on 404), enforcing [`MAX_GET_OBJECT_BYTES`].
+    /// Fetches object bytes from `key`, enforcing [`MAX_GET_OBJECT_BYTES`].
+    ///
+    /// Returns `Ok(None)` on HTTP 404, and also on HTTP 403 when the S3 XML error body explicitly
+    /// reports `NoSuchKey` (AWS S3 returns 403 instead of 404 for missing objects when credentials
+    /// lack `s3:ListBucket`). Other 403 responses (such as `AccessDenied`) still return `Err`.
     pub async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, TranscriptError> {
         let (url, host, canonical_uri) = self.build_object_url(key)?;
         let headers = self.sign_headers(
@@ -737,6 +809,25 @@ impl S3Client {
                 Ok(Some(buf))
             }
             StatusCode::NOT_FOUND => Ok(None),
+            StatusCode::FORBIDDEN => {
+                let mut err_buf = Vec::new();
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    let remaining = 4096usize.saturating_sub(err_buf.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = chunk.len().min(remaining);
+                    err_buf.extend_from_slice(&chunk[..take]);
+                }
+                let body_str = String::from_utf8_lossy(&err_buf);
+                if body_str.contains("<Code>NoSuchKey</Code>") {
+                    warn!("S3 GET returned HTTP 403 with NoSuchKey; treating object as missing");
+                    return Ok(None);
+                }
+                Err(TranscriptError::Store(
+                    "S3 GET returned HTTP 403".to_string(),
+                ))
+            }
             other => Err(TranscriptError::Store(format!(
                 "S3 GET returned HTTP {}",
                 other.as_u16()

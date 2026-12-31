@@ -26,6 +26,7 @@ pub struct S3MetricsSnapshot {
     pub parquet_flushes_total: u64,
     pub parquet_flush_errors_total: u64,
     pub parquet_dropped_rows_total: u64,
+    pub mirror_dropped_total: u64,
     pub chunks_uploaded_total: u64,
     pub chunks_deduped_total: u64,
 }
@@ -58,6 +59,12 @@ pub trait TranscriptStore: Send + Sync {
     /// Flushes any buffered records to durable storage (no-op for synchronous stores).
     async fn flush(&self) -> Result<(), TranscriptError> {
         Ok(())
+    }
+
+    /// Drains any background mirror queues and flushes buffered records before `deadline`.
+    async fn shutdown(&self, deadline: tokio::time::Instant) -> Result<(), TranscriptError> {
+        let _ = deadline;
+        self.flush().await
     }
 
     /// Returns S3 Parquet/chunk counters for Prometheus scraping (zeros for non-S3 stores).

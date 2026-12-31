@@ -28,6 +28,8 @@ struct MockS3State {
     get_count: AtomicU64,
     fail_puts: std::sync::atomic::AtomicBool,
     head_forbidden: std::sync::atomic::AtomicBool,
+    get_forbidden_no_such_key: std::sync::atomic::AtomicBool,
+    get_forbidden_access_denied: std::sync::atomic::AtomicBool,
     redirect_to: Mutex<Option<String>>,
     delay_put_ms: AtomicU64,
 }
@@ -68,10 +70,24 @@ async fn mock_s3_handler(
                     Bytes::new(),
                 );
             }
+            let if_none_match_star = req
+                .headers()
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim() == "*");
             let body = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024)
                 .await
                 .unwrap();
-            state.objects.lock().unwrap().insert(key, body.to_vec());
+            let mut objects = state.objects.lock().unwrap();
+            if if_none_match_star && objects.contains_key(&key) {
+                return (
+                    StatusCode::PRECONDITION_FAILED,
+                    HeaderMap::new(),
+                    Bytes::new(),
+                );
+            }
+            objects.insert(key, body.to_vec());
+            drop(objects);
             state.put_count.fetch_add(1, Ordering::Relaxed);
             (StatusCode::OK, HeaderMap::new(), Bytes::new())
         }
@@ -90,6 +106,20 @@ async fn mock_s3_handler(
         }
         "GET" => {
             state.get_count.fetch_add(1, Ordering::Relaxed);
+            if state.get_forbidden_no_such_key.load(Ordering::Relaxed) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    HeaderMap::new(),
+                    Bytes::from_static(b"<Error><Code>NoSuchKey</Code></Error>"),
+                );
+            }
+            if state.get_forbidden_access_denied.load(Ordering::Relaxed) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    HeaderMap::new(),
+                    Bytes::from_static(b"<Error><Code>AccessDenied</Code></Error>"),
+                );
+            }
             let maybe = state.objects.lock().unwrap().get(&key).cloned();
             match maybe {
                 Some(bytes) => (StatusCode::OK, HeaderMap::new(), Bytes::from(bytes)),
@@ -735,4 +765,330 @@ fn transcript_store_mode_parsing() {
     );
     assert!(TranscriptStoreMode::parse("invalid").is_err());
     let _ = InMemoryTranscriptStore::new();
+}
+
+#[tokio::test]
+async fn dual_mirror_byte_budget_bounds_memory_and_counts_drops() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    // Stall S3 PUTs so mirror items stay in-flight / queued.
+    mock.delay_put_ms.store(200, Ordering::Relaxed);
+    let s3 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig {
+            max_mirror_queued_bytes: 2048,
+            ..ParquetBufferConfig::default()
+        },
+    ));
+    let primary: Arc<dyn TranscriptStore> = Arc::new(InMemoryTranscriptStore::new());
+    let dual = Arc::new(gateway_transcripts::DualTranscriptStore::new(
+        primary.clone(),
+        s3.clone(),
+    ));
+    let recorder = TranscriptRecorder::new(dual.clone(), TranscriptRecorderConfig::default());
+
+    let big_body = vec![b'a'; 1500];
+    for i in 0..8 {
+        let out = recorder
+            .record_now(make_capture(
+                "mirror-app",
+                &format!("sess-m-{i}"),
+                big_body.clone(),
+                big_body.clone(),
+            ))
+            .await
+            .unwrap();
+        assert!(out.inserted);
+    }
+
+    assert!(
+        dual.mirror_queued_bytes() <= 2048,
+        "mirror memory exceeded byte budget: {}",
+        dual.mirror_queued_bytes()
+    );
+    assert!(
+        s3.s3_metrics().mirror_dropped_total > 0,
+        "expected dropped mirror items when byte budget is exceeded"
+    );
+    // Primary Postgres/in-memory store must have received every item.
+    let page = primary
+        .list(&gateway_transcripts::TranscriptFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(page.total, 8);
+}
+
+#[tokio::test]
+async fn shutdown_spills_slow_s3_rows_and_counts_drops_without_spool() {
+    // 1. With spool_dir configured: slow S3 triggers spill, 0 rows dropped.
+    let (endpoint, mock) = spawn_mock_s3().await;
+    mock.delay_put_ms.store(500, Ordering::Relaxed);
+    let spool = tempfile::tempdir().unwrap();
+    let store_with_spool = S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint.clone())).unwrap(),
+        ParquetBufferConfig {
+            spool_dir: Some(spool.path().to_path_buf()),
+            ..ParquetBufferConfig::default()
+        },
+    );
+    store_with_spool
+        .record_usage(sample_usage_record(301))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(80);
+    let _ = store_with_spool.flush_with_deadline(deadline).await;
+    assert_eq!(store_with_spool.s3_metrics().parquet_dropped_rows_total, 0);
+    let mut found_spool_file = false;
+    let mut stack = vec![spool.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                    found_spool_file = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found_spool_file,
+        "expected Parquet spill file on slow S3 shutdown"
+    );
+
+    // 2. Without spool_dir configured: slow S3 counts dropped rows accurately.
+    let store_no_spool = S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig {
+            spool_dir: None,
+            ..ParquetBufferConfig::default()
+        },
+    );
+    store_no_spool
+        .record_usage(sample_usage_record(302))
+        .await
+        .unwrap();
+    let deadline2 = tokio::time::Instant::now() + Duration::from_millis(80);
+    let _ = store_no_spool.flush_with_deadline(deadline2).await;
+    assert_eq!(store_no_spool.s3_metrics().parquet_dropped_rows_total, 1);
+}
+
+#[tokio::test]
+async fn pre_flush_dedup_conflict_and_retry_no_duplicate_parquet_rows() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+    let store = Arc::new(S3TranscriptStore::new(
+        client,
+        ParquetBufferConfig {
+            max_buffer_rows: 100,
+            ..ParquetBufferConfig::default()
+        },
+    ));
+    let recorder = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+
+    let req = br#"{"messages":[{"role":"user","content":"same"}]}"#.to_vec();
+    let resp = br#"{"content":[{"type":"text","text":"reply"}]}"#.to_vec();
+
+    // First insert stays buffered (not flushed yet).
+    let first = recorder
+        .record_now(make_capture(
+            "dedup-app",
+            "sess-pre",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(first.inserted);
+
+    // Identical retry before flush -> inserted: false, no duplicate row buffered.
+    let dup = recorder
+        .record_now(make_capture(
+            "dedup-app",
+            "sess-pre",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(!dup.inserted);
+    assert_eq!(dup.id, first.id);
+
+    // Conflicting content before flush -> Conflict.
+    let conflict = recorder
+        .record_now(make_capture(
+            "dedup-app",
+            "sess-pre",
+            br#"{"messages":[{"role":"user","content":"different"}]}"#.to_vec(),
+            resp.clone(),
+        ))
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(gateway_transcripts::TranscriptError::Conflict(_))
+    ));
+
+    // Simulate failed Parquet upload, then retry flush -> exactly 1 Parquet row.
+    mock.fail_puts.store(true, Ordering::Relaxed);
+    assert!(store.flush_transcripts().await.is_err());
+    assert_eq!(store.s3_metrics().parquet_dropped_rows_total, 0);
+
+    mock.fail_puts.store(false, Ordering::Relaxed);
+    store.flush_transcripts().await.unwrap();
+
+    let parquet_bytes = mock
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.contains("/transcripts/dt=2026-12-31/app=dedup-app/part-"))
+        .map(|(_, v)| v.clone())
+        .expect("expected transcript parquet object");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet_bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, 1, "expected exactly 1 Parquet row after retry");
+}
+
+#[tokio::test]
+async fn cross_replica_conditional_put_enforces_conflict_and_idempotency() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let replica_a = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint.clone())).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let replica_b = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let rec_a = TranscriptRecorder::new(replica_a.clone(), TranscriptRecorderConfig::default());
+    let rec_b = TranscriptRecorder::new(replica_b.clone(), TranscriptRecorderConfig::default());
+
+    let req = br#"{"messages":[{"role":"user","content":"cross"}]}"#.to_vec();
+    let resp = br#"{"content":[{"type":"text","text":"ok"}]}"#.to_vec();
+
+    let out_a = rec_a
+        .record_now(make_capture(
+            "m4-app",
+            "sess-cross",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(out_a.inserted);
+    replica_a.flush().await.unwrap();
+
+    // Separate replica with empty local cache sees identical content -> inserted: false, no duplicate row.
+    let out_b_dup = rec_b
+        .record_now(make_capture(
+            "m4-app",
+            "sess-cross",
+            req.clone(),
+            resp.clone(),
+        ))
+        .await
+        .unwrap();
+    assert!(!out_b_dup.inserted);
+    assert_eq!(out_b_dup.id, out_a.id);
+    replica_b.flush().await.unwrap();
+
+    let parquet_count = mock
+        .objects
+        .lock()
+        .unwrap()
+        .keys()
+        .filter(|k| k.contains("/transcripts/dt=2026-12-31/app=m4-app/part-"))
+        .count();
+    assert_eq!(
+        parquet_count, 1,
+        "replica B must not write duplicate Parquet"
+    );
+
+    // Separate replica sees different content for same (app_id, source_key) -> Conflict.
+    let conflict = rec_b
+        .record_now(make_capture(
+            "m4-app",
+            "sess-cross",
+            br#"{"messages":[{"role":"user","content":"tampered"}]}"#.to_vec(),
+            resp,
+        ))
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(gateway_transcripts::TranscriptError::Conflict(_))
+    ));
+}
+
+#[tokio::test]
+async fn dual_shutdown_drains_queued_items_and_flushes() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let s3 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig {
+            max_buffer_rows: 100,
+            ..ParquetBufferConfig::default()
+        },
+    ));
+    let primary: Arc<dyn TranscriptStore> = Arc::new(InMemoryTranscriptStore::new());
+    let dual = Arc::new(gateway_transcripts::DualTranscriptStore::new(
+        primary,
+        s3.clone(),
+    ));
+    let recorder = TranscriptRecorder::new(dual.clone(), TranscriptRecorderConfig::default());
+
+    for i in 0..3 {
+        let out = recorder
+            .record_now(make_capture(
+                "drain-app",
+                &format!("sess-d-{i}"),
+                br#"{"p":"hi"}"#.to_vec(),
+                br#"{"r":"ok"}"#.to_vec(),
+            ))
+            .await
+            .unwrap();
+        assert!(out.inserted);
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    dual.drain_and_flush(deadline).await.unwrap();
+    assert_eq!(s3.s3_metrics().mirror_dropped_total, 0);
+
+    let parquet_bytes = mock
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.contains("/transcripts/dt=2026-12-31/app=drain-app/part-"))
+        .map(|(_, v)| v.clone())
+        .expect("expected flushed parquet after dual shutdown drain");
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(parquet_bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(total_rows, 3);
+}
+
+#[tokio::test]
+async fn s3_get_403_nosuchkey_returns_none_while_access_denied_fails() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let client = S3Client::new(test_s3_config(endpoint)).unwrap();
+
+    mock.get_forbidden_no_such_key
+        .store(true, Ordering::Relaxed);
+    let res = client
+        .get_object("agent-gateway/records/missing.json")
+        .await
+        .unwrap();
+    assert!(res.is_none(), "expected 403 NoSuchKey to map to Ok(None)");
+
+    mock.get_forbidden_no_such_key
+        .store(false, Ordering::Relaxed);
+    mock.get_forbidden_access_denied
+        .store(true, Ordering::Relaxed);
+    let err = client.get_object("agent-gateway/records/denied.json").await;
+    assert!(err.is_err(), "expected 403 AccessDenied to return Err");
 }

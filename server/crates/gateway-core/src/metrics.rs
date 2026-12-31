@@ -29,6 +29,8 @@ pub const METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL: &str = "agent_gateway_s3_parquet
 #[rustfmt::skip]
 pub const METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL: &str = "agent_gateway_s3_parquet_dropped_rows_total";
 #[rustfmt::skip]
+pub const METRIC_S3_MIRROR_DROPPED_TOTAL: &str = "agent_gateway_s3_mirror_dropped_total";
+#[rustfmt::skip]
 pub const METRIC_S3_CHUNKS_UPLOADED_TOTAL: &str = "agent_gateway_s3_chunks_uploaded_total";
 #[rustfmt::skip]
 pub const METRIC_S3_CHUNKS_DEDUPED_TOTAL: &str = "agent_gateway_s3_chunks_deduped_total";
@@ -51,6 +53,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_S3_PARQUET_FLUSHES_TOTAL,
     METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL,
     METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL,
+    METRIC_S3_MIRROR_DROPPED_TOTAL,
     METRIC_S3_CHUNKS_UPLOADED_TOTAL,
     METRIC_S3_CHUNKS_DEDUPED_TOTAL,
 ];
@@ -139,6 +142,7 @@ pub struct MetricsRegistry {
     s3_parquet_flushes: AtomicU64,
     s3_parquet_flush_errors: AtomicU64,
     s3_parquet_dropped_rows: AtomicU64,
+    s3_mirror_dropped: AtomicU64,
     s3_chunks_uploaded: AtomicU64,
     s3_chunks_deduped: AtomicU64,
 }
@@ -162,6 +166,7 @@ impl MetricsRegistry {
             s3_parquet_flushes: AtomicU64::new(0),
             s3_parquet_flush_errors: AtomicU64::new(0),
             s3_parquet_dropped_rows: AtomicU64::new(0),
+            s3_mirror_dropped: AtomicU64::new(0),
             s3_chunks_uploaded: AtomicU64::new(0),
             s3_chunks_deduped: AtomicU64::new(0),
         }
@@ -178,6 +183,7 @@ impl MetricsRegistry {
         flushes: u64,
         flush_errors: u64,
         dropped_rows: u64,
+        mirror_dropped: u64,
         chunks_uploaded: u64,
         chunks_deduped: u64,
     ) {
@@ -186,6 +192,8 @@ impl MetricsRegistry {
             .store(flush_errors, Ordering::Relaxed);
         self.s3_parquet_dropped_rows
             .store(dropped_rows, Ordering::Relaxed);
+        self.s3_mirror_dropped
+            .store(mirror_dropped, Ordering::Relaxed);
         self.s3_chunks_uploaded
             .store(chunks_uploaded, Ordering::Relaxed);
         self.s3_chunks_deduped
@@ -456,13 +464,24 @@ impl MetricsRegistry {
 
         let _ = writeln!(
             out,
-            "# HELP {METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} Total Parquet rows dropped after exceeding retry buffer or async mirror queue caps."
+            "# HELP {METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} Total Parquet rows dropped after exceeding retry buffer caps or failing both S3 flush and local spill."
         );
         let _ = writeln!(out, "# TYPE {METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} counter");
         let _ = writeln!(
             out,
             "{METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} {}",
             self.s3_parquet_dropped_rows.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_MIRROR_DROPPED_TOTAL} Total dual-write transcript or usage mirror items dropped due to queue/byte caps, mirror errors, or shutdown timeout."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_MIRROR_DROPPED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_MIRROR_DROPPED_TOTAL} {}",
+            self.s3_mirror_dropped.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(
