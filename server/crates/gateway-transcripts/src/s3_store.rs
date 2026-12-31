@@ -2179,9 +2179,13 @@ fn new_part_filename() -> String {
 impl S3TranscriptStore {
     /// Inserts a transcript and reports whether an error occurred *after* the row was already
     /// buffered (in which case the flush path re-queues, spills, or counts the row separately).
+    /// When `on_buffered` is provided, it is invoked synchronously under the buffer lock right
+    /// after pushing the row into `buf.transcripts` (before any `flush_transcripts().await`), so
+    /// shutdown aborts never double-count an already-buffered in-flight mirror item.
     async fn insert_with_flush_status(
         &self,
         item: StorableTranscript,
+        on_buffered: Option<&(dyn Fn() + Sync)>,
     ) -> Result<IngestOutcome, (TranscriptError, bool)> {
         let source_key = (
             item.record.app_id.clone(),
@@ -2227,7 +2231,11 @@ impl S3TranscriptStore {
         // Cross-replica and post-restart idempotency / 409 Conflict enforcement via conditional
         // S3 PUT (`If-None-Match: *`) on `<prefix>/keys/<sha256(app_id + "\0" + source_key)>.json`.
         // The marker acts as a reservation, not proof the record and Parquet row are stored:
-        // on retry after a transient failure, verify the record exists before deduplicating.
+        // Persist lightweight record metadata JSON to S3 (unless an identical duplicate already
+        // wrote it) so `get` and `get_raw_payload` survive restarts and cache evictions with zero
+        // Postgres `BYTEA`.
+        let mut inserted = true;
+        let mut skip_record_put = false;
         if !record.source_record_id.is_empty() {
             let marker_source_key =
                 format!("{}\0{}", record.source_gateway, record.source_record_id);
@@ -2306,16 +2314,20 @@ impl S3TranscriptStore {
                             .await
                             .map_err(|e| (e, false))?
                             .is_some();
-                        if record_exists {
-                            return Ok(IngestOutcome {
-                                id: existing.transcript_id,
-                                inserted: false,
-                            });
-                        }
-                        // Marker existed from an interrupted insert whose record was never written;
-                        // finish persisting under the reserved `transcript_id`.
                         id = existing.transcript_id;
                         record.id = id.clone();
+                        if record_exists {
+                            // `records/<id>.json` is written before the Parquet row is buffered, so
+                            // its existence does not prove the row reached Parquet (e.g. ambiguous
+                            // 503 after record commit or replica crash before flush). Repair by
+                            // buffering the Parquet row under `existing.transcript_id` if this
+                            // replica does not already hold it locally, then return
+                            // `inserted: false`. Paired with `transcript_records_deduped`.
+                            skip_record_put = true;
+                            inserted = false;
+                        }
+                        // Otherwise marker existed from an interrupted insert whose record was
+                        // never written; finish persisting under the reserved `transcript_id`.
                     }
                     // If `existing.transcript_id == id`, this is a retry of our own reservation:
                     // continue writing `records/<id>.json` and buffering the Parquet row.
@@ -2323,20 +2335,20 @@ impl S3TranscriptStore {
             }
         }
 
-        // Persist lightweight record metadata JSON to S3 so `get` and `get_raw_payload` survive
-        // restarts and cache evictions with zero Postgres `BYTEA`.
-        let record_key = self.inner.client.config().record_key(&id);
-        let record_bytes = serde_json::to_vec(&record).map_err(|e| {
-            (
-                TranscriptError::Store(format!("serialize transcript record: {e}")),
-                false,
-            )
-        })?;
-        self.inner
-            .client
-            .put_object(&record_key, record_bytes, "application/json", &[])
-            .await
-            .map_err(|e| (e, false))?;
+        if !skip_record_put {
+            let record_key = self.inner.client.config().record_key(&id);
+            let record_bytes = serde_json::to_vec(&record).map_err(|e| {
+                (
+                    TranscriptError::Store(format!("serialize transcript record: {e}")),
+                    false,
+                )
+            })?;
+            self.inner
+                .client
+                .put_object(&record_key, record_bytes, "application/json", &[])
+                .await
+                .map_err(|e| (e, false))?;
+        }
 
         let row =
             TranscriptParquetRow::from_item(record, req_manifest.as_ref(), resp_manifest.as_ref())
@@ -2376,6 +2388,9 @@ impl S3TranscriptStore {
                 .insert(source_key, (id.clone(), new_digest));
             buf.transcript_bytes = buf.transcript_bytes.saturating_add(row.estimate_bytes());
             buf.transcripts.push(row);
+            if let Some(cb) = on_buffered {
+                cb();
+            }
             buf.transcripts.len() >= self.inner.config.max_buffer_rows
                 || buf.transcript_bytes >= self.inner.config.max_buffer_bytes
         };
@@ -2384,14 +2399,14 @@ impl S3TranscriptStore {
             self.flush_transcripts().await.map_err(|e| (e, true))?;
         }
 
-        Ok(IngestOutcome { id, inserted: true })
+        Ok(IngestOutcome { id, inserted })
     }
 }
 
 #[async_trait]
 impl TranscriptStore for S3TranscriptStore {
     async fn insert(&self, item: StorableTranscript) -> Result<IngestOutcome, TranscriptError> {
-        self.insert_with_flush_status(item)
+        self.insert_with_flush_status(item, None)
             .await
             .map_err(|(err, _buffered)| err)
     }
@@ -2754,8 +2769,19 @@ impl DualTranscriptStore {
                 let Some(entry) = maybe_item else {
                     break;
                 };
-                if let Err((err, already_buffered)) =
-                    worker_s3.insert_with_flush_status(entry.item).await
+                // Decrement `queued_count` synchronously the moment this item enters the Parquet
+                // buffer so a `drain_mirror` timeout abort never double-counts an in-flight row
+                // that `flush_with_deadline` will subsequently upload, spill, or count as a
+                // Parquet drop.
+                let buffered_counted = AtomicBool::new(false);
+                let on_buffered = || {
+                    if !buffered_counted.swap(true, Ordering::AcqRel) {
+                        worker_count.fetch_sub(1, Ordering::AcqRel);
+                    }
+                };
+                if let Err((err, already_buffered)) = worker_s3
+                    .insert_with_flush_status(entry.item, Some(&on_buffered))
+                    .await
                 {
                     if !already_buffered {
                         worker_s3.record_mirror_dropped(1);
@@ -2764,7 +2790,9 @@ impl DualTranscriptStore {
                 }
                 // Release byte budget only AFTER the mirror write completes (N1).
                 worker_bytes.fetch_sub(entry.bytes, Ordering::AcqRel);
-                worker_count.fetch_sub(1, Ordering::AcqRel);
+                if !buffered_counted.swap(true, Ordering::AcqRel) {
+                    worker_count.fetch_sub(1, Ordering::AcqRel);
+                }
             }
             // Account for any items left unread in the channel if the worker exits early.
             while let Ok(rem) = mirror_rx.try_recv() {

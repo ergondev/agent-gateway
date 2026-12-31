@@ -86,6 +86,8 @@ struct StartupEnv {
     class_b_keys: Option<Arc<gateway_runner::MasterKeyring>>,
     unstored_fallback_path: Option<PathBuf>,
     runner_shutdown_budget: Option<Duration>,
+    s3_config: Option<S3Config>,
+    transcript_store_mode: TranscriptStoreMode,
 }
 
 fn parse_bool_str(name: &str, raw: &str, default: bool) -> Result<bool, String> {
@@ -222,6 +224,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         load_class_b_keyring(config.class_b.enabled)?
     };
+    let (s3_config, transcript_store_mode) = if migrate_only {
+        (None, TranscriptStoreMode::Postgres)
+    } else {
+        let s3_config = S3Config::from_env()?;
+        let transcript_store_mode = TranscriptStoreMode::from_env(s3_config.is_some())?;
+        (s3_config, transcript_store_mode)
+    };
+    let s3_enabled = s3_config.is_some()
+        && matches!(
+            transcript_store_mode,
+            TranscriptStoreMode::S3 | TranscriptStoreMode::Dual
+        );
     let runner_shutdown_budget = if !migrate_only && config.class_b.enabled {
         let runner_config = runner_config_from_settings(&config.class_b)?;
         let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
@@ -229,10 +243,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .total
             .saturating_sub(breaker_reserve)
             .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
-        let s3_reserve = shutdown_budgets
-            .total
-            .saturating_sub(breaker_reserve + transcript_reserve)
-            .min(MAX_S3_FINAL_FLUSH_BUDGET);
+        let s3_reserve = if s3_enabled {
+            shutdown_budgets
+                .total
+                .saturating_sub(breaker_reserve + transcript_reserve)
+                .min(MAX_S3_FINAL_FLUSH_BUDGET)
+        } else {
+            Duration::ZERO
+        };
         Some(validate_class_b_shutdown_budget(
             shutdown_budgets.total,
             runner_config.stop_grace,
@@ -262,6 +280,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         class_b_keys,
         unstored_fallback_path,
         runner_shutdown_budget,
+        s3_config,
+        transcript_store_mode,
     }))
 }
 
@@ -289,6 +309,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         class_b_keys,
         unstored_fallback_path,
         runner_shutdown_budget,
+        s3_config,
+        transcript_store_mode,
     } = startup;
 
     if migrate_only {
@@ -326,10 +348,19 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         .total
         .saturating_sub(breaker_reserve)
         .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
-    let s3_reserve = shutdown_budgets
-        .total
-        .saturating_sub(breaker_reserve + transcript_reserve)
-        .min(MAX_S3_FINAL_FLUSH_BUDGET);
+    let s3_enabled = s3_config.is_some()
+        && matches!(
+            transcript_store_mode,
+            TranscriptStoreMode::S3 | TranscriptStoreMode::Dual
+        );
+    let s3_reserve = if s3_enabled {
+        shutdown_budgets
+            .total
+            .saturating_sub(breaker_reserve + transcript_reserve)
+            .min(MAX_S3_FINAL_FLUSH_BUDGET)
+    } else {
+        Duration::ZERO
+    };
     let post_serve_reserve = breaker_reserve + transcript_reserve + s3_reserve;
     let limits = config.limits.clone();
 
@@ -370,8 +401,6 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     // invalid configs fail cleanly instead of panicking in build_router.
     gateway_server::voice::build_voice_gateway(&state)?;
     gateway_server::mcp::build_mcp_server(&state)?;
-    let s3_config = S3Config::from_env()?;
-    let transcript_store_mode = TranscriptStoreMode::from_env(s3_config.is_some())?;
     let spool_dir = std::env::var("GATEWAY_TRANSCRIPT_SPOOL_DIR")
         .ok()
         .map(|s| s.trim().to_string())

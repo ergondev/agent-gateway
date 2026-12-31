@@ -138,6 +138,7 @@ class HttpProviderEndpointConfig:
     headers: Mapping[str, str] | None = field(default=None, repr=False)
     credential_type: str | None = None
     anthropic_version: str | None = None
+    is_gateway: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +150,7 @@ class HttpApiAdapterOptions:
     default_api_key: str | None = field(default=None, repr=False)
     default_dialect: HttpProtocolDialect | None = None
     default_headers: Mapping[str, str] | None = field(default=None, repr=False)
+    default_is_gateway: bool = False
     pricing: Mapping[str, ModelPricing] | None = None
     unsafe_allow_oauth_direct_http: bool = False
     allow_per_request_base_url: bool = False
@@ -169,6 +171,46 @@ class _ResolvedEndpoint:
     headers: dict[str, str] = field(repr=False)
     credential_types: tuple[object, ...]
     anthropic_version: str
+    is_gateway: bool = False
+
+
+_MAX_ATTRIBUTION_HEADER_BYTES = 128
+_ALLOWED_ATTRIBUTION_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_attribution_header_value(
+    header_name: str,
+    raw_value: str,
+    *,
+    provider: str,
+    model: str,
+) -> str | None:
+    if _CONTROL_CHAR_RE.search(raw_value):
+        raise GatewayClientError(
+            "invalid_request",
+            f'Invalid attribution header "{header_name}": contains forbidden control or newline character',
+            provider=provider,
+            model=model,
+        )
+    trimmed = raw_value.strip()
+    if not trimmed:
+        return None
+    if len(trimmed.encode("utf-8")) > _MAX_ATTRIBUTION_HEADER_BYTES:
+        raise GatewayClientError(
+            "invalid_request",
+            f'Invalid attribution header "{header_name}": exceeds max length of {_MAX_ATTRIBUTION_HEADER_BYTES} bytes',
+            provider=provider,
+            model=model,
+        )
+    if not _ALLOWED_ATTRIBUTION_RE.match(trimmed):
+        raise GatewayClientError(
+            "invalid_request",
+            f'Invalid attribution header "{header_name}": may only contain printable ASCII slug characters [A-Za-z0-9._:/-]',
+            provider=provider,
+            model=model,
+        )
+    return trimmed
 
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -721,6 +763,20 @@ class HttpApiAdapter:
         if "credentialType" in adapter_opts and adapter_opts["credentialType"] is not None:
             credential_types.append(adapter_opts["credentialType"])
 
+        default_origin_matches_target = (
+            not is_cross_origin_override
+            and self._options.default_base_url is not None
+            and _origin_tuple(base_url) == _origin_tuple(self._options.default_base_url)
+        )
+        if is_cross_origin_override:
+            is_gateway = False
+        elif provider_cfg is not None and provider_cfg.is_gateway is not None:
+            is_gateway = provider_cfg.is_gateway
+        elif default_origin_matches_target:
+            is_gateway = self._options.default_is_gateway
+        else:
+            is_gateway = False
+
         return _ResolvedEndpoint(
             base_url=base_url.rstrip("/"),
             dialect=dialect,
@@ -732,6 +788,7 @@ class HttpApiAdapter:
                 if provider_cfg and provider_cfg.anthropic_version
                 else "2023-06-01"
             ),
+            is_gateway=is_gateway,
         )
 
     def _build_request(
@@ -746,6 +803,25 @@ class HttpApiAdapter:
             **endpoint.headers,
         }
         lower_keys = {k.lower() for k in headers}
+
+        if endpoint.is_gateway and request.metadata is not None:
+            for header_name, raw_value in (
+                ("x-gateway-project", request.metadata.project),
+                ("x-gateway-issue", request.metadata.issue),
+                ("x-gateway-agent", request.metadata.agent),
+                ("x-gateway-session", request.metadata.session_id),
+            ):
+                if raw_value is None:
+                    continue
+                validated = _validate_attribution_header_value(
+                    header_name,
+                    raw_value,
+                    provider=request.provider,
+                    model=request.model,
+                )
+                if validated is not None and header_name not in lower_keys:
+                    headers[header_name] = validated
+                    lower_keys.add(header_name)
 
         if endpoint.dialect == "anthropic":
             if endpoint.api_key and "x-api-key" not in lower_keys:

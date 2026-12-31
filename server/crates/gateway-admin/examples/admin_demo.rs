@@ -171,6 +171,8 @@ async fn add_apps(provider: &InMemoryAdminProvider) -> Result<(), Box<dyn Error>
                 allowed_models: Some(allowed_models.clone()),
                 daily_token_cap: Some(tokens),
                 daily_usd_micros_cap: Some(usd_micros),
+                default_project: None,
+                require_explicit_project: None,
                 enabled: Some(enabled),
                 now: Utc::now(),
             })

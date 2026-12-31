@@ -150,6 +150,8 @@ pub async fn app_token(store: &InMemoryStore, name: &str, scopes: &[&str]) -> St
             allowed_models: Some(scopes.iter().map(|scope| (*scope).to_string()).collect()),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })

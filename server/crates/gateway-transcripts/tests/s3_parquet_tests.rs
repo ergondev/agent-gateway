@@ -33,6 +33,7 @@ struct MockS3State {
     redirect_to: Mutex<Option<String>>,
     delay_put_ms: AtomicU64,
     fail_records_once: std::sync::atomic::AtomicBool,
+    commit_then_fail_records_once: std::sync::atomic::AtomicBool,
     delay_parquet_ms: AtomicU64,
 }
 
@@ -99,8 +100,19 @@ async fn mock_s3_handler(
                     Bytes::new(),
                 );
             }
+            let ambiguous = key.contains("/records/")
+                && state
+                    .commit_then_fail_records_once
+                    .swap(false, Ordering::SeqCst);
             objects.insert(key, body.to_vec());
             drop(objects);
+            if ambiguous {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    HeaderMap::new(),
+                    Bytes::new(),
+                );
+            }
             state.put_count.fetch_add(1, Ordering::Relaxed);
             (StatusCode::OK, HeaderMap::new(), Bytes::new())
         }
@@ -994,7 +1006,10 @@ async fn cross_replica_conditional_put_enforces_conflict_and_idempotency() {
     assert!(out_a.inserted);
     replica_a.flush().await.unwrap();
 
-    // Separate replica with empty local cache sees identical content -> inserted: false, no duplicate row.
+    // Separate replica with empty local cache sees identical content -> inserted: false,
+    // reuses replica A's `id`, and writes an at-least-once Parquet row under the same `id`
+    // (because `records/<id>.json` alone does not prove replica A flushed Parquet;
+    // `transcript_records_deduped` deduplicates by `id`).
     let out_b_dup = rec_b
         .record_now(make_capture(
             "m4-app",
@@ -1008,16 +1023,11 @@ async fn cross_replica_conditional_put_enforces_conflict_and_idempotency() {
     assert_eq!(out_b_dup.id, out_a.id);
     replica_b.flush().await.unwrap();
 
-    let parquet_count = mock
-        .objects
-        .lock()
-        .unwrap()
-        .keys()
-        .filter(|k| k.contains("/transcripts/dt=2026-12-31/app=m4-app/part-"))
-        .count();
-    assert_eq!(
-        parquet_count, 1,
-        "replica B must not write duplicate Parquet"
+    let ids = s3_parquet_ids(&mock);
+    assert!(
+        !ids.is_empty() && ids.iter().all(|id| id == &out_a.id),
+        "all Parquet rows from replica A and replica B replay must share id {}, got {ids:?}",
+        out_a.id
     );
 
     // Separate replica sees different content for same (app_id, source_key) -> Conflict.
@@ -1190,5 +1200,98 @@ async fn r3_shutdown_spills_all_partitions_of_inflight_flush() {
         spilled as u64 + dropped,
         5,
         "all 5 partition rows must be spilled or explicitly counted as dropped"
+    );
+}
+
+fn s3_parquet_ids(mock: &MockS3State) -> Vec<String> {
+    use arrow_array::Array;
+    let mut out = Vec::new();
+    for (k, v) in mock.objects.lock().unwrap().iter() {
+        if !k.ends_with(".parquet") {
+            continue;
+        }
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(v.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        for batch in reader {
+            let batch = batch.unwrap();
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for i in 0..ids.len() {
+                out.push(ids.value(i).to_string());
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn r4_ambiguous_record_put_repairs_parquet_row_on_retry() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let store = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let rec = TranscriptRecorder::new(store.clone(), TranscriptRecorderConfig::default());
+    mock.commit_then_fail_records_once
+        .store(true, Ordering::SeqCst);
+
+    let cap = make_capture("a", "s", b"{\"q\":1}".to_vec(), b"{\"r\":1}".to_vec());
+    let first = rec.record_now(cap.clone()).await;
+    assert!(
+        first.is_err(),
+        "expected first call to fail with simulated 503"
+    );
+
+    let second = rec.record_now(cap).await.unwrap();
+    assert!(
+        !second.inserted,
+        "retry seeing existing marker + record JSON must return inserted=false"
+    );
+    store.flush().await.unwrap();
+
+    let ids = s3_parquet_ids(&mock);
+    assert_eq!(
+        ids,
+        vec![second.id],
+        "retry must repair the missing Parquet row under the marker's existing transcript id"
+    );
+}
+
+#[tokio::test]
+async fn r4_crash_replay_on_second_replica_repairs_parquet_row() {
+    let (endpoint, mock) = spawn_mock_s3().await;
+    let s1 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint.clone())).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let r1 = TranscriptRecorder::new(s1.clone(), TranscriptRecorderConfig::default());
+    let s2 = Arc::new(S3TranscriptStore::new(
+        S3Client::new(test_s3_config(endpoint)).unwrap(),
+        ParquetBufferConfig::default(),
+    ));
+    let r2 = TranscriptRecorder::new(s2.clone(), TranscriptRecorderConfig::default());
+
+    let cap = make_capture("a", "s", b"{\"q\":1}".to_vec(), b"{\"r\":1}".to_vec());
+    let first = r1.record_now(cap.clone()).await.unwrap();
+    assert!(first.inserted);
+    // Simulate replica 1 crashing after acknowledging but before flushing Parquet.
+    drop((s1, r1));
+
+    let second = r2.record_now(cap).await.unwrap();
+    assert!(!second.inserted);
+    assert_eq!(second.id, first.id);
+    s2.flush().await.unwrap();
+
+    let ids = s3_parquet_ids(&mock);
+    assert_eq!(
+        ids,
+        vec![first.id],
+        "replica 2 replay must buffer the Parquet row under the original transcript id"
     );
 }

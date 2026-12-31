@@ -157,7 +157,13 @@ impl<S> ParquetSinkLedgerStore<S> {
     /// aborted and all remaining queued rows are moved straight into the S3 Parquet buffer so
     /// `flush_with_deadline` can spill them to `spool_dir`.
     pub async fn drain(&self, deadline: tokio::time::Instant) {
-        self.closing.store(true, Ordering::Release);
+        {
+            let _q = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.closing.store(true, Ordering::Release);
+        }
         self.wake_notify.notify_waiters();
         let handle = self
             .worker_handle
@@ -188,34 +194,43 @@ impl<S> ParquetSinkLedgerStore<S> {
 
     fn enqueue_usage(&self, row: UsageParquetRecord) {
         let ledger_id = row.ledger_id;
-        if self.closing.load(Ordering::Acquire) {
-            self.s3.record_mirror_dropped(1);
-            warn!(
-                ledger_id,
-                "S3 usage Parquet mirror queue closing; dropped usage row"
-            );
-            return;
+        enum EnqueueResult {
+            Pushed,
+            Closing,
+            Full,
         }
-        let pushed = {
+        let outcome = {
             let mut q = self
                 .queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if q.len() >= USAGE_MIRROR_QUEUE_CAPACITY {
-                false
+            if self.closing.load(Ordering::Acquire) {
+                EnqueueResult::Closing
+            } else if q.len() >= USAGE_MIRROR_QUEUE_CAPACITY {
+                EnqueueResult::Full
             } else {
                 q.push_back(row);
-                true
+                EnqueueResult::Pushed
             }
         };
-        if pushed {
-            self.wake_notify.notify_one();
-        } else {
-            self.s3.record_mirror_dropped(1);
-            warn!(
-                ledger_id,
-                "S3 usage Parquet mirror queue full; dropped usage row"
-            );
+        match outcome {
+            EnqueueResult::Pushed => {
+                self.wake_notify.notify_one();
+            }
+            EnqueueResult::Closing => {
+                self.s3.record_mirror_dropped(1);
+                warn!(
+                    ledger_id,
+                    "S3 usage Parquet mirror queue closing; dropped usage row"
+                );
+            }
+            EnqueueResult::Full => {
+                self.s3.record_mirror_dropped(1);
+                warn!(
+                    ledger_id,
+                    "S3 usage Parquet mirror queue full; dropped usage row"
+                );
+            }
         }
     }
 }
@@ -363,15 +378,9 @@ impl<S: LedgerStore + 'static> LedgerStore for ParquetSinkLedgerStore<S> {
     ) -> Result<Vec<LedgerRow>, StoreError> {
         let rows = self.inner.reap_abandoned_rows(older_than, now).await?;
         if !rows.is_empty() {
-            let mut pending = self
-                .pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for row in &rows {
-                let _ = pending.remove(row.id);
-            }
-            drop(pending);
-
+            // Keep `pending` metadata entries when reaping (bounded by MAX_PENDING_TURNS) so a
+            // late `settle` arriving on this replica still preserves attribution fields in the
+            // authoritative Parquet row that wins in `usage_ledger_deduped`.
             for row in &rows {
                 self.enqueue_usage(UsageParquetRecord {
                     recorded_at: row.settled_at.unwrap_or(now),
@@ -552,8 +561,11 @@ mod tests {
 
     #[tokio::test]
     async fn r3_late_settle_after_reap_reaches_s3() {
+        use arrow_array::{Array, BooleanArray, StringArray};
         use gateway_core::ProviderKind;
         use gateway_metering::{Attribution, InMemoryMeteringStore, Modality, Usage};
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
         let tmp = tempfile::tempdir().unwrap();
         // Closed port: each flush fails fast and spills one file per flush.
         let s3 = r3_store("http://127.0.0.1:1".into(), tmp.path(), 500);
@@ -563,10 +575,10 @@ mod tests {
         let turn = NewTurn {
             attribution: Attribution {
                 app_id: "a".into(),
-                project: None,
-                issue_id: None,
-                agent_id: None,
-                session_id: None,
+                project: Some("proj".into()),
+                issue_id: Some("mo-yrood0".into()),
+                agent_id: Some("worker-1".into()),
+                session_id: Some("sess-1".into()),
                 provider: ProviderKind::Anthropic,
                 account_id: None,
                 model: "m".into(),
@@ -622,6 +634,85 @@ mod tests {
             r3_files(tmp.path()),
             after_reap + 1,
             "authoritative settle after reap must be mirrored to S3"
+        );
+
+        // Read all spilled Parquet files and assert the authoritative settled row
+        // (`estimated == false`) preserved full attribution metadata.
+        let mut found_settled = false;
+        let mut stack = vec![tmp.path().to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|s| s.to_str()) == Some("parquet") {
+                    let data = bytes::Bytes::from(std::fs::read(&p).unwrap());
+                    let reader = ParquetRecordBatchReaderBuilder::try_new(data)
+                        .unwrap()
+                        .build()
+                        .unwrap();
+                    for batch in reader {
+                        let batch = batch.unwrap();
+                        let estimated = batch
+                            .column_by_name("estimated")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<BooleanArray>()
+                            .unwrap();
+                        let project = batch
+                            .column_by_name("project")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        let issue_id = batch
+                            .column_by_name("issue_id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        let agent_id = batch
+                            .column_by_name("agent_id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        let session_id = batch
+                            .column_by_name("session_id")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        let modality = batch
+                            .column_by_name("modality")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        let track = batch
+                            .column_by_name("track")
+                            .unwrap()
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .unwrap();
+                        for i in 0..batch.num_rows() {
+                            if !estimated.value(i) {
+                                assert_eq!(project.value(i), "proj");
+                                assert_eq!(issue_id.value(i), "mo-yrood0");
+                                assert_eq!(agent_id.value(i), "worker-1");
+                                assert_eq!(session_id.value(i), "sess-1");
+                                assert_eq!(modality.value(i), "text");
+                                assert_eq!(track.value(i), "direct_http");
+                                found_settled = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found_settled,
+            "expected authoritative settled Parquet row (estimated=false) with attribution"
         );
     }
 }

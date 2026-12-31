@@ -18,7 +18,7 @@ use crate::memory::{compute_overlap_expiry, validate_usage_event};
 use crate::traits::{
     AppTokenAuthRecord, AppTokenMetadata, AppTokenStore, StoreError, UpsertAppTokenRequest,
     UpsertAppTokenResult, UsageEvent, UsageLedgerStore, UsageQueryFilter, UsageSummaryRollup,
-    INITIAL_SCHEMA_SQL, MODEL_POLICY_MODE_SCHEMA_SQL,
+    DEFAULT_PROJECT_SCHEMA_SQL, INITIAL_SCHEMA_SQL, MODEL_POLICY_MODE_SCHEMA_SQL,
 };
 
 /// Default timeout for establishing a Postgres TCP/TLS connection.
@@ -452,6 +452,27 @@ pub async fn verify_postgres_ready(
                 "startup schema readiness check failed: column 'app_tokens.model_policy_mode' is missing (apply migration 0005_app_model_policy_mode.sql)".to_string(),
             ));
         }
+        for col in ["default_project", "require_explicit_project"] {
+            let has_attr_col = client
+                .query_opt(
+                    "SELECT 1 FROM information_schema.columns \
+                     WHERE table_schema = current_schema() \
+                       AND table_name = 'app_tokens' \
+                       AND column_name = $1",
+                    &[&col],
+                )
+                .await
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "startup schema readiness check failed querying app_tokens.{col}: {e}"
+                    ))
+                })?;
+            if has_attr_col.is_none() {
+                return Err(StoreError::Backend(format!(
+                    "startup schema readiness check failed: column 'app_tokens.{col}' is missing (apply migration 0007_app_default_project.sql)"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -623,6 +644,9 @@ impl PostgresStore {
         tx.batch_execute(MODEL_POLICY_MODE_SCHEMA_SQL)
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
+        tx.batch_execute(DEFAULT_PROJECT_SCHEMA_SQL)
+            .await
+            .map_err(|e| map_pg_error("migration failed", e))?;
         tx.commit()
             .await
             .map_err(|e| map_pg_error("migration failed", e))?;
@@ -654,6 +678,18 @@ impl PostgresStore {
         }
         Ok(())
     }
+    pub(crate) fn validate_default_project(
+        default_project: Option<&Option<String>>,
+    ) -> Result<Option<Option<String>>, StoreError> {
+        match default_project {
+            None => Ok(None),
+            Some(None) => Ok(Some(None)),
+            Some(Some(raw)) => gateway_core::validate_default_project(raw)
+                .map(|v| Some(Some(v)))
+                .map_err(|e| StoreError::InvalidInput(e.to_string())),
+        }
+    }
+
     fn parse_model_policy_mode(row: &Row) -> Result<ModelPolicyMode, StoreError> {
         let raw: String = row.get("model_policy_mode");
         ModelPolicyMode::from_str(&raw).map_err(|e| StoreError::Backend(e.to_string()))
@@ -672,6 +708,8 @@ impl PostgresStore {
             allowed_models: row.get("allowed_models"),
             daily_token_cap: row.get("daily_token_cap"),
             daily_usd_micros_cap: row.get("daily_usd_micros_cap"),
+            default_project: row.get("default_project"),
+            require_explicit_project: row.get("require_explicit_project"),
             enabled: row.get("enabled"),
             created_at: row.get("created_at"),
             updated_at: row.get("updated_at"),
@@ -687,6 +725,8 @@ impl PostgresStore {
             allowed_models: row.get("allowed_models"),
             daily_token_cap: row.get("daily_token_cap"),
             daily_usd_micros_cap: row.get("daily_usd_micros_cap"),
+            default_project: row.get("default_project"),
+            require_explicit_project: row.get("require_explicit_project"),
             enabled: row.get("enabled"),
             has_previous_token,
             previous_expires_at: row.get("previous_expires_at"),
@@ -704,7 +744,7 @@ impl AppTokenStore for PostgresStore {
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
                         model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
-                        enabled, created_at, updated_at \
+                        default_project, require_explicit_project, enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE app_name = $1",
                 &[&app_name],
@@ -723,7 +763,7 @@ impl AppTokenStore for PostgresStore {
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
                         model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
-                        enabled, created_at, updated_at \
+                        default_project, require_explicit_project, enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE current_token_hash = $1 OR previous_token_hash = $1 \
                  LIMIT 1",
@@ -742,6 +782,8 @@ impl AppTokenStore for PostgresStore {
         if let Some(ref models) = req.allowed_models {
             gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
         }
+        let validated_default_project =
+            Self::validate_default_project(req.default_project.as_ref())?;
 
         let mut client = self.pool.get().await.map_err(map_pool_error)?;
         let tx = client
@@ -753,6 +795,8 @@ impl AppTokenStore for PostgresStore {
         let init_allowed_models = req.allowed_models.clone().unwrap_or_default();
         let init_daily_token_cap = req.daily_token_cap.flatten();
         let init_daily_usd_micros_cap = req.daily_usd_micros_cap.flatten();
+        let init_default_project = validated_default_project.clone().flatten();
+        let init_require_explicit_project = req.require_explicit_project.unwrap_or(false);
         let init_enabled = req.enabled.unwrap_or(true);
 
         // Atomic upsert-or-lock prevents concurrent create race conditions (no duplicate key 500s).
@@ -761,13 +805,15 @@ impl AppTokenStore for PostgresStore {
                 "INSERT INTO app_tokens ( \
                      app_name, current_token_hash, previous_token_hash, \
                      previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
-                     daily_usd_micros_cap, enabled, created_at, updated_at \
-                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $8) \
+                     daily_usd_micros_cap, default_project, require_explicit_project, \
+                     enabled, created_at, updated_at \
+                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $10) \
                  ON CONFLICT (app_name) DO UPDATE \
                  SET updated_at = app_tokens.updated_at \
                  RETURNING app_name, current_token_hash, previous_token_hash, \
                            previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
-                           daily_usd_micros_cap, enabled, created_at, updated_at, \
+                           daily_usd_micros_cap, default_project, require_explicit_project, \
+                           enabled, created_at, updated_at, \
                            (xmax = 0) AS inserted",
                 &[
                     &req.app_name,
@@ -776,6 +822,8 @@ impl AppTokenStore for PostgresStore {
                     &init_allowed_models,
                     &init_daily_token_cap,
                     &init_daily_usd_micros_cap,
+                    &init_default_project,
+                    &init_require_explicit_project,
                     &init_enabled,
                     &req.now,
                 ],
@@ -842,6 +890,13 @@ impl AppTokenStore for PostgresStore {
                 Some(cap) => cap,
                 None => current_record.daily_usd_micros_cap,
             };
+            let default_project = match validated_default_project {
+                Some(dp) => dp,
+                None => current_record.default_project,
+            };
+            let require_explicit_project = req
+                .require_explicit_project
+                .unwrap_or(current_record.require_explicit_project);
             let enabled = req.enabled.unwrap_or(current_record.enabled);
 
             let updated = tx
@@ -854,11 +909,14 @@ impl AppTokenStore for PostgresStore {
                          allowed_models = $6, \
                          daily_token_cap = $7, \
                          daily_usd_micros_cap = $8, \
-                         enabled = $9, \
-                         updated_at = $10 \
+                         default_project = $9, \
+                         require_explicit_project = $10, \
+                         enabled = $11, \
+                         updated_at = $12 \
                      WHERE app_name = $1 \
                      RETURNING app_name, model_policy_mode, allowed_models, daily_token_cap, \
-                               daily_usd_micros_cap, enabled, \
+                               daily_usd_micros_cap, default_project, require_explicit_project, \
+                               enabled, \
                                (previous_token_hash IS NOT NULL) AS has_previous_token, \
                                previous_expires_at, created_at, updated_at",
                     &[
@@ -870,6 +928,8 @@ impl AppTokenStore for PostgresStore {
                         &allowed_models,
                         &daily_token_cap,
                         &daily_usd_micros_cap,
+                        &default_project,
+                        &require_explicit_project,
                         &enabled,
                         &req.now,
                     ],
@@ -897,11 +957,15 @@ impl AppTokenStore for PostgresStore {
         if let Some(ref models) = req.allowed_models {
             gateway_core::validate_model_patterns(models).map_err(StoreError::InvalidInput)?;
         }
+        let validated_default_project =
+            Self::validate_default_project(req.default_project.as_ref())?;
         let client = self.pool.get().await.map_err(map_pool_error)?;
         let init_model_policy_mode = req.model_policy_mode.unwrap_or_default().as_str();
         let init_allowed_models = req.allowed_models.unwrap_or_default();
         let init_daily_token_cap = req.daily_token_cap.flatten();
         let init_daily_usd_micros_cap = req.daily_usd_micros_cap.flatten();
+        let init_default_project = validated_default_project.flatten();
+        let init_require_explicit_project = req.require_explicit_project.unwrap_or(false);
         let init_enabled = req.enabled.unwrap_or(true);
 
         let row = client
@@ -909,12 +973,14 @@ impl AppTokenStore for PostgresStore {
                 "INSERT INTO app_tokens ( \
                      app_name, current_token_hash, previous_token_hash, \
                      previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
-                     daily_usd_micros_cap, enabled, created_at, updated_at \
-                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $8) \
+                     daily_usd_micros_cap, default_project, require_explicit_project, \
+                     enabled, created_at, updated_at \
+                 ) VALUES ($1, $2, NULL, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $10) \
                  ON CONFLICT (app_name) DO NOTHING \
                  RETURNING app_name, current_token_hash, previous_token_hash, \
                            previous_expires_at, model_policy_mode, allowed_models, daily_token_cap, \
-                           daily_usd_micros_cap, enabled, created_at, updated_at",
+                           daily_usd_micros_cap, default_project, require_explicit_project, \
+                           enabled, created_at, updated_at",
                 &[
                     &req.app_name,
                     &req.new_token_hash.as_str(),
@@ -922,6 +988,8 @@ impl AppTokenStore for PostgresStore {
                     &init_allowed_models,
                     &init_daily_token_cap,
                     &init_daily_usd_micros_cap,
+                    &init_default_project,
+                    &init_require_explicit_project,
                     &init_enabled,
                     &req.now,
                 ],
@@ -947,6 +1015,8 @@ impl AppTokenStore for PostgresStore {
         req: UpsertAppTokenRequest,
     ) -> Result<Option<UpsertAppTokenResult>, StoreError> {
         let previous_expires_at = compute_overlap_expiry(req.now, req.overlap_secs)?;
+        let validated_default_project =
+            Self::validate_default_project(req.default_project.as_ref())?;
         let mut client = self.pool.get().await.map_err(map_pool_error)?;
         let tx = client
             .transaction()
@@ -957,7 +1027,7 @@ impl AppTokenStore for PostgresStore {
             .query_opt(
                 "SELECT app_name, current_token_hash, previous_token_hash, previous_expires_at, \
                         model_policy_mode, allowed_models, daily_token_cap, daily_usd_micros_cap, \
-                        enabled, created_at, updated_at \
+                        default_project, require_explicit_project, enabled, created_at, updated_at \
                  FROM app_tokens \
                  WHERE app_name = $1 \
                  FOR UPDATE",
@@ -1020,6 +1090,13 @@ impl AppTokenStore for PostgresStore {
             Some(cap) => cap,
             None => current_record.daily_usd_micros_cap,
         };
+        let default_project = match validated_default_project {
+            Some(dp) => dp,
+            None => current_record.default_project,
+        };
+        let require_explicit_project = req
+            .require_explicit_project
+            .unwrap_or(current_record.require_explicit_project);
         let enabled = req.enabled.unwrap_or(current_record.enabled);
 
         let updated = tx
@@ -1032,11 +1109,14 @@ impl AppTokenStore for PostgresStore {
                      allowed_models = $6, \
                      daily_token_cap = $7, \
                      daily_usd_micros_cap = $8, \
-                     enabled = $9, \
-                     updated_at = $10 \
+                     default_project = $9, \
+                     require_explicit_project = $10, \
+                     enabled = $11, \
+                     updated_at = $12 \
                  WHERE app_name = $1 \
                  RETURNING app_name, model_policy_mode, allowed_models, daily_token_cap, \
-                           daily_usd_micros_cap, enabled, \
+                           daily_usd_micros_cap, default_project, require_explicit_project, \
+                           enabled, \
                            (previous_token_hash IS NOT NULL) AS has_previous_token, \
                            previous_expires_at, created_at, updated_at",
                 &[
@@ -1048,6 +1128,8 @@ impl AppTokenStore for PostgresStore {
                     &allowed_models,
                     &daily_token_cap,
                     &daily_usd_micros_cap,
+                    &default_project,
+                    &require_explicit_project,
                     &enabled,
                     &req.now,
                 ],
@@ -1071,7 +1153,7 @@ impl AppTokenStore for PostgresStore {
         let rows = client
             .query(
                 "SELECT app_name, model_policy_mode, allowed_models, daily_token_cap, \
-                        daily_usd_micros_cap, enabled, \
+                        daily_usd_micros_cap, default_project, require_explicit_project, enabled, \
                         (previous_token_hash IS NOT NULL) AS has_previous_token, \
                         previous_expires_at, created_at, updated_at \
                  FROM app_tokens \

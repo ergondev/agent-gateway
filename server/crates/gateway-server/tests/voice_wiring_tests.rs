@@ -147,6 +147,8 @@ async fn setup_app(
             allowed_models: Some(allowed_models),
             daily_token_cap: Some(daily_token_cap),
             daily_usd_micros_cap: Some(None),
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })
@@ -331,6 +333,8 @@ async fn voice_enforces_global_and_per_app_allowlist_parity() {
             allowed_models: Some(Vec::new()),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })

@@ -1163,6 +1163,14 @@ fn build_storable_external(
         .finish_reason
         .or_else(|| normalised.output.finish_reason.clone());
 
+    let project = ingest
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| ingest.app_id.clone());
+
     let record = TranscriptRecord {
         id,
         source_gateway: ingest.source_gateway,
@@ -1171,7 +1179,7 @@ fn build_storable_external(
         recorded_at: ingest.recorded_at,
         completed_at: ingest.completed_at,
         app_id: ingest.app_id,
-        project: ingest.project,
+        project: Some(project),
         issue_id: ingest.issue_id,
         agent_id: ingest.agent_id,
         session_id: ingest.session_id,

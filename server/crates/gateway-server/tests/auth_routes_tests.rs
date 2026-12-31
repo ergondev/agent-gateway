@@ -42,6 +42,8 @@ fn upsert_app_response_debug_redacts_token() {
         allowed_models: vec![],
         daily_token_cap: None,
         daily_usd_micros_cap: None,
+        default_project: None,
+        require_explicit_project: false,
         enabled: true,
         created_at: now,
         updated_at: now,
@@ -316,6 +318,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now,
         })
@@ -333,6 +337,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now,
         })
@@ -352,6 +358,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(false),
             now: now - Duration::seconds(600),
         })
@@ -369,6 +377,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(false),
             now: now - Duration::seconds(300),
         })
@@ -388,6 +398,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: now - Duration::seconds(600),
         })
@@ -405,6 +417,8 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
             allowed_models: None,
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: now - Duration::seconds(300),
         })
@@ -576,4 +590,207 @@ async fn app_auth_middleware_strips_auth_checks_rotation_disabled_and_attributio
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn project_attribution_policy_resolution_and_metrics() {
+    let now = Utc::now();
+    let state = AppState::new(GatewayConfig::default());
+
+    state
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "default-proj-app".to_string(),
+            new_token_hash: hash_token("agw_def_proj"),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            default_project: Some(Some("ergondev/default".to_string())),
+            require_explicit_project: Some(false),
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+
+    state
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "fallback-app".to_string(),
+            new_token_hash: hash_token("agw_fallback"),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: Some(false),
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+
+    state
+        .app_store
+        .upsert_or_rotate_app(UpsertAppTokenRequest {
+            app_name: "strict-app".to_string(),
+            new_token_hash: hash_token("agw_strict"),
+            overlap_secs: 60,
+            rotate: false,
+            force: false,
+            model_policy_mode: None,
+            allowed_models: None,
+            daily_token_cap: None,
+            daily_usd_micros_cap: None,
+            default_project: Some(Some("ergondev/ignored".to_string())),
+            require_explicit_project: Some(true),
+            enabled: Some(true),
+            now,
+        })
+        .await
+        .unwrap();
+
+    let protected = Router::new()
+        .route(
+            "/proxy/test",
+            get(
+                |Extension(app): Extension<AuthenticatedApp>,
+                 Extension(attr): Extension<RequestAttribution>| async move {
+                    Json(json!({
+                        "app_name": app.app_name,
+                        "default_project": app.default_project,
+                        "require_explicit_project": app.require_explicit_project,
+                        "project": attr.project,
+                    }))
+                },
+            ),
+        )
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            app_auth_middleware,
+        ))
+        .with_state(state.clone());
+
+    // 1. Explicit header overrides default_project
+    let resp = protected
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_def_proj")
+                .header(HEADER_GATEWAY_PROJECT, "ergondev/explicit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["project"], "ergondev/explicit");
+
+    // 2. App default_project used when header absent
+    let resp = protected
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_def_proj")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["project"], "ergondev/default");
+
+    // 3. Fallback to app_name when header and default_project are absent
+    let resp = protected
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_fallback")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["project"], "fallback-app");
+
+    // 4. require_explicit_project rejects missing header with 400 missing_project_attribution
+    let resp = protected
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_strict")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = read_json(resp).await;
+    assert_eq!(body["error"], "missing_project_attribution");
+
+    // 5. require_explicit_project rejects blank header with 400 missing_project_attribution
+    let resp = protected
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_strict")
+                .header(HEADER_GATEWAY_PROJECT, "   ")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = read_json(resp).await;
+    assert_eq!(body["error"], "missing_project_attribution");
+
+    // 6. require_explicit_project allows explicit header
+    let resp = protected
+        .oneshot(
+            Request::builder()
+                .uri("/proxy/test")
+                .header(AUTHORIZATION, "Bearer agw_strict")
+                .header(HEADER_GATEWAY_PROJECT, "ergondev/strict-proj")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["project"], "ergondev/strict-proj");
+
+    let metrics = state.metrics.render_prometheus(&state.drain);
+    assert!(
+        metrics.contains("agent_gateway_project_attribution_total{source=\"header\"} 2"),
+        "expected header=2 in metrics:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("agent_gateway_project_attribution_total{source=\"app_default\"} 1"),
+        "expected app_default=1 in metrics:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("agent_gateway_project_attribution_total{source=\"app_id\"} 1"),
+        "expected app_id=1 in metrics:\n{metrics}"
+    );
+    assert!(
+        metrics.contains("agent_gateway_project_attribution_total{source=\"rejected_missing\"} 2"),
+        "expected rejected_missing=2 in metrics:\n{metrics}"
+    );
 }

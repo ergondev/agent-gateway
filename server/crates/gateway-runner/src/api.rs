@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::api_error::ApiError;
-use crate::auth::authenticate;
+use crate::auth::{authenticate, resolve_caller_project, AuthenticatedCaller};
 use crate::custody::Custody;
 use crate::engine::Engine;
 use crate::error::ClassBError;
@@ -212,7 +212,11 @@ impl ClassBState {
         }
     }
 
-    async fn holder(&self, headers: &HeaderMap, engine: Engine) -> Result<String, ApiError> {
+    async fn holder(
+        &self,
+        headers: &HeaderMap,
+        engine: Engine,
+    ) -> Result<AuthenticatedCaller, ApiError> {
         let token = authorization(headers)?.and_then(parse_bearer_token);
         Ok(authenticate(self.app_tokens.as_ref(), token, &engine.scope()).await?)
     }
@@ -320,7 +324,17 @@ async fn issue(
     body: Bytes,
 ) -> Result<(StatusCode, Json<IssueResponse>), ApiError> {
     let engine = parse_engine(&engine)?;
-    let holder = state.holder(&headers, engine).await?;
+    let caller = state.holder(&headers, engine).await?;
+    let _attribution = match resolve_caller_project(&caller, &headers) {
+        Ok(attr) => attr,
+        Err(err) => {
+            if err.code == "missing_project_attribution" {
+                state.metrics.record_project_attribution_rejected();
+            }
+            return Err(err);
+        }
+    };
+    let holder = caller.app_name;
     let body: IssueBody = parse_body(&body)?;
     // Check and register with the runaway circuit breaker BEFORE any login leaves custody.
     let lease_guard = match state.lease_gate.as_deref() {
@@ -372,7 +386,7 @@ async fn renew(
     body: Bytes,
 ) -> Result<Json<LeaseResponse>, ApiError> {
     let engine = parse_engine(&engine)?;
-    let holder = state.holder(&headers, engine).await?;
+    let holder = state.holder(&headers, engine).await?.app_name;
     let body: RenewBody = parse_body(&body)?;
     let login = updated_login(&state, engine, body.login.as_ref())?;
     if let Some(gate) = state.lease_gate.as_deref() {
@@ -414,7 +428,7 @@ async fn revoke(
     body: Bytes,
 ) -> Result<Json<RevokeResponse>, ApiError> {
     let engine = parse_engine(&engine)?;
-    let holder = state.holder(&headers, engine).await?;
+    let holder = state.holder(&headers, engine).await?.app_name;
     let body: RevokeBody = parse_body(&body)?;
     let login = updated_login(&state, engine, body.login.as_ref())?;
     end_lease(

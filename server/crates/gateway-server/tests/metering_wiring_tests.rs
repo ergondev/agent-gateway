@@ -104,6 +104,8 @@ async fn setup_app(state: &AppState, name: &str, token: &str, daily_token_cap: O
             allowed_models: Some(Vec::new()),
             daily_token_cap: Some(daily_token_cap),
             daily_usd_micros_cap: Some(None),
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })
@@ -359,6 +361,8 @@ async fn store_error_and_policy_refusals_never_leak_internal_details() {
             allowed_models: Some(Vec::new()),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })
@@ -1121,6 +1125,8 @@ async fn m1_config_policy_defaults_enforced_identically_on_proxy_and_admin_dry_r
             allowed_models: Some(Vec::new()),
             daily_token_cap: None,
             daily_usd_micros_cap: None,
+            default_project: None,
+            require_explicit_project: None,
             enabled: Some(true),
             now: Utc::now(),
         })

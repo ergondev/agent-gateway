@@ -149,6 +149,12 @@ pub(crate) struct UpsertApp {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i64>, minimum = 0)]
     pub daily_usd_micros_cap: Option<Option<i64>>,
+    /// Default project used when `x-gateway-project` is absent. Null clears the default.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<String>)]
+    pub default_project: Option<Option<String>>,
+    /// When true, requests without `x-gateway-project` are rejected with 400 Bad Request.
+    pub require_explicit_project: Option<bool>,
     /// When `true`, creates a new app and fails with 409 Conflict if it already exists.
     pub create_only: Option<bool>,
     /// When `true`, updates or rotates an existing app and fails with 404 Not Found if missing.
@@ -724,6 +730,13 @@ impl AdminService {
         }
         check_cap("daily_token_cap", body.daily_token_cap)?;
         check_cap("daily_usd_micros_cap", body.daily_usd_micros_cap)?;
+        let default_project = match body.default_project {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => Some(Some(gateway_core::validate_default_project(&raw).map_err(
+                |e| AdminError::invalid_code("invalid_default_project", e.to_string()),
+            )?)),
+        };
         let create_only = body.create_only.unwrap_or(false);
         let must_exist = body.must_exist.unwrap_or(false);
         if create_only && must_exist {
@@ -744,6 +757,8 @@ impl AdminService {
             allowed_models: body.allowed_models,
             daily_token_cap: body.daily_token_cap,
             daily_usd_micros_cap: body.daily_usd_micros_cap,
+            default_project,
+            require_explicit_project: body.require_explicit_project,
             enabled: body.enabled,
             now: Utc::now(),
         };

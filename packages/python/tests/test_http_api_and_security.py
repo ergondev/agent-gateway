@@ -313,3 +313,127 @@ async def test_http_pre_cancelled_event() -> None:
     with pytest.raises(GatewayClientError) as exc_cancel:
         await collect_inference_response(req, adapter.stream(req))
     assert exc_cancel.value.code == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_http_sends_gateway_attribution_headers_only_to_gateways() -> None:
+    from agent_gateway.contract import RequestMetadata
+
+    captured: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.clear()
+        captured.update({k.lower(): v for k, v in request.headers.items()})
+        return _sse_response(
+            [
+                f"data: {json.dumps({'choices': [{'delta': {'content': 'ok'}, 'finish_reason': 'stop'}]})}\n\n",
+                "data: [DONE]\n\n",
+            ]
+        )
+
+    adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            providers={
+                "local": HttpProviderEndpointConfig(
+                    base_url="http://127.0.0.1:8080/v1", is_gateway=True
+                )
+            },
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    req = InferenceRequest(
+        provider="local",
+        model="qwen2.5-coder",
+        prompt="hi",
+        auth_mode="local",
+        metadata=RequestMetadata(
+            project="  ergondev/agent-gateway  ",
+            issue="mo-yrood0",
+            agent="worker-1",
+            session_id="sess-123",
+        ),
+    )
+    resp = await collect_inference_response(req, adapter.stream(req))
+    assert resp.text == "ok"
+    assert captured["x-gateway-project"] == "ergondev/agent-gateway"
+    assert captured["x-gateway-issue"] == "mo-yrood0"
+    assert captured["x-gateway-agent"] == "worker-1"
+    assert captured["x-gateway-session"] == "sess-123"
+
+    # Default vendor endpoints must NOT receive x-gateway-* headers.
+    vendor_adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            providers={
+                "openai": HttpProviderEndpointConfig(api_key="sk-test"),
+                "anthropic": HttpProviderEndpointConfig(api_key="sk-ant-test"),
+                "gemini": HttpProviderEndpointConfig(api_key="AIza-test"),
+            },
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    for provider in ("openai", "anthropic", "gemini"):
+        vreq = InferenceRequest(
+            provider=provider,  # type: ignore[arg-type]
+            model="test-model",
+            prompt="hi",
+            auth_mode="api_key",
+            metadata=RequestMetadata(
+                project="ergondev/secret-proj", issue="mo-1", agent="a", session_id="s"
+            ),
+        )
+        await collect_inference_response(vreq, vendor_adapter.stream(vreq))
+        for key in ("x-gateway-project", "x-gateway-issue", "x-gateway-agent", "x-gateway-session"):
+            assert key not in captured
+
+    # Cross-origin base_url override on a gateway provider must NOT receive x-gateway-* headers.
+    override_adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            allow_per_request_base_url=True,
+            providers={
+                "local": HttpProviderEndpointConfig(
+                    base_url="http://127.0.0.1:8080/v1", is_gateway=True
+                )
+            },
+            transport=httpx.MockTransport(handler),
+        )
+    )
+    oreq = InferenceRequest(
+        provider="local",
+        model="qwen2.5-coder",
+        prompt="hi",
+        auth_mode="local",
+        adapter_options={"base_url": "https://other.example.com/v1"},
+        metadata=RequestMetadata(
+            project="ergondev/secret-proj", issue="mo-1", agent="a", session_id="s"
+        ),
+    )
+    await collect_inference_response(oreq, override_adapter.stream(oreq))
+    for key in ("x-gateway-project", "x-gateway-issue", "x-gateway-agent", "x-gateway-session"):
+        assert key not in captured
+
+
+@pytest.mark.asyncio
+async def test_http_rejects_invalid_attribution_headers() -> None:
+    from agent_gateway.contract import RequestMetadata
+
+    adapter = HttpApiAdapter(
+        HttpApiAdapterOptions(
+            providers={
+                "local": HttpProviderEndpointConfig(
+                    base_url="http://127.0.0.1:8080/v1", is_gateway=True
+                )
+            },
+            transport=httpx.MockTransport(lambda _: _sse_response([])),
+        )
+    )
+    for bad_project in ("bad\r\nheader", "bad\x0bheader", "has space", "non-ascii-é", "a" * 129):
+        req = InferenceRequest(
+            provider="local",
+            model="qwen2.5-coder",
+            prompt="hi",
+            auth_mode="local",
+            metadata=RequestMetadata(project=bad_project),
+        )
+        with pytest.raises(GatewayClientError) as exc:
+            await collect_inference_response(req, adapter.stream(req))
+        assert exc.value.code == "invalid_request"

@@ -1024,9 +1024,11 @@ dependencies = [
 name = "gateway-server"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "futures-util",
  "gateway-admin",
@@ -1046,6 +1048,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "nix",
+ "parquet",
  "prost-types",
  "serde",
  "serde_json",

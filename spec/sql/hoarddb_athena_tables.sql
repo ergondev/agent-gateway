@@ -113,8 +113,72 @@ TBLPROPERTIES (
     'parquet.compression' = 'SNAPPY'
 );
 
+-- Deduplicated view over `transcript_records` so at-least-once Parquet replays and concurrent
+-- replica ingests for the same transcript `id` only count once.
+CREATE OR REPLACE VIEW transcript_records_deduped AS
+SELECT
+    id,
+    source_gateway,
+    source_record_id,
+    usage_ledger_v2_id,
+    recorded_at,
+    completed_at,
+    app_id,
+    project,
+    issue_id,
+    agent_id,
+    session_id,
+    provider,
+    account_id,
+    model,
+    requested_model,
+    modality,
+    track,
+    api_dialect,
+    http_method,
+    request_path,
+    status_code,
+    latency_ms,
+    streaming,
+    finish_reason,
+    input_tokens,
+    output_tokens,
+    cache_read_tokens,
+    cache_write_tokens,
+    reasoning_tokens,
+    tts_characters,
+    audio_input_ms,
+    audio_output_ms,
+    cost_usd_micros,
+    raw_request_sha256,
+    raw_request_bytes,
+    raw_request_stored_bytes,
+    raw_request_content_type,
+    raw_request_manifest_json,
+    raw_response_sha256,
+    raw_response_bytes,
+    raw_response_stored_bytes,
+    raw_response_content_type,
+    raw_response_manifest_json,
+    system_prompt_sha256,
+    tools_sha256,
+    raw_request_headers_json,
+    raw_response_headers_json,
+    normalised_json,
+    redaction_applied,
+    dt,
+    app
+FROM (
+    SELECT
+        *,
+        ROW_NUMBER() OVER (PARTITION BY id ORDER BY recorded_at DESC) AS rn
+    FROM transcript_records
+)
+WHERE rn = 1;
+
 -- Deduplicated view over `usage_ledger` so late settles that race with `reap_abandoned` across
--- replicas only count once (keeps the latest `recorded_at`, which stores `settled_at`).
+-- replicas only count once (authoritative settled rows beat reaped `estimated = true` placeholders,
+-- then the latest `recorded_at`, which stores `settled_at`).
 CREATE OR REPLACE VIEW usage_ledger_deduped AS
 SELECT
     recorded_at,
@@ -202,7 +266,7 @@ SELECT
     COUNT(*)                                            AS transcript_count,
     SUM(raw_request_bytes + raw_response_bytes)         AS logical_raw_bytes,
     SUM(raw_request_stored_bytes + raw_response_stored_bytes) AS stored_bytes
-FROM transcript_records
+FROM transcript_records_deduped
 WHERE dt >= '2026-12-01'
 GROUP BY dt
 ORDER BY dt DESC;

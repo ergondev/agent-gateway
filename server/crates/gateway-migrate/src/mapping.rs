@@ -1,6 +1,6 @@
 //! Conversion of legacy apps and account registries to target rows, and the published mapping table.
 
-use gateway_core::{validate_app_name, ModelPolicyMode};
+use gateway_core::{validate_app_name, validate_default_project, ModelPolicyMode};
 use serde::Serialize;
 
 use crate::catalog::{track_name, LegacyProvider};
@@ -58,6 +58,7 @@ pub const MAPPING: &[MappingRule] = &[
     rule("gateway_apps.name", "app_tokens.app_name", ""),
     rule("gateway_apps.models", "app_tokens.model_policy_mode, app_tokens.allowed_models", "no list and an empty list map to denylist with empty list (every model); non-empty maps to allowlist"),
     rule("gateway_apps.daily_tokens", "app_tokens.daily_token_cap", ""),
+    rule("gateway_apps.default_project", "app_tokens.default_project", ""),
     rule("gateway_apps.state", "app_tokens.enabled", "enabled when active and agent-gateway serves the provider"),
     rule("gateway_apps.created_at", "app_tokens.created_at", ""),
     rule("identities.json: account", "provider_accounts", "disabled and without credentials"),
@@ -72,7 +73,7 @@ pub const NOT_IMPORTED: &[MappingRule] = &[
     rule("provider_holds", "-", "unused by the legacy gateway, which keeps cooldowns in memory: cooldown_until stays NULL"),
     rule("usage_readings", "-", "quota snapshots are stale within minutes: agent-gateway must read its own"),
     rule("gateway_usage_history", "-", "already a part of gateway_usage: importing it would count usage twice"),
-    rule("gateway_apps.provider, target, reserve_percent, default_project", "-", "app_tokens has no column for them: a warning names each app that loses one"),
+    rule("gateway_apps.provider, target, reserve_percent", "-", "app_tokens has no column for them: a warning names each app that loses one"),
     rule("gateway_apps: other columns", "-", "owner, namespace, style, consumer and last use have no target"),
     rule("gateway_usage: other columns", "-", "timings, tool calls, stop reasons and attempt numbers have no target"),
 ];
@@ -116,9 +117,6 @@ fn lost_settings(app: &LegacyApp) -> Option<String> {
     if let Some(percent) = settings.reserve_percent {
         lost.push(format!("the reserve limit ({percent}%)"));
     }
-    if let Some(project) = settings.default_project {
-        lost.push(format!("the default project ({project})"));
-    }
     (!lost.is_empty()).then(|| {
         format!(
             "app {} loses {}: agent-gateway cannot store it, so nothing enforces it after the import",
@@ -147,12 +145,19 @@ pub fn map_app(app: &LegacyApp) -> Result<Entity, String> {
         "revoked" => false,
         _ => return Err("state is neither active nor revoked".to_string()),
     };
+    let default_project = app
+        .default_project
+        .as_deref()
+        .map(validate_default_project)
+        .transpose()
+        .map_err(|err| err.to_string())?;
     let served = LegacyProvider::is_served(&app.provider);
     Ok(Entity::App {
         name: app.name.clone(),
         model_policy_mode,
         allowed_models,
         daily_token_cap: app.daily_tokens,
+        default_project,
         enabled: active && served,
         created_at: app.created_at,
     })
@@ -394,7 +399,19 @@ mod tests {
         };
         let lost = &warnings(r#","reserve_percent":90,"default_project":"acme/shop""#)[0];
         assert!(lost.starts_with("app shop loses the account (pin one), "));
-        assert!(lost.contains("the reserve limit (90%), the default project (acme/shop)"));
+        assert!(lost.contains("the reserve limit (90%)"));
+        assert!(!lost.contains("default project"));
+        match map_app(&app(
+            "claude",
+            r#","state":"active","default_project":"acme/shop""#,
+        ))
+        .unwrap()
+        {
+            Entity::App {
+                default_project, ..
+            } => assert_eq!(default_project.as_deref(), Some("acme/shop")),
+            other => panic!("{other:?}"),
+        }
 
         let pool = |target: &str| {
             let mut app = app("zai", r#","state":"active""#);
