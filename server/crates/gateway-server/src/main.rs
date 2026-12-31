@@ -13,6 +13,7 @@ use gateway_metering::{
 use gateway_pools::{EnvelopeKeys, EnvelopeWriteFormat, PostgresPoolStore};
 use gateway_runner::{harden_process, InMemoryClassBStore, PostgresClassBStore, Runner};
 use gateway_server::serve::serve;
+use gateway_server::usage_sink::{ParquetSinkLedgerStore, UsageSinkDrain};
 use gateway_server::{
     build_class_b_runtime, build_connect_proxy, build_router, compute_shutdown_budgets,
     drain_breaker_bounded, load_class_b_keyring, persist_unstored_refreshes,
@@ -23,8 +24,9 @@ use gateway_server::{
 };
 use gateway_store::{create_pool, InMemoryStore, PostgresOptions, PostgresStore};
 use gateway_transcripts::{
-    InMemoryTranscriptStore, PostgresTranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
-    DEFAULT_SOURCE_GATEWAY,
+    DualTranscriptStore, InMemoryTranscriptStore, ParquetBufferConfig, PostgresTranscriptStore,
+    S3Client, S3Config, S3TranscriptStore, TranscriptRecorder, TranscriptRecorderConfig,
+    TranscriptStore, TranscriptStoreMode, DEFAULT_SOURCE_GATEWAY,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -68,6 +70,9 @@ const MAX_BREAKER_DRAIN_BUDGET: Duration = Duration::from_secs(5);
 /// Upper bound reserved for `TranscriptRecorder::drain` during shutdown so open streams cannot
 /// consume the entire pre-breaker budget and skip transcript flushing (PR #31 H5).
 const MAX_TRANSCRIPT_DRAIN_BUDGET: Duration = Duration::from_secs(3);
+/// Bounded reserve for the final S3 Parquet flush executed AFTER `CircuitBreaker::drain()` so
+/// late-settled usage rows are flushed without eating into the breaker's reserve.
+const MAX_S3_FINAL_FLUSH_BUDGET: Duration = Duration::from_secs(2);
 
 struct StartupEnv {
     config: GatewayConfig,
@@ -81,6 +86,8 @@ struct StartupEnv {
     class_b_keys: Option<Arc<gateway_runner::MasterKeyring>>,
     unstored_fallback_path: Option<PathBuf>,
     runner_shutdown_budget: Option<Duration>,
+    s3_config: Option<S3Config>,
+    transcript_store_mode: TranscriptStoreMode,
 }
 
 fn parse_bool_str(name: &str, raw: &str, default: bool) -> Result<bool, String> {
@@ -217,6 +224,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         load_class_b_keyring(config.class_b.enabled)?
     };
+    let (s3_config, transcript_store_mode) = if migrate_only {
+        (None, TranscriptStoreMode::Postgres)
+    } else {
+        let s3_config = S3Config::from_env()?;
+        let transcript_store_mode = TranscriptStoreMode::from_env(s3_config.is_some())?;
+        (s3_config, transcript_store_mode)
+    };
+    let s3_enabled = s3_config.is_some()
+        && matches!(
+            transcript_store_mode,
+            TranscriptStoreMode::S3 | TranscriptStoreMode::Dual
+        );
     let runner_shutdown_budget = if !migrate_only && config.class_b.enabled {
         let runner_config = runner_config_from_settings(&config.class_b)?;
         let breaker_reserve = shutdown_budgets.total.min(MAX_BREAKER_DRAIN_BUDGET);
@@ -224,10 +243,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .total
             .saturating_sub(breaker_reserve)
             .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
+        let s3_reserve = if s3_enabled {
+            shutdown_budgets
+                .total
+                .saturating_sub(breaker_reserve + transcript_reserve)
+                .min(MAX_S3_FINAL_FLUSH_BUDGET)
+        } else {
+            Duration::ZERO
+        };
         Some(validate_class_b_shutdown_budget(
             shutdown_budgets.total,
             runner_config.stop_grace,
-            breaker_reserve + transcript_reserve,
+            breaker_reserve + transcript_reserve + s3_reserve,
         )?)
     } else {
         None
@@ -253,6 +280,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         class_b_keys,
         unstored_fallback_path,
         runner_shutdown_budget,
+        s3_config,
+        transcript_store_mode,
     }))
 }
 
@@ -280,6 +309,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         class_b_keys,
         unstored_fallback_path,
         runner_shutdown_budget,
+        s3_config,
+        transcript_store_mode,
     } = startup;
 
     if migrate_only {
@@ -317,7 +348,20 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         .total
         .saturating_sub(breaker_reserve)
         .min(MAX_TRANSCRIPT_DRAIN_BUDGET);
-    let post_serve_reserve = breaker_reserve + transcript_reserve;
+    let s3_enabled = s3_config.is_some()
+        && matches!(
+            transcript_store_mode,
+            TranscriptStoreMode::S3 | TranscriptStoreMode::Dual
+        );
+    let s3_reserve = if s3_enabled {
+        shutdown_budgets
+            .total
+            .saturating_sub(breaker_reserve + transcript_reserve)
+            .min(MAX_S3_FINAL_FLUSH_BUDGET)
+    } else {
+        Duration::ZERO
+    };
+    let post_serve_reserve = breaker_reserve + transcript_reserve + s3_reserve;
     let limits = config.limits.clone();
 
     if admin_token.is_none() {
@@ -334,6 +378,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     }
 
     let deny_by_default_models = config.deny_by_default_models;
+    let mut dual_transcript_store: Option<Arc<DualTranscriptStore>> = None;
+    let mut usage_sink_drain: Option<Arc<dyn UsageSinkDrain>> = None;
     let mut state = AppState::new(config).with_admin_token(admin_token.clone());
     // Construct dynamic pricing catalog & syncer and preload any cached/overlay prices synchronously
     // so restarts serve prices immediately without blocking on upstream HTTP.
@@ -355,6 +401,34 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     // invalid configs fail cleanly instead of panicking in build_router.
     gateway_server::voice::build_voice_gateway(&state)?;
     gateway_server::mcp::build_mcp_server(&state)?;
+    let spool_dir = std::env::var("GATEWAY_TRANSCRIPT_SPOOL_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let s3_store: Option<Arc<S3TranscriptStore>> = match s3_config {
+        Some(cfg)
+            if matches!(
+                transcript_store_mode,
+                TranscriptStoreMode::S3 | TranscriptStoreMode::Dual
+            ) =>
+        {
+            let buf_cfg = ParquetBufferConfig::from_env(spool_dir.clone())?;
+            let client = S3Client::new(cfg)?;
+            info!(
+                mode = transcript_store_mode.as_str(),
+                bucket = %client.config().bucket,
+                prefix = %client.config().prefix,
+                max_buffer_rows = buf_cfg.max_buffer_rows,
+                max_buffer_bytes = buf_cfg.max_buffer_bytes,
+                flush_interval_secs = buf_cfg.flush_interval.as_secs(),
+                "initialized direct-to-S3 buffered Parquet transcript store"
+            );
+            Some(Arc::new(S3TranscriptStore::new(client, buf_cfg)))
+        }
+        _ => None,
+    };
+
     if let Some(database_url) = database_url {
         let pg = Arc::new(PostgresStore::from_url_with_options(
             &database_url,
@@ -418,26 +492,6 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             transcript_store.run_migrations().await?;
             info!("applied transcript storage migration 0006");
         }
-        let source_gateway = std::env::var("GATEWAY_SOURCE_GATEWAY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_SOURCE_GATEWAY.to_string());
-        let spool_dir = std::env::var("GATEWAY_TRANSCRIPT_SPOOL_DIR")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let transcripts = TranscriptRecorder::new(
-            transcript_store,
-            TranscriptRecorderConfig {
-                source_gateway,
-                max_concurrent_writes: TRANSCRIPT_MAX_CONCURRENT_WRITES,
-                spool_dir,
-                ..TranscriptRecorderConfig::default()
-            },
-        );
-
         // Separate small pool strictly for read-only admin usage reports and transcript admin reads/exports (H2 / PR #14 M1 / PR #31 H4).
         let report_opts = PostgresOptions {
             max_size: Some(REPORT_POOL_MAX_SIZE),
@@ -446,7 +500,45 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             ..PostgresOptions::default()
         };
         let report_pool = create_pool(&database_url, &report_opts)?;
-        let report_transcripts = Arc::new(PostgresTranscriptStore::from_pool(report_pool.clone()));
+        let source_gateway = std::env::var("GATEWAY_SOURCE_GATEWAY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SOURCE_GATEWAY.to_string());
+        let (active_transcript_store, report_transcripts): (
+            Arc<dyn TranscriptStore>,
+            Arc<dyn TranscriptStore>,
+        ) = match (transcript_store_mode, s3_store.clone()) {
+            (TranscriptStoreMode::S3, Some(s3)) => {
+                info!("GATEWAY_TRANSCRIPT_STORE=s3: writing transcripts directly to S3 Parquet (zero Postgres BYTEA writes)");
+                let s3_dyn: Arc<dyn TranscriptStore> = s3;
+                (Arc::clone(&s3_dyn), s3_dyn)
+            }
+            (TranscriptStoreMode::Dual, Some(s3)) => {
+                info!("GATEWAY_TRANSCRIPT_STORE=dual: dual-writing transcripts to Postgres and S3 Parquet");
+                let pg_report: Arc<dyn TranscriptStore> =
+                    Arc::new(PostgresTranscriptStore::from_pool(report_pool.clone()));
+                let dual = Arc::new(DualTranscriptStore::new(transcript_store, s3));
+                dual_transcript_store = Some(Arc::clone(&dual));
+                let dual_dyn: Arc<dyn TranscriptStore> = dual;
+                (dual_dyn, pg_report)
+            }
+            _ => {
+                let pg_report: Arc<dyn TranscriptStore> =
+                    Arc::new(PostgresTranscriptStore::from_pool(report_pool.clone()));
+                (transcript_store, pg_report)
+            }
+        };
+        let transcripts = TranscriptRecorder::new(
+            active_transcript_store,
+            TranscriptRecorderConfig {
+                source_gateway,
+                max_concurrent_writes: TRANSCRIPT_MAX_CONCURRENT_WRITES,
+                spool_dir: spool_dir.clone(),
+                ..TranscriptRecorderConfig::default()
+            },
+        );
+
         let report_store = Arc::new(
             PostgresMeteringStore::from_pool(report_pool)
                 .with_answer_timeout(METERING_ANSWER_TIMEOUT),
@@ -458,7 +550,15 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             RunawayLimits::default(),
             BREAKER_MAX_CONCURRENCY,
         );
-        let meter = Meter::with_live_prices(live_prices.clone(), metering_store, breaker.clone());
+        let live_ledger: Arc<dyn gateway_metering::LedgerStore> = match s3_store.clone() {
+            Some(s3) => {
+                let sink = Arc::new(ParquetSinkLedgerStore::new(metering_store, s3));
+                usage_sink_drain = Some(sink.clone());
+                sink
+            }
+            None => metering_store,
+        };
+        let meter = Meter::with_live_prices(live_prices.clone(), live_ledger, breaker.clone());
         if class_b_settings.enabled {
             let keys = class_b_keys
                 .clone()
@@ -516,14 +616,26 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         }
         let mem_metering = Arc::new(InMemoryMeteringStore::new());
         let mem_breaker = CircuitBreaker::new(mem_metering.clone(), RunawayLimits::default());
-        let mem_meter = Meter::with_live_prices(
-            live_prices.clone(),
-            mem_metering.clone(),
-            mem_breaker.clone(),
-        );
+        let live_ledger: Arc<dyn gateway_metering::LedgerStore> = match s3_store.clone() {
+            Some(s3) => {
+                let sink = Arc::new(ParquetSinkLedgerStore::new(mem_metering.clone(), s3));
+                usage_sink_drain = Some(sink.clone());
+                sink
+            }
+            None => mem_metering.clone(),
+        };
+        let mem_meter =
+            Meter::with_live_prices(live_prices.clone(), live_ledger, mem_breaker.clone());
+        let active_mem_store: Arc<dyn TranscriptStore> = match s3_store.clone() {
+            Some(s3) => s3,
+            None => Arc::new(InMemoryTranscriptStore::new()),
+        };
         let mem_transcripts = TranscriptRecorder::new(
-            Arc::new(InMemoryTranscriptStore::new()),
-            TranscriptRecorderConfig::default(),
+            active_mem_store,
+            TranscriptRecorderConfig {
+                spool_dir,
+                ..TranscriptRecorderConfig::default()
+            },
         );
         state = state
             .with_stores(mem.clone(), mem)
@@ -569,6 +681,10 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         abandoned_after,
     );
     let pricing_handle = price_syncer.spawn_background_loop(watch_cancel.clone());
+    let s3_flush_cancel = CancellationToken::new();
+    let s3_flush_handle = s3_store
+        .as_ref()
+        .map(|s3| s3.spawn_flush_loop(s3_flush_cancel.clone()));
     let maintenance = spawn_pool_maintenance(
         state.pool_runtime.affinity_store(),
         refresh_manager.clone(),
@@ -647,7 +763,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
     };
 
     let shutdown_deadline = shutdown_start + shutdown_budgets.total;
-    let non_breaker_deadline = shutdown_deadline - breaker_reserve;
+    let non_breaker_deadline = shutdown_deadline - (breaker_reserve + s3_reserve);
     let pre_transcript_deadline = non_breaker_deadline - transcript_reserve;
     let remaining_total = || shutdown_deadline.saturating_duration_since(Instant::now());
     let remaining_before_breaker =
@@ -761,8 +877,12 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         info!("transcript recorder drained cleanly");
     }
 
-    // Drain any in-flight breaker settlements within the dedicated reserved budget.
-    let breaker_budget = remaining_total().min(MAX_BREAKER_DRAIN_BUDGET);
+    // Drain any in-flight breaker settlements within the dedicated reserved budget BEFORE
+    // stopping the S3 flush loop and draining mirror queues so late-settled usage rows are
+    // captured and flushed without starving the S3 flush reserve.
+    let breaker_budget = remaining_total()
+        .saturating_sub(s3_reserve)
+        .min(MAX_BREAKER_DRAIN_BUDGET);
     if breaker_budget.is_zero() {
         warn!("circuit breaker drain skipped: zero remaining shutdown budget");
     } else if !drain_breaker_bounded(&breaker, breaker_budget).await {
@@ -770,6 +890,54 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
             breaker_budget_secs = breaker_budget.as_secs(),
             "circuit breaker drain timed out before exit"
         );
+    }
+
+    // Stop the periodic S3 Parquet flush loop, drain both the dual transcript mirror queue and
+    // the usage mirror queue, and then run the final deadline-bounded S3 flush (spilling any
+    // in-flight or buffered rows atomically to disk if S3 stalls).
+    s3_flush_cancel.cancel();
+    if let Some(flush_handle) = s3_flush_handle {
+        let abort = flush_handle.abort_handle();
+        let loop_wait = remaining_total().min(Duration::from_millis(500));
+        if tokio::time::timeout(loop_wait, flush_handle).await.is_err() {
+            abort.abort();
+            warn!(
+                loop_wait_ms = loop_wait.as_millis(),
+                "S3 Parquet periodic flush loop did not stop promptly; proceeding to deadline-bounded drain and spill"
+            );
+        }
+    }
+    if s3_store.is_some() {
+        let s3_budget = remaining_total().min(MAX_S3_FINAL_FLUSH_BUDGET);
+        let s3_deadline = tokio::time::Instant::now() + s3_budget;
+        // Drain both mirror queues BEFORE running the final S3 flush so neither can starve the
+        // other or eat the entire flush deadline before the second queue starts draining.
+        let mirror_budget = s3_budget / 2;
+        let mirror_deadline = tokio::time::Instant::now() + mirror_budget;
+        match (&dual_transcript_store, &usage_sink_drain) {
+            (Some(dual), Some(sink)) => {
+                tokio::join!(
+                    dual.drain_mirror(mirror_deadline),
+                    sink.drain(mirror_deadline)
+                );
+            }
+            (Some(dual), None) => {
+                dual.drain_mirror(mirror_deadline).await;
+            }
+            (None, Some(sink)) => {
+                sink.drain(mirror_deadline).await;
+            }
+            (None, None) => {}
+        }
+        if let Some(ref s3) = s3_store {
+            if let Err(err) = s3.flush_with_deadline(s3_deadline).await {
+                warn!(
+                    %err,
+                    s3_budget_ms = s3_budget.as_millis(),
+                    "final S3 Parquet flush finished with error (unflushed rows spilled or counted as dropped)"
+                );
+            }
+        }
     }
 
     info!("agent-gateway server stopped");

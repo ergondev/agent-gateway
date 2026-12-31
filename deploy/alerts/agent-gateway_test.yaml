@@ -153,3 +153,32 @@ tests:
       - eval_time: 16m
         alertname: AgentGatewayHighLatencyP95
         exp_alerts: []
+
+  # S3 Parquet dropped rows and mirror drops must fire their alerts.
+  - interval: 1m
+    input_series:
+      - series: 'agent_gateway_s3_parquet_dropped_rows_total{instance="gw-1:8080"}'
+        values: '0+1x10'
+      - series: 'agent_gateway_s3_mirror_dropped_total{instance="gw-1:8080"}'
+        values: '0+2x10'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: AgentGatewayS3ParquetDroppedRows
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              service: agent-gateway
+              instance: gw-1:8080
+            exp_annotations:
+              summary: "agent-gateway dropped S3 Parquet rows"
+              description: "Instance gw-1:8080 dropped 5 S3 Parquet row(s) in the last 5 minutes (retry buffer cap exceeded or both S3 flush and local spill failed)."
+      - eval_time: 6m
+        alertname: AgentGatewayS3MirrorDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              service: agent-gateway
+              instance: gw-1:8080
+            exp_annotations:
+              summary: "agent-gateway dropped dual-write S3 mirror items"
+              description: "Instance gw-1:8080 dropped 10 mirrored transcript or usage item(s) in the last 5 minutes (mirror queue/byte budget full, S3 mirror error, or shutdown drain timeout)."

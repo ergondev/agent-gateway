@@ -22,6 +22,18 @@ pub const METRIC_TRANSCRIPTS_DROPPED_TOTAL: &str = "agent_gateway_transcripts_dr
 pub const METRIC_TRANSCRIPTS_QUEUED_BYTES: &str = "agent_gateway_transcripts_queued_bytes";
 #[rustfmt::skip]
 pub const METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES: &str = "agent_gateway_transcripts_spool_queued_bytes";
+#[rustfmt::skip]
+pub const METRIC_S3_PARQUET_FLUSHES_TOTAL: &str = "agent_gateway_s3_parquet_flushes_total";
+#[rustfmt::skip]
+pub const METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL: &str = "agent_gateway_s3_parquet_flush_errors_total";
+#[rustfmt::skip]
+pub const METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL: &str = "agent_gateway_s3_parquet_dropped_rows_total";
+#[rustfmt::skip]
+pub const METRIC_S3_MIRROR_DROPPED_TOTAL: &str = "agent_gateway_s3_mirror_dropped_total";
+#[rustfmt::skip]
+pub const METRIC_S3_CHUNKS_UPLOADED_TOTAL: &str = "agent_gateway_s3_chunks_uploaded_total";
+#[rustfmt::skip]
+pub const METRIC_S3_CHUNKS_DEDUPED_TOTAL: &str = "agent_gateway_s3_chunks_deduped_total";
 pub const METRIC_PROJECT_ATTRIBUTION_TOTAL: &str = "agent_gateway_project_attribution_total";
 
 /// Single source of truth for every exported Prometheus metric family name.
@@ -39,6 +51,12 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_TRANSCRIPTS_DROPPED_TOTAL,
     METRIC_TRANSCRIPTS_QUEUED_BYTES,
     METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES,
+    METRIC_S3_PARQUET_FLUSHES_TOTAL,
+    METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL,
+    METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL,
+    METRIC_S3_MIRROR_DROPPED_TOTAL,
+    METRIC_S3_CHUNKS_UPLOADED_TOTAL,
+    METRIC_S3_CHUNKS_DEDUPED_TOTAL,
     METRIC_PROJECT_ATTRIBUTION_TOTAL,
 ];
 
@@ -124,6 +142,12 @@ pub struct MetricsRegistry {
     transcripts_dropped: AtomicU64,
     transcripts_queued_bytes: AtomicU64,
     transcripts_spool_queued_bytes: AtomicU64,
+    s3_parquet_flushes: AtomicU64,
+    s3_parquet_flush_errors: AtomicU64,
+    s3_parquet_dropped_rows: AtomicU64,
+    s3_mirror_dropped: AtomicU64,
+    s3_chunks_uploaded: AtomicU64,
+    s3_chunks_deduped: AtomicU64,
 }
 
 impl Default for MetricsRegistry {
@@ -142,12 +166,41 @@ impl MetricsRegistry {
             transcripts_dropped: AtomicU64::new(0),
             transcripts_queued_bytes: AtomicU64::new(0),
             transcripts_spool_queued_bytes: AtomicU64::new(0),
+            s3_parquet_flushes: AtomicU64::new(0),
+            s3_parquet_flush_errors: AtomicU64::new(0),
+            s3_parquet_dropped_rows: AtomicU64::new(0),
+            s3_mirror_dropped: AtomicU64::new(0),
+            s3_chunks_uploaded: AtomicU64::new(0),
+            s3_chunks_deduped: AtomicU64::new(0),
         }
     }
 
     pub fn set_upstreams_configured(&self, count: usize) {
         self.upstreams_configured
             .store(count as u64, Ordering::Relaxed);
+    }
+
+    /// Synchronises S3 Parquet writer and chunk deduplication counters from the active store.
+    pub fn set_s3_stats(
+        &self,
+        flushes: u64,
+        flush_errors: u64,
+        dropped_rows: u64,
+        mirror_dropped: u64,
+        chunks_uploaded: u64,
+        chunks_deduped: u64,
+    ) {
+        self.s3_parquet_flushes.store(flushes, Ordering::Relaxed);
+        self.s3_parquet_flush_errors
+            .store(flush_errors, Ordering::Relaxed);
+        self.s3_parquet_dropped_rows
+            .store(dropped_rows, Ordering::Relaxed);
+        self.s3_mirror_dropped
+            .store(mirror_dropped, Ordering::Relaxed);
+        self.s3_chunks_uploaded
+            .store(chunks_uploaded, Ordering::Relaxed);
+        self.s3_chunks_deduped
+            .store(chunks_deduped, Ordering::Relaxed);
     }
 
     /// Synchronises transcript recorder counters/gauges from the live `TranscriptRecorder`.
@@ -412,6 +465,72 @@ impl MetricsRegistry {
             out,
             "{METRIC_TRANSCRIPTS_SPOOL_QUEUED_BYTES} {}",
             self.transcripts_spool_queued_bytes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_PARQUET_FLUSHES_TOTAL} Total buffered Parquet part files flushed to S3-compatible storage."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_PARQUET_FLUSHES_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_PARQUET_FLUSHES_TOTAL} {}",
+            self.s3_parquet_flushes.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL} Total failed attempts to flush buffered Parquet part files to S3-compatible storage."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_PARQUET_FLUSH_ERRORS_TOTAL} {}",
+            self.s3_parquet_flush_errors.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} Total Parquet rows dropped after exceeding retry buffer caps or failing both S3 flush and local spill."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_PARQUET_DROPPED_ROWS_TOTAL} {}",
+            self.s3_parquet_dropped_rows.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_MIRROR_DROPPED_TOTAL} Total dual-write transcript or usage mirror items dropped due to queue/byte caps, mirror errors, or shutdown timeout."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_MIRROR_DROPPED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_MIRROR_DROPPED_TOTAL} {}",
+            self.s3_mirror_dropped.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_CHUNKS_UPLOADED_TOTAL} Total unique content-addressed FastCDC chunks uploaded to S3-compatible storage."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_CHUNKS_UPLOADED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_CHUNKS_UPLOADED_TOTAL} {}",
+            self.s3_chunks_uploaded.load(Ordering::Relaxed)
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_S3_CHUNKS_DEDUPED_TOTAL} Total content-addressed FastCDC chunk uploads skipped via deduplication cache or HEAD check."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_S3_CHUNKS_DEDUPED_TOTAL} counter");
+        let _ = writeln!(
+            out,
+            "{METRIC_S3_CHUNKS_DEDUPED_TOTAL} {}",
+            self.s3_chunks_deduped.load(Ordering::Relaxed)
         );
 
         let _ = writeln!(

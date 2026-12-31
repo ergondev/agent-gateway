@@ -227,8 +227,16 @@ impl LedgerStore for InMemoryMeteringStore {
         older_than: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<u64, StoreError> {
+        Ok(self.reap_abandoned_rows(older_than, now).await?.len() as u64)
+    }
+
+    async fn reap_abandoned_rows(
+        &self,
+        older_than: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<LedgerRow>, StoreError> {
         let mut ledger = lock(&self.ledger);
-        let mut reaped = 0u64;
+        let mut reaped = Vec::new();
         let Ledger { rows, days, .. } = &mut *ledger;
         for row in rows.iter_mut() {
             if row.settled_at.is_none() && row.admitted_at < older_than {
@@ -242,7 +250,7 @@ impl LedgerStore for InMemoryMeteringStore {
                 row.cost_usd_micros = Some(row.reserved_usd_micros);
                 row.charged_tokens = row.reserved_tokens;
                 row.status_code = None;
-                reaped += 1;
+                reaped.push(row.clone());
             }
         }
         Ok(reaped)

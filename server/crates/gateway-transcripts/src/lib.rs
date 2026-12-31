@@ -21,6 +21,8 @@ pub mod normalize;
 pub mod postgres;
 pub mod recorder;
 pub mod redact;
+pub mod s3;
+pub mod s3_store;
 pub mod store;
 
 pub use codec::{
@@ -42,4 +44,12 @@ pub use recorder::{
     TranscriptRecorderMetrics,
 };
 pub use redact::{redact_header_map, redact_headers_btree, redact_path_query};
-pub use store::{InMemoryTranscriptStore, TranscriptStore};
+pub use s3::{
+    normalize_prefix, sanitize_partition_value, PutIfNoneMatchOutcome, S3Client, S3Config,
+};
+pub use s3_store::{
+    encode_transcript_parquet, encode_usage_parquet, transcript_parquet_schema,
+    usage_parquet_schema, ChunkRef, DualTranscriptStore, ParquetBufferConfig, PayloadManifest,
+    S3TranscriptStore, TranscriptParquetRow, TranscriptStoreMode, UsageParquetRecord,
+};
+pub use store::{InMemoryTranscriptStore, S3MetricsSnapshot, TranscriptStore};

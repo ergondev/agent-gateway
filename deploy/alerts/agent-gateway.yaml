@@ -121,6 +121,26 @@ groups:
           summary: "agent-gateway is spooling transcripts to disk"
           description: "Instance {{ $labels.instance }} spooled {{ $value }} transcript record(s) to local disk in the last 5 minutes; replay with agent-gateway-migrate transcripts once Postgres recovers."
 
+      - alert: AgentGatewayS3ParquetDroppedRows
+        expr: increase(agent_gateway_s3_parquet_dropped_rows_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway dropped S3 Parquet rows"
+          description: "Instance {{ $labels.instance }} dropped {{ $value }} S3 Parquet row(s) in the last 5 minutes (retry buffer cap exceeded or both S3 flush and local spill failed)."
+
+      - alert: AgentGatewayS3MirrorDropped
+        expr: increase(agent_gateway_s3_mirror_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+          service: agent-gateway
+        annotations:
+          summary: "agent-gateway dropped dual-write S3 mirror items"
+          description: "Instance {{ $labels.instance }} dropped {{ $value }} mirrored transcript or usage item(s) in the last 5 minutes (mirror queue/byte budget full, S3 mirror error, or shutdown drain timeout)."
+
   - name: agent-gateway.latency
     rules:
       - alert: AgentGatewayHighLatencyP95
