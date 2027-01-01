@@ -1,8 +1,8 @@
 //! App-authenticated HTTP routes for recording verification outcomes and querying weighted
 //! efficiency scores (`/v1/efficiency/outcomes` and `/v1/efficiency/scores`).
 
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, Weak};
 
 use axum::extract::{DefaultBodyLimit, Extension, Query, State};
 use axum::http::StatusCode;
@@ -20,18 +20,53 @@ use gateway_metering::{
 use gateway_store::StoreError;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{AppState, AuthenticatedApp};
 
 /// Body size limit for `POST /v1/efficiency/outcomes` (16 KiB).
 const EFFICIENCY_OUTCOME_MAX_BODY_BYTES: usize = 16 * 1024;
-/// Maximum concurrent app-authenticated `GET /v1/efficiency/scores` queries so app tokens
-/// cannot starve the shared report pool used by the Admin API.
-const EFFICIENCY_SCORES_MAX_CONCURRENT: usize = 4;
+/// Maximum total concurrent app-authenticated efficiency DB operations (both outcome writes and
+/// score reads). Kept strictly below the 4-connection report pool so app traffic can never starve
+/// Admin API reports.
+const EFFICIENCY_GLOBAL_MAX_CONCURRENT: usize = 2;
+/// Maximum concurrent efficiency DB operations per app so a single noisy app cannot exhaust the
+/// global budget and trigger 429s for other apps.
+const EFFICIENCY_PER_APP_MAX_CONCURRENT: usize = 1;
 
 #[derive(Clone)]
-struct EfficiencyConcurrencyLimit(Arc<Semaphore>);
+struct EfficiencyConcurrencyLimit {
+    global: Arc<Semaphore>,
+    per_app: Arc<Mutex<HashMap<String, Weak<Semaphore>>>>,
+}
+
+impl EfficiencyConcurrencyLimit {
+    fn new() -> Self {
+        Self {
+            global: Arc::new(Semaphore::new(EFFICIENCY_GLOBAL_MAX_CONCURRENT)),
+            per_app: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn try_acquire(&self, app_name: &str) -> Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)> {
+        let app_sem = {
+            let mut map = self.per_app.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() > 256 {
+                map.retain(|_, weak| weak.strong_count() > 0);
+            }
+            if let Some(existing) = map.get(app_name).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let sem = Arc::new(Semaphore::new(EFFICIENCY_PER_APP_MAX_CONCURRENT));
+                map.insert(app_name.to_string(), Arc::downgrade(&sem));
+                sem
+            }
+        };
+        let app_permit = app_sem.try_acquire_owned().ok()?;
+        let global_permit = self.global.clone().try_acquire_owned().ok()?;
+        Some((app_permit, global_permit))
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,8 +107,7 @@ struct EfficiencyScoresParams {
 }
 
 pub fn efficiency_router() -> Router<AppState> {
-    let limiter =
-        EfficiencyConcurrencyLimit(Arc::new(Semaphore::new(EFFICIENCY_SCORES_MAX_CONCURRENT)));
+    let limiter = EfficiencyConcurrencyLimit::new();
     Router::new()
         .route(
             "/v1/efficiency/outcomes",
@@ -123,6 +157,7 @@ async fn record_outcome(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
     Extension(attribution): Extension<RequestAttribution>,
+    Extension(limiter): Extension<EfficiencyConcurrencyLimit>,
     Json(body): Json<RecordOutcomeBody>,
 ) -> Response {
     let Some(outcome) = VerificationOutcome::parse(&body.outcome) else {
@@ -135,9 +170,10 @@ async fn record_outcome(
             ),
         );
     };
+    let app_name = app.app_name;
     let raw_outcome = NewEfficiencyOutcome {
         ledger_id: body.ledger_id,
-        app_id: app.app_name,
+        app_id: app_name.clone(),
         project: body.project.or(attribution.project),
         issue_id: body.issue_id.or(attribution.issue),
         session_id: body.session_id.or(attribution.session),
@@ -155,14 +191,38 @@ async fn record_outcome(
             return error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string());
         }
     };
-    match state.outcome_store.record_outcome(&new_outcome).await {
-        Ok(record) => {
-            state
-                .metrics
-                .record_efficiency_outcome(record.outcome.as_str());
-            (StatusCode::CREATED, Json(record)).into_response()
+    let Some(permits) = limiter.try_acquire(&app_name) else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many concurrent efficiency requests; retry shortly",
+        );
+    };
+    // Hold permits inside a spawned task so client disconnects cannot release them before the DB
+    // call completes.
+    match tokio::spawn(async move {
+        let _permits = permits;
+        match state.outcome_store.record_outcome(&new_outcome).await {
+            Ok(record) => {
+                state
+                    .metrics
+                    .record_efficiency_outcome(record.outcome.as_str());
+                (StatusCode::CREATED, Json(record)).into_response()
+            }
+            Err(err) => store_error_response(err, "failed to record efficiency outcome"),
         }
-        Err(err) => store_error_response(err, "failed to record efficiency outcome"),
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::error!(error = %err, "efficiency outcome write task failed");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "failed to record efficiency outcome",
+            )
+        }
     }
 }
 
@@ -172,14 +232,6 @@ async fn get_scores(
     Extension(limiter): Extension<EfficiencyConcurrencyLimit>,
     Query(params): Query<EfficiencyScoresParams>,
 ) -> Response {
-    let Ok(_permit) = limiter.0.clone().try_acquire_owned() else {
-        return error_response(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
-            "too many concurrent efficiency score queries; retry shortly",
-        );
-    };
-
     let now = Utc::now();
     let window_days = state.config.efficiency.default_window_days;
     let window = match resolve_efficiency_window(params.since, params.until, now, window_days) {
@@ -211,6 +263,7 @@ async fn get_scores(
         .limit
         .unwrap_or(DEFAULT_EFFICIENCY_LIMIT)
         .clamp(1, MAX_EFFICIENCY_LIMIT);
+    let app_name = app.app_name;
     let query = EfficiencyQuery {
         since: window.since,
         until: window.until,
@@ -218,10 +271,18 @@ async fn get_scores(
         provider: params.provider,
         model: params.model,
         project: params.project,
-        app_id: Some(app.app_name),
+        app_id: Some(app_name.clone()),
         task_type: params.task_type,
         min_samples: params.min_samples.unwrap_or(0),
         limit,
+    };
+
+    let Some(permits) = limiter.try_acquire(&app_name) else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many concurrent efficiency score queries; retry shortly",
+        );
     };
 
     let mut matches = std::collections::BTreeMap::new();
@@ -252,41 +313,88 @@ async fn get_scores(
         task_type: query.task_type.clone(),
     };
 
-    let ledger_rows = match state
-        .report_ledger
-        .rows(&ledger_filter, None, MAX_EFFICIENCY_LEDGER_ROWS)
+    // Hold permits inside a spawned task so client disconnects cannot release them before the
+    // in-flight DB queries and computation finish.
+    match tokio::spawn(async move {
+        let _permits = permits;
+        let ledger_rows = match state
+            .report_ledger
+            .rows(&ledger_filter, None, MAX_EFFICIENCY_LEDGER_ROWS)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                return store_error_response(
+                    err,
+                    "failed to load ledger rows for efficiency scores",
+                );
+            }
+        };
+        let outcomes = match state
+            .outcome_store
+            .list_outcomes(&outcome_filter, MAX_EFFICIENCY_OUTCOME_ROWS)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                return store_error_response(err, "failed to load outcomes for efficiency scores");
+            }
+        };
+        let efficiency_config = state.config.efficiency;
+        match tokio::task::spawn_blocking(move || {
+            compute_efficiency_scores(&ledger_rows, &outcomes, &query, &efficiency_config)
+        })
         .await
-    {
-        Ok(rows) => rows,
-        Err(err) => {
-            return store_error_response(err, "failed to load ledger rows for efficiency scores");
+        {
+            Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+            Err(err) => {
+                tracing::error!(error = %err, "efficiency score computation task failed");
+                error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "compute_error",
+                    "failed to compute efficiency scores",
+                )
+            }
         }
-    };
-    let outcomes = match state
-        .outcome_store
-        .list_outcomes(&outcome_filter, MAX_EFFICIENCY_OUTCOME_ROWS)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) => {
-            return store_error_response(err, "failed to load outcomes for efficiency scores");
-        }
-    };
-    let efficiency_config = state.config.efficiency;
-    let response = match tokio::task::spawn_blocking(move || {
-        compute_efficiency_scores(&ledger_rows, &outcomes, &query, &efficiency_config)
     })
     .await
     {
         Ok(resp) => resp,
         Err(err) => {
-            tracing::error!(error = %err, "efficiency score computation task failed");
-            return error_response(
+            tracing::error!(error = %err, "efficiency score request task failed");
+            error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "compute_error",
                 "failed to compute efficiency scores",
-            );
+            )
         }
-    };
-    (StatusCode::OK, Json(response)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrency_limiter_enforces_per_app_and_global_bounds() {
+        let limiter = EfficiencyConcurrencyLimit::new();
+        const { assert!(EFFICIENCY_GLOBAL_MAX_CONCURRENT < 4) };
+
+        // App A takes its single per-app permit.
+        let permit_a = limiter.try_acquire("app-a").expect("app-a first permit");
+        // App A cannot take a second permit (per-app cap = 1) and therefore cannot starve app B.
+        assert!(limiter.try_acquire("app-a").is_none());
+
+        // App B can still acquire a permit while App A holds its slot.
+        let permit_b = limiter.try_acquire("app-b").expect("app-b first permit");
+
+        // Global cap (2) is now saturated, so App C gets rate-limited while 2 pool connections
+        // remain free for Admin API reports.
+        assert!(limiter.try_acquire("app-c").is_none());
+
+        // Releasing App A's permit allows App C to proceed.
+        drop(permit_a);
+        let _permit_c = limiter.try_acquire("app-c").expect("app-c after release");
+        drop(permit_b);
+    }
 }

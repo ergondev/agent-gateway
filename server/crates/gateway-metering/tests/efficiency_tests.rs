@@ -633,3 +633,60 @@ fn window_and_recorded_at_bounds_reject_extreme_dates() {
     too_old.recorded_at = now - TimeDelta::days(400);
     assert!(too_old.validate_and_normalize_at(now).is_err());
 }
+
+#[test]
+fn model_validation_matches_ledger_is_model_name() {
+    let now = Utc::now();
+    for raw_model in [
+        "claude-opus-5-6[1m]",
+        "claude-opus-4@20250514",
+        "  claude-opus-5-6[1m]  ",
+        "  claude-opus-4@20250514\t",
+    ] {
+        let outcome = NewEfficiencyOutcome {
+            ledger_id: None,
+            app_id: "app-a".to_string(),
+            project: None,
+            issue_id: None,
+            session_id: None,
+            provider: "anthropic".to_string(),
+            model: raw_model.to_string(),
+            task_type: None,
+            outcome: VerificationOutcome::Passed,
+            verification_score: None,
+            rework_count: 0,
+            recorded_at: now,
+        };
+        let normalized = outcome
+            .validate_and_normalize_at(now)
+            .unwrap_or_else(|e| panic!("expected model {raw_model:?} to be accepted, got {e}"));
+        assert_eq!(normalized.model, raw_model.trim());
+    }
+
+    for invalid_model in [
+        "",
+        "   ",
+        "https:evil.example/model",
+        "../escape",
+        "model\ninjected",
+    ] {
+        let outcome = NewEfficiencyOutcome {
+            ledger_id: None,
+            app_id: "app-a".to_string(),
+            project: None,
+            issue_id: None,
+            session_id: None,
+            provider: "anthropic".to_string(),
+            model: invalid_model.to_string(),
+            task_type: None,
+            outcome: VerificationOutcome::Passed,
+            verification_score: None,
+            rework_count: 0,
+            recorded_at: now,
+        };
+        assert!(
+            outcome.validate_and_normalize_at(now).is_err(),
+            "expected model {invalid_model:?} to be rejected"
+        );
+    }
+}

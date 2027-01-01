@@ -187,7 +187,7 @@ impl NewEfficiencyOutcome {
             .map_err(|err| EfficiencyValidationError::new("app_id", err.to_string()))?
             .to_string();
         let provider = normalize_required_ident("provider", &self.provider)?;
-        let model = normalize_required_ident("model", &self.model)?;
+        let model = normalize_model_name(&self.model)?;
         let project = normalize_optional_ident("project", self.project.as_deref())?;
         let issue_id = normalize_optional_ident("issue_id", self.issue_id.as_deref())?;
         let session_id = normalize_optional_ident("session_id", self.session_id.as_deref())?;
@@ -840,6 +840,20 @@ pub fn compute_efficiency_scores(
         truncated,
         scores,
     }
+}
+
+fn normalize_model_name(value: &str) -> Result<String, EfficiencyValidationError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(EfficiencyValidationError::new("model", "must not be empty"));
+    }
+    if !crate::policy::is_model_name(trimmed) {
+        return Err(EfficiencyValidationError::new(
+            "model",
+            "contains disallowed characters or invalid format",
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 fn normalize_required_ident(
