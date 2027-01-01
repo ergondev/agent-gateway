@@ -267,4 +267,43 @@ async fn efficiency_app_and_admin_endpoints_end_to_end() {
     .unwrap();
     assert!(body.contains("agent_gateway_efficiency_outcomes_total{outcome=\"passed\"} 1"));
     assert!(body.contains("agent_gateway_efficiency_outcomes_total{outcome=\"partial\"} 1"));
+
+    // Extreme negative date returns 400 cleanly instead of panicking.
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/v1/efficiency/scores?until=-262143-01-01T00:00:00Z",
+        Some(app_token.expose()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Admin route also rejects extreme dates and windows > 90 days.
+    let (status, _) = send_json(
+        &router,
+        Method::GET,
+        "/v1/admin/efficiency/scores?until=-262143-01-01T00:00:00Z",
+        Some(ADMIN_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Nonexistent ledger_id returns 400 with generic message (no existence oracle).
+    let (status, err_body) = send_json(
+        &router,
+        Method::POST,
+        "/v1/efficiency/outcomes",
+        Some(app_token.expose()),
+        Some(json!({
+            "ledger_id": 999999,
+            "provider": "anthropic",
+            "model": "claude-sonnet",
+            "outcome": "passed"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(err_body["message"], "invalid ledger_id");
 }

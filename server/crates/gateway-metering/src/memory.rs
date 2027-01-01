@@ -9,7 +9,7 @@ use gateway_store::StoreError;
 use crate::day::IctDay;
 use crate::efficiency::{
     EfficiencyOutcomeFilter, EfficiencyOutcomeRecord, EfficiencyOutcomeStore, NewEfficiencyOutcome,
-    VerificationOutcome,
+    INVALID_LEDGER_ID_MESSAGE,
 };
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
 use crate::lock;
@@ -387,25 +387,56 @@ impl EfficiencyOutcomeStore for InMemoryMeteringStore {
         &self,
         outcome: &NewEfficiencyOutcome,
     ) -> Result<EfficiencyOutcomeRecord, StoreError> {
-        outcome
-            .validate()
+        let normalized = outcome
+            .validate_and_normalize()
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+
+        // Lock ledger before outcomes to keep lock order consistent and verify ledger_id + app_id
+        // atomically with zero existence oracle.
+        let ledger = lock(&self.ledger);
+        if let Some(ledger_id) = normalized.ledger_id {
+            let index = usize::try_from(ledger_id.checked_sub(1).unwrap_or(usize::MAX as i64))
+                .ok()
+                .and_then(|i| ledger.rows.get(i));
+            match index {
+                Some(row) if row.app_id == normalized.app_id => {}
+                _ => return Err(StoreError::InvalidInput(INVALID_LEDGER_ID_MESSAGE.into())),
+            }
+        }
+        drop(ledger);
+
         let mut outcomes = lock(&self.outcomes);
+        if let Some(ledger_id) = normalized.ledger_id {
+            if let Some(existing) = outcomes.iter_mut().find(|r| r.ledger_id == Some(ledger_id)) {
+                existing.app_id = normalized.app_id;
+                existing.project = normalized.project;
+                existing.issue_id = normalized.issue_id;
+                existing.session_id = normalized.session_id;
+                existing.provider = normalized.provider;
+                existing.model = normalized.model;
+                existing.task_type = normalized.task_type;
+                existing.outcome = normalized.outcome;
+                existing.verification_score = normalized.verification_score;
+                existing.rework_count = normalized.rework_count;
+                existing.recorded_at = normalized.recorded_at;
+                return Ok(existing.clone());
+            }
+        }
         let id = outcomes.len() as i64 + 1;
         let record = EfficiencyOutcomeRecord {
             id,
-            ledger_id: outcome.ledger_id,
-            app_id: outcome.app_id.clone(),
-            project: outcome.project.clone(),
-            issue_id: outcome.issue_id.clone(),
-            session_id: outcome.session_id.clone(),
-            provider: outcome.provider.clone(),
-            model: outcome.model.clone(),
-            task_type: outcome.task_type.clone(),
-            outcome: outcome.outcome,
-            verification_score: outcome.verification_score,
-            rework_count: outcome.rework_count,
-            recorded_at: outcome.recorded_at,
+            ledger_id: normalized.ledger_id,
+            app_id: normalized.app_id,
+            project: normalized.project,
+            issue_id: normalized.issue_id,
+            session_id: normalized.session_id,
+            provider: normalized.provider,
+            model: normalized.model,
+            task_type: normalized.task_type,
+            outcome: normalized.outcome,
+            verification_score: normalized.verification_score,
+            rework_count: normalized.rework_count,
+            recorded_at: normalized.recorded_at,
         };
         outcomes.push(record.clone());
         Ok(record)
@@ -430,10 +461,4 @@ impl EfficiencyOutcomeStore for InMemoryMeteringStore {
         rows.truncate(limit as usize);
         Ok(rows)
     }
-}
-
-/// Ensure [`VerificationOutcome`] is referenced only when used.
-#[allow(dead_code)]
-fn _outcome_check(o: VerificationOutcome) -> &'static str {
-    o.as_str()
 }

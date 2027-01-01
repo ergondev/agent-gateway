@@ -299,6 +299,11 @@ pub trait TranscriptControl: Send + Sync {
 /// Weighted efficiency outcomes and score rollups. `gateway-metering` backs this.
 #[async_trait]
 pub trait EfficiencyControl: Send + Sync {
+    /// Configured default lookback window in days for efficiency score queries.
+    fn default_window_days(&self) -> u32 {
+        gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS
+    }
+
     async fn record_outcome(
         &self,
         outcome: &NewEfficiencyOutcome,

@@ -64,7 +64,7 @@ const EXPECTED_INDEXES: &[&str] = &[
     "idx_efficiency_outcomes_recorded",
     "idx_efficiency_outcomes_app_recorded",
     "idx_efficiency_outcomes_provider_model_recorded",
-    "idx_efficiency_outcomes_ledger_id",
+    "idx_efficiency_outcomes_ledger_id_unique",
 ];
 
 const SCHEMA_READY_SQL: &str = "\
@@ -1047,40 +1047,96 @@ impl EfficiencyOutcomeStore for PostgresMeteringStore {
         &self,
         outcome: &NewEfficiencyOutcome,
     ) -> Result<EfficiencyOutcomeRecord, StoreError> {
-        outcome
-            .validate()
+        let normalized = outcome
+            .validate_and_normalize()
             .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
         let mut connection = self.connect().await?;
-        let outcome_str = outcome.outcome.as_str();
-        let rows = connection
-            .query(
-                "INSERT INTO efficiency_outcomes (
-                     ledger_id, app_id, project, issue_id, session_id,
-                     provider, model, task_type, outcome, verification_score,
-                     rework_count, recorded_at
-                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-                 RETURNING id, ledger_id, app_id, project, issue_id, session_id,
-                           provider, model, task_type, outcome, verification_score,
-                           rework_count, recorded_at",
-                &[
-                    &outcome.ledger_id,
-                    &outcome.app_id,
-                    &outcome.project,
-                    &outcome.issue_id,
-                    &outcome.session_id,
-                    &outcome.provider,
-                    &outcome.model,
-                    &outcome.task_type,
-                    &outcome_str,
-                    &outcome.verification_score,
-                    &outcome.rework_count,
-                    &outcome.recorded_at,
-                ],
-            )
-            .await?;
-        let row = rows.first().ok_or_else(|| {
-            StoreError::Backend("INSERT efficiency_outcomes returned no row".into())
-        })?;
+        let outcome_str = normalized.outcome.as_str();
+        let rows = if normalized.ledger_id.is_some() {
+            // Atomically verify the referenced usage_ledger_v2 row exists and belongs to app_id,
+            // and upsert by ledger_id so retries never inflate outcome counts.
+            connection
+                .query(
+                    "WITH verified AS (
+                         SELECT id FROM usage_ledger_v2
+                         WHERE id = $1 AND app_id = $2
+                     )
+                     INSERT INTO efficiency_outcomes (
+                         ledger_id, app_id, project, issue_id, session_id,
+                         provider, model, task_type, outcome, verification_score,
+                         rework_count, recorded_at
+                     )
+                     SELECT verified.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+                     FROM verified
+                     ON CONFLICT (ledger_id) WHERE ledger_id IS NOT NULL DO UPDATE SET
+                         project = EXCLUDED.project,
+                         issue_id = EXCLUDED.issue_id,
+                         session_id = EXCLUDED.session_id,
+                         provider = EXCLUDED.provider,
+                         model = EXCLUDED.model,
+                         task_type = EXCLUDED.task_type,
+                         outcome = EXCLUDED.outcome,
+                         verification_score = EXCLUDED.verification_score,
+                         rework_count = EXCLUDED.rework_count,
+                         recorded_at = EXCLUDED.recorded_at
+                     WHERE efficiency_outcomes.app_id = EXCLUDED.app_id
+                     RETURNING id, ledger_id, app_id, project, issue_id, session_id,
+                               provider, model, task_type, outcome, verification_score,
+                               rework_count, recorded_at",
+                    &[
+                        &normalized.ledger_id,
+                        &normalized.app_id,
+                        &normalized.project,
+                        &normalized.issue_id,
+                        &normalized.session_id,
+                        &normalized.provider,
+                        &normalized.model,
+                        &normalized.task_type,
+                        &outcome_str,
+                        &normalized.verification_score,
+                        &normalized.rework_count,
+                        &normalized.recorded_at,
+                    ],
+                )
+                .await?
+        } else {
+            connection
+                .query(
+                    "INSERT INTO efficiency_outcomes (
+                         ledger_id, app_id, project, issue_id, session_id,
+                         provider, model, task_type, outcome, verification_score,
+                         rework_count, recorded_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                     RETURNING id, ledger_id, app_id, project, issue_id, session_id,
+                               provider, model, task_type, outcome, verification_score,
+                               rework_count, recorded_at",
+                    &[
+                        &normalized.ledger_id,
+                        &normalized.app_id,
+                        &normalized.project,
+                        &normalized.issue_id,
+                        &normalized.session_id,
+                        &normalized.provider,
+                        &normalized.model,
+                        &normalized.task_type,
+                        &outcome_str,
+                        &normalized.verification_score,
+                        &normalized.rework_count,
+                        &normalized.recorded_at,
+                    ],
+                )
+                .await?
+        };
+        let Some(row) = rows.first() else {
+            if normalized.ledger_id.is_some() {
+                return Err(StoreError::InvalidInput(
+                    crate::efficiency::INVALID_LEDGER_ID_MESSAGE.into(),
+                ));
+            }
+            return Err(StoreError::Backend(
+                "INSERT efficiency_outcomes returned no row".into(),
+            ));
+        };
         read_efficiency_outcome_row(row)
     }
 
@@ -1187,6 +1243,10 @@ mod tests {
         sql_indexes.extend(names_after(
             EFFICIENCY_SCHEMA_SQL,
             "CREATE INDEX IF NOT EXISTS ",
+        ));
+        sql_indexes.extend(names_after(
+            EFFICIENCY_SCHEMA_SQL,
+            "CREATE UNIQUE INDEX IF NOT EXISTS ",
         ));
         assert_eq!(sql_tables, EXPECTED_TABLES);
         assert_eq!(sql_indexes, EXPECTED_INDEXES);

@@ -1290,6 +1290,7 @@ struct EfficiencyScoresParams {
     app: Option<String>,
     task_type: Option<String>,
     min_samples: Option<usize>,
+    limit: Option<usize>,
 }
 
 /// Record a verification/quality outcome (admin only).
@@ -1347,20 +1348,14 @@ async fn get_efficiency_scores(
     Query(params): Query<EfficiencyScoresParams>,
 ) -> ApiResult<gateway_metering::EfficiencyScoresResponse> {
     let now = Utc::now();
-    let default_window = gateway_metering::EfficiencyQuery::default_window(
+    let default_window_days = service.efficiency_default_window_days();
+    let window = gateway_metering::resolve_efficiency_window(
+        params.since,
+        params.until,
         now,
-        gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS,
-    );
-    let until = params.until.unwrap_or(default_window.until);
-    let since = params.since.unwrap_or_else(|| {
-        until - chrono::TimeDelta::days(i64::from(gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS))
-    });
-    if since >= until {
-        return Err(AdminError::invalid(
-            "the start time (since) must be before the end time (until)",
-        )
-        .into());
-    }
+        default_window_days,
+    )
+    .map_err(|err| AdminError::invalid(err.message))?;
     let group_by = match params.group_by.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let mut set = std::collections::BTreeSet::new();
@@ -1376,9 +1371,13 @@ async fn get_efficiency_scores(
         }
         _ => gateway_metering::EfficiencyQuery::default_group_by(),
     };
+    let limit = params
+        .limit
+        .unwrap_or(gateway_metering::DEFAULT_EFFICIENCY_LIMIT)
+        .clamp(1, gateway_metering::MAX_EFFICIENCY_LIMIT);
     let query = gateway_metering::EfficiencyQuery {
-        since,
-        until,
+        since: window.since,
+        until: window.until,
         group_by,
         provider: params.provider,
         model: params.model,
@@ -1386,6 +1385,7 @@ async fn get_efficiency_scores(
         app_id: params.app,
         task_type: params.task_type,
         min_samples: params.min_samples.unwrap_or(0),
+        limit,
     };
     let response = service.efficiency_scores(&query).await?;
     Ok(Json(response))

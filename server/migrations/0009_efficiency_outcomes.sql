@@ -36,8 +36,8 @@ BEGIN
         CREATE INDEX IF NOT EXISTS idx_efficiency_outcomes_provider_model_recorded
             ON efficiency_outcomes (provider, model, recorded_at DESC);
     END IF;
-    IF 'idx_efficiency_outcomes_ledger_id' <> ALL (known) THEN
-        CREATE INDEX IF NOT EXISTS idx_efficiency_outcomes_ledger_id
+    IF 'idx_efficiency_outcomes_ledger_id_unique' <> ALL (known) THEN
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_efficiency_outcomes_ledger_id_unique
             ON efficiency_outcomes (ledger_id)
             WHERE ledger_id IS NOT NULL;
     END IF;

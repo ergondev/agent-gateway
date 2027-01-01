@@ -387,14 +387,18 @@ impl MeteringEfficiency {
 
 #[async_trait]
 impl EfficiencyControl for MeteringEfficiency {
+    fn default_window_days(&self) -> u32 {
+        self.config.default_window_days
+    }
+
     async fn record_outcome(
         &self,
         outcome: &NewEfficiencyOutcome,
     ) -> Result<EfficiencyOutcomeRecord, AdminError> {
-        outcome
-            .validate()
+        let normalized = outcome
+            .validate_and_normalize()
             .map_err(|err| AdminError::invalid(err.to_string()))?;
-        let record = self.outcomes.record_outcome(outcome).await?;
+        let record = self.outcomes.record_outcome(&normalized).await?;
         if let Some(metrics) = &self.metrics {
             metrics.record_efficiency_outcome(record.outcome.as_str());
         }
@@ -445,11 +449,12 @@ impl EfficiencyControl for MeteringEfficiency {
             .outcomes
             .list_outcomes(&outcome_filter, MAX_EFFICIENCY_OUTCOME_ROWS)
             .await?;
-        Ok(compute_efficiency_scores(
-            &ledger_rows,
-            &outcomes,
-            query,
-            &self.config,
-        ))
+        let query_owned = query.clone();
+        let config_owned = self.config;
+        tokio::task::spawn_blocking(move || {
+            compute_efficiency_scores(&ledger_rows, &outcomes, &query_owned, &config_owned)
+        })
+        .await
+        .map_err(|err| AdminError::Backend(format!("efficiency score computation failed: {err}")))
     }
 }

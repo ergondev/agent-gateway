@@ -5,8 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
-use chrono::{DateTime, TimeDelta, Utc};
-use gateway_core::{validate_app_name, EfficiencyConfig, EfficiencyWeights, MAX_ATTRIBUTION_LEN};
+use chrono::{DateTime, Datelike, TimeDelta, Utc};
+use gateway_core::{
+    sanitize_attribution_value, validate_app_name, EfficiencyConfig, EfficiencyWeights,
+    MAX_ATTRIBUTION_LEN,
+};
 use gateway_store::StoreError;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +23,19 @@ pub const MAX_REWORK_COUNT: i32 = 10_000;
 pub const MAX_EFFICIENCY_LEDGER_ROWS: u32 = 50_000;
 /// Maximum outcome rows returned when computing efficiency rollups in one query.
 pub const MAX_EFFICIENCY_OUTCOME_ROWS: u32 = 50_000;
+/// Maximum time span allowed for a single efficiency scores query (90 days).
+pub const MAX_EFFICIENCY_WINDOW_DAYS: i64 = 90;
+/// Default maximum number of score groups returned in one response.
+pub const DEFAULT_EFFICIENCY_LIMIT: usize = 200;
+/// Hard cap on the number of score groups returned in one response.
+pub const MAX_EFFICIENCY_LIMIT: usize = 1_000;
+/// Maximum allowed future skew for `recorded_at` (5 minutes).
+pub const MAX_RECORDED_AT_FUTURE_SECS: i64 = 300;
+/// Maximum allowed age for `recorded_at` (365 days).
+pub const MAX_RECORDED_AT_PAST_DAYS: i64 = 365;
+/// Generic error message returned for both missing and cross-app `ledger_id` references
+/// to prevent an existence oracle.
+pub const INVALID_LEDGER_ID_MESSAGE: &str = "invalid ledger_id";
 
 /// Verification or quality outcome attached to a turn, session, issue, or provider/model pair.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,16 +172,26 @@ pub struct NewEfficiencyOutcome {
 }
 
 impl NewEfficiencyOutcome {
-    /// Validates identifiers, score bounds (`0.0..=1.0`, no NaN/Inf), and non-negative counters.
-    pub fn validate(&self) -> Result<(), EfficiencyValidationError> {
-        validate_app_name(&self.app_id)
-            .map_err(|err| EfficiencyValidationError::new("app_id", err.to_string()))?;
-        validate_required_ident("provider", &self.provider)?;
-        validate_required_ident("model", &self.model)?;
-        validate_optional_ident("project", self.project.as_deref())?;
-        validate_optional_ident("issue_id", self.issue_id.as_deref())?;
-        validate_optional_ident("session_id", self.session_id.as_deref())?;
-        validate_optional_ident("task_type", self.task_type.as_deref())?;
+    /// Validates and normalizes identifiers, score bounds (`0.0..=1.0`, no NaN/Inf),
+    /// non-negative counters, and `recorded_at` bounds relative to `Utc::now()`.
+    pub fn validate_and_normalize(&self) -> Result<Self, EfficiencyValidationError> {
+        self.validate_and_normalize_at(Utc::now())
+    }
+
+    /// Validates and normalizes fields using an explicit reference timestamp.
+    pub fn validate_and_normalize_at(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<Self, EfficiencyValidationError> {
+        let app_id = validate_app_name(&self.app_id)
+            .map_err(|err| EfficiencyValidationError::new("app_id", err.to_string()))?
+            .to_string();
+        let provider = normalize_required_ident("provider", &self.provider)?;
+        let model = normalize_required_ident("model", &self.model)?;
+        let project = normalize_optional_ident("project", self.project.as_deref())?;
+        let issue_id = normalize_optional_ident("issue_id", self.issue_id.as_deref())?;
+        let session_id = normalize_optional_ident("session_id", self.session_id.as_deref())?;
+        let task_type = normalize_optional_ident("task_type", self.task_type.as_deref())?;
         if let Some(ledger_id) = self.ledger_id {
             if ledger_id <= 0 {
                 return Err(EfficiencyValidationError::new(
@@ -188,7 +214,48 @@ impl NewEfficiencyOutcome {
                 format!("must be between 0 and {MAX_REWORK_COUNT}"),
             ));
         }
-        Ok(())
+        if !(1..=9999).contains(&self.recorded_at.year()) {
+            return Err(EfficiencyValidationError::new(
+                "recorded_at",
+                "must be in the years 0001 to 9999",
+            ));
+        }
+        let max_future = now + TimeDelta::seconds(MAX_RECORDED_AT_FUTURE_SECS);
+        let max_past = now - TimeDelta::days(MAX_RECORDED_AT_PAST_DAYS);
+        if self.recorded_at > max_future {
+            return Err(EfficiencyValidationError::new(
+                "recorded_at",
+                format!(
+                    "must not be more than {MAX_RECORDED_AT_FUTURE_SECS} seconds in the future"
+                ),
+            ));
+        }
+        if self.recorded_at < max_past {
+            return Err(EfficiencyValidationError::new(
+                "recorded_at",
+                format!("must not be older than {MAX_RECORDED_AT_PAST_DAYS} days"),
+            ));
+        }
+        Ok(Self {
+            ledger_id: self.ledger_id,
+            app_id,
+            project,
+            issue_id,
+            session_id,
+            provider,
+            model,
+            task_type,
+            outcome: self.outcome,
+            verification_score: self.verification_score,
+            rework_count: self.rework_count,
+            recorded_at: self.recorded_at,
+        })
+    }
+
+    /// Validates identifiers, score bounds (`0.0..=1.0`, no NaN/Inf), non-negative counters,
+    /// and `recorded_at` bounds.
+    pub fn validate(&self) -> Result<(), EfficiencyValidationError> {
+        self.validate_and_normalize().map(|_| ())
     }
 }
 
@@ -262,6 +329,47 @@ pub struct EfficiencyWindow {
     pub until: DateTime<Utc>,
 }
 
+/// Resolves and validates a `since`/`until` time window for efficiency score queries.
+///
+/// Enforces RFC 3339 years `1..=9999` (preventing calendar arithmetic panics), `since < until`,
+/// and a maximum span of [`MAX_EFFICIENCY_WINDOW_DAYS`] days.
+pub fn resolve_efficiency_window(
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    default_window_days: u32,
+) -> Result<EfficiencyWindow, EfficiencyValidationError> {
+    if [since, until]
+        .iter()
+        .flatten()
+        .any(|at| !(1..=9999).contains(&at.year()))
+    {
+        return Err(EfficiencyValidationError::new(
+            "window",
+            "since and until must be in the years 0001 to 9999",
+        ));
+    }
+    let resolved_until = until.unwrap_or(now);
+    let default_days = i64::from(default_window_days.max(1)).min(MAX_EFFICIENCY_WINDOW_DAYS);
+    let resolved_since = since.unwrap_or_else(|| resolved_until - TimeDelta::days(default_days));
+    if resolved_since >= resolved_until {
+        return Err(EfficiencyValidationError::new(
+            "window",
+            "the start time (since) must be before the end time (until)",
+        ));
+    }
+    if resolved_until - resolved_since > TimeDelta::days(MAX_EFFICIENCY_WINDOW_DAYS) {
+        return Err(EfficiencyValidationError::new(
+            "window",
+            format!("the efficiency time range cannot exceed {MAX_EFFICIENCY_WINDOW_DAYS} days"),
+        ));
+    }
+    Ok(EfficiencyWindow {
+        since: resolved_since,
+        until: resolved_until,
+    })
+}
+
 /// Parameters controlling rollup grouping and filtering.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EfficiencyQuery {
@@ -274,11 +382,12 @@ pub struct EfficiencyQuery {
     pub app_id: Option<String>,
     pub task_type: Option<String>,
     pub min_samples: usize,
+    pub limit: usize,
 }
 
 impl EfficiencyQuery {
     pub fn default_window(now: DateTime<Utc>, default_window_days: u32) -> EfficiencyWindow {
-        let days = i64::from(default_window_days.max(1));
+        let days = i64::from(default_window_days.max(1)).min(MAX_EFFICIENCY_WINDOW_DAYS);
         EfficiencyWindow {
             since: now - TimeDelta::days(days),
             until: now,
@@ -301,18 +410,21 @@ pub struct EfficiencyScoreRow {
     pub project: Option<String>,
     pub app: Option<String>,
     pub task_type: Option<String>,
-    pub efficiency_score: f64,
+    pub efficiency_score: Option<f64>,
     /// Aligned with `ergondev/agent-router`'s `ShadowEventV1.reward_score` contract in `[0.0, 1.0]`.
-    pub reward_score: f64,
+    pub reward_score: Option<f64>,
     pub quality_score: f64,
-    pub cost_score: f64,
-    pub speed_score: f64,
+    pub cost_score: Option<f64>,
+    pub speed_score: Option<f64>,
     pub quality_source: QualitySource,
     pub sample_count: usize,
+    pub ledger_samples: usize,
     pub outcome_samples: usize,
-    pub avg_cost_usd_micros: f64,
-    pub p50_latency_ms: f64,
-    pub p95_latency_ms: f64,
+    pub priced_samples: usize,
+    pub latency_samples: usize,
+    pub avg_cost_usd_micros: Option<f64>,
+    pub p50_latency_ms: Option<f64>,
+    pub p95_latency_ms: Option<f64>,
     pub avg_charged_tokens: f64,
     pub success_rate: f64,
     pub verification_pass_rate: Option<f64>,
@@ -323,6 +435,7 @@ pub struct EfficiencyScoreRow {
 pub struct EfficiencyScoresResponse {
     pub window: EfficiencyWindow,
     pub weights: EfficiencyWeights,
+    pub truncated: bool,
     pub scores: Vec<EfficiencyScoreRow>,
 }
 
@@ -339,6 +452,7 @@ struct GroupKey {
 struct GroupAccumulator {
     settled_turns: usize,
     successful_turns: usize,
+    priced_turns: usize,
     total_cost_usd_micros: f64,
     total_charged_tokens: f64,
     latencies_ms: Vec<f64>,
@@ -433,14 +547,17 @@ fn build_group_key_from_outcome(
 
 /// Computes weighted efficiency scores across settled ledger rows and verification outcomes.
 ///
-/// The returned list is sorted by `efficiency_score` descending (with deterministic tie-breaking
-/// on sample count and group key).
+/// The returned list is sorted by `efficiency_score` descending (with `None` ranked after scored
+/// groups and deterministic tie-breaking on sample count and group key).
 pub fn compute_efficiency_scores(
     ledger_rows: &[LedgerRow],
     outcomes: &[EfficiencyOutcomeRecord],
     query: &EfficiencyQuery,
     config: &EfficiencyConfig,
 ) -> EfficiencyScoresResponse {
+    let mut truncated = ledger_rows.len() >= MAX_EFFICIENCY_LEDGER_ROWS as usize
+        || outcomes.len() >= MAX_EFFICIENCY_OUTCOME_ROWS as usize;
+
     let mut groups: BTreeMap<GroupKey, GroupAccumulator> = BTreeMap::new();
     let ledger_by_id: BTreeMap<i64, &LedgerRow> = ledger_rows
         .iter()
@@ -448,14 +565,21 @@ pub fn compute_efficiency_scores(
         .map(|row| (row.id, row))
         .collect();
 
-    // If grouping by task_type, map ledger rows that are linked by ledger_id to their task_type.
+    // Build ledger_id -> task_type whenever we either group by or filter on task_type.
+    // Always verify matching app_id so outcomes cannot cross-attribute another app's ledger row.
+    let need_task_type =
+        query.group_by.contains(&EfficiencyGroupBy::TaskType) || query.task_type.is_some();
     let mut ledger_task_type: BTreeMap<i64, String> = BTreeMap::new();
-    if query.group_by.contains(&EfficiencyGroupBy::TaskType) {
+    if need_task_type {
         for outcome in outcomes {
             if let (Some(lid), Some(tt)) = (outcome.ledger_id, outcome.task_type.as_deref()) {
-                ledger_task_type
-                    .entry(lid)
-                    .or_insert_with(|| tt.to_string());
+                if let Some(row) = ledger_by_id.get(&lid) {
+                    if row.app_id == outcome.app_id {
+                        ledger_task_type
+                            .entry(lid)
+                            .or_insert_with(|| tt.to_string());
+                    }
+                }
             }
         }
     }
@@ -484,16 +608,22 @@ pub fn compute_efficiency_scores(
             continue;
         }
 
-        let mut key = build_group_key_from_ledger(row, &query.group_by);
-        if query.group_by.contains(&EfficiencyGroupBy::TaskType) {
-            key.task_type = ledger_task_type.get(&row.id).cloned();
-        }
+        let row_task_type = if need_task_type {
+            ledger_task_type.get(&row.id).cloned()
+        } else {
+            None
+        };
         if query
             .task_type
             .as_deref()
-            .is_some_and(|v| key.task_type.as_deref() != Some(v))
+            .is_some_and(|v| row_task_type.as_deref() != Some(v))
         {
             continue;
+        }
+
+        let mut key = build_group_key_from_ledger(row, &query.group_by);
+        if query.group_by.contains(&EfficiencyGroupBy::TaskType) {
+            key.task_type = row_task_type;
         }
 
         let acc = groups.entry(key).or_default();
@@ -504,7 +634,12 @@ pub fn compute_efficiency_scores(
         {
             acc.successful_turns += 1;
         }
-        acc.total_cost_usd_micros += row.cost_usd_micros.unwrap_or(0).max(0) as f64;
+        if !row.unpriced {
+            if let Some(cost) = row.cost_usd_micros {
+                acc.priced_turns += 1;
+                acc.total_cost_usd_micros += cost.max(0) as f64;
+            }
+        }
         acc.total_charged_tokens += row.charged_tokens.max(0) as f64;
         let latency_ms = (settled_at - row.admitted_at).num_milliseconds().max(0) as f64;
         acc.latencies_ms.push(latency_ms);
@@ -543,9 +678,12 @@ pub fn compute_efficiency_scores(
         }
 
         let mut key = build_group_key_from_outcome(outcome, &query.group_by);
-        // Prefer linked ledger row's final provider/model when present (handles failovers).
+        // Prefer linked ledger row's final provider/model when present and app_id matches (handles failovers).
         if let Some(lid) = outcome.ledger_id {
             if let Some(row) = ledger_by_id.get(&lid) {
+                if row.app_id != outcome.app_id {
+                    continue;
+                }
                 if query.group_by.contains(&EfficiencyGroupBy::Provider) {
                     key.provider = Some(row.provider.clone());
                 }
@@ -566,33 +704,33 @@ pub fn compute_efficiency_scores(
 
     let mut scores = Vec::new();
     for (key, mut acc) in groups {
-        let sample_count = acc.settled_turns.max(acc.outcomes.len());
-        if sample_count < query.min_samples {
+        let ledger_samples = acc.settled_turns;
+        let outcome_samples = acc.outcomes.len();
+        let sample_count = ledger_samples.max(outcome_samples);
+        // Filter min_samples on actual metered turns, never self-reported outcomes alone.
+        if ledger_samples < query.min_samples {
             continue;
         }
 
-        let avg_cost_usd_micros = if acc.settled_turns > 0 {
-            acc.total_cost_usd_micros / acc.settled_turns as f64
-        } else {
-            0.0
-        };
-        let avg_charged_tokens = if acc.settled_turns > 0 {
-            acc.total_charged_tokens / acc.settled_turns as f64
+        let avg_cost_usd_micros =
+            (acc.priced_turns > 0).then_some(acc.total_cost_usd_micros / acc.priced_turns as f64);
+        let avg_charged_tokens = if ledger_samples > 0 {
+            acc.total_charged_tokens / ledger_samples as f64
         } else {
             0.0
         };
         acc.latencies_ms
             .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p50_latency_ms = percentile(&acc.latencies_ms, 0.50);
-        let p95_latency_ms = percentile(&acc.latencies_ms, 0.95);
+        let latency_samples = acc.latencies_ms.len();
+        let p50_latency_ms = (latency_samples > 0).then(|| percentile(&acc.latencies_ms, 0.50));
+        let p95_latency_ms = (latency_samples > 0).then(|| percentile(&acc.latencies_ms, 0.95));
 
-        let success_rate = if acc.settled_turns > 0 {
-            (acc.successful_turns as f64 / acc.settled_turns as f64).clamp(0.0, 1.0)
+        let success_rate = if ledger_samples > 0 {
+            (acc.successful_turns as f64 / ledger_samples as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
 
-        let outcome_samples = acc.outcomes.len();
         let verification_pass_rate = if outcome_samples > 0 {
             let passed = acc.outcomes.iter().filter(|(_, p)| *p).count();
             Some((passed as f64 / outcome_samples as f64).clamp(0.0, 1.0))
@@ -602,24 +740,39 @@ pub fn compute_efficiency_scores(
 
         let (quality_score, quality_source) = if outcome_samples == 0 {
             (success_rate, QualitySource::SettlementFallback)
-        } else if acc.settled_turns == 0 || outcome_samples >= acc.settled_turns {
+        } else if ledger_samples == 0 || outcome_samples >= ledger_samples {
             let mean = acc.outcomes.iter().map(|(s, _)| *s).sum::<f64>() / outcome_samples as f64;
             (mean.clamp(0.0, 1.0), QualitySource::Verification)
         } else {
             // Mix explicit verification outcomes with settlement fallback for uncovered turns.
             let verified_sum = acc.outcomes.iter().map(|(s, _)| *s).sum::<f64>();
-            let uncovered = acc.settled_turns - outcome_samples;
-            let blended =
-                (verified_sum + uncovered as f64 * success_rate) / acc.settled_turns as f64;
+            let uncovered = ledger_samples - outcome_samples;
+            let blended = (verified_sum + uncovered as f64 * success_rate) / ledger_samples as f64;
             (blended.clamp(0.0, 1.0), QualitySource::Mixed)
         };
 
-        let cost_score = inverse_normalized_score(avg_cost_usd_micros, ref_cost);
-        let speed_score = inverse_normalized_score(p50_latency_ms, ref_latency);
-        let efficiency_score = (weights.quality * quality_score
-            + weights.cost * cost_score
-            + weights.speed * speed_score)
-            .clamp(0.0, 1.0);
+        let cost_score =
+            avg_cost_usd_micros.map(|avg_cost| inverse_normalized_score(avg_cost, ref_cost));
+        let speed_score =
+            p50_latency_ms.map(|p50_ms| inverse_normalized_score(p50_ms, ref_latency));
+
+        // Never default missing cost/speed telemetry to 1.0. Groups with zero metered ledger
+        // turns have no efficiency_score at all; otherwise re-normalize only available weights.
+        let efficiency_score = if ledger_samples == 0 {
+            None
+        } else {
+            let mut weight_sum = weights.quality;
+            let mut weighted_total = weights.quality * quality_score;
+            if let Some(cs) = cost_score {
+                weight_sum += weights.cost;
+                weighted_total += weights.cost * cs;
+            }
+            if let Some(ss) = speed_score {
+                weight_sum += weights.speed;
+                weighted_total += weights.speed * ss;
+            }
+            (weight_sum > 0.0).then(|| (weighted_total / weight_sum).clamp(0.0, 1.0))
+        };
 
         scores.push(EfficiencyScoreRow {
             provider: key.provider,
@@ -634,7 +787,10 @@ pub fn compute_efficiency_scores(
             speed_score,
             quality_source,
             sample_count,
+            ledger_samples,
             outcome_samples,
+            priced_samples: acc.priced_turns,
+            latency_samples,
             avg_cost_usd_micros,
             p50_latency_ms,
             p95_latency_ms,
@@ -645,16 +801,35 @@ pub fn compute_efficiency_scores(
     }
 
     scores.sort_by(|a, b| {
-        b.efficiency_score
-            .partial_cmp(&a.efficiency_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| b.sample_count.cmp(&a.sample_count))
-            .then_with(|| a.provider.cmp(&b.provider))
-            .then_with(|| a.model.cmp(&b.model))
-            .then_with(|| a.project.cmp(&b.project))
-            .then_with(|| a.app.cmp(&b.app))
-            .then_with(|| a.task_type.cmp(&b.task_type))
+        match (a.efficiency_score, b.efficiency_score) {
+            (Some(sa), Some(sb)) => sb
+                .partial_cmp(&sa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.ledger_samples.cmp(&a.ledger_samples))
+                .then_with(|| b.sample_count.cmp(&a.sample_count)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b
+                .ledger_samples
+                .cmp(&a.ledger_samples)
+                .then_with(|| b.sample_count.cmp(&a.sample_count)),
+        }
+        .then_with(|| a.provider.cmp(&b.provider))
+        .then_with(|| a.model.cmp(&b.model))
+        .then_with(|| a.project.cmp(&b.project))
+        .then_with(|| a.app.cmp(&b.app))
+        .then_with(|| a.task_type.cmp(&b.task_type))
     });
+
+    let effective_limit = if query.limit == 0 {
+        DEFAULT_EFFICIENCY_LIMIT
+    } else {
+        query.limit.min(MAX_EFFICIENCY_LIMIT)
+    };
+    if scores.len() > effective_limit {
+        truncated = true;
+        scores.truncate(effective_limit);
+    }
 
     EfficiencyScoresResponse {
         window: EfficiencyWindow {
@@ -662,39 +837,27 @@ pub fn compute_efficiency_scores(
             until: query.until,
         },
         weights,
+        truncated,
         scores,
     }
 }
 
-fn validate_required_ident(
+fn normalize_required_ident(
     field: &'static str,
     value: &str,
-) -> Result<(), EfficiencyValidationError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Err(EfficiencyValidationError::new(field, "must not be empty"));
-    }
-    if trimmed.len() > MAX_EFFICIENCY_FIELD_LEN {
-        return Err(EfficiencyValidationError::new(
-            field,
-            format!("must not exceed {MAX_EFFICIENCY_FIELD_LEN} bytes"),
-        ));
-    }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(EfficiencyValidationError::new(
-            field,
-            "must not contain control characters",
-        ));
-    }
-    Ok(())
+) -> Result<String, EfficiencyValidationError> {
+    sanitize_attribution_value(field, value)
+        .map_err(|err| EfficiencyValidationError::new(field, err.to_string()))?
+        .ok_or_else(|| EfficiencyValidationError::new(field, "must not be empty"))
 }
 
-fn validate_optional_ident(
+fn normalize_optional_ident(
     field: &'static str,
     value: Option<&str>,
-) -> Result<(), EfficiencyValidationError> {
-    if let Some(raw) = value {
-        validate_required_ident(field, raw)?;
+) -> Result<Option<String>, EfficiencyValidationError> {
+    match value {
+        Some(raw) => sanitize_attribution_value(field, raw)
+            .map_err(|err| EfficiencyValidationError::new(field, err.to_string())),
+        None => Ok(None),
     }
-    Ok(())
 }

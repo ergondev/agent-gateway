@@ -344,7 +344,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         transcript_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0008) in migrate-only mode"
+            "applied all gateway migrations (0001-0009) in migrate-only mode"
         );
         return Ok(());
     }
@@ -486,7 +486,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         );
         if run_migrations {
             metering_store.run_migrations().await?;
-            info!("applied metering migration 0004");
+            info!("applied metering migrations 0004 and 0009");
         }
 
         // Dedicated small pool for background transcript writes and external ingest (PR #31 H4).

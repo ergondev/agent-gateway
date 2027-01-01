@@ -93,11 +93,14 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub use breaker::{CircuitBreaker, RunningTurn};
 pub use day::IctDay;
 pub use efficiency::{
-    compute_efficiency_scores, inverse_normalized_score, outcome_quality_score, EfficiencyGroupBy,
-    EfficiencyOutcomeFilter, EfficiencyOutcomeRecord, EfficiencyOutcomeStore, EfficiencyQuery,
-    EfficiencyScoreRow, EfficiencyScoresResponse, EfficiencyValidationError, EfficiencyWindow,
-    NewEfficiencyOutcome, QualitySource, VerificationOutcome, MAX_EFFICIENCY_FIELD_LEN,
-    MAX_EFFICIENCY_LEDGER_ROWS, MAX_EFFICIENCY_OUTCOME_ROWS, MAX_REWORK_COUNT,
+    compute_efficiency_scores, inverse_normalized_score, outcome_quality_score,
+    resolve_efficiency_window, EfficiencyGroupBy, EfficiencyOutcomeFilter, EfficiencyOutcomeRecord,
+    EfficiencyOutcomeStore, EfficiencyQuery, EfficiencyScoreRow, EfficiencyScoresResponse,
+    EfficiencyValidationError, EfficiencyWindow, NewEfficiencyOutcome, QualitySource,
+    VerificationOutcome, DEFAULT_EFFICIENCY_LIMIT, INVALID_LEDGER_ID_MESSAGE,
+    MAX_EFFICIENCY_FIELD_LEN, MAX_EFFICIENCY_LEDGER_ROWS, MAX_EFFICIENCY_LIMIT,
+    MAX_EFFICIENCY_OUTCOME_ROWS, MAX_EFFICIENCY_WINDOW_DAYS, MAX_RECORDED_AT_FUTURE_SECS,
+    MAX_RECORDED_AT_PAST_DAYS, MAX_REWORK_COUNT,
 };
 pub use ledger::{Attribution, DailyUsage, LedgerStore, NewTurn, Receipt};
 pub use memory::InMemoryMeteringStore;

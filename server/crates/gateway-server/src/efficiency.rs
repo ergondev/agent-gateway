@@ -2,26 +2,36 @@
 //! efficiency scores (`/v1/efficiency/outcomes` and `/v1/efficiency/scores`).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::extract::{DefaultBodyLimit, Extension, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use gateway_core::RequestAttribution;
 use gateway_metering::{
-    compute_efficiency_scores, EfficiencyGroupBy, EfficiencyOutcomeFilter, EfficiencyQuery,
-    NewEfficiencyOutcome, UsageFilter, VerificationOutcome, MAX_EFFICIENCY_LEDGER_ROWS,
-    MAX_EFFICIENCY_OUTCOME_ROWS,
+    compute_efficiency_scores, resolve_efficiency_window, EfficiencyGroupBy,
+    EfficiencyOutcomeFilter, EfficiencyQuery, NewEfficiencyOutcome, UsageFilter,
+    VerificationOutcome, DEFAULT_EFFICIENCY_LIMIT, MAX_EFFICIENCY_LEDGER_ROWS,
+    MAX_EFFICIENCY_LIMIT, MAX_EFFICIENCY_OUTCOME_ROWS,
 };
+use gateway_store::StoreError;
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::{AppState, AuthenticatedApp};
 
 /// Body size limit for `POST /v1/efficiency/outcomes` (16 KiB).
 const EFFICIENCY_OUTCOME_MAX_BODY_BYTES: usize = 16 * 1024;
+/// Maximum concurrent app-authenticated `GET /v1/efficiency/scores` queries so app tokens
+/// cannot starve the shared report pool used by the Admin API.
+const EFFICIENCY_SCORES_MAX_CONCURRENT: usize = 4;
+
+#[derive(Clone)]
+struct EfficiencyConcurrencyLimit(Arc<Semaphore>);
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,15 +68,19 @@ struct EfficiencyScoresParams {
     project: Option<String>,
     task_type: Option<String>,
     min_samples: Option<usize>,
+    limit: Option<usize>,
 }
 
 pub fn efficiency_router() -> Router<AppState> {
+    let limiter =
+        EfficiencyConcurrencyLimit(Arc::new(Semaphore::new(EFFICIENCY_SCORES_MAX_CONCURRENT)));
     Router::new()
         .route(
             "/v1/efficiency/outcomes",
             post(record_outcome).layer(DefaultBodyLimit::max(EFFICIENCY_OUTCOME_MAX_BODY_BYTES)),
         )
         .route("/v1/efficiency/scores", get(get_scores))
+        .layer(Extension(limiter))
 }
 
 fn error_response(status: StatusCode, code: &'static str, message: impl Into<String>) -> Response {
@@ -78,6 +92,31 @@ fn error_response(status: StatusCode, code: &'static str, message: impl Into<Str
         })),
     )
         .into_response()
+}
+
+fn store_error_response(err: StoreError, fallback_msg: &'static str) -> Response {
+    match err {
+        StoreError::InvalidInput(msg) => {
+            error_response(StatusCode::BAD_REQUEST, "invalid_input", msg)
+        }
+        StoreError::Conflict(msg) => error_response(StatusCode::CONFLICT, "conflict", msg),
+        StoreError::Unavailable(msg) => {
+            tracing::warn!(error = %msg, "{fallback_msg}: storage backend unavailable");
+            error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "store_unavailable",
+                "storage backend is temporarily unavailable",
+            )
+        }
+        StoreError::Backend(msg) => {
+            tracing::warn!(error = %msg, "{fallback_msg}");
+            error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                fallback_msg,
+            )
+        }
+    }
 }
 
 async fn record_outcome(
@@ -96,7 +135,7 @@ async fn record_outcome(
             ),
         );
     };
-    let new_outcome = NewEfficiencyOutcome {
+    let raw_outcome = NewEfficiencyOutcome {
         ledger_id: body.ledger_id,
         app_id: app.app_name,
         project: body.project.or(attribution.project),
@@ -110,9 +149,12 @@ async fn record_outcome(
         rework_count: body.rework_count,
         recorded_at: body.recorded_at.unwrap_or_else(Utc::now),
     };
-    if let Err(err) = new_outcome.validate() {
-        return error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string());
-    }
+    let new_outcome = match raw_outcome.validate_and_normalize() {
+        Ok(normalized) => normalized,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_request", err.to_string());
+        }
+    };
     match state.outcome_store.record_outcome(&new_outcome).await {
         Ok(record) => {
             state
@@ -120,36 +162,32 @@ async fn record_outcome(
                 .record_efficiency_outcome(record.outcome.as_str());
             (StatusCode::CREATED, Json(record)).into_response()
         }
-        Err(err) => {
-            tracing::warn!(error = %err, "failed to record efficiency outcome");
-            error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to record efficiency outcome",
-            )
-        }
+        Err(err) => store_error_response(err, "failed to record efficiency outcome"),
     }
 }
 
 async fn get_scores(
     State(state): State<AppState>,
     Extension(app): Extension<AuthenticatedApp>,
+    Extension(limiter): Extension<EfficiencyConcurrencyLimit>,
     Query(params): Query<EfficiencyScoresParams>,
 ) -> Response {
+    let Ok(_permit) = limiter.0.clone().try_acquire_owned() else {
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "too many concurrent efficiency score queries; retry shortly",
+        );
+    };
+
     let now = Utc::now();
     let window_days = state.config.efficiency.default_window_days;
-    let default_window = EfficiencyQuery::default_window(now, window_days);
-    let until = params.until.unwrap_or(default_window.until);
-    let since = params
-        .since
-        .unwrap_or_else(|| until - TimeDelta::days(i64::from(window_days.max(1))));
-    if since >= until {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "invalid_window",
-            "the start time (since) must be before the end time (until)",
-        );
-    }
+    let window = match resolve_efficiency_window(params.since, params.until, now, window_days) {
+        Ok(window) => window,
+        Err(err) => {
+            return error_response(StatusCode::BAD_REQUEST, "invalid_window", err.message);
+        }
+    };
     let group_by = match params.group_by.as_deref() {
         Some(raw) if !raw.trim().is_empty() => {
             let mut set = BTreeSet::new();
@@ -169,9 +207,13 @@ async fn get_scores(
         }
         _ => EfficiencyQuery::default_group_by(),
     };
+    let limit = params
+        .limit
+        .unwrap_or(DEFAULT_EFFICIENCY_LIMIT)
+        .clamp(1, MAX_EFFICIENCY_LIMIT);
     let query = EfficiencyQuery {
-        since,
-        until,
+        since: window.since,
+        until: window.until,
         group_by,
         provider: params.provider,
         model: params.model,
@@ -179,6 +221,7 @@ async fn get_scores(
         app_id: Some(app.app_name),
         task_type: params.task_type,
         min_samples: params.min_samples.unwrap_or(0),
+        limit,
     };
 
     let mut matches = std::collections::BTreeMap::new();
@@ -216,12 +259,7 @@ async fn get_scores(
     {
         Ok(rows) => rows,
         Err(err) => {
-            tracing::warn!(error = %err, "failed to load ledger rows for efficiency scores");
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
-                "failed to compute efficiency scores",
-            );
+            return store_error_response(err, "failed to load ledger rows for efficiency scores");
         }
     };
     let outcomes = match state
@@ -231,15 +269,24 @@ async fn get_scores(
     {
         Ok(rows) => rows,
         Err(err) => {
-            tracing::warn!(error = %err, "failed to load outcomes for efficiency scores");
+            return store_error_response(err, "failed to load outcomes for efficiency scores");
+        }
+    };
+    let efficiency_config = state.config.efficiency;
+    let response = match tokio::task::spawn_blocking(move || {
+        compute_efficiency_scores(&ledger_rows, &outcomes, &query, &efficiency_config)
+    })
+    .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::error!(error = %err, "efficiency score computation task failed");
             return error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "store_error",
+                "compute_error",
                 "failed to compute efficiency scores",
             );
         }
     };
-    let response =
-        compute_efficiency_scores(&ledger_rows, &outcomes, &query, &state.config.efficiency);
     (StatusCode::OK, Json(response)).into_response()
 }

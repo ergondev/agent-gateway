@@ -1116,6 +1116,13 @@ impl AdminService {
         transcripts.export_one(id, include_raw).await
     }
 
+    pub(crate) fn efficiency_default_window_days(&self) -> u32 {
+        self.provider
+            .efficiency()
+            .map(|e| e.default_window_days())
+            .unwrap_or(gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS)
+    }
+
     pub(crate) async fn record_efficiency_outcome(
         &self,
         outcome: &gateway_metering::NewEfficiencyOutcome,

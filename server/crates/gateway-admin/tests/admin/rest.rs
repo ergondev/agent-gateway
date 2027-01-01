@@ -38,7 +38,14 @@ async fn documented_routes(gateway: &Gateway) -> Vec<(Method, String)> {
 async fn every_route_needs_the_admin_token() {
     let gateway = Gateway::new();
     let routes = documented_routes(&gateway).await;
-    assert_eq!(routes.len(), 32);
+    // Includes GET /v1/admin/efficiency/scores and POST /v1/admin/efficiency/outcomes.
+    assert_eq!(routes.len(), 34);
+    assert!(routes
+        .iter()
+        .any(|(m, p)| *m == Method::GET && p == "/v1/admin/efficiency/scores"));
+    assert!(routes
+        .iter()
+        .any(|(m, p)| *m == Method::POST && p == "/v1/admin/efficiency/outcomes"));
     let headers = [
         None,
         Some(String::new()),
