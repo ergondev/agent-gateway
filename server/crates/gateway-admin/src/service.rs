@@ -1115,6 +1115,35 @@ impl AdminService {
             .ok_or_else(|| AdminError::not_configured("transcript storage"))?;
         transcripts.export_one(id, include_raw).await
     }
+
+    pub(crate) fn efficiency_default_window_days(&self) -> u32 {
+        self.provider
+            .efficiency()
+            .map(|e| e.default_window_days())
+            .unwrap_or(gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS)
+    }
+
+    pub(crate) async fn record_efficiency_outcome(
+        &self,
+        outcome: &gateway_metering::NewEfficiencyOutcome,
+    ) -> Result<gateway_metering::EfficiencyOutcomeRecord, AdminError> {
+        let efficiency = self
+            .provider
+            .efficiency()
+            .ok_or_else(|| AdminError::not_configured("efficiency scoring"))?;
+        efficiency.record_outcome(outcome).await
+    }
+
+    pub(crate) async fn efficiency_scores(
+        &self,
+        query: &gateway_metering::EfficiencyQuery,
+    ) -> Result<gateway_metering::EfficiencyScoresResponse, AdminError> {
+        let efficiency = self
+            .provider
+            .efficiency()
+            .ok_or_else(|| AdminError::not_configured("efficiency scoring"))?;
+        efficiency.scores(query).await
+    }
 }
 
 /// Maximum time span allowed for a single admin usage query (90 days).

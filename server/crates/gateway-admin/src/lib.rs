@@ -60,7 +60,7 @@ pub use auth_routes::reconcile_bootstrap_users;
 pub use error::AdminError;
 pub use events::{PoolEvent, PoolEventBus, PoolEventKind};
 pub use memory::{InMemoryAdminProvider, MemoryPools, MemoryRunaway, MemoryUsage};
-pub use metering::{MeteringRunaway, MeteringUsage};
+pub use metering::{MeteringEfficiency, MeteringRunaway, MeteringUsage};
 pub use model::*;
 pub use oidc::{safe_next, OidcClient, OidcError, VerifiedOidcIdentity};
 pub use password::{hash_password, verify_password, PasswordError, PasswordService};

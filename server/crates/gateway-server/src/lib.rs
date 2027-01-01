@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_routes;
+pub mod efficiency;
 pub mod mcp;
 pub mod pools;
 pub mod proxy_routes;
@@ -28,8 +29,8 @@ use gateway_core::{
     MetricsRegistry, ProviderKind, PROMETHEUS_CONTENT_TYPE,
 };
 use gateway_metering::{
-    CircuitBreaker, InMemoryMeteringStore, LedgerStore, LivePriceCatalog, Meter,
-    PriceCatalogStatus, PriceCatalogSyncer, PriceEntry, PriceSyncError, RunawayLimits,
+    CircuitBreaker, EfficiencyOutcomeStore, InMemoryMeteringStore, LedgerStore, LivePriceCatalog,
+    Meter, PriceCatalogStatus, PriceCatalogSyncer, PriceEntry, PriceSyncError, RunawayLimits,
 };
 use gateway_pools::EnvelopeKeys;
 use gateway_proxy::DirectHttpProxy;
@@ -78,6 +79,7 @@ pub struct AppState {
     pub meter: Meter,
     pub breaker: CircuitBreaker,
     pub report_ledger: Arc<dyn LedgerStore>,
+    pub outcome_store: Arc<dyn EfficiencyOutcomeStore>,
     pub pricing: LivePriceCatalog,
     pub pricing_syncer: Option<Arc<PriceCatalogSyncer>>,
     pub deny_by_default_models: bool,
@@ -143,7 +145,8 @@ impl AppState {
             proxy,
             meter,
             breaker,
-            report_ledger: metering_store,
+            report_ledger: metering_store.clone(),
+            outcome_store: metering_store,
             pricing,
             pricing_syncer: None,
             deny_by_default_models,
@@ -200,7 +203,8 @@ impl AppState {
             proxy,
             meter,
             breaker,
-            report_ledger: metering_store,
+            report_ledger: metering_store.clone(),
+            outcome_store: metering_store,
             pricing,
             pricing_syncer: None,
             deny_by_default_models,
@@ -247,6 +251,11 @@ impl AppState {
         self.meter = meter;
         self.breaker = breaker;
         self.report_ledger = report_ledger;
+        self
+    }
+
+    pub fn with_outcome_store(mut self, outcome_store: Arc<dyn EfficiencyOutcomeStore>) -> Self {
+        self.outcome_store = outcome_store;
         self
     }
 
@@ -574,7 +583,15 @@ pub fn build_router(state: AppState) -> Router {
     .with_transcripts(Arc::new(LiveTranscriptControl {
         recorder: state.transcripts.clone(),
         read_store: state.report_transcripts.clone(),
-    }));
+    }))
+    .with_efficiency(Arc::new(
+        gateway_admin::MeteringEfficiency::new(
+            state.report_ledger.clone(),
+            state.outcome_store.clone(),
+            state.config.efficiency,
+        )
+        .with_metrics(state.metrics.clone()),
+    ));
     let admin = gateway_admin::AdminApi::new(Arc::new(provider), state.admin_token.clone())
         .with_ui(state.config.admin_ui_enabled)
         .with_auth(
@@ -588,6 +605,9 @@ pub fn build_router(state: AppState) -> Router {
         state.clone(),
         app_auth_middleware,
     ));
+    let efficiency_routes = efficiency::efficiency_router().route_layer(
+        middleware::from_fn_with_state(state.clone(), app_auth_middleware),
+    );
     let class_b = state.class_b.clone();
     let connect_proxy = state.connect_proxy.clone();
     let mut router = Router::new()
@@ -597,6 +617,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/meta", get(meta))
         .merge(admin)
         .merge(proxy)
+        .merge(efficiency_routes)
         .with_state(state.clone());
     if let Some(class_b_state) = class_b {
         router = router.merge(class_b_router(class_b_state));

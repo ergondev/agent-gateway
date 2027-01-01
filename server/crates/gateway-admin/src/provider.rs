@@ -6,7 +6,10 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use gateway_core::{CredentialKind, ModelPolicyMode, ProviderKind, Track};
-use gateway_metering::{PriceCatalogStatus, PriceEntry};
+use gateway_metering::{
+    EfficiencyOutcomeRecord, EfficiencyQuery, EfficiencyScoresResponse, NewEfficiencyOutcome,
+    PriceCatalogStatus, PriceEntry,
+};
 use gateway_store::AppTokenStore;
 use gateway_transcripts::{
     ExternalTranscriptIngest, IngestOutcome, RawPayloadDirection, TranscriptExportItem,
@@ -40,6 +43,10 @@ pub trait AdminDataProvider: Send + Sync + 'static {
     }
 
     fn transcripts(&self) -> Option<&dyn TranscriptControl> {
+        None
+    }
+
+    fn efficiency(&self) -> Option<&dyn EfficiencyControl> {
         None
     }
 
@@ -287,6 +294,23 @@ pub trait TranscriptControl: Send + Sync {
         id: &str,
         include_raw: bool,
     ) -> Result<Option<TranscriptExportItem>, AdminError>;
+}
+
+/// Weighted efficiency outcomes and score rollups. `gateway-metering` backs this.
+#[async_trait]
+pub trait EfficiencyControl: Send + Sync {
+    /// Configured default lookback window in days for efficiency score queries.
+    fn default_window_days(&self) -> u32 {
+        gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS
+    }
+
+    async fn record_outcome(
+        &self,
+        outcome: &NewEfficiencyOutcome,
+    ) -> Result<EfficiencyOutcomeRecord, AdminError>;
+
+    async fn scores(&self, query: &EfficiencyQuery)
+        -> Result<EfficiencyScoresResponse, AdminError>;
 }
 
 /// The gateway replicas and their drain state.

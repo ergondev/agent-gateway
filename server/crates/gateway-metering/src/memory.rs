@@ -7,6 +7,10 @@ use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
 
 use crate::day::IctDay;
+use crate::efficiency::{
+    EfficiencyOutcomeFilter, EfficiencyOutcomeRecord, EfficiencyOutcomeStore, NewEfficiencyOutcome,
+    INVALID_LEDGER_ID_MESSAGE,
+};
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
 use crate::lock;
 use crate::policy::{Caps, Charge};
@@ -24,6 +28,7 @@ use crate::usage::Usage;
 pub struct InMemoryMeteringStore {
     ledger: Mutex<Ledger>,
     scopes: Mutex<BTreeMap<String, ExpiringScope>>,
+    outcomes: Mutex<Vec<EfficiencyOutcomeRecord>>,
 }
 
 #[derive(Default)]
@@ -373,5 +378,87 @@ impl RunawayStore for InMemoryMeteringStore {
     async fn prune(&self, now: DateTime<Utc>) -> Result<(), StoreError> {
         lock(&self.scopes).retain(|_, expiring| expiring.expires_at > now);
         Ok(())
+    }
+}
+
+#[async_trait]
+impl EfficiencyOutcomeStore for InMemoryMeteringStore {
+    async fn record_outcome(
+        &self,
+        outcome: &NewEfficiencyOutcome,
+    ) -> Result<EfficiencyOutcomeRecord, StoreError> {
+        let normalized = outcome
+            .validate_and_normalize()
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+
+        // Lock ledger before outcomes to keep lock order consistent and verify ledger_id + app_id
+        // atomically with zero existence oracle.
+        let ledger = lock(&self.ledger);
+        if let Some(ledger_id) = normalized.ledger_id {
+            let index = usize::try_from(ledger_id.checked_sub(1).unwrap_or(usize::MAX as i64))
+                .ok()
+                .and_then(|i| ledger.rows.get(i));
+            match index {
+                Some(row) if row.app_id == normalized.app_id => {}
+                _ => return Err(StoreError::InvalidInput(INVALID_LEDGER_ID_MESSAGE.into())),
+            }
+        }
+        drop(ledger);
+
+        let mut outcomes = lock(&self.outcomes);
+        if let Some(ledger_id) = normalized.ledger_id {
+            if let Some(existing) = outcomes.iter_mut().find(|r| r.ledger_id == Some(ledger_id)) {
+                existing.app_id = normalized.app_id;
+                existing.project = normalized.project;
+                existing.issue_id = normalized.issue_id;
+                existing.session_id = normalized.session_id;
+                existing.provider = normalized.provider;
+                existing.model = normalized.model;
+                existing.task_type = normalized.task_type;
+                existing.outcome = normalized.outcome;
+                existing.verification_score = normalized.verification_score;
+                existing.rework_count = normalized.rework_count;
+                existing.recorded_at = normalized.recorded_at;
+                return Ok(existing.clone());
+            }
+        }
+        let id = outcomes.len() as i64 + 1;
+        let record = EfficiencyOutcomeRecord {
+            id,
+            ledger_id: normalized.ledger_id,
+            app_id: normalized.app_id,
+            project: normalized.project,
+            issue_id: normalized.issue_id,
+            session_id: normalized.session_id,
+            provider: normalized.provider,
+            model: normalized.model,
+            task_type: normalized.task_type,
+            outcome: normalized.outcome,
+            verification_score: normalized.verification_score,
+            rework_count: normalized.rework_count,
+            recorded_at: normalized.recorded_at,
+        };
+        outcomes.push(record.clone());
+        Ok(record)
+    }
+
+    async fn list_outcomes(
+        &self,
+        filter: &EfficiencyOutcomeFilter,
+        limit: u32,
+    ) -> Result<Vec<EfficiencyOutcomeRecord>, StoreError> {
+        let outcomes = lock(&self.outcomes);
+        let mut rows: Vec<EfficiencyOutcomeRecord> = outcomes
+            .iter()
+            .filter(|row| filter.accepts(row))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.recorded_at
+                .cmp(&a.recorded_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rows.truncate(limit as usize);
+        Ok(rows)
     }
 }

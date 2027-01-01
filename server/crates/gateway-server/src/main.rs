@@ -156,6 +156,8 @@ const REQUIRED_SCHEMA_TABLES: &[&str] = &[
     "admin_identities",
     "admin_sessions",
     "admin_oidc_pending",
+    // 0009_efficiency_outcomes.sql
+    "efficiency_outcomes",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -342,7 +344,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         transcript_store.run_migrations().await?;
         info!(
             replica = %replica_id,
-            "applied all gateway migrations (0001-0008) in migrate-only mode"
+            "applied all gateway migrations (0001-0009) in migrate-only mode"
         );
         return Ok(());
     }
@@ -484,7 +486,7 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         );
         if run_migrations {
             metering_store.run_migrations().await?;
-            info!("applied metering migration 0004");
+            info!("applied metering migrations 0004 and 0009");
         }
 
         // Dedicated small pool for background transcript writes and external ingest (PR #31 H4).
@@ -590,7 +592,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
-            .with_metering(meter, breaker, report_store)
+            .with_metering(meter, breaker, report_store.clone())
+            .with_outcome_store(report_store)
             .with_transcript_stores(transcripts, report_transcripts)
             .with_admin_auth(admin_auth_store, Vec::new(), None);
     } else {
@@ -652,7 +655,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime)
-            .with_metering(mem_meter, mem_breaker, mem_metering)
+            .with_metering(mem_meter, mem_breaker, mem_metering.clone())
+            .with_outcome_store(mem_metering)
             .with_transcripts(mem_transcripts)
             .with_admin_auth(admin_auth_store, Vec::new(), None);
     }
