@@ -468,7 +468,8 @@ pub fn rbac_allowed(role: AdminRole, method: &Method, path: &str) -> bool {
             || path == "/v1/admin/usage/ledger"
             || path == "/v1/admin/pricing"
             || path == "/v1/admin/runaway"
-            || path == "/v1/admin/transcripts/stats";
+            || path == "/v1/admin/transcripts/stats"
+            || path == "/v1/admin/efficiency/scores";
     }
     *method == Method::POST
         && (path == "/v1/admin/dry-run"

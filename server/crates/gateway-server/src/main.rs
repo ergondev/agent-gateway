@@ -156,6 +156,8 @@ const REQUIRED_SCHEMA_TABLES: &[&str] = &[
     "admin_identities",
     "admin_sessions",
     "admin_oidc_pending",
+    // 0009_efficiency_outcomes.sql
+    "efficiency_outcomes",
 ];
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -590,7 +592,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(pg.clone(), pg)
             .with_pool_runtime(pool_runtime)
-            .with_metering(meter, breaker, report_store)
+            .with_metering(meter, breaker, report_store.clone())
+            .with_outcome_store(report_store)
             .with_transcript_stores(transcripts, report_transcripts)
             .with_admin_auth(admin_auth_store, Vec::new(), None);
     } else {
@@ -652,7 +655,8 @@ async fn run_server(startup: StartupEnv) -> Result<(), Box<dyn std::error::Error
         state = state
             .with_stores(mem.clone(), mem)
             .with_pool_runtime(pool_runtime)
-            .with_metering(mem_meter, mem_breaker, mem_metering)
+            .with_metering(mem_meter, mem_breaker, mem_metering.clone())
+            .with_outcome_store(mem_metering)
             .with_transcripts(mem_transcripts)
             .with_admin_auth(admin_auth_store, Vec::new(), None);
     }

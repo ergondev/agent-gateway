@@ -15,6 +15,10 @@ use tokio_postgres::types::{Json, ToSql};
 use tokio_postgres::Row;
 
 use crate::day::IctDay;
+use crate::efficiency::{
+    EfficiencyOutcomeFilter, EfficiencyOutcomeRecord, EfficiencyOutcomeStore, NewEfficiencyOutcome,
+    VerificationOutcome,
+};
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
 use crate::lock;
 use crate::policy::{Caps, Charge};
@@ -30,20 +34,25 @@ use crate::usage::Usage;
 /// The tables of this crate. They do not depend on the other migrations.
 pub const METERING_SCHEMA_SQL: &str = include_str!("../../../migrations/0004_metering_runaway.sql");
 
+/// Verification and quality outcomes table for weighted efficiency scoring.
+pub const EFFICIENCY_SCHEMA_SQL: &str =
+    include_str!("../../../migrations/0009_efficiency_outcomes.sql");
+
 /// An arbitrary number that names the advisory lock of the migration.
 const MIGRATION_LOCK: i64 = 0x6167_775f_6d65_7465;
 
 /// How long migration DDL waits for a table lock before failing so it does not stall writes indefinitely.
 const MIGRATION_LOCK_TIMEOUT: &str = "5s";
 
-/// Tables created by [`METERING_SCHEMA_SQL`].
+/// Tables created by [`METERING_SCHEMA_SQL`] and [`EFFICIENCY_SCHEMA_SQL`].
 const EXPECTED_TABLES: &[&str] = &[
     "usage_ledger_v2",
     "app_daily_usage_ict",
     "runaway_circuit_states",
+    "efficiency_outcomes",
 ];
 
-/// Indexes created by [`METERING_SCHEMA_SQL`].
+/// Indexes created by [`METERING_SCHEMA_SQL`] and [`EFFICIENCY_SCHEMA_SQL`].
 const EXPECTED_INDEXES: &[&str] = &[
     "idx_usage_ledger_v2_admitted",
     "idx_usage_ledger_v2_app_admitted",
@@ -52,6 +61,10 @@ const EXPECTED_INDEXES: &[&str] = &[
     "idx_usage_ledger_v2_unsettled_admitted",
     "idx_runaway_circuit_states_session",
     "idx_runaway_circuit_states_expires",
+    "idx_efficiency_outcomes_recorded",
+    "idx_efficiency_outcomes_app_recorded",
+    "idx_efficiency_outcomes_provider_model_recorded",
+    "idx_efficiency_outcomes_ledger_id",
 ];
 
 const SCHEMA_READY_SQL: &str = "\
@@ -238,6 +251,10 @@ impl PostgresMeteringStore {
             .map_err(pg_error)?;
         transaction
             .batch_execute(METERING_SCHEMA_SQL)
+            .await
+            .map_err(pg_error)?;
+        transaction
+            .batch_execute(EFFICIENCY_SCHEMA_SQL)
             .await
             .map_err(pg_error)?;
         transaction.commit().await.map_err(pg_error)
@@ -1024,6 +1041,109 @@ impl RunawayStore for PostgresMeteringStore {
     }
 }
 
+#[async_trait]
+impl EfficiencyOutcomeStore for PostgresMeteringStore {
+    async fn record_outcome(
+        &self,
+        outcome: &NewEfficiencyOutcome,
+    ) -> Result<EfficiencyOutcomeRecord, StoreError> {
+        outcome
+            .validate()
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let mut connection = self.connect().await?;
+        let outcome_str = outcome.outcome.as_str();
+        let rows = connection
+            .query(
+                "INSERT INTO efficiency_outcomes (
+                     ledger_id, app_id, project, issue_id, session_id,
+                     provider, model, task_type, outcome, verification_score,
+                     rework_count, recorded_at
+                 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 RETURNING id, ledger_id, app_id, project, issue_id, session_id,
+                           provider, model, task_type, outcome, verification_score,
+                           rework_count, recorded_at",
+                &[
+                    &outcome.ledger_id,
+                    &outcome.app_id,
+                    &outcome.project,
+                    &outcome.issue_id,
+                    &outcome.session_id,
+                    &outcome.provider,
+                    &outcome.model,
+                    &outcome.task_type,
+                    &outcome_str,
+                    &outcome.verification_score,
+                    &outcome.rework_count,
+                    &outcome.recorded_at,
+                ],
+            )
+            .await?;
+        let row = rows.first().ok_or_else(|| {
+            StoreError::Backend("INSERT efficiency_outcomes returned no row".into())
+        })?;
+        read_efficiency_outcome_row(row)
+    }
+
+    async fn list_outcomes(
+        &self,
+        filter: &EfficiencyOutcomeFilter,
+        limit: u32,
+    ) -> Result<Vec<EfficiencyOutcomeRecord>, StoreError> {
+        let mut connection = self.connect().await?;
+        let limit_i64 = i64::from(limit);
+        let rows = connection
+            .query(
+                "SELECT id, ledger_id, app_id, project, issue_id, session_id,
+                        provider, model, task_type, outcome, verification_score,
+                        rework_count, recorded_at
+                 FROM efficiency_outcomes
+                 WHERE ($1::TIMESTAMPTZ IS NULL OR recorded_at >= $1)
+                   AND ($2::TIMESTAMPTZ IS NULL OR recorded_at < $2)
+                   AND ($3::TEXT IS NULL OR app_id = $3)
+                   AND ($4::TEXT IS NULL OR provider = $4)
+                   AND ($5::TEXT IS NULL OR model = $5)
+                   AND ($6::TEXT IS NULL OR project = $6)
+                   AND ($7::TEXT IS NULL OR task_type = $7)
+                 ORDER BY recorded_at DESC, id DESC
+                 LIMIT $8",
+                &[
+                    &filter.since,
+                    &filter.until,
+                    &filter.app_id,
+                    &filter.provider,
+                    &filter.model,
+                    &filter.project,
+                    &filter.task_type,
+                    &limit_i64,
+                ],
+            )
+            .await?;
+        rows.iter().map(read_efficiency_outcome_row).collect()
+    }
+}
+
+fn read_efficiency_outcome_row(row: &Row) -> Result<EfficiencyOutcomeRecord, StoreError> {
+    let raw_outcome: String = row.get("outcome");
+    let outcome = VerificationOutcome::parse(&raw_outcome).ok_or_else(|| {
+        StoreError::Backend(format!("unknown efficiency outcome \"{raw_outcome}\""))
+    })?;
+    Ok(EfficiencyOutcomeRecord {
+        id: row.get("id"),
+        ledger_id: row.get("ledger_id"),
+        app_id: row.get("app_id"),
+        project: row.get("project"),
+        issue_id: row.get("issue_id"),
+        session_id: row.get("session_id"),
+        provider: row.get("provider"),
+        model: row.get("model"),
+        task_type: row.get("task_type"),
+        outcome,
+        verification_score: row.get("verification_score"),
+        rework_count: row.get("rework_count"),
+        recorded_at: row.get("recorded_at"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1058,8 +1178,16 @@ mod tests {
             found
         }
 
-        let sql_tables = names_after(METERING_SCHEMA_SQL, "CREATE TABLE IF NOT EXISTS ");
-        let sql_indexes = names_after(METERING_SCHEMA_SQL, "CREATE INDEX IF NOT EXISTS ");
+        let mut sql_tables = names_after(METERING_SCHEMA_SQL, "CREATE TABLE IF NOT EXISTS ");
+        sql_tables.extend(names_after(
+            EFFICIENCY_SCHEMA_SQL,
+            "CREATE TABLE IF NOT EXISTS ",
+        ));
+        let mut sql_indexes = names_after(METERING_SCHEMA_SQL, "CREATE INDEX IF NOT EXISTS ");
+        sql_indexes.extend(names_after(
+            EFFICIENCY_SCHEMA_SQL,
+            "CREATE INDEX IF NOT EXISTS ",
+        ));
         assert_eq!(sql_tables, EXPECTED_TABLES);
         assert_eq!(sql_indexes, EXPECTED_INDEXES);
     }

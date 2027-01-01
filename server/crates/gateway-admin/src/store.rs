@@ -12,8 +12,8 @@ use crate::model::{
     UsageFilter, UsageGroup, UsageTotals,
 };
 use crate::provider::{
-    AdminDataProvider, PoolDirectory, PricingControl, ReplicaSource, RunawayControl,
-    TranscriptControl, UsageReader,
+    AdminDataProvider, EfficiencyControl, PoolDirectory, PricingControl, ReplicaSource,
+    RunawayControl, TranscriptControl, UsageReader,
 };
 
 /// The production [`AdminDataProvider`]: apps and usage come from `gateway-store`.
@@ -42,6 +42,7 @@ pub struct StoreAdminProvider {
     runaway: Option<Arc<dyn RunawayControl>>,
     pricing: Option<Arc<dyn PricingControl>>,
     transcripts: Option<Arc<dyn TranscriptControl>>,
+    efficiency: Option<Arc<dyn EfficiencyControl>>,
     replicas: Arc<dyn ReplicaSource>,
     events: PoolEventBus,
     allowed_providers: Vec<ProviderKind>,
@@ -61,6 +62,7 @@ impl StoreAdminProvider {
             runaway: None,
             pricing: None,
             transcripts: None,
+            efficiency: None,
             replicas: Arc::new(replicas),
             events: PoolEventBus::default(),
             allowed_providers: Vec::new(),
@@ -106,6 +108,11 @@ impl StoreAdminProvider {
         self
     }
 
+    pub fn with_efficiency(mut self, efficiency: Arc<dyn EfficiencyControl>) -> Self {
+        self.efficiency = Some(efficiency);
+        self
+    }
+
     /// Shares the bus that the pool and metering backends publish to.
     pub fn with_events(mut self, events: PoolEventBus) -> Self {
         self.events = events;
@@ -136,6 +143,10 @@ impl AdminDataProvider for StoreAdminProvider {
 
     fn transcripts(&self) -> Option<&dyn TranscriptControl> {
         self.transcripts.as_deref()
+    }
+
+    fn efficiency(&self) -> Option<&dyn EfficiencyControl> {
+        self.efficiency.as_deref()
     }
 
     fn replicas(&self) -> &dyn ReplicaSource {

@@ -58,6 +58,7 @@ type ApiResult<T> = Result<Json<T>, ApiError>;
         (name = "routing", description = "Dry-run route inspection"),
         (name = "apps", description = "Apps, their tokens, caps, and allowlists"),
         (name = "usage", description = "Usage and cost"),
+        (name = "efficiency", description = "Weighted efficiency scores and verification outcomes"),
         (name = "pricing", description = "Live model pricing catalog and upstream sync"),
         (name = "transcripts", description = "Forever raw and normalised transcript storage"),
         (name = "runaway", description = "Runaway circuit breakers"),
@@ -91,11 +92,17 @@ struct OpenApiJson(Bytes);
 /// Covers 16 MiB raw request + 16 MiB raw response with base64 (~4/3x) overhead plus JSON metadata.
 const TRANSCRIPT_INGEST_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
 
+/// Body size limit for `POST /v1/admin/efficiency/outcomes` (16 KiB).
+const EFFICIENCY_OUTCOME_MAX_BODY_BYTES: usize = 16 * 1024;
+
 /// Routes and their documentation come from the same list, so they cannot drift apart.
 fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) {
     let ingest_route = OpenApiRouter::new()
         .routes(routes!(ingest_transcript))
         .layer(DefaultBodyLimit::max(TRANSCRIPT_INGEST_MAX_BODY_BYTES));
+    let efficiency_outcome_route = OpenApiRouter::new()
+        .routes(routes!(record_efficiency_outcome))
+        .layer(DefaultBodyLimit::max(EFFICIENCY_OUTCOME_MAX_BODY_BYTES));
     OpenApiRouter::with_openapi(ApiDoc::openapi())
         .routes(routes!(get_openapi))
         .routes(routes!(get_overview))
@@ -110,6 +117,8 @@ fn documented_routes() -> (Router<Arc<AdminService>>, utoipa::openapi::OpenApi) 
         .routes(routes!(get_app, put_app, delete_app))
         .routes(routes!(get_usage_summary))
         .routes(routes!(list_usage_ledger))
+        .merge(efficiency_outcome_route)
+        .routes(routes!(get_efficiency_scores))
         .routes(routes!(get_pricing))
         .routes(routes!(refresh_pricing))
         .routes(routes!(list_transcripts))
@@ -1238,4 +1247,146 @@ async fn get_transcript_raw(
         );
     }
     Ok(response)
+}
+
+// ---------------------------------------------------------------- Efficiency
+
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+struct AdminRecordOutcomeBody {
+    #[serde(default)]
+    ledger_id: Option<i64>,
+    app_id: String,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    issue_id: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    provider: String,
+    model: String,
+    #[serde(default)]
+    task_type: Option<String>,
+    outcome: String,
+    #[serde(default)]
+    verification_score: Option<f64>,
+    #[serde(default)]
+    rework_count: i32,
+    #[serde(default)]
+    recorded_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+struct EfficiencyScoresParams {
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    /// Comma-separated list of dimensions: `provider`, `model`, `project`, `app`, `task_type`.
+    /// Defaults to `provider,model`.
+    group_by: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    project: Option<String>,
+    app: Option<String>,
+    task_type: Option<String>,
+    min_samples: Option<usize>,
+}
+
+/// Record a verification/quality outcome (admin only).
+#[utoipa::path(
+    post,
+    path = "/v1/admin/efficiency/outcomes",
+    tag = "efficiency",
+    request_body = AdminRecordOutcomeBody,
+    responses(
+        (status = 201, description = "Recorded efficiency outcome", body = serde_json::Value),
+        Common
+    )
+)]
+async fn record_efficiency_outcome(
+    State(service): Service,
+    Body(body): Body<AdminRecordOutcomeBody>,
+) -> Result<(StatusCode, Json<gateway_metering::EfficiencyOutcomeRecord>), ApiError> {
+    let outcome = gateway_metering::VerificationOutcome::parse(&body.outcome).ok_or_else(|| {
+        AdminError::invalid(format!(
+            "invalid outcome \"{}\" (expected passed, failed, partial, or aborted)",
+            body.outcome
+        ))
+    })?;
+    let new_outcome = gateway_metering::NewEfficiencyOutcome {
+        ledger_id: body.ledger_id,
+        app_id: body.app_id,
+        project: body.project,
+        issue_id: body.issue_id,
+        session_id: body.session_id,
+        provider: body.provider,
+        model: body.model,
+        task_type: body.task_type,
+        outcome,
+        verification_score: body.verification_score,
+        rework_count: body.rework_count,
+        recorded_at: body.recorded_at.unwrap_or_else(Utc::now),
+    };
+    let record = service.record_efficiency_outcome(&new_outcome).await?;
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// Query weighted efficiency scores (admin or viewer).
+#[utoipa::path(
+    get,
+    path = "/v1/admin/efficiency/scores",
+    tag = "efficiency",
+    params(EfficiencyScoresParams),
+    responses(
+        (status = 200, description = "Weighted efficiency scores sorted descending", body = serde_json::Value),
+        Common
+    )
+)]
+async fn get_efficiency_scores(
+    State(service): Service,
+    Query(params): Query<EfficiencyScoresParams>,
+) -> ApiResult<gateway_metering::EfficiencyScoresResponse> {
+    let now = Utc::now();
+    let default_window = gateway_metering::EfficiencyQuery::default_window(
+        now,
+        gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS,
+    );
+    let until = params.until.unwrap_or(default_window.until);
+    let since = params.since.unwrap_or_else(|| {
+        until - chrono::TimeDelta::days(i64::from(gateway_core::DEFAULT_EFFICIENCY_WINDOW_DAYS))
+    });
+    if since >= until {
+        return Err(AdminError::invalid(
+            "the start time (since) must be before the end time (until)",
+        )
+        .into());
+    }
+    let group_by = match params.group_by.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut set = std::collections::BTreeSet::new();
+            for part in raw.split(',') {
+                let dim = gateway_metering::EfficiencyGroupBy::parse(part).ok_or_else(|| {
+                    AdminError::invalid(format!(
+                        "invalid group_by dimension \"{part}\" (expected provider, model, project, app, or task_type)"
+                    ))
+                })?;
+                set.insert(dim);
+            }
+            set
+        }
+        _ => gateway_metering::EfficiencyQuery::default_group_by(),
+    };
+    let query = gateway_metering::EfficiencyQuery {
+        since,
+        until,
+        group_by,
+        provider: params.provider,
+        model: params.model,
+        project: params.project,
+        app_id: params.app,
+        task_type: params.task_type,
+        min_samples: params.min_samples.unwrap_or(0),
+    };
+    let response = service.efficiency_scores(&query).await?;
+    Ok(Json(response))
 }

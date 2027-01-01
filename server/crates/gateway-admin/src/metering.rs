@@ -5,9 +5,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
+use gateway_core::{EfficiencyConfig, MetricsRegistry};
 use gateway_metering::{
-    CircuitBreaker, Dimension, LedgerCursor as MeteringCursor, LedgerStore, MeteringError, Refusal,
+    compute_efficiency_scores, CircuitBreaker, Dimension, EfficiencyOutcomeFilter,
+    EfficiencyOutcomeRecord, EfficiencyOutcomeStore, EfficiencyQuery, EfficiencyScoresResponse,
+    LedgerCursor as MeteringCursor, LedgerStore, MeteringError, NewEfficiencyOutcome, Refusal,
     Scope, ScopeFilter, ScopeStatus, TimeBucket, UsageFilter as MeteringFilter, UsageQuery,
+    MAX_EFFICIENCY_LEDGER_ROWS, MAX_EFFICIENCY_OUTCOME_ROWS,
 };
 
 use crate::error::AdminError;
@@ -15,7 +19,7 @@ use crate::model::{
     ict_date, BreakerRecord, LedgerCursor, LedgerPage, LedgerRow, UsageDimension, UsageFilter,
     UsageGroup, UsageTotals,
 };
-use crate::provider::{RunawayControl, UsageReader};
+use crate::provider::{EfficiencyControl, RunawayControl, UsageReader};
 
 /// [`UsageReader`] backed by `gateway-metering`'s [`LedgerStore`] (Postgres or in-memory).
 ///
@@ -346,5 +350,106 @@ impl RunawayControl for MeteringRunaway {
         };
         let now = Utc::now();
         Ok(self.breaker.reset(&scope, None, now).await?)
+    }
+}
+
+/// [`EfficiencyControl`] backed by `gateway-metering`'s [`LedgerStore`] and [`EfficiencyOutcomeStore`].
+pub struct MeteringEfficiency {
+    ledger: Arc<dyn LedgerStore>,
+    outcomes: Arc<dyn EfficiencyOutcomeStore>,
+    config: EfficiencyConfig,
+    metrics: Option<Arc<MetricsRegistry>>,
+}
+
+impl MeteringEfficiency {
+    pub fn new(
+        ledger: Arc<dyn LedgerStore>,
+        outcomes: Arc<dyn EfficiencyOutcomeStore>,
+        config: EfficiencyConfig,
+    ) -> Self {
+        Self {
+            ledger,
+            outcomes,
+            config,
+            metrics: None,
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: Arc<MetricsRegistry>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    pub fn config(&self) -> &EfficiencyConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl EfficiencyControl for MeteringEfficiency {
+    async fn record_outcome(
+        &self,
+        outcome: &NewEfficiencyOutcome,
+    ) -> Result<EfficiencyOutcomeRecord, AdminError> {
+        outcome
+            .validate()
+            .map_err(|err| AdminError::invalid(err.to_string()))?;
+        let record = self.outcomes.record_outcome(outcome).await?;
+        if let Some(metrics) = &self.metrics {
+            metrics.record_efficiency_outcome(record.outcome.as_str());
+        }
+        Ok(record)
+    }
+
+    async fn scores(
+        &self,
+        query: &EfficiencyQuery,
+    ) -> Result<EfficiencyScoresResponse, AdminError> {
+        if query.since >= query.until {
+            return Err(AdminError::invalid(
+                "the start time (since) must be before the end time (until)",
+            ));
+        }
+        let mut matches = BTreeMap::new();
+        if let Some(app_id) = &query.app_id {
+            matches.insert(Dimension::AppId, app_id.clone());
+        }
+        if let Some(provider) = &query.provider {
+            matches.insert(Dimension::Provider, provider.clone());
+        }
+        if let Some(model) = &query.model {
+            matches.insert(Dimension::Model, model.clone());
+        }
+        if let Some(project) = &query.project {
+            matches.insert(Dimension::Project, project.clone());
+        }
+        let ledger_filter = MeteringFilter {
+            since: Some(query.since),
+            until: Some(query.until),
+            matches,
+        };
+        let outcome_filter = EfficiencyOutcomeFilter {
+            since: Some(query.since),
+            until: Some(query.until),
+            app_id: query.app_id.clone(),
+            provider: query.provider.clone(),
+            model: query.model.clone(),
+            project: query.project.clone(),
+            task_type: query.task_type.clone(),
+        };
+        let ledger_rows = self
+            .ledger
+            .rows(&ledger_filter, None, MAX_EFFICIENCY_LEDGER_ROWS)
+            .await?;
+        let outcomes = self
+            .outcomes
+            .list_outcomes(&outcome_filter, MAX_EFFICIENCY_OUTCOME_ROWS)
+            .await?;
+        Ok(compute_efficiency_scores(
+            &ledger_rows,
+            &outcomes,
+            query,
+            &self.config,
+        ))
     }
 }

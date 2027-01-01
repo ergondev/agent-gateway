@@ -30,6 +30,116 @@ pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
 pub const DEFAULT_DRAIN_DELAY_SECS: u64 = 5;
 pub const DEFAULT_DRAIN_INFLIGHT_SECS: u64 = 20;
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 5;
+pub const DEFAULT_EFFICIENCY_QUALITY_WEIGHT: f64 = 0.50;
+pub const DEFAULT_EFFICIENCY_COST_WEIGHT: f64 = 0.30;
+pub const DEFAULT_EFFICIENCY_SPEED_WEIGHT: f64 = 0.20;
+pub const DEFAULT_EFFICIENCY_REFERENCE_COST_USD_MICROS: u64 = 100_000;
+pub const DEFAULT_EFFICIENCY_REFERENCE_LATENCY_MS: u64 = 10_000;
+pub const DEFAULT_EFFICIENCY_REWORK_PENALTY: f64 = 0.10;
+pub const DEFAULT_EFFICIENCY_WINDOW_DAYS: u32 = 7;
+
+/// Component weights for the weighted efficiency score. Values must be finite, non-negative,
+/// and sum to `1.0` (within floating-point tolerance `1e-6`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EfficiencyWeights {
+    pub quality: f64,
+    pub cost: f64,
+    pub speed: f64,
+}
+
+impl Default for EfficiencyWeights {
+    fn default() -> Self {
+        Self {
+            quality: DEFAULT_EFFICIENCY_QUALITY_WEIGHT,
+            cost: DEFAULT_EFFICIENCY_COST_WEIGHT,
+            speed: DEFAULT_EFFICIENCY_SPEED_WEIGHT,
+        }
+    }
+}
+
+impl EfficiencyWeights {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (name, value) in [
+            ("efficiency.weights.quality", self.quality),
+            ("efficiency.weights.cost", self.cost),
+            ("efficiency.weights.speed", self.speed),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(ConfigError::InvalidValue {
+                    field: name.to_string(),
+                    message: "weight must be finite and >= 0.0".to_string(),
+                });
+            }
+        }
+        let sum = self.quality + self.cost + self.speed;
+        if (sum - 1.0).abs() > 1e-6 {
+            return Err(ConfigError::InvalidValue {
+                field: "efficiency.weights".to_string(),
+                message: format!("weights must sum to 1.0 (got {sum:.6})"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Configuration for the weighted efficiency score (`[efficiency]` in TOML).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EfficiencyConfig {
+    pub weights: EfficiencyWeights,
+    /// Reference cost per settled turn in micro-USD used for inverse cost normalization.
+    pub reference_cost_usd_micros: u64,
+    /// Reference p50 latency per settled turn in milliseconds used for inverse speed normalization.
+    pub reference_latency_ms: u64,
+    /// Penalty subtracted per rework iteration from a verification outcome's quality score.
+    pub rework_penalty: f64,
+    /// Default rolling window length (in days) when `since`/`until` are omitted.
+    pub default_window_days: u32,
+}
+
+impl Default for EfficiencyConfig {
+    fn default() -> Self {
+        Self {
+            weights: EfficiencyWeights::default(),
+            reference_cost_usd_micros: DEFAULT_EFFICIENCY_REFERENCE_COST_USD_MICROS,
+            reference_latency_ms: DEFAULT_EFFICIENCY_REFERENCE_LATENCY_MS,
+            rework_penalty: DEFAULT_EFFICIENCY_REWORK_PENALTY,
+            default_window_days: DEFAULT_EFFICIENCY_WINDOW_DAYS,
+        }
+    }
+}
+
+impl EfficiencyConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        self.weights.validate()?;
+        if self.reference_cost_usd_micros == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "efficiency.reference_cost_usd_micros".to_string(),
+                message: "must be > 0".to_string(),
+            });
+        }
+        if self.reference_latency_ms == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "efficiency.reference_latency_ms".to_string(),
+                message: "must be > 0".to_string(),
+            });
+        }
+        if !self.rework_penalty.is_finite() || !(0.0..=1.0).contains(&self.rework_penalty) {
+            return Err(ConfigError::InvalidValue {
+                field: "efficiency.rework_penalty".to_string(),
+                message: "must be finite and between 0.0 and 1.0".to_string(),
+            });
+        }
+        if self.default_window_days == 0 || self.default_window_days > 365 {
+            return Err(ConfigError::InvalidValue {
+                field: "efficiency.default_window_days".to_string(),
+                message: "must be between 1 and 365".to_string(),
+            });
+        }
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1014,6 +1124,9 @@ pub struct GatewayConfig {
     /// Optional admin console authentication and RBAC configuration.
     #[serde(default)]
     pub auth: AuthConfig,
+    /// Weighted efficiency score configuration (quality/cost/speed weights and normalization budgets).
+    #[serde(default)]
+    pub efficiency: EfficiencyConfig,
     #[serde(default)]
     pub upstreams: Vec<UpstreamConfig>,
 }
@@ -1097,6 +1210,7 @@ impl Default for GatewayConfig {
             class_b: ClassBConfig::default(),
             connect_proxy: ConnectProxySettings::default(),
             auth: AuthConfig::default(),
+            efficiency: EfficiencyConfig::default(),
             upstreams: Vec::new(),
         }
     }
@@ -1347,6 +1461,7 @@ impl GatewayConfig {
             mcp.validate()?;
         }
         self.auth.validate()?;
+        self.efficiency.validate()?;
         if self.deny_by_default_models {
             eprintln!(
                 "warning: deny_by_default_models / GATEWAY_DENY_BY_DEFAULT_MODELS is deprecated \

@@ -7,6 +7,10 @@ use chrono::{DateTime, Utc};
 use gateway_store::StoreError;
 
 use crate::day::IctDay;
+use crate::efficiency::{
+    EfficiencyOutcomeFilter, EfficiencyOutcomeRecord, EfficiencyOutcomeStore, NewEfficiencyOutcome,
+    VerificationOutcome,
+};
 use crate::ledger::{DailyUsage, LedgerStore, NewTurn, Receipt};
 use crate::lock;
 use crate::policy::{Caps, Charge};
@@ -24,6 +28,7 @@ use crate::usage::Usage;
 pub struct InMemoryMeteringStore {
     ledger: Mutex<Ledger>,
     scopes: Mutex<BTreeMap<String, ExpiringScope>>,
+    outcomes: Mutex<Vec<EfficiencyOutcomeRecord>>,
 }
 
 #[derive(Default)]
@@ -374,4 +379,61 @@ impl RunawayStore for InMemoryMeteringStore {
         lock(&self.scopes).retain(|_, expiring| expiring.expires_at > now);
         Ok(())
     }
+}
+
+#[async_trait]
+impl EfficiencyOutcomeStore for InMemoryMeteringStore {
+    async fn record_outcome(
+        &self,
+        outcome: &NewEfficiencyOutcome,
+    ) -> Result<EfficiencyOutcomeRecord, StoreError> {
+        outcome
+            .validate()
+            .map_err(|err| StoreError::InvalidInput(err.to_string()))?;
+        let mut outcomes = lock(&self.outcomes);
+        let id = outcomes.len() as i64 + 1;
+        let record = EfficiencyOutcomeRecord {
+            id,
+            ledger_id: outcome.ledger_id,
+            app_id: outcome.app_id.clone(),
+            project: outcome.project.clone(),
+            issue_id: outcome.issue_id.clone(),
+            session_id: outcome.session_id.clone(),
+            provider: outcome.provider.clone(),
+            model: outcome.model.clone(),
+            task_type: outcome.task_type.clone(),
+            outcome: outcome.outcome,
+            verification_score: outcome.verification_score,
+            rework_count: outcome.rework_count,
+            recorded_at: outcome.recorded_at,
+        };
+        outcomes.push(record.clone());
+        Ok(record)
+    }
+
+    async fn list_outcomes(
+        &self,
+        filter: &EfficiencyOutcomeFilter,
+        limit: u32,
+    ) -> Result<Vec<EfficiencyOutcomeRecord>, StoreError> {
+        let outcomes = lock(&self.outcomes);
+        let mut rows: Vec<EfficiencyOutcomeRecord> = outcomes
+            .iter()
+            .filter(|row| filter.accepts(row))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            b.recorded_at
+                .cmp(&a.recorded_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        rows.truncate(limit as usize);
+        Ok(rows)
+    }
+}
+
+/// Ensure [`VerificationOutcome`] is referenced only when used.
+#[allow(dead_code)]
+fn _outcome_check(o: VerificationOutcome) -> &'static str {
+    o.as_str()
 }

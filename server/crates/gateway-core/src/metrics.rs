@@ -35,6 +35,7 @@ pub const METRIC_S3_CHUNKS_UPLOADED_TOTAL: &str = "agent_gateway_s3_chunks_uploa
 #[rustfmt::skip]
 pub const METRIC_S3_CHUNKS_DEDUPED_TOTAL: &str = "agent_gateway_s3_chunks_deduped_total";
 pub const METRIC_PROJECT_ATTRIBUTION_TOTAL: &str = "agent_gateway_project_attribution_total";
+pub const METRIC_EFFICIENCY_OUTCOMES_TOTAL: &str = "agent_gateway_efficiency_outcomes_total";
 
 /// Single source of truth for every exported Prometheus metric family name.
 pub const METRIC_NAMES: &[&str] = &[
@@ -58,6 +59,7 @@ pub const METRIC_NAMES: &[&str] = &[
     METRIC_S3_CHUNKS_UPLOADED_TOTAL,
     METRIC_S3_CHUNKS_DEDUPED_TOTAL,
     METRIC_PROJECT_ATTRIBUTION_TOTAL,
+    METRIC_EFFICIENCY_OUTCOMES_TOTAL,
 ];
 
 /// Maps HTTP method strings to a fixed low-cardinality allowlist.
@@ -132,6 +134,7 @@ struct MetricsInner {
     guard_rejections: BTreeMap<GuardRejectionKey, u64>,
     stream_errors: BTreeMap<String, u64>,
     project_attribution: BTreeMap<String, u64>,
+    efficiency_outcomes: BTreeMap<String, u64>,
 }
 
 pub struct MetricsRegistry {
@@ -289,6 +292,26 @@ impl MetricsRegistry {
         *inner
             .project_attribution
             .entry("rejected_missing".to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Counts a recorded efficiency verification outcome by normalized outcome label
+    /// (`passed`, `failed`, `partial`, `aborted`). Low cardinality only.
+    pub fn record_efficiency_outcome(&self, outcome: &str) {
+        let normalized = match outcome {
+            "passed" => "passed",
+            "failed" => "failed",
+            "partial" => "partial",
+            "aborted" => "aborted",
+            _ => "other",
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *inner
+            .efficiency_outcomes
+            .entry(normalized.to_string())
             .or_insert(0) += 1;
     }
 
@@ -543,6 +566,19 @@ impl MetricsRegistry {
                 out,
                 "{METRIC_PROJECT_ATTRIBUTION_TOTAL}{{source=\"{}\"}} {count}",
                 escape_label(source),
+            );
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP {METRIC_EFFICIENCY_OUTCOMES_TOTAL} Total recorded efficiency verification outcomes by outcome (passed, failed, partial, aborted)."
+        );
+        let _ = writeln!(out, "# TYPE {METRIC_EFFICIENCY_OUTCOMES_TOTAL} counter");
+        for (outcome, count) in &inner.efficiency_outcomes {
+            let _ = writeln!(
+                out,
+                "{METRIC_EFFICIENCY_OUTCOMES_TOTAL}{{outcome=\"{}\"}} {count}",
+                escape_label(outcome),
             );
         }
 
