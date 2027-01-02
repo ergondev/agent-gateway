@@ -846,3 +846,120 @@ async fn r2_cloud_sign_in_reaches_the_upstream_but_not_the_client() {
     assert_eq!(error.status_code(), StatusCode::BAD_GATEWAY);
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
+
+/// The order of the keys in a JSON object has no meaning. A step before the gateway can change it, for
+/// example one that shortens long chats and writes the keys in alphabetical order.
+#[tokio::test]
+async fn key_order_of_a_request_has_no_meaning() {
+    use std::sync::Mutex;
+
+    use axum::http::header::CONTENT_TYPE;
+    use axum::http::{HeaderMap, Method};
+
+    // One answer that is valid in each dialect.
+    const ANSWER: &str = r#"{"id":"r","model":"m",
+        "choices":[{"index":0,"message":{"role":"assistant","content":"a"},"finish_reason":"stop"}],
+        "content":[{"type":"text","text":"a"}],"stop_reason":"end_turn",
+        "candidates":[{"content":{"parts":[{"text":"a"}]},"finishReason":"STOP"}]}"#;
+
+    // The upstream keeps each body that it gets.
+    let seen = Arc::new(Mutex::new(Vec::<Bytes>::new()));
+    let log = Arc::clone(&seen);
+    let app = Router::new().fallback(move |body: Bytes| {
+        log.lock().unwrap().push(body);
+        async { ([(CONTENT_TYPE, "application/json")], ANSWER) }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let upstreams = [
+        ("openai", ProviderKind::OpenAi),
+        ("anthropic", ProviderKind::Anthropic),
+        ("gemini", ProviderKind::Gemini),
+    ]
+    .map(|(name, provider)| UpstreamConfig {
+        api_key: Some("opaque-gateway-key-1234567890".to_string()),
+        base_url: Some(base_url.clone()),
+        ..sample_upstream(name, provider, Track::DirectHttp, CredentialKind::ApiKey)
+    });
+    let config = GatewayConfig {
+        upstreams: upstreams.to_vec(),
+        allow_local_upstreams_for_tests: true,
+        ..GatewayConfig::default()
+    };
+    let proxy = DirectHttpProxy::new(Arc::new(config), None).unwrap();
+
+    // So long that `model` is far from the start of the body in one of the orders.
+    let text = "a".repeat(64 * 1024);
+    let messages = format!(r#"[{{"role":"user","content":"{text}"}}]"#);
+    let chat = [
+        ("model", r#""gemini-x""#),
+        ("messages", messages.as_str()),
+        ("max_tokens", "16"),
+        ("temperature", "0.5"),
+    ];
+    let contents = format!(r#"[{{"role":"user","parts":[{{"text":"{text}"}}]}}]"#);
+    let gemini = [
+        ("project", r#""p""#),
+        ("contents", contents.as_str()),
+        ("generationConfig", r#"{"maxOutputTokens":16}"#),
+    ];
+    let generate = "/v1beta/models/gemini-x:generateContent";
+    use ApiDialect::{AnthropicMessages, GeminiGenerateContent, OpenAiChat};
+    use ProviderKind::{Anthropic, Gemini, OpenAi};
+    for (path, fields, dialect, provider, is_translated) in [
+        ("/v1/chat/completions", &chat[..], OpenAiChat, OpenAi, false),
+        (
+            "/v1/messages",
+            &chat[..],
+            AnthropicMessages,
+            Anthropic,
+            false,
+        ),
+        (generate, &gemini[..], GeminiGenerateContent, Gemini, false),
+        (
+            "/v1/chat/completions",
+            &chat[..],
+            OpenAiChat,
+            Anthropic,
+            true,
+        ),
+        ("/v1/chat/completions", &chat[..], OpenAiChat, Gemini, true),
+    ] {
+        let mut reversed = fields.to_vec();
+        reversed.reverse();
+        let mut sorted = fields.to_vec();
+        sorted.sort_unstable();
+        let mut first_translation = None;
+        for fields in [fields.to_vec(), reversed, sorted] {
+            let fields: Vec<_> = fields
+                .iter()
+                .map(|(key, value)| format!(r#""{key}":{value}"#))
+                .collect();
+            let body = Bytes::from(format!("{{{}}}", fields.join(",")));
+            let response = proxy
+                .forward(ProxyRequest {
+                    method: Method::POST,
+                    path: path.to_string(),
+                    query: None,
+                    headers: HeaderMap::new(),
+                    body: body.clone(),
+                    source_dialect: Some(dialect),
+                    preferred_providers: vec![provider],
+                    translate_opt_in: is_translated,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, StatusCode::OK);
+            assert_eq!(response.model.as_deref(), Some("gemini-x"));
+            let sent = seen.lock().unwrap().pop().unwrap();
+            if is_translated {
+                assert_ne!(sent, body);
+                assert_eq!(&sent, first_translation.get_or_insert(sent.clone()));
+            } else {
+                // Each byte stays, and so does the order.
+                assert_eq!(sent, body);
+            }
+        }
+    }
+}
